@@ -102,12 +102,14 @@ pub struct DiskMaterializePlan {
 
 /// A hook that expands a disk-materialize seed, and the packages that the project
 /// patches, into a graph-aware plan. It gets the indexes that the install has read,
-/// by dep path. `Send + Sync` because it is stored in a process-global consulted
+/// by dep path, and what [`crate::Linker::with_no_integrity_read_keys`] gets, to find
+/// the others. `Send + Sync` because it is stored in a process-global consulted
 /// from the install pipeline; `'static` because it outlives any single install.
 pub type DmExpandHook = Box<
     dyn Fn(
             &LockfileGraph,
             &BTreeMap<String, PackageIndex>,
+            &BTreeMap<String, String>,
             &[String],
             &BTreeSet<String>,
         ) -> DiskMaterializePlan
@@ -133,11 +135,12 @@ pub fn set_disk_materialize_expand_hook(hook: DmExpandHook) {
 pub fn expand_disk_materialize(
     graph: &LockfileGraph,
     indices: &BTreeMap<String, PackageIndex>,
+    no_integrity_read_keys: &BTreeMap<String, String>,
     seed: &[String],
     patched: &BTreeSet<String>,
 ) -> DiskMaterializePlan {
     match DM_EXPAND_HOOK.get() {
-        Some(hook) => hook(graph, indices, seed, patched),
+        Some(hook) => hook(graph, indices, no_integrity_read_keys, seed, patched),
         None => DiskMaterializePlan {
             names: seed.iter().chain(patched).cloned().collect(),
         },

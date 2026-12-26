@@ -197,8 +197,7 @@ fn root_embedder_reads_neutral_top_level_allow_scripts_on_every_surface() {
     );
 
     // Pnpm/fresh mode reads the pnpm-branded config; the neutral top-level key
-    // is also read (it's the embedder's own un-branded key), merged with
-    // later-wins so a top-level entry can override a pnpm one on key conflict.
+    // is also read (it's the embedder's own un-branded key).
     aube_util::update_engine_context(|ctx| {
         ctx.read_branded_pnpm_config = true;
         ctx.read_manifest_root_config = false;
@@ -229,6 +228,83 @@ fn root_embedder_reads_neutral_top_level_allow_scripts_on_every_surface() {
         Some(AllowBuildRaw::Bool(false))
     ));
     assert!(!root.contains_key("left-pad"));
+}
+
+/// npm reads `name`, `name@` and `name@*` in `allowScripts` as one name, and a `false` for it
+/// wins. It also wins over the other field of the same manifest.
+#[test]
+fn a_denied_build_stays_denied_beside_an_approval_of_the_same_package() {
+    let _surface = SurfaceGuard::acquire();
+    aube_util::set_embedder(&ROOT_TOOL);
+    aube_util::update_engine_context(|ctx| ctx.read_branded_pnpm_config = true);
+
+    for (fields, name, answer) in [
+        (
+            r#""allowScripts": {"sharp": false, "sharp@*": true}"#,
+            "sharp",
+            false,
+        ),
+        (
+            r#""allowScripts": {"sharp@*": true, "sharp": false}"#,
+            "sharp",
+            false,
+        ),
+        (
+            r#""allowScripts": {"sharp@*": false, "sharp": true}"#,
+            "sharp",
+            false,
+        ),
+        (
+            r#""allowScripts": {"@acme/a@": false, "@acme/a@*": true}"#,
+            "@acme/a",
+            false,
+        ),
+        (
+            r#""allowScripts": {"sharp": true, "sharp@*": true}"#,
+            "sharp",
+            true,
+        ),
+        (
+            r#""pnpm": {"allowBuilds": {"sharp": false}}, "allowScripts": {"sharp@*": true}"#,
+            "sharp",
+            false,
+        ),
+        (
+            r#""pnpm": {"allowBuilds": {"sharp": true}}, "allowScripts": {"sharp": false}"#,
+            "sharp",
+            false,
+        ),
+    ] {
+        let path = std::path::Path::new("package.json");
+        let manifest = PackageJson::parse(path, format!("{{{fields}}}")).unwrap();
+        let builds = manifest.pnpm_allow_builds();
+        let expected = [(name.to_string(), AllowBuildRaw::Bool(answer))];
+        assert!(builds.into_iter().eq(expected), "{fields}");
+    }
+
+    // pnpm's placeholder waits for a decision, so it isn't an approval, and no denial either.
+    let undecided = AllowBuildRaw::Other("set this to true or false".into());
+    for (first, second, answer) in [
+        (AllowBuildRaw::Bool(true), undecided.clone(), &undecided),
+        (undecided.clone(), AllowBuildRaw::Bool(true), &undecided),
+        (
+            undecided.clone(),
+            AllowBuildRaw::Bool(false),
+            &AllowBuildRaw::Bool(false),
+        ),
+        (
+            AllowBuildRaw::Bool(false),
+            undecided.clone(),
+            &AllowBuildRaw::Bool(false),
+        ),
+    ] {
+        let case = format!("{first:?}, {second:?}");
+        let mut builds = std::collections::BTreeMap::new();
+        for entry in [first, second] {
+            aube_manifest::add_build_answer(&mut builds, "sharp".into(), entry);
+        }
+        assert_eq!(builds.get("sharp"), Some(answer), "{case}");
+    }
 }
 
 /// The approve-builds heal path (pnpm-compat/fresh surface, no workspace

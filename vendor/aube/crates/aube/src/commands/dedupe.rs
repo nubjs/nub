@@ -23,9 +23,15 @@ pub struct DedupeArgs {
     /// Exits non-zero when dedupe would make changes — useful in CI.
     #[usage(long)]
     pub check: bool,
+    /// Use no pnpmfile.
+    #[usage(long, value_name = "BOOL", require_equals, default_missing = "true")]
+    pub ignore_pnpmfile: Option<bool>,
     /// Skip lifecycle scripts, the project's own included.
     #[usage(long, value_name = "BOOL", require_equals, default_missing = "true")]
     pub ignore_scripts: Option<bool>,
+    /// Update the lockfile and leave `node_modules` alone.
+    #[usage(long)]
+    pub lockfile_only: bool,
     #[usage(flatten)]
     pub cache: crate::cli_args::OfflineArgs,
     #[usage(flatten)]
@@ -52,8 +58,9 @@ pub async fn run(args: DedupeArgs) -> miette::Result<()> {
     );
     if goes_as_pnpm && !args.check {
         let scripts = super::LifecycleScripts::for_cwd(&cwd, args.ignore_scripts);
-        install::run_dev_preinstall(scripts, &cwd, false, false, Some("dedupe")).await?;
-        install::run_root_preinstall(scripts, &cwd, false, "dedupe").await?;
+        let lockfile_only = args.lockfile_only;
+        install::run_dev_preinstall(scripts, &cwd, false, lockfile_only, Some("dedupe")).await?;
+        install::run_root_preinstall(scripts, &cwd, lockfile_only, "dedupe").await?;
     }
 
     let manifest = super::load_manifest_or_default(&cwd)?;
@@ -83,6 +90,10 @@ pub async fn run(args: DedupeArgs) -> miette::Result<()> {
     };
 
     let workspace_catalogs = super::load_workspace_catalogs(&cwd)?;
+    let pnpmfile_flags = crate::pnpmfile::PnpmfileFlags {
+        ignore: args.ignore_pnpmfile,
+        ..Default::default()
+    };
     let mut total = 0;
     let mut changed = Vec::new();
     let mut unmet_peers = Ok(());
@@ -140,8 +151,7 @@ pub async fn run(args: DedupeArgs) -> miette::Result<()> {
         }
         let locked = existing.as_ref().map(|(graph, _)| &**graph);
         let (mut resolver, hooks) =
-            super::ResolveHooks::attach(resolver, &cwd, &Default::default(), locked, project)
-                .await?;
+            super::ResolveHooks::attach(resolver, &cwd, &pnpmfile_flags, locked, project).await?;
         let mut graph = resolver
             .resolve_workspace(projects, None, &members)
             .await
@@ -184,7 +194,7 @@ pub async fn run(args: DedupeArgs) -> miette::Result<()> {
         super::locked_versions::check_locked_versions(&cwd, graph).await?;
     }
     for (importer, project, mut graph) in changed {
-        install::finalize_lockfile_graph(&cwd, &mut graph, &manifest, &Default::default()).await?;
+        install::finalize_lockfile_graph(&cwd, &mut graph, &manifest, &pnpmfile_flags).await?;
         if !per_project {
             super::write_and_log_lockfile(&cwd, &graph, &manifest)?;
         } else if let Some(graph) =
@@ -195,7 +205,10 @@ pub async fn run(args: DedupeArgs) -> miette::Result<()> {
         }
     }
     unmet_peers?;
-    resync(&lock, args.ignore_scripts, goes_as_pnpm).await
+    if args.lockfile_only {
+        return Ok(());
+    }
+    resync(&lock, &args, goes_as_pnpm).await
 }
 
 /// Print what dedupe changes in one lockfile, under the project's path when each
@@ -240,12 +253,13 @@ fn report_changes(
 /// already deduped, so a deduped project without node_modules gets one.
 async fn resync(
     lock: &super::project_lock::ProjectLock,
-    ignore_scripts: Option<bool>,
+    args: &DedupeArgs,
     runs_project_hooks: bool,
 ) -> miette::Result<()> {
     let mode = super::chained_frozen_mode(install::FrozenMode::Prefer);
     let mut opts = install::InstallOptions::with_mode(mode);
-    opts.set_ignore_scripts(ignore_scripts);
+    opts.set_ignore_scripts(args.ignore_scripts);
+    opts.ignore_pnpmfile = args.ignore_pnpmfile;
     opts.script_command = "dedupe";
     opts.skip_root_lifecycle = !runs_project_hooks;
     opts.root_preinstall_already_ran = runs_project_hooks;

@@ -9,6 +9,7 @@ use aube_linker::PackageNameMatcher;
 use aube_lockfile::{DepType, LocalSource, LockedPackage, LockfileGraph, LockfileKind};
 use aube_manifest::PackageJson;
 use aube_registry::{NetworkMode, RegistryPackage};
+use aube_resolver::{Pick, Picks};
 use aube_settings::resolved::CatalogMode;
 use aube_util::name_match::pattern_matches;
 use aube_util::pkg::catalog_name;
@@ -310,6 +311,8 @@ struct ProjectUpdate {
     /// `manifest` with the ranges the command names. The real one is written
     /// once everything resolved.
     asks: PackageJson,
+    /// Those that `asks` has a tag from the command for.
+    picks: BTreeMap<String, Pick>,
     /// Each direct dependency's range and the section it is read from.
     declarations: Declarations,
     /// The direct dependencies the flags include, with what each asks for.
@@ -1077,6 +1080,7 @@ impl<'a> Update<'a> {
         // (a manifest pin newer than the dist-tag latest) stay too, so the
         // resolver comes back to the original version and the pin is left alone.
         let mut asks = manifest.clone();
+        let mut picks = BTreeMap::new();
         if names_ranges && !args.no_save {
             for key in &manifest_keys_to_update {
                 if !renames_range(key) {
@@ -1097,6 +1101,9 @@ impl<'a> Update<'a> {
                     .get(key)
                     .map(String::as_str)
                     .unwrap_or("latest");
+                if is_tag(target) {
+                    picks.insert(key.clone(), Pick::Tagged);
+                }
                 let new_spec = specifier::with_range(original, real_name, target);
                 section_mut(&mut asks, declarations[key].1).insert(key.clone(), new_spec);
             }
@@ -1190,6 +1197,7 @@ impl<'a> Update<'a> {
             importer,
             manifest,
             asks,
+            picks,
             declarations,
             specifiers: all_specifiers,
             real_names,
@@ -1221,6 +1229,11 @@ impl<'a> Update<'a> {
         }
 
         let mut catalogs = self.catalogs.clone();
+        let mut picks = Picks::default();
+        for project in &projects {
+            let of_project = project.picks.clone();
+            picks.projects.insert(project.importer.clone(), of_project);
+        }
         for target in projects.iter().flat_map(|project| &project.catalog_targets) {
             if let Some(wanted) = &target.wanted
                 && let Some(entries) = catalogs.get_mut(&target.catalog)
@@ -1237,6 +1250,7 @@ impl<'a> Update<'a> {
             specs.filter(|(name, _)| project.indirect.contains(*name))
         }) {
             let Some(reused) = &mut reused else { break };
+            picks.packages.insert(name.clone(), target.clone());
             reused
                 .packages
                 .retain(|_, pkg| pkg.name != *name && pkg.alias_of.as_ref() != Some(name));
@@ -1287,7 +1301,9 @@ impl<'a> Update<'a> {
         // `workspace:<name>@<range>` alias is rewritten to its target's directory
         // (nubjs/nub#721).
         let members = workspace_members(&self.root)?;
-        resolver = resolver.with_project_root(self.root.clone());
+        resolver = resolver
+            .with_project_root(self.root.clone())
+            .with_picks(picks);
 
         let mut manifests: Vec<(String, PackageJson)> = Vec::new();
         for project in &projects {
@@ -2645,6 +2661,7 @@ fn carry_over_other_importers(
     mut previous: aube_lockfile::LockfileGraph,
     kind: aube_lockfile::LockfileKind,
 ) -> aube_lockfile::LockfileGraph {
+    updated.tell_aliases_apart_beside(Some(&previous));
     // npm lists what a project depends on for the root's link to it too. The project's own
     // rows are the ones that the update moved.
     for package in previous.packages.values_mut() {
@@ -2694,6 +2711,7 @@ fn carry_over_other_importers(
         }
     }
     let mut merged = updated.filter_deps(|_| true);
+    merged.tell_aliases_apart();
     retain_package_times(&mut merged);
     merged
 }
@@ -2995,7 +3013,11 @@ fn reject_unsupported_pkg_specs(packages: &[String]) -> miette::Result<()> {
 /// against pnpm 10.15.1); `@latest` and concrete version/range args keep
 /// the operator-gluing path (`chalk@latest` from `^4.1.0` → `^5.6.2`).
 fn spec_pins_exact(s: &str) -> bool {
-    s != "latest" && aube_semver::parse_range(s).is_err()
+    s != "latest" && is_tag(s)
+}
+
+fn is_tag(range: &str) -> bool {
+    aube_semver::parse_range(range).is_err()
 }
 
 /// The specifier saved for a direct dependency declared as `original` that

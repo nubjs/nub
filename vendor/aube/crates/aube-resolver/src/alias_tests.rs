@@ -287,8 +287,9 @@ async fn an_alias_in_the_lockfile_holds_for_its_own_package_only() {
             );
         }
     }
-    // npm keeps what is in the folder. Bun looks a package up by its own name. What the
-    // project itself asks for is new in both, though they would keep the alias's package.
+    // npm keeps what is in the folder. Bun keeps what a dependency has, and one that is new
+    // goes by an alias only if a project has it. What the project itself asks for is new in
+    // both, though they would keep the alias's package.
     let cases: &[(Projects, Projects, [&str; 2])] = &[
         (
             &[(".", &[ALIASES])],
@@ -308,6 +309,31 @@ async fn an_alias_in_the_lockfile_holds_for_its_own_package_only() {
             &[(".", &[REAL])],
             ["inner: inner 1.1.0"; 2],
         ),
+        (
+            &[(".", &[ALIAS])],
+            &[(".", &[ALIAS, NEEDS])],
+            ["inner: alt 1.0.0, needs: alt 1.0.0"; 2],
+        ),
+        (
+            &[("a", &[ALIAS])],
+            &[("a", &[ALIAS]), ("b", &[NEEDS])],
+            ["a/inner: alt 1.0.0, b/needs: alt 1.0.0"; 2],
+        ),
+        (
+            &[("a", &[ALIAS])],
+            &[(".", &[REAL]), ("a", &[ALIAS])],
+            ["a/inner: alt 1.0.0, inner: inner 1.1.0"; 2],
+        ),
+        (
+            &[(".", &[NEEDS])],
+            &[(".", &[ALIAS, NEEDS])],
+            ["inner: alt 1.0.0, needs: inner 1.1.0"; 2],
+        ),
+        (
+            &[("b", &[REAL])],
+            &[("a", &[ALIAS]), ("b", &[REAL])],
+            ["a/inner: alt 1.0.0, b/inner: inner 1.1.0"; 2],
+        ),
     ];
     for (before, after, expected) in cases {
         for (rules, expected) in [PeerHoisting::Npm, PeerHoisting::Bun]
@@ -322,6 +348,26 @@ async fn an_alias_in_the_lockfile_holds_for_its_own_package_only() {
                 "{before:?}, then {after:?} by {rules:?}"
             );
         }
+    }
+    // Bun keeps what is locked beside an alias of its version too, and for another range, as
+    // long as it fits.
+    let first = ("inner", "1.0.0");
+    let cases: &[(Projects, Projects, &str)] = &[
+        (
+            &[(".", &[first, NEEDS])],
+            &[(".", &[ALIAS, NEEDS])],
+            "inner: alt 1.0.0, needs: inner 1.0.0",
+        ),
+        (
+            &[("b", &[first])],
+            &[("a", &[ALIAS]), ("b", &[REAL])],
+            "a/inner: alt 1.0.0, b/inner: inner 1.0.0",
+        ),
+    ];
+    for (before, after, expected) in cases {
+        let locked = resolve(PeerHoisting::Bun, &[], before, None).await;
+        let graph = resolve(PeerHoisting::Bun, &[], after, Some(&locked)).await;
+        assert_eq!(inner(&graph), *expected, "{before:?}, then {after:?}");
     }
 }
 

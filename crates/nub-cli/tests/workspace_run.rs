@@ -184,6 +184,74 @@ fn include_workspace_root_counts_only_in_a_recursive_run() {
     }
 }
 
+/// Under `--ignore-workspace`, a script and `exec` don't find what only the workspace's root has.
+#[cfg(unix)]
+#[test]
+fn a_project_that_ignores_its_workspace_has_its_own_programs_alone() {
+    let root = script_workspace("ignore-workspace");
+    let api = root.join("packages/api");
+    write(
+        &api.join("package.json"),
+        r#"{"name":"api","version":"1.0.0","scripts":{"own":"own","shared":"shared","who":"echo IS:api","p:1":"echo IS:1","p:2":"echo IS:2"}}"#,
+    );
+    write(
+        &root.join("package.json"),
+        r#"{"name":"e2e-root","version":"1.0.0","private":true,"workspaces":["packages/*"],"scripts":{"who":"echo IS:root"}}"#,
+    );
+    write(&api.join("src/index.js"), "");
+    for (package, name, script) in [
+        (&root, "shared", "echo IS:shared"),
+        (&root, "wraps", "echo IS:wrapped; exec \"$@\""),
+        (&api, "own", "echo IS:own"),
+        (
+            &api,
+            "looks",
+            "command -v shared >/dev/null && echo IS:found || echo IS:alone",
+        ),
+    ] {
+        let bin = package.join("node_modules/.bin").join(name);
+        write(&bin, "");
+        nub_core::test_support::write_executable(&bin, &format!("#!/bin/sh\n{script}\n"));
+    }
+    let ran = |dir: &Path, args: &[&str]| {
+        let (stdout, stderr, code) = run_nub(dir, args);
+        let lines = stdout.lines();
+        let mut ran: Vec<_> = lines.filter_map(|line| line.split("IS:").nth(1)).collect();
+        ran.sort_unstable();
+        assert_eq!(ran.is_empty(), code != 0, "{args:?}\n{stdout}{stderr}");
+        ran.join(" ")
+    };
+    for (args, inside, alone) in [
+        (&["run", "shared"][..], "shared", ""),
+        (&["exec", "shared"], "shared", ""),
+        (&["exec", "looks"], "found", "alone"),
+        (&["run", "own"], "own", "own"),
+        (&["exec", "own"], "own", "own"),
+        (&["run", "-w", "who"], "root", "root"),
+    ] {
+        for dir in [&api, &api.join("src")] {
+            assert_eq!(ran(dir, args), inside, "{args:?}");
+            let args = [args, &["--ignore-workspace"]].concat();
+            let args = [
+                &args[..1],
+                &args[args.len() - 1..],
+                &args[1..args.len() - 1],
+            ]
+            .concat();
+            assert_eq!(ran(dir, &args), alone, "{args:?}");
+        }
+    }
+    let every = ["run", "--ignore-workspace", "--parallel", "/^p:/"];
+    assert_eq!(ran(&api, &every), "1 2");
+    let every = ["exec", "--ignore-workspace", "-r", "shared"];
+    assert_eq!(ran(&api, &every), "");
+
+    // The workspace's `nub.jsonc` still counts, so the program that it names has to be found.
+    write(&root.join("nub.jsonc"), r#"{"prefix":["wraps"]}"#);
+    let own = ["run", "--ignore-workspace", "own"];
+    assert_eq!(ran(&api, &own), "own wrapped");
+}
+
 #[test]
 fn recursive_run_discovers_object_form_workspace_packages() {
     let root = tmp_workspace("object-form");
@@ -246,7 +314,10 @@ fn a_script_that_no_selected_project_has_is_an_error() {
             let why = format!("{manager} {options:?} {script}: {stdout}{stderr}");
             assert_eq!(code, i32::from(fails), "{why}");
             let text = if fails { &stderr } else { &stdout };
-            let said = format!("None of the {which} has a \"{script}\" script");
+            let said = match which {
+                "" => "None of the".to_string(),
+                _ => format!("None of the {which} has a \"{script}\" script"),
+            };
             assert_eq!(text.contains(&said), !which.is_empty(), "{why}");
         }
     }

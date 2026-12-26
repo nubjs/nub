@@ -17,7 +17,7 @@ use crate::resolve::vulnerable::is_vulnerable;
 use crate::semver_util::{PublishTimes, peer_version_range, version_satisfies};
 use crate::{Error, FxHashMap, ResolveTask};
 use aube_lockfile::{DepType, LockedPackage};
-use aube_util::named_registry::plain_version;
+use aube_util::named_registry::{plain_version, unaliased_version};
 use aube_util::overrides::{Above, Blocks, Declared};
 use aube_util::pkg::PlainRanges;
 use aube_util::{NarrowsPeers, VersionWeights};
@@ -562,7 +562,7 @@ impl ResolveDriver<'_> {
         };
         if let Some(version) = version {
             if !self.is_installed(peer, &version) {
-                task.stand_in(version.clone());
+                task.stand_in(unaliased_version(&version).to_string());
                 self.keep_recorded_peer(task);
             }
             let picked = self.picked_peers.entry(project.to_string()).or_default();
@@ -608,6 +608,7 @@ impl ResolveDriver<'_> {
     /// Whether `version` is only in the lockfile, and too new for a dedupe.
     async fn is_too_new(&mut self, task: &ResolveTask, version: &str) -> Result<bool, Error> {
         let is_there = self.existing.is_some() || self.is_installed(&task.name, version);
+        let version = unaliased_version(version);
         if is_there || self.cutoff_of(task, version).is_none() {
             return Ok(false);
         }

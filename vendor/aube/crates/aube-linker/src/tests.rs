@@ -3960,6 +3960,113 @@ fn a_project_gets_the_one_it_depends_on_if_none_is_hoisted_in_the_hoisted_layout
     assert_eq!(linked, [true, false]);
 }
 
+/// Projects named like the packages `foo` and `bar`. `foo` depends on `bar`.
+fn projects_named_like_packages(root: &Path) -> BTreeMap<String, PathBuf> {
+    let project = |name: &str| {
+        let project = root.join("packages").join(name);
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("package.json"), "{}").unwrap();
+        std::fs::write(project.join("index.js"), "the project").unwrap();
+        (name.to_string(), project)
+    };
+    ["foo", "bar"].map(project).into()
+}
+
+#[test]
+fn a_package_goes_around_a_project_of_its_name_in_the_hoisted_layout() {
+    const FOO: &str = "module.exports = 'foo';";
+    const BAR: &str = "module.exports = 'bar';";
+    const PROJECT: &str = "the project";
+    let root_has_bar = [
+        ("node_modules/bar", PROJECT),
+        ("node_modules/foo/node_modules/bar", BAR),
+    ];
+    let app_has_bar = [
+        ("app/node_modules/bar", PROJECT),
+        ("app/node_modules/foo", FOO),
+        ("app/node_modules/foo/node_modules/bar", BAR),
+    ];
+    let cases = [
+        (
+            HoistingLimits::None,
+            ["foo bar@project bar", ""],
+            &root_has_bar[..],
+        ),
+        (
+            HoistingLimits::None,
+            ["foo@project", "foo bar@project"],
+            &app_has_bar,
+        ),
+        (
+            HoistingLimits::Workspaces,
+            ["", "foo bar@project bar"],
+            &app_has_bar,
+        ),
+    ];
+    for (limits, importers, expected) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("ws");
+        let projects = projects_named_like_packages(&root);
+        let (store, indices) = setup_store_with_files(dir.path());
+        let mut graph = make_graph();
+        for (importer, rows) in [".", "app"].into_iter().zip(importers) {
+            // The resolver leaves the package of a project out. Bun's lockfile has a row for
+            // each section, so one name can have both.
+            let row = |row: &str| {
+                let dep_path = match row {
+                    "foo" => "foo@1.0.0",
+                    "bar" => "bar@2.0.0",
+                    project => project,
+                };
+                DirectDep {
+                    name: row.trim_end_matches("@project").to_string(),
+                    dep_path: dep_path.to_string(),
+                    dep_type: DepType::Production,
+                    specifier: None,
+                }
+            };
+            let rows = rows.split_whitespace().map(row).collect();
+            graph.importers.insert(importer.to_string(), rows);
+        }
+
+        Linker::new(&store, LinkStrategy::Copy)
+            .with_node_linker(NodeLinker::Hoisted)
+            .with_hoisting_limits(limits)
+            .link_workspace(&root, &graph, &indices, &projects)
+            .unwrap();
+
+        let found: Vec<_> = expected
+            .iter()
+            .map(|(at, _)| std::fs::read_to_string(root.join(at).join("index.js")))
+            .map(Result::unwrap_or_default)
+            .collect();
+        let expected: Vec<_> = expected.iter().map(|(_, has)| *has).collect();
+        assert_eq!(found, expected, "{limits:?} {importers:?}");
+    }
+}
+
+#[test]
+fn a_package_replaces_the_link_that_an_older_version_put_in_its_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("ws");
+    let project = projects_named_like_packages(&root).remove("bar").unwrap();
+    let (store, indices) = setup_store_with_files(dir.path());
+    let graph = make_graph();
+    let linker = Linker::new(&store, LinkStrategy::Copy).with_node_linker(NodeLinker::Hoisted);
+    let linked = linker.link_all(&root, &graph, &indices).unwrap();
+    let bar = root.join("node_modules/bar");
+    std::fs::remove_dir_all(&bar).unwrap();
+    sys::create_dir_link(&project, &bar).unwrap();
+
+    let unchanged = graph.packages.keys().cloned().collect();
+    let reusable = ReusableHoisted::new(unchanged, &linked.hoisted_placements.unwrap());
+    let linker = linker.with_reusable_hoisted(reusable);
+    linker.link_all(&root, &graph, &indices).unwrap();
+
+    let found = [&bar, &project].map(|at| std::fs::read_to_string(at.join("index.js")).unwrap());
+    assert_eq!(found, ["module.exports = 'bar';", "the project"]);
+}
+
 #[test]
 fn a_link_names_what_projects_depend_on_and_do_not_find() {
     let row = |name: &str, specifier: Option<&str>| DirectDep {

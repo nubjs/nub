@@ -905,7 +905,7 @@ impl PendingModeReset {
         state::remove_state(&self.cwd).map_err(|e| {
             miette!("global virtual store transition: failed to remove install state: {e}")
         })?;
-        remove_packages(&self.aube_dir, &keep)?;
+        remove_packages(&self.cwd, &self.aube_dir, &keep)?;
         remove_dir_all_except(&modules_dir_path, &keep).map_err(|e| {
             miette!(
                 "global virtual store transition: failed to remove {}: {e}",
@@ -954,7 +954,16 @@ impl KeepPaths {
 
 /// Remove the packages of the virtual store `aube_dir`, ahead of the tree that they are in. If
 /// that is cut short, the next install finds each package either whole or not at all.
-pub(super) fn remove_packages(aube_dir: &Path, keep: &KeepPaths) -> miette::Result<()> {
+///
+/// Behind a link in the project they are another tree's, which can be in use. They stay, and
+/// what removes the tree afterwards takes the link alone.
+pub(super) fn remove_packages(cwd: &Path, aube_dir: &Path, keep: &KeepPaths) -> miette::Result<()> {
+    let in_project = |dir: &&Path| dir.starts_with(cwd) && *dir != cwd;
+    let above = aube_dir.ancestors().skip(1).take_while(in_project);
+    let is_link = |dir: &Path| dir.symlink_metadata().is_ok_and(|it| !it.is_dir());
+    if std::iter::once(aube_dir).chain(above).any(is_link) {
+        return Ok(());
+    }
     let real = std::fs::canonicalize(aube_dir).unwrap_or_else(|_| aube_dir.to_path_buf());
     for (name, dir) in aube_store::entries_in(aube_dir) {
         if keep.covers(&dir, &real.join(name)) {

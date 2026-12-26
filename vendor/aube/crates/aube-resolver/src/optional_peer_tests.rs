@@ -591,34 +591,72 @@ async fn a_database_peer_is_what_the_paths_to_its_package_provide() {
 }
 
 /// `adapter` has `types` as a peer and `typescript` 5.9.3 as a dependency of its own. That
-/// says nothing about `types`, which comes from the project, declared there or not.
+/// says nothing about `types`, which comes from the project, declared there or not. `around`
+/// brings `adapter` and has 5.9.3 too, which counts only where the project has none. It is
+/// the version that the `types` of `adapter` would get if it declared the peer.
 #[tokio::test]
 async fn a_database_peer_is_not_what_a_consumer_of_its_package_depends_on() {
     let adapter = ("adapter", "1.0.0");
+    let around = ("around", "1.0.0");
     let types = ("types", "1.0.0");
     let older = ("typescript", "5.8.3");
-    type Case<'a> = (&'a [(&'a str, &'a str)], Option<&'a str>);
-    let cases: &[Case] = &[
-        (&[adapter, types, older], Some("5.8.3")),
-        (&[adapter, types], None),
-        (&[adapter, older], Some("5.8.3")),
-        (&[adapter], None),
+    let newer = ("typescript", "5.9.3");
+    type Projects<'a> = &'a [(&'a str, &'a [(&'a str, &'a str)])];
+    let cases: &[(Projects, Option<&str>)] = &[
+        (&[(".", &[adapter, types, older])], Some("5.8.3")),
+        (&[(".", &[adapter, types])], None),
+        (&[(".", &[adapter, older])], Some("5.8.3")),
+        (&[(".", &[adapter])], None),
+        (&[(".", &[around, types, older])], Some("5.8.3")),
+        (&[(".", &[around, older])], Some("5.8.3")),
+        (&[(".", &[around])], Some("5.9.3")),
+        (&[(".", &[around, types])], None),
+        // Another project that has `types` itself doesn't change what this one provides.
+        (&[("a", &[adapter, older]), ("b", &[types])], Some("5.8.3")),
+        (&[("a", &[around, older]), ("b", &[types])], Some("5.8.3")),
+        (&[("a", &[around]), ("b", &[types])], Some("5.9.3")),
+        (&[("a", &[adapter]), ("b", &[types])], None),
+        (
+            &[("a", &[adapter, newer]), ("b", &[types, older])],
+            Some("5.9.3"),
+        ),
+        (
+            &[(".", &[types, older]), ("a", &[adapter, newer])],
+            Some("5.9.3"),
+        ),
     ];
-    for (project, expected) in cases {
+    for (projects, expected) in cases {
         let mut packument = make_packument("adapter", &["1.0.0"], "1.0.0");
         let meta = packument.versions.get_mut("1.0.0").unwrap();
         meta.dependencies = [("typescript".into(), "5.9.3".into())].into();
         meta.peer_dependencies = [("types".into(), "1.0.0".into())].into();
-        let mut resolver = resolver([
-            ("adapter".to_string(), packument),
-            pkg("types", "1.0.0", &[], &[]),
-            typescript(),
-        ]);
-        let graph = members(&mut resolver, &[(".", project)]).await;
-        let graph = linked(graph, &database_entry("types@*", "typescript", "*"));
+        let resolved = async |declared: &[(&str, &str)]| {
+            let mut resolver = resolver([
+                ("adapter".to_string(), packument.clone()),
+                pkg("around", "1.0.0", &[], &[adapter, newer]),
+                pkg("types", "1.0.0", declared, &[]),
+                typescript(),
+            ]);
+            members(&mut resolver, projects).await
+        };
+        let graph = linked(
+            resolved(&[]).await,
+            &database_entry("types@*", "typescript", "*"),
+        );
         let types = &graph.packages["types@1.0.0"];
         let found = types.dependencies.get("typescript").map(String::as_str);
-        assert_eq!(found, *expected, "{project:?}");
+        assert_eq!(found, *expected, "{projects:?}");
+
+        // pnpm takes any version in the tree for an optional peer that nothing provides.
+        if expected.is_some() {
+            let graph = resolved(&[("typescript", "*")]).await;
+            let mut packages = graph.packages.values();
+            let adapter = packages.find(|pkg| pkg.name == "adapter").unwrap();
+            let types = graph.edge_target("types", &adapter.dependencies["types"]);
+            let types = &graph.packages[&types.unwrap()];
+            let found = types.dependencies.get("typescript").map(String::as_str);
+            assert_eq!(found, *expected, "{projects:?}, declared");
+        }
     }
 }
 

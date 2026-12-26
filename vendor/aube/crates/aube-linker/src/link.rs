@@ -105,6 +105,7 @@ impl Linker {
                     hoisted::HoistedImporterDirs {
                         root: &project_dir,
                         importer: &project_dir,
+                        projects: &BTreeMap::new(),
                     },
                     graph.root_deps(),
                     graph,
@@ -593,8 +594,8 @@ impl Linker {
     /// transitives under their direct dep) instead plan each importer's
     /// `node_modules` independently.
     ///
-    /// Either way, sibling workspace packages resolve through symlinks (not
-    /// the placement tree), added in a post-pass.
+    /// Either way, sibling workspace packages are symlinks in the tree, which a
+    /// registry package of the same name has to go around.
     fn link_workspace_hoisted(
         &self,
         root_dir: &Path,
@@ -642,12 +643,9 @@ impl Linker {
             )?;
         } else if matches!(self.hoisting_limits, crate::HoistingLimits::None) && physical.len() > 1
         {
-            // One shared tree for the whole workspace. `plan_workspace`
-            // skips workspace-sibling edges (absent from `graph.packages`)
-            // itself, so the raw seeds are safe; the symlink post-pass
-            // below wires those siblings in.
+            // One shared tree for the whole workspace.
             let seeds = hoisted::workspace_importer_seeds(root_dir, graph, &self.modules_dir_name);
-            let plan = hoisted::plan_workspace(&seeds, graph)?;
+            let plan = hoisted::plan_workspace(&seeds, graph, workspace_dirs)?;
             hoisted::materialize_plan(
                 self,
                 root_dir,
@@ -662,60 +660,19 @@ impl Linker {
             // limits, or a degenerate single-importer workspace).
             for (importer_path, deps) in &physical {
                 let dir = importer_dir(importer_path);
-                // The resolver omits a `LockedPackage` for workspace-resolved
-                // siblings, so a name match plus a missing package entry means
-                // the sibling was picked — filter those out of the planner
-                // seed (the post-pass symlinks them). A dep whose resolved
-                // package IS in `graph.packages` was pinned to a registry
-                // version and stays on the placement path.
-                let planner_deps: Vec<aube_lockfile::DirectDep> = deps
-                    .iter()
-                    .filter(|d| {
-                        !workspace_dirs.contains_key(&d.name)
-                            || graph.packages.contains_key(&d.dep_path)
-                    })
-                    .cloned()
-                    .collect();
                 hoisted::link_hoisted_importer(
                     self,
                     hoisted::HoistedImporterDirs {
                         root: root_dir,
                         importer: &dir,
+                        projects: workspace_dirs,
                     },
-                    &planner_deps,
+                    deps,
                     graph,
                     package_indices,
                     &mut stats,
                     &mut placements,
                 )?;
-            }
-        }
-
-        // Sibling workspace packages resolve through symlinks, independent
-        // of the placement tree. Runs for both planned branches; npm's tree
-        // holds its links itself. The materialize sweep above may have
-        // removed a prior install's symlink (it is not a plan child);
-        // re-adding it here converges.
-        if npm_plan.is_none() {
-            for (importer_path, deps) in &physical {
-                let nm = self.checked_modules_dir(&importer_dir(importer_path))?;
-                for dep in *deps {
-                    crate::validate_package_link_name(&dep.name)?;
-                    let Some(ws_dir) = workspace_dirs.get(&dep.name) else {
-                        continue;
-                    };
-                    // Skip deps the resolver pinned to a registry version.
-                    if graph.packages.contains_key(&dep.dep_path) {
-                        continue;
-                    }
-                    let link_path = nm.join(&dep.name);
-                    if let Some(parent) = link_path.parent() {
-                        mkdirp(parent)?;
-                    }
-                    try_remove_entry(&link_path);
-                    sys::link_folder(&dep.name, ws_dir, &link_path)?;
-                    stats.top_level_linked += 1;
-                }
             }
         }
 
@@ -1518,7 +1475,11 @@ impl Linker {
             classify_entry_state(&local_aube_entry, &global_entry)
         };
 
-        if matches!(state, EntryState::Fresh) {
+        // An install that trusts its links has no index here. With one, the shared copy
+        // goes through the same check below as if there were no link to it.
+        if matches!(state, EntryState::Fresh)
+            && (project_local || !package_indices.contains_key(dep_path))
+        {
             if project_local {
                 self.reconcile_aube_dir_entry(aube_dir, dep_path, graph, pkg, nested_link_targets)?;
             } else {
@@ -1574,6 +1535,9 @@ impl Linker {
             &mut local_stats,
             nested_link_targets,
         )?;
+        if matches!(state, EntryState::Fresh) {
+            return Ok(local_stats);
+        }
 
         // Only pay the removal syscalls when there is
         // something to remove. `Stale` covers more than a

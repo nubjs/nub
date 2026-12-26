@@ -152,10 +152,20 @@ pub fn atomic_write(final_path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// error rather than written in place, as pnpm and Bun treat their lockfiles.
 /// Either the file holds all of `bytes` or it is untouched.
 pub fn atomic_write_or_fail(final_path: &Path, bytes: &[u8]) -> io::Result<()> {
-    replace(final_path, bytes, None, false)
+    replace(final_path, bytes, &Access::Default, false)
 }
 
-/// [`atomic_write`], applying `permissions` to the temp file BEFORE the rename.
+/// [`atomic_write`] for a file that holds a login: only its owner can open it, from before
+/// its first byte on. Where other users could read it all the same, as on a file system
+/// without permissions, nothing is written, and the error is [`io::ErrorKind::Unsupported`].
+///
+/// Windows has no mode to set. A user's own folders are closed there by what they inherit.
+pub fn atomic_write_private(final_path: &Path, bytes: &[u8]) -> io::Result<()> {
+    replace(final_path, bytes, &Access::Owner, true)
+}
+
+/// [`atomic_write`], applying `permissions` to the temp file BEFORE the rename. Until they
+/// are on it, only its owner can open it.
 ///
 /// The rename installs a NEW inode, so whatever the replaced file carried in
 /// its metadata is gone. A caller preserving a mode would have to re-apply it
@@ -172,42 +182,33 @@ pub fn atomic_write_with_permissions(
     bytes: &[u8],
     permissions: Option<std::fs::Permissions>,
 ) -> io::Result<()> {
-    replace(final_path, bytes, permissions, true)
+    let access = permissions.map_or(Access::Default, Access::Set);
+    replace(final_path, bytes, &access, true)
+}
+
+/// Who may open a written file.
+enum Access {
+    /// Whoever the platform lets.
+    Default,
+    /// Whoever these permissions let, if the file system keeps them.
+    Set(std::fs::Permissions),
+    /// Only its owner, or it isn't written.
+    Owner,
 }
 
 fn replace(
     final_path: &Path,
     bytes: &[u8],
-    permissions: Option<std::fs::Permissions>,
+    access: &Access,
     in_place_when_refused: bool,
 ) -> io::Result<()> {
     if let Some(parent) = final_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let tmp = sibling_tempdir(final_path);
-    {
-        use std::io::Write;
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(bytes)?;
-        if let Some(mode) = permissions.clone() {
-            // Best effort, and deliberately not `?`: a filesystem that will not
-            // carry the mode must still get the content, which is what a caller
-            // re-applying it afterwards also ended up with. Failing the write
-            // here would turn a cosmetic loss into a broken `config set`.
-            //
-            // Through the handle rather than the path — the temp name is ours
-            // alone, but a by-path call is a second lookup on principle.
-            let _ = f.set_permissions(mode);
-        }
-        // No fsync: every aube caller writes content that is either
-        // regenerable from network/manifest (packument cache, install
-        // state, version-check cache) or paired with explicit user
-        // intent that can be retried (patches, `aube config set`).
-        // The atomic rename below still gives us "all or nothing"
-        // visibility — without fsync we just trade a narrow crash-
-        // window where the renamed file can read back as zero bytes
-        // for a measurable cold-install win (~1.6% of CPU was in
-        // sync_all on the packument cache writers).
+    if let Err(e) = create(&tmp, access).and_then(|file| fill(&file, bytes, access)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
     match rename_with_retry(&tmp, final_path) {
         Ok(()) => Ok(()),
@@ -217,33 +218,93 @@ fn replace(
             // npm and Yarn write every file: one bind-mounted into a container
             // (EBUSY), or held open on Windows without delete sharing. Not
             // atomic, but the alternative is to lose the write.
-            if in_place_when_refused
-                && final_path.is_file()
-                && write_in_place(final_path, bytes, permissions).is_ok()
-            {
-                return Ok(());
+            if in_place_when_refused && final_path.is_file() {
+                match write_in_place(final_path, bytes, access) {
+                    Ok(()) => return Ok(()),
+                    Err(open) if open.kind() == io::ErrorKind::Unsupported => return Err(open),
+                    Err(_) => {}
+                }
             }
             Err(e)
         }
     }
 }
 
+/// A new file at `path` to write to. If not everybody may open it, only its owner can.
+fn create(path: &Path, access: &Access) -> io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if !matches!(access, Access::Default) {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+/// Write `bytes` into `file`, after whoever may not read them is shut out.
+///
+/// No fsync: every aube caller writes content that is either
+/// regenerable from network/manifest (packument cache, install
+/// state, version-check cache) or paired with explicit user
+/// intent that can be retried (patches, `aube config set`).
+/// The atomic rename of [`replace`] still gives us "all or nothing"
+/// visibility — without fsync we just trade a narrow crash-
+/// window where the renamed file can read back as zero bytes
+/// for a measurable cold-install win (~1.6% of CPU was in
+/// sync_all on the packument cache writers).
+fn fill(mut file: &std::fs::File, bytes: &[u8], access: &Access) -> io::Result<()> {
+    use std::io::Write;
+    if matches!(access, Access::Owner) {
+        close_to_others(file)?;
+    }
+    file.write_all(bytes)?;
+    if let Access::Set(permissions) = access {
+        // Best effort, and deliberately not `?`: a filesystem that will not
+        // carry the mode must still get the content, which is what a caller
+        // re-applying it afterwards also ended up with. Failing the write
+        // here would turn a cosmetic loss into a broken `config set`.
+        //
+        // Through the handle rather than the path — the temp name is ours
+        // alone, but a by-path call is a second lookup on principle.
+        let _ = file.set_permissions(permissions.clone());
+    }
+    Ok(())
+}
+
+/// Leave `file` to its owner, or fail with [`io::ErrorKind::Unsupported`]. A file system
+/// without permissions can refuse a mode, and it can also take one and not keep it.
+#[cfg(unix)]
+fn close_to_others(file: &std::fs::File) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let is_closed = || Ok::<_, io::Error>(file.metadata()?.permissions().mode() & 0o077 == 0);
+    let open = |why: String| {
+        let error = format!("other users can read it there ({why})");
+        io::Error::new(io::ErrorKind::Unsupported, error)
+    };
+    if is_closed()? {
+        return Ok(());
+    }
+    file.set_permissions(PermissionsExt::from_mode(0o600))
+        .map_err(|e| open(e.to_string()))?;
+    if is_closed()? {
+        return Ok(());
+    }
+    Err(open("the file system keeps no permissions".into()))
+}
+
+#[cfg(not(unix))]
+fn close_to_others(_file: &std::fs::File) -> io::Result<()> {
+    Ok(())
+}
+
 /// Overwrite `path` and only then cut it to length, so a write that stops
 /// partway leaves the old bytes after the new ones rather than an empty or
 /// truncated file. Whoever holds the file open sees the rewrite.
-fn write_in_place(
-    path: &Path,
-    bytes: &[u8],
-    permissions: Option<std::fs::Permissions>,
-) -> io::Result<()> {
-    use std::io::Write;
-    let mut file = std::fs::OpenOptions::new().write(true).open(path)?;
-    file.write_all(bytes)?;
-    file.set_len(bytes.len() as u64)?;
-    if let Some(mode) = permissions {
-        let _ = file.set_permissions(mode);
-    }
-    Ok(())
+fn write_in_place(path: &Path, bytes: &[u8], access: &Access) -> io::Result<()> {
+    let file = std::fs::OpenOptions::new().write(true).open(path)?;
+    fill(&file, bytes, access)?;
+    file.set_len(bytes.len() as u64)
 }
 
 /// Outcome of a `write_excl` attempt. `Created` means our bytes
@@ -486,10 +547,55 @@ mod tests {
         let dir = tempdir()?;
         let path = dir.join("yarn.lock");
         std::fs::write(&path, b"a longer first version")?;
-        write_in_place(&path, b"short", None)?;
+        write_in_place(&path, b"short", &Access::Default)?;
         assert_eq!(std::fs::read(&path)?, b"short");
-        write_in_place(&path, b"longer than before", None)?;
+        write_in_place(&path, b"longer than before", &Access::Default)?;
         assert_eq!(std::fs::read(&path)?, b"longer than before");
+        Ok(())
+    }
+
+    /// Whoever opens a file before its mode is set can read what comes into it later.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_gets_a_mode_is_closed_from_the_start() -> io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir()?;
+        let readable = PermissionsExt::from_mode(0o644);
+        for (name, access) in [("set", Access::Set(readable)), ("owner", Access::Owner)] {
+            let mode = create(&dir.join(name), &access)?.metadata()?.permissions();
+            assert_eq!(mode.mode() & 0o777, 0o600, "{name}");
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_private_file_is_its_owners_alone_also_where_an_open_one_was() -> io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let path = tempdir()?.join(".npmrc");
+        let mode = || Ok::<_, io::Error>(std::fs::metadata(&path)?.permissions().mode() & 0o777);
+        let open = || std::fs::set_permissions(&path, PermissionsExt::from_mode(0o644));
+        atomic_write_private(&path, b"new")?;
+        assert_eq!(mode()?, 0o600);
+        open()?;
+        atomic_write_private(&path, b"replaced")?;
+        assert_eq!(mode()?, 0o600);
+        open()?;
+        write_in_place(&path, b"in place", &Access::Owner)?;
+        assert_eq!(mode()?, 0o600);
+        assert_eq!(std::fs::read(&path)?, b"in place");
+        Ok(())
+    }
+
+    /// `/proc` lets everyone read a process's name, and takes no other mode for it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_private_write_is_refused_where_other_users_could_read_it() -> io::Result<()> {
+        let open = Path::new("/proc/self/comm");
+        let before = std::fs::read(open)?;
+        let err = write_in_place(open, b"private", &Access::Owner).expect_err("it stays open");
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported, "{err}");
+        assert_eq!(std::fs::read(open)?, before);
         Ok(())
     }
 

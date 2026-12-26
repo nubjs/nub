@@ -16,7 +16,7 @@ mod tests;
 pub use checksum::{
     RecordedHash, has_pnpm_9_checksums, package_extensions_checksum, patch_hash, pnpmfile_checksum,
 };
-pub(crate) use dep_path::respell_reference;
+pub(crate) use dep_path::{dep_path_tail, respell_reference};
 pub use env::{
     EnvDependency, EnvLockfile, compose_with_env_document, has_main_document,
     preserved_env_document, read_env_document, render_package_manager_env, split_env_document,
@@ -25,6 +25,7 @@ pub(crate) use project_fields::PROJECT_FIELDS;
 pub use project_fields::linked_dir;
 pub(crate) use read::parse_str;
 pub use read::{check_version, parse, parse_with_options};
+use std::collections::BTreeMap;
 pub(crate) use write::render;
 pub use write::write;
 
@@ -48,6 +49,35 @@ pub fn has_dependent_on_itself(lockfile: &str) -> bool {
             }
             _ => false,
         }
+    })
+}
+
+/// Whether the text of a pnpm lockfile has an alias and another package of its name and
+/// version: `inner: alt@1.1.0` and `inner@1.1.0`, or `inner: beta@1.1.0`.
+pub fn has_alias_of_a_taken_name(lockfile: &str) -> bool {
+    let mut packages = BTreeMap::new();
+    let mut dependency = "";
+    lockfile.lines().any(|line| {
+        let text = line.trim_start_matches(' ');
+        let (key, value) = text.split_once(": ").unwrap_or((text, ""));
+        let key = key.trim_end_matches(':').trim_matches(['\'', '"']);
+        let (name, spelled) = match line.len() - text.len() {
+            2 => (None, key),
+            6 => {
+                dependency = key;
+                (Some(key), value.trim_matches(['\'', '"']))
+            }
+            8 if key == "version" => (Some(dependency), value.trim_matches(['\'', '"'])),
+            _ => return false,
+        };
+        let head = spelled.split('(').next().unwrap_or_default();
+        let Some((package, version)) = head.rsplit_once('@').filter(|(it, _)| !it.is_empty())
+        else {
+            return false;
+        };
+        let installed_as = (name.unwrap_or(package), version);
+        let other = packages.insert(installed_as, package);
+        other.is_some_and(|other| other != package)
     })
 }
 

@@ -63,6 +63,7 @@ pub use source::{
 pub(crate) const EXTRA_PRESERVE_TARBALL_URL: &str = "__aube_preserve_tarball_url";
 
 use aube_util::name_match::NamePatternSet;
+use aube_util::named_registry::aliased_version;
 use aube_util::overrides::{OverrideMap, Section};
 use aube_util::pkg::PlainRanges;
 use std::borrow::Cow;
@@ -1378,7 +1379,16 @@ impl LockedPackage {
     /// approve-builds prompts, lockfile canonical maps, and display
     /// paths. Not the dep-path — that includes peer-context suffixes.
     pub fn spec_key(&self) -> String {
-        format!("{}@{}", self.name, self.version)
+        format!("{}@{}", self.name, self.spec_version())
+    }
+
+    /// [`Self::version`] as [`Self::spec_key`] has it, which says what an alias stands for
+    /// where another package has its name and version.
+    pub(crate) fn spec_version(&self) -> Cow<'_, str> {
+        match self.is_told_apart() {
+            true => aliased_version(self.registry_name(), &self.version).into(),
+            false => self.version.as_str().into(),
+        }
     }
 
     /// This package's entry in a map that [`patch_groups::resolve_patched_by_version`] made,
@@ -3029,6 +3039,24 @@ impl LockfileGraph {
                 key.clone_from(new);
             }
         }
+        for place in self.bun_file.places.values_mut() {
+            if let Some(new) = renames.get(&place.dep_path) {
+                place.dep_path.clone_from(new);
+            }
+        }
+        for unlocked in &mut self.unlocked_resolutions {
+            let packages = std::mem::take(&mut unlocked.packages).into_iter();
+            let packages = packages.map(|key| renames.get(&key).cloned().unwrap_or(key));
+            unlocked.packages = packages.collect();
+        }
+        let renames = renames.iter();
+        let renames: BTreeMap<&str, &str> = renames
+            .map(|(old, new)| (without_peers(old), without_peers(new)))
+            .collect();
+        for (key, time) in std::mem::take(&mut self.times) {
+            let key = renames.get(&*key).map_or(key, |new| new.to_string());
+            self.times.insert(key, time);
+        }
     }
 
     /// Link each workspace project that something here depends on a copy of, for a package
@@ -3164,7 +3192,9 @@ impl LockfileGraph {
             package_extensions_hash: _,
         } = &prior.npm_header;
         let header = &mut self.npm_header;
-        header.lockfile_version = header.lockfile_version.or(*lockfile_version);
+        // Version 1 says what the packages lack, and these are `self`'s too.
+        let later = lockfile_version.filter(|it| *it != 1);
+        header.lockfile_version = header.lockfile_version.or(later);
         header.name = header.name.take().or_else(|| name.clone());
         header.version = header.version.take().or_else(|| version.clone());
         self.bun_config_version = self.bun_config_version.or(prior.bun_config_version);

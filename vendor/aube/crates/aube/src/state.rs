@@ -674,7 +674,7 @@ pub(crate) fn install_settings_changed_since_last_run(
 /// Raised when a change to how a lockfile is read links a different tree from
 /// the same bytes. [`links_outdated`] then says which trees it changed, and they
 /// are linked again.
-const LINKS_REVISION: u32 = 9;
+const LINKS_REVISION: u32 = 11;
 
 /// Whether a tree an older version linked is out of date: `kind` is the root
 /// lockfile's, `None` when only the members have lockfiles, and `asks_a_registry`
@@ -698,11 +698,12 @@ fn links_outdated(
     }
     // 9: the lockfile of a workspace of Nub's own could have a registry's package for a
     // member, which the next install corrects.
-    if revision < 9 && kind == Some(aube_lockfile::LockfileKind::Aube) {
+    let is_workspace = || {
         let members = aube_workspace::find_workspace_packages(project_dir);
-        if members.is_ok_and(|members| !members.is_empty()) {
-            return true;
-        }
+        members.is_ok_and(|members| !members.is_empty())
+    };
+    if revision < 9 && kind == Some(aube_lockfile::LockfileKind::Aube) && is_workspace() {
+        return true;
     }
     // 5: a package that the project asks a named registry for could be the
     // configured registry's, and a member of an npm workspace a package.
@@ -742,10 +743,19 @@ fn links_outdated(
     // filed under. And a package that depends on another version of itself was not
     // linked to it.
     let is_unlinked = aube_lockfile::pnpm::has_dependent_on_itself;
-    revision < 9
+    if revision < 9
         && (has_copies_beside_the_lockfile(project_dir)
             || read_build_keys(project_dir).is_none_or(|keys| keys.names_any())
             || some_lockfile(project_dir, member_lockfiles, is_unlinked))
+    {
+        return true;
+    }
+    // 11: an alias and another package of its name and version were one package. And in the
+    // hoisted layout, a project's link could be where the registry's package of its name was.
+    let had_one_of_two = aube_lockfile::pnpm::has_alias_of_a_taken_name;
+    revision < 11
+        && (some_lockfile(project_dir, member_lockfiles, had_one_of_two)
+            || matches!(layout.linker, InstallLayoutMode::Hoisted) && is_workspace())
 }
 
 /// Whether the virtual store has a copy of a workspace project from before the lockfile
@@ -4227,7 +4237,57 @@ mod tests {
             std::fs::write(&lockfile, text).expect("lockfile should write");
             assert_eq!(outdated(kind, &layout), is_outdated, "{package}");
         }
+        // Revision 11 changed only which package an alias is that has the name and version of
+        // another one.
+        layout.links_revision = 10;
+        for (dependency, package, is_outdated) in [
+            ("version: alt@1.1.0", "inner@1.1.0: {}", true),
+            (
+                "version: alt@1.1.0(p@1.0.0)",
+                "'inner@1.1.0(p@2.0.0)':",
+                true,
+            ),
+            (
+                "version: '@s/alt@1.1.0'",
+                "d@1.0.0:\n      inner: b@1.1.0",
+                true,
+            ),
+            (
+                "version: alt@1.1.0",
+                "d@1.0.0:\n      inner: alt@1.1.0",
+                false,
+            ),
+            ("version: alt@1.1.0", "inner@1.1.1: {}", false),
+            ("version: 1.1.0", "inner@1.1.0: {}", false),
+        ] {
+            let text = format!("      inner:\n        {dependency}\nsnapshots:\n  {package}\n");
+            std::fs::write(&lockfile, text).expect("lockfile should write");
+            assert_eq!(
+                outdated(kind, &layout),
+                is_outdated,
+                "{dependency}, {package}"
+            );
+        }
         std::fs::remove_file(lockfile).expect("lockfile should remove");
+
+        // And where a project's link goes in the hoisted layout.
+        let workspace = temp_project_dir("links-revision-workspace");
+        builds(&workspace, "[]");
+        let settings = "packages: [packages/*]\n";
+        std::fs::write(workspace.join("pnpm-workspace.yaml"), settings)
+            .expect("settings should write");
+        let member = workspace.join("packages/a");
+        std::fs::create_dir_all(&member).expect("member should write");
+        std::fs::write(member.join("package.json"), "{}").expect("member should write");
+        for (linker, dir, is_outdated) in [
+            (InstallLayoutMode::Hoisted, &workspace, true),
+            (InstallLayoutMode::Hoisted, &project_dir, false),
+            (InstallLayoutMode::Isolated, &workspace, false),
+        ] {
+            layout.linker = linker;
+            let outdated = links_outdated(dir, kind, &layout, || false, &BTreeMap::new());
+            assert_eq!(outdated, is_outdated, "{linker:?} in {}", dir.display());
+        }
 
         // Revision 6 changed only trees of projects that each have a lockfile.
         layout.links_revision = 5;

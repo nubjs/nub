@@ -15,6 +15,7 @@ use build_flags::{
 };
 use manifest::{AddManifestOptions, ProjectPicks, flag_pair, update_manifest_for_add};
 use miette::{Context, miette};
+pub use request::Placements;
 pub(crate) use settled::save_settled_ranges;
 
 /// Options for embedders that need npm-style `install(dir, { add })`
@@ -115,6 +116,7 @@ fn install_picks(
     let root = root.as_deref().unwrap_or(project_dir);
     let importer = super::workspace_importer_path(root, project_dir)?;
     opts.picks_anew |= picks.anew;
+    opts.placements.insert(importer.clone(), picks.placements);
     let all = &mut opts.picks;
     all.projects.insert(importer, picks.project);
     for (catalog, picks) in picks.catalogs {
@@ -428,6 +430,9 @@ pub struct AddArgs {
     /// steers the install `add` chains rather than acting here.
     #[usage(long, value_name = "PATH")]
     pub pnpmfile: Option<std::path::PathBuf>,
+    /// Leave `devDependencies` out of `node_modules`.
+    #[usage(long, long = "production")]
+    pub prod: bool,
     /// Save the version to the workspace's default catalog.
     ///
     /// `package.json` gets `catalog:`, and a package the catalog doesn't
@@ -563,6 +568,7 @@ pub async fn run(
         no_save,
         ignore_workspace_root_check,
         lockfile_only,
+        prod,
         save_catalog,
         save_catalog_name,
         allow_build,
@@ -809,6 +815,7 @@ pub async fn run(
         // `--lockfile-only`: the resolver still runs and the lockfile +
         // manifest are written, but the linker never touches `node_modules`.
         install_opts.lockfile_only = lockfile_only;
+        install_opts.dep_selection = install::DepSelection::from_flags(prod, false, false);
         // The chained install is what actually runs the hooks, so `add`'s
         // pnpmfile flags only mean anything once they land here.
         install_opts.pnpmfile = pnpmfile;

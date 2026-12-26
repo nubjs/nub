@@ -6,7 +6,6 @@ use super::git_prepare::{
 };
 #[cfg(test)]
 use super::index_remap::remap_indices_to_contextualized;
-use super::index_remap::strip_peer_context_suffix;
 use super::lifecycle::run_import_on_blocking;
 use super::settings::{
     default_lockfile_network_concurrency, resolve_network_concurrency,
@@ -1630,7 +1629,7 @@ where
             let (dep_path, index, computed_integrity) = match result {
                 Ok(fetched) => fetched,
                 Err(error) => {
-                    unfetched.go_without(&fetching[&task], error)?;
+                    unfetched.go_without(&packages[&fetching[&task]].archive_key(), error)?;
                     fetch_count -= 1;
                     continue;
                 }
@@ -1658,8 +1657,7 @@ where
                 }
             }
             if let Some(integrity) = computed_integrity {
-                computed_integrities
-                    .insert(strip_peer_context_suffix(&dep_path).to_owned(), integrity);
+                computed_integrities.insert(packages[&dep_path].archive_key(), integrity);
             }
             indices.insert(dep_path, index);
         }
@@ -1690,8 +1688,8 @@ where
         let bindings: BTreeMap<String, String> = packages
             .iter()
             .filter(|(_, pkg)| pkg.integrity.is_none() && pkg.local_source.is_none())
-            .filter_map(|(dep_path, pkg)| {
-                let sri = computed_integrities.get(strip_peer_context_suffix(dep_path))?;
+            .filter_map(|(_, pkg)| {
+                let sri = computed_integrities.get(&pkg.archive_key())?;
                 let url = crate::state::no_integrity_binding_key(
                     &url_client,
                     &crate::commands::locked_package(&url_client, pkg).ok()?,
@@ -1714,7 +1712,7 @@ where
     for pkg in packages.values().filter(|pkg| pkg.integrity.is_none()) {
         if let Some(known) = warm_read_key(pkg, &no_integrity_index) {
             computed_integrities
-                .entry(strip_peer_context_suffix(&pkg.dep_path).to_owned())
+                .entry(pkg.archive_key())
                 .or_insert_with(|| known.to_owned());
         }
     }
@@ -1945,7 +1943,7 @@ mod tests {
 
     #[test]
     fn strip_peer_context_suffix_recovers_canonical_base() {
-        use super::strip_peer_context_suffix;
+        use super::super::index_remap::strip_peer_context_suffix;
         // Plain parenthesized peer suffix.
         assert_eq!(
             strip_peer_context_suffix("a@git+abc1234567890123(react@18.0.0)"),

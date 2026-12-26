@@ -3,6 +3,7 @@
 
 use super::bundle::TREE_FLAGS;
 use crate::LockedPackage;
+use aube_util::named_registry::aliased_version;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
@@ -86,7 +87,7 @@ impl Existing {
             if in_bundle(at) && super::bundle::shipping_bundler(at, in_bundle).is_some() {
                 continue;
             }
-            let Some(key) = key_of(at, entry) else {
+            let Some(key) = key_of(at, entry, |key| canonical.contains_key(key)) else {
                 continue;
             };
             if canonical.contains_key(&key) {
@@ -106,7 +107,7 @@ impl Existing {
         let packages = self.packages.iter();
         for (at, entry) in packages.filter(|(at, entry)| is_installed(at) && !is_set(entry, "link"))
         {
-            if let Some(key) = key_of(at, entry) {
+            if let Some(key) = key_of(at, entry, |_| true) {
                 copies.entry(key).or_default().push(entry);
             }
         }
@@ -141,7 +142,7 @@ impl Existing {
                     .all(|(name, range)| listed.get(name) == Some(range))
             })
         };
-        let copies = copies.get(&key_of(at, recorded)?)?;
+        let copies = copies.get(&key_of(at, recorded, |_| true)?)?;
         let is_known = |key: &str| match entry.get(key) {
             None => true,
             value => copies.iter().any(|copy| copy.get(key) == value),
@@ -194,7 +195,13 @@ fn is_installed(at: &str) -> bool {
         && (at.starts_with("node_modules/") || at.contains("/node_modules/"))
 }
 
-fn key_of(at: &str, entry: &Entry) -> Option<String> {
+/// The key of the package that `entry` has at `at`. For an alias it says what that stands for
+/// if `is_key` knows that key.
+fn key_of(at: &str, entry: &Entry, is_key: impl Fn(&str) -> bool) -> Option<String> {
     let name = super::layout::package_name_from_install_path(at)?;
-    Some(format!("{name}@{}", text(entry, "version")?))
+    let version = text(entry, "version")?;
+    let package = text(entry, "name").filter(|package| *package != name);
+    let told_apart = package.map(|it| format!("{name}@{}", aliased_version(it, version)));
+    let told_apart = told_apart.filter(|key| is_key(key));
+    Some(told_apart.unwrap_or_else(|| format!("{name}@{version}")))
 }

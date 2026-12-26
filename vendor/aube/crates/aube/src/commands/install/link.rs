@@ -324,11 +324,19 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
     // aube installs no hook, so the plan is the seed verbatim — byte-for-byte the
     // prior behavior.
     let patched = crate::patch_package::patched_packages(cwd, manifests);
+    // Lets the plan and the linker's on-demand `load_index` fallback content-address
+    // a no-integrity package's index (matching the warm classifier) instead of keying
+    // by the bare `None` selector — see the field docs on `aube_linker::Linker`.
+    // Projected from the global URL-keyed bindings here (the linker has no registry
+    // client), so the linker crate keeps its existing `name@version` lookup untouched.
+    let no_integrity_read_keys =
+        crate::state::read_no_integrity_index_for(cwd, graph_for_link.packages.values());
     // Without the shared store every package is the project's already.
     let dm_plan = if shared_store {
         aube_linker::expand_disk_materialize(
             graph_for_link,
             package_indices,
+            &no_integrity_read_keys,
             &disk_materialize_packages,
             &patched,
         )
@@ -350,16 +358,7 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
         .with_virtual_store_only(virtual_store_only)
         .with_modules_dir_name(modules_dir_name.to_string())
         .with_aube_dir_override(aube_dir.to_path_buf())
-        // Lets the linker's on-demand `load_index` fallback content-address
-        // a no-integrity package's index (matching the warm classifier)
-        // instead of keying by the bare `None` selector — see the field
-        // docs on `aube_linker::Linker`. Projected from the global URL-keyed
-        // bindings here (the linker has no registry client), so the linker
-        // crate keeps its existing `name@version` lookup untouched.
-        .with_no_integrity_read_keys(crate::state::read_no_integrity_index_for(
-            cwd,
-            graph_for_link.packages.values(),
-        ))
+        .with_no_integrity_read_keys(no_integrity_read_keys)
         .with_disk_materialize(&dm_plan.names)
         .with_unlisted(unlisted_entries(cwd, modules_dir_name));
     if shared_store {

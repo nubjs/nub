@@ -203,6 +203,7 @@ pub(super) struct LockfileOnlyInput<'a> {
     /// See [`aube_resolver::Resolver::with_peers_unlocked`].
     pub peers_unlocked: bool,
     pub picks: &'a aube_resolver::Picks,
+    pub placements: &'a crate::commands::add::Placements,
     pub prog_ref: Option<&'a InstallProgress>,
 }
 
@@ -240,6 +241,7 @@ pub(super) async fn run_lockfile_only(mut input: LockfileOnlyInput<'_>) -> miett
         peer_check,
         peers_unlocked,
         picks,
+        placements,
         prog_ref,
         ..
     } = input;
@@ -409,6 +411,7 @@ pub(super) async fn run_lockfile_only(mut input: LockfileOnlyInput<'_>) -> miett
     crate::commands::add::save_settled_ranges(
         cwd,
         picks,
+        placements,
         &mut graph,
         &mut manifest,
         &mut manifests,
@@ -2707,6 +2710,7 @@ pub(crate) async fn with_later_npm_fields(
     let unread =
         fill_from_every_manifest(&mut graph, target, &sources, client, project_dir, set).await?;
     warn_of_unread_manifests(&unread);
+    graph.bind_npm_peers();
     graph.npm_header.lockfile_version = Some(3);
     Ok(Some(graph))
 }

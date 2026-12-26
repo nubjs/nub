@@ -113,6 +113,43 @@ impl LockfileGraph {
         NpmTree(nodes.collect())
     }
 
+    /// Give each package an edge to the peers in range that it finds in npm's tree, so that
+    /// they stay installed for it. The reader does that for a lockfile that lists the peers,
+    /// which one of npm 6 doesn't.
+    pub fn bind_npm_peers(&mut self) {
+        if aube_util::engine_context().legacy_peer_deps {
+            return;
+        }
+        let tree = self.npm_tree_by_place();
+        let mut places: Vec<&String> = self.npm_tree.keys().collect();
+        // As in the reader, the copy nearest the top speaks for its version.
+        places.sort_by_key(|at| at.matches("node_modules/").count());
+        let mut found = Vec::new();
+        for (at, key, pkg) in places.into_iter().filter_map(|at| tree.at(at)) {
+            for (name, range) in &pkg.peer_dependencies {
+                let is_edge = pkg.dependencies.contains_key(name);
+                if is_edge || pkg.meta_only_peers.contains(name) {
+                    continue;
+                }
+                let peer = tree.finds(at, name);
+                let peer = peer.filter(|(.., it)| aube_semver::satisfies(&it.version, range));
+                found.extend(peer.map(|(_, to, _)| [key, name, to].map(str::to_string)));
+            }
+        }
+        for [key, name, to] in found {
+            let Some(pkg) = self.packages.get_mut(&key) else {
+                continue;
+            };
+            let edge = dep_path_tail(&name, &to).to_string();
+            let meta = pkg.peer_dependencies_meta.get(&name);
+            if meta.is_some_and(|meta| meta.optional) {
+                let edges = &mut pkg.optional_dependencies;
+                edges.entry(name.clone()).or_insert_with(|| edge.clone());
+            }
+            pkg.dependencies.entry(name).or_insert(edge);
+        }
+    }
+
     /// Take the copies at `places` out of npm's tree, with all below them. What found one of
     /// them gets the next one above it.
     pub fn drop_npm_places(&mut self, places: &BTreeSet<String>) {

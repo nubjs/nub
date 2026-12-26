@@ -81,6 +81,8 @@ The settings that approve a package's build scripts changed shape:
 
 A version in a package's name, as `esbuild@0.25.0`, counts from 10.19.
 
+Without any of these, pnpm 9 builds every package, and pnpm 10 and later build none. An `onlyBuiltDependencies` with nothing on it stops all builds in each of them. So a switch to a pnpm before 10.26 writes that list even if none of the approvals in `allowBuilds` can go on it, for example because each names a version, and says which it left out. The denials go into `ignoredBuiltDependencies`. pnpm 9 doesn't know that field and ignores it, but Nub reads it in every pnpm project, and so does a switch to a later pnpm.
+
 With `neverBuiltDependencies`, pnpm builds everything that isn't on that list, and takes names without a version there. pnpm 10 stops if `onlyBuiltDependencies` or `allowBuilds` is beside it. So where a project has the list, a switch to pnpm 9 or 10 adds the denials from `allowScripts` to it, and an approval takes a package off ([[crates/nub-cli/src/pm_engine/pnpm_settings.rs#SettingsMove#split_builds]]).
 
 `nub approve-builds` and `nub add --allow-build` write a decision where the project's pnpm reads it, through [[vendor/aube/crates/aube-manifest/src/workspace/mutations.rs#set_allow_builds]]:
@@ -97,7 +99,7 @@ How pnpm and Nub read the package names in each list that takes them.
 
 Most lists go through one matcher in pnpm: `*` stands for any run of characters, `/` included, `?` for one character from pnpm 11 and for itself before, and everything else for itself. A list of `!name` entries alone takes every other name, and a mixed list is read in order. Hoist patterns, filters, `list`, `why`, `outdated`, `update`, `peerDependencyRules.ignoreMissing` and `allowAny`, and `ignoredOptionalDependencies` use it, in pnpm and in Nub, through [[vendor/aube/crates/aube-util/src/name_match.rs#NameMatcher]].
 
-Build approvals take a name as written. `allowBuilds: { "esb*": true }` approves no package in pnpm 10.34, 11.29 and 12.30, and neither does `esb*` in the `allowScripts` of npm 12.2 or the `trustedDependencies` of Bun 1.5. npm 12 reads `esbuild@*` as `esbuild`. An entry that denies keeps its `*` in Nub, in every field, so `"@babel/*": false` still skips a scope when every other build is allowed.
+Build approvals take a name as written. `allowBuilds: { "esb*": true }` approves no package in pnpm 10.34, 11.29 and 12.30, and neither does `esb*` in the `allowScripts` of npm 12.2 or the `trustedDependencies` of Bun 1.5. npm 12 reads `esbuild@*` as `esbuild`, and a `false` for either wins over a `true` for the other ([[vendor/aube/crates/aube-manifest/src/lib.rs#add_build_answer]]). An entry that denies keeps its `*` in Nub, in every field, so `"@babel/*": false` still skips a scope when every other build is allowed.
 
 `minimumReleaseAgeExclude` and `trustPolicyExclude` share code of their own in pnpm, which matches each entry by itself and takes exact versions only. Nub reads the first another way, measured with pnpm 10.34, 11.29 and 12.30:
 

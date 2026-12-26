@@ -411,6 +411,19 @@ impl ResolvedPackage {
         self.alias_of.as_deref().unwrap_or(&self.name)
     }
 
+    /// See [`aube_lockfile::LockedPackage::archive_key`].
+    pub fn archive_key(&self) -> String {
+        let package = aube_lockfile::LockedPackage {
+            name: self.name.clone(),
+            version: self.version.clone(),
+            alias_of: self.alias_of.clone(),
+            local_source: self.local_source.clone(),
+            dep_path: self.dep_path.clone(),
+            ..Default::default()
+        };
+        package.archive_key()
+    }
+
     /// See [`aube_lockfile::LockedPackage::named_registry`].
     pub fn named_registry(&self) -> Option<&str> {
         aube_lockfile::registry_in_key(&self.name, &self.dep_path)
@@ -461,13 +474,16 @@ pub enum Pick {
     /// The newest commit a git dependency's spec leads to, whichever one the lockfile
     /// holds.
     NewestCommit,
+    /// The version that a tag in the command leads to, as in `update x@latest`. In an npm
+    /// project no peer changes that, as it would for a tag in `package.json`.
+    Tagged,
 }
 
 impl Pick {
     pub fn version(&self) -> Option<&str> {
         match self {
             Self::Version { version, .. } => Some(version),
-            Self::NewestCommit => None,
+            Self::NewestCommit | Self::Tagged => None,
         }
     }
 }
@@ -480,4 +496,7 @@ pub struct Picks {
     /// For the entries of a catalog, by its name. Every project that refers to
     /// one installs the pick.
     pub catalogs: BTreeMap<String, BTreeMap<String, Pick>>,
+    /// The ranges and tags that count in place of what the packages declare, by name, as in
+    /// `update x@2.0.0` where only packages need `x`.
+    pub packages: BTreeMap<String, String>,
 }

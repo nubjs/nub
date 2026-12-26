@@ -51,10 +51,11 @@ void test("a file passes with the C libraries that are part of Windows", () => {
 
 void test("a DLL of the redistributable fails, also when it is loaded on first use", () => {
   const now = pe("now.node", ["KERNEL32.dll", "VCRUNTIME140.dll", "MSVCP140_1.dll"]);
-  const later = pe("later.dll", ["KERNEL32.dll"], ["vcruntime140_1.dll"]);
+  const later = pe("later.dll", ["KERNEL32.dll"], ["vcruntime140_1.dll", "VCCORLIB140.dll"]);
   assert.deepEqual(check([now, later]).errors, [
     `${now}: needs MSVCP140_1.dll from the Visual C++ redistributable`,
     `${now}: needs VCRUNTIME140.dll from the Visual C++ redistributable`,
+    `${later}: needs VCCORLIB140.dll from the Visual C++ redistributable`,
     `${later}: needs vcruntime140_1.dll from the Visual C++ redistributable`,
   ]);
 });

@@ -210,8 +210,15 @@ impl Store {
 
     /// Have the copies replaced that only this project has.
     pub fn replace_project_copies(&self) {
-        for (_, dir) in self.copies_in_project() {
-            mark(&dir);
+        self.replace_project_copies_if(|_, _| true);
+    }
+
+    /// The same for those that `goes` says so of, by their name in its virtual store.
+    pub fn replace_project_copies_if(&self, goes: impl Fn(&str, &Path) -> bool) {
+        for (name, dir) in self.copies_in_project() {
+            if goes(&name, &dir) {
+                mark(&dir);
+            }
         }
     }
 

@@ -1450,7 +1450,7 @@ pub enum Command {
         #[usage(long)]
         frozen_lockfile: bool,
 
-        /// Resolve again and update the lockfile, keeping the versions it has.
+        /// Update the lockfile when it is out of date, in CI too.
         #[usage(long, conflicts("--frozen-lockfile"))]
         no_frozen_lockfile: bool,
 
@@ -1542,6 +1542,10 @@ pub enum Command {
         /// Run as if started in this directory.
         #[usage(short = 'C', long = "dir", value_name = "DIR")]
         dir: Option<PathBuf>,
+
+        /// Install the dependencies of the workspace root.
+        #[usage(short = 'w', long)]
+        workspace_root: bool,
 
         #[usage(flatten)]
         filter: crate::pm_engine::WorkspaceFilterFlags,
@@ -2389,8 +2393,9 @@ fn run_nub() -> Result<i32> {
                     nub_core::workspace::scripts::resolve_script(&p.manifest, first).is_some()
                 });
             if is_known_script || COMMON_SCRIPTS.contains(&first.as_str()) {
+                let line = command_to_copy("nub", &["run", first.as_str()]);
                 bail!(
-                    "nub: \"{first}\" is not a nub command — did you mean `nub run {first}`?\n\
+                    "nub: \"{first}\" is not a nub command — did you mean `{line}`?\n\
                      \x20\x20(to run a file instead: nub ./{first})"
                 );
             }
@@ -2457,8 +2462,7 @@ fn run_nub() -> Result<i32> {
             // set_current_dir above; cwd is unchanged since then.
             let cwd = env::current_dir()?;
             let plugin_name = format!("nub-{first}");
-            let plugin = nub_core::workspace::scripts::find_bin(&plugin_name, &cwd)
-                .or_else(|| find_on_path(&plugin_name));
+            let plugin = find_local_bin(&plugin_name, &cwd).or_else(|| find_on_path(&plugin_name));
             if let Some(plugin_path) = plugin {
                 return launch_bin(&plugin_path, &rest[1..], compat, &cwd);
             }
@@ -3191,6 +3195,7 @@ fn dispatch_subcommand(rest: Vec<String>) -> Result<i32> {
             shamefully_hoist,
             registry,
             dir,
+            workspace_root,
             filter,
             output,
             age_gate,
@@ -3222,6 +3227,7 @@ fn dispatch_subcommand(rest: Vec<String>) -> Result<i32> {
                 dir,
                 allow_all_builds: false,
                 npm_lifecycle: false,
+                workspace_root,
                 filter,
                 output,
             })
@@ -4244,8 +4250,12 @@ fn resolve_bare_preload(resolver: &oxc_resolver::Resolver, spec: &str) -> String
 ///
 /// The env form is npm's own `npm_config_node_options` and takes precedence over
 /// the files, matching npm's config precedence. Skipped in compat mode by the caller,
-/// consistent with nub.jsonc `nodeOptions` being skipped there.
+/// consistent with nub.jsonc `nodeOptions` being skipped there. None of these counts
+/// where the command line has the setting ([`hand_on_node_options`]).
 fn npmrc_script_node_options(project: &nub_core::workspace::detect::Project) -> Vec<String> {
+    if aube_settings::values::string_from_cli("nodeOptions", &[]).is_some() {
+        return Vec::new();
+    }
     npm_config_env("node_options")
         .or_else(|| pnpm_yaml_text(project, "nodeOptions"))
         .or_else(|| {
@@ -4259,6 +4269,16 @@ fn npmrc_script_node_options(project: &nub_core::workspace::detect::Project) -> 
         })
         .map(|value| nub_core::node::spawn::split_node_options(&value))
         .unwrap_or_default()
+}
+
+/// Give every Node that this process starts the `options` that the command line names, as in
+/// `--config.node-options=--no-warnings`. They act as if they stood in `NODE_OPTIONS`, so a
+/// script, a program, compat mode, and a run inside of another one all have them.
+pub(crate) fn hand_on_node_options(options: &str) {
+    let ambient = env::var("NODE_OPTIONS").unwrap_or_default();
+    let all = format!("{ambient} {options}");
+    // SAFETY: the command line is read before any thread starts.
+    unsafe { env::set_var("NODE_OPTIONS", all.trim()) };
 }
 
 /// npm's environment form of a setting, which outranks every file.
@@ -5167,7 +5187,9 @@ fn run_script(
     // --parallel or --sequential. In a package outside any workspace those two
     // schedule its own scripts (`nub run --sequential '/^build:/'`), as in pnpm.
     // It gates itself, once it knows the selection is not empty.
-    let scheduled_across = (ws.parallel || ws.sequential) && project.workspace_root.is_some();
+    let scheduled_across = (ws.parallel || ws.sequential)
+        && project.workspace_root.is_some()
+        && !crate::pm_engine::ignores_workspace();
     if ws.recursive || !ws.filter.is_empty() || !ws.filter_prod.is_empty() || scheduled_across {
         return run_workspace_target(WorkspaceTarget::Script(script, args), compat_mode, ws);
     }
@@ -6013,7 +6035,7 @@ fn run_one_workspace_script(
 }
 
 /// Per-member leaf for a `Bin` target. Resolves `<member>/node_modules/.bin/<name>`
-/// via `find_bin` (which walks up, so a hoisted root `.bin` entry counts — pnpm
+/// via `find_local_bin` (which walks up, so a hoisted root `.bin` entry counts — pnpm
 /// PATH-chain semantics) and launches it with the member's own cwd so it sees the
 /// member's `.env`, Node pin, and `.bin` chain — not the workspace root's. A member
 /// missing the bin is a per-member error counted into the total, NOT a silent skip
@@ -6034,7 +6056,7 @@ fn run_one_workspace_bin(
     member: &WorkspaceMember,
     leaf: &MemberLeaf,
 ) -> i32 {
-    let Some(bin_path) = nub_core::workspace::scripts::find_bin(bin, &member.dir) else {
+    let Some(bin_path) = find_local_bin(bin, &member.dir) else {
         eprintln!("{} | missing bin \"{bin}\"", member.name);
         return 1;
     };
@@ -6254,7 +6276,7 @@ fn build_script_command(
     // Command::env loop below (A19).
     overlay_env_file_vars(&mut env_vars);
     let bin_path =
-        nub_core::workspace::scripts::bin_path(&project.root, project.workspace_root.as_deref());
+        nub_core::workspace::scripts::bin_path(&project.root, topmost_for_scripts(project));
 
     // Resolve Node once, up front: its path fills `npm_node_execpath` (A13/A38 —
     // threaded in, not a `node -e process.execPath` subprocess per `nub run`) and
@@ -7961,6 +7983,27 @@ fn run_watch(file: &str, args: &[String]) -> Result<i32> {
     Ok(nub_core::node::spawn::exit_code_from_status(&status))
 }
 
+/// The topmost folder whose programs a script of `project` finds: the project's own under
+/// `--ignore-workspace`, the workspace's otherwise.
+fn topmost_for_scripts(project: &nub_core::workspace::detect::Project) -> Option<&Path> {
+    match crate::pm_engine::ignores_workspace() {
+        true => Some(&project.root),
+        false => project.workspace_root.as_deref(),
+    }
+}
+
+/// The topmost folder whose programs an `exec` in `dir` finds. None looks in every folder
+/// upwards, as `exec` does without `--ignore-workspace`.
+fn topmost_for_exec(dir: &Path) -> Option<PathBuf> {
+    let is_alone = crate::pm_engine::ignores_workspace();
+    let project = is_alone.then(|| nub_core::workspace::detect::detect_project(dir));
+    Some(project??.root)
+}
+
+fn find_local_bin(name: &str, dir: &Path) -> Option<PathBuf> {
+    nub_core::workspace::scripts::find_bin(name, dir, topmost_for_exec(dir).as_deref())
+}
+
 /// `-w` on `exec` and `nubx`: the workspace root is the directory the binary is
 /// looked up from and runs in, as for `run -w`.
 fn enter_workspace_root() -> Result<()> {
@@ -8001,7 +8044,7 @@ fn run_exec_with_dlx(
         if let Some(code) = crate::verify_deps::gate_if_installing(&cwd, compat_mode) {
             return Ok(code);
         }
-        if let Some(bin_path) = nub_core::workspace::scripts::find_bin(bin, &cwd) {
+        if let Some(bin_path) = find_local_bin(bin, &cwd) {
             // A local bin is about to run: gate on dependency freshness (#252).
             // Only here — never on the registry-fetch fallback below, where the
             // whole point is an ad-hoc tool the project need not have installed.
@@ -8366,7 +8409,7 @@ fn apply_exec_augmentation(cmd: &mut std::process::Command, cwd: &Path) -> Resul
     if let Some(node_path) = aug.node_path {
         cmd.env("NODE_PATH", node_path);
     }
-    let bin_chain = nub_core::workspace::scripts::bin_path(cwd, None);
+    let bin_chain = nub_core::workspace::scripts::bin_path(cwd, topmost_for_exec(cwd).as_deref());
     // shim dir → `.bin` chain → system PATH (`.bin` before the system PATH so a
     // local tool shadows a global one; `bin_chain` already ends with the system
     // PATH, so it appears exactly once).

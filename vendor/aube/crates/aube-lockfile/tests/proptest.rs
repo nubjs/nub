@@ -487,7 +487,7 @@ proptest! {
                 .expect("write lockfile");
             aube_lockfile::parse_lockfile(dir.path(), &manifest).expect("parse lockfile")
         };
-        let old = read(serde_json::json!({ "lockfileVersion": 1, "dependencies": old }));
+        let mut old = read(serde_json::json!({ "lockfileVersion": 1, "dependencies": old }));
         let new = read(serde_json::json!({ "lockfileVersion": 3, "packages": packages }));
         prop_assert_eq!(old.packages.len(), 2);
         prop_assert_eq!(normalize(&old), normalize(&new));
@@ -499,7 +499,8 @@ proptest! {
             prop_assert_eq!(&package.integrity, &expected.integrity);
         }
 
-        // Rewritten, it has no version that nobody recorded.
+        // Rewritten, it has no version that nobody recorded. An install completes it before.
+        old.npm_header.lockfile_version = Some(3);
         let dir = tempfile::tempdir().expect("tempdir");
         let project = dir.path().join("project");
         std::fs::create_dir(&project).expect("create project");

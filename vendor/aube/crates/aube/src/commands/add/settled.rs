@@ -1,5 +1,6 @@
 //! What `add` saves once the resolve has settled on the versions.
 
+use super::request::Placements;
 use crate::commands::install::InstallOutputLevel;
 use crate::commands::install::control::output;
 use crate::commands::specifier::{self, Asked};
@@ -18,6 +19,7 @@ use std::path::Path;
 pub(crate) fn save_settled_ranges(
     root: &Path,
     picks: &Picks,
+    placements: &Placements,
     graph: &mut LockfileGraph,
     manifest: &mut PackageJson,
     manifests: &mut [(String, PackageJson)],
@@ -29,14 +31,22 @@ pub(crate) fn save_settled_ranges(
     let rows = graph.importers.values().flatten();
     let direct: BTreeSet<_> = rows.map(|row| row.dep_path.clone()).collect();
     for (importer, picks) in &picks.projects {
-        // By name, the range that was saved and the one that is right.
-        let mut changed = BTreeMap::new();
+        let placements = placements.get(importer);
+        // The name with the range that was saved and the one that is right.
+        let mut changed = Vec::new();
         for row in graph.importers.get_mut(importer).into_iter().flatten() {
-            let (Some(Pick::Version { version, asked }), Some(package), Some(saved)) = (
+            let (
+                Some(Pick::Version { version, asked }),
+                Some(placement),
+                Some(package),
+                Some(saved),
+            ) = (
                 picks.get(&row.name),
+                placements.and_then(|placements| placements.get(&row.name)),
                 graph.packages.get(&row.dep_path),
                 row.specifier.as_mut(),
-            ) else {
+            )
+            else {
                 continue;
             };
             let settled = &package.version;
@@ -59,23 +69,14 @@ pub(crate) fn save_settled_ranges(
             let line = format!("  + {}@{settled} (specifier: {new}){reason}", row.name);
             output(InstallOutputLevel::Info, None, line);
             let old = std::mem::replace(saved, new.clone());
-            changed.insert(row.name.clone(), (old, new));
+            changed.push((placement, row.name.clone(), old, new));
         }
         if changed.is_empty() {
             continue;
         }
         let save = |manifest: &mut PackageJson| {
-            for section in [
-                &mut manifest.dependencies,
-                &mut manifest.dev_dependencies,
-                &mut manifest.optional_dependencies,
-                &mut manifest.peer_dependencies,
-            ] {
-                for (name, (old, new)) in &changed {
-                    if let Some(range) = section.get_mut(name).filter(|range| *range == old) {
-                        range.clone_from(new);
-                    }
-                }
+            for (placement, name, old, new) in &changed {
+                placement.correct(manifest, name, old, new);
             }
         };
         let path = root.join(importer).join("package.json");

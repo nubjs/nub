@@ -19,7 +19,7 @@ use crate::{Error, FxHashMap, PeerHoisting, ResolveTask, Resolver};
 use aube_lockfile::{LockedPackage, declared_dependencies};
 use aube_manifest::PackageJson;
 use aube_registry::{Packument, RegistryPackage};
-use aube_util::named_registry::plain_version;
+use aube_util::named_registry::{plain_version, unaliased_version};
 use aube_util::overrides::{Above, Blocks, Declared, ancestor_frames};
 use aube_util::pkg::{NpmSpec, parse_npm_spec};
 use aube_util::{
@@ -380,11 +380,11 @@ impl<'a> ResolveDriver<'a> {
     /// the lockfile has that package, too, and no project got another version of what it
     /// depends on.
     pub(super) async fn follow_lockfile(&mut self, task: &mut ResolveTask) -> Result<(), Error> {
-        let is_locked = std::mem::take(&mut task.is_locked)
-            && kind_of(plain_version(&task.range)) == Some(Kind::Version);
         if self.choice.is_none() {
             return Ok(());
         }
+        let is_locked = std::mem::take(&mut task.is_locked)
+            && kind_of(plain_version(&task.range)) == Some(Kind::Version);
         self.put_back(task);
         let held = self.moved_by_override(task).or_else(|| self.held(task));
         if let Some(choice) = &mut self.choice {
@@ -751,7 +751,20 @@ impl<'a> ResolveDriver<'a> {
             let entry = self.resolved.get(&dep_path_for(alias, version));
             entry.is_some_and(|entry| is_version_of(entry, package))
         });
-        held.map(|(_, version)| version.as_str())
+        held.map(|(_, version)| unaliased_version(version))
+    }
+
+    /// The versions of the registry's `package` that the tree has under its own name, where
+    /// an alias can have settled as well.
+    fn versions_by_name<'s>(
+        &'s self,
+        package: &'s str,
+    ) -> impl Iterator<Item = &'s String> + Clone {
+        let settled = self.resolved_versions.get(package).into_iter().flatten();
+        settled.filter(move |keyed| {
+            let entry = self.resolved.get(&dep_path_for(package, keyed));
+            entry.is_none_or(|entry| is_version_of(entry, package))
+        })
     }
 
     /// The highest version of `package` in `range` that the tree has, if it is there only under
@@ -762,15 +775,13 @@ impl<'a> ResolveDriver<'a> {
             version_satisfies(version, range)
                 && !is_vulnerable(package, version, &self.resolver.vulnerable_ranges)
         };
-        let own = self.resolved_versions.get(package).into_iter().flatten();
-        let versions = own
-            .map(String::as_str)
-            .chain(self.aliased_versions(package));
-        let highest = versions
-            .filter(in_range)
-            .map(str::to_string)
-            .reduce(higher)?;
-        (!self.is_installed(package, &highest)).then_some(highest)
+        let highest = |versions: &mut dyn Iterator<Item = &str>| {
+            versions.filter(in_range).map(str::to_string).reduce(higher)
+        };
+        let aliased = highest(&mut self.aliased_versions(package))?;
+        let own = highest(&mut self.versions_by_name(package).map(String::as_str));
+        own.is_none_or(|own| is_newer(plain_version(&aliased), plain_version(&own)))
+            .then_some(aliased)
     }
 
     /// The versions that the tree has under another name only, or that only the lockfile still
@@ -815,7 +826,7 @@ impl<'a> ResolveDriver<'a> {
             };
             let aliased = self.highest_aliased(peer, &range);
             found.extend(aliased.clone().map(|version| (peer.to_string(), version)));
-            let all = self.resolved_versions.get(peer).into_iter().flatten();
+            let all = self.versions_by_name(peer);
             let resolved = all.clone().filter(|keyed| in_range(keyed)).cloned();
             let resolved = resolved.chain(aliased).reduce(higher);
             if resolved.is_some() && is_last || weights.locked_peers == LockedPeers::Dropped {

@@ -154,29 +154,65 @@ fn pack_prints_the_json_that_the_projects_package_manager_does() {
     ] {
         let ctx = packable(manager);
         let pack = |args: &[&str]| -> serde_json::Value {
-            let args = [&["pack", "--json", "--dry-run"], args].concat();
+            let args = [&["pack", "--json"], args].concat();
             let (stdout, stderr, code) = ctx.run(&args);
             assert_eq!(code, 0, "{manager}: {stdout}\n{stderr}");
             serde_json::from_str(&stdout)
                 .unwrap_or_else(|e| panic!("{manager} {args:?} must print JSON ({e}): {stdout}"))
         };
-        let one = pack(&["--filter", "@acme/a"]);
-        let a = match shape {
-            "pnpm" => &one,
-            "list" => &one[0],
-            _ => &one["@acme/a"],
-        };
-        assert_eq!(a["name"], "@acme/a", "{manager}: {one}");
+        let is_pnpm = shape == "pnpm";
         let tarball = ctx.project.join("acme-a-1.2.0.tgz");
-        assert_eq!(a["filename"], tarball.to_str().unwrap(), "{manager}: {one}");
-        assert_eq!(a["files"][0]["path"], "index.js", "{manager}: {one}");
+        for is_dry in [false, true] {
+            let one = pack(&["--filter", "@acme/a", "--dry-run"][..2 + usize::from(is_dry)]);
+            let a = match shape {
+                "pnpm" => &one,
+                "list" => &one[0],
+                _ => &one["@acme/a"],
+            };
+            assert_eq!(a["name"], "@acme/a", "{manager}: {one}");
+            // npm names the file alone, wherever it is.
+            let filename = match is_pnpm {
+                true => tarball.to_str().unwrap(),
+                false => "acme-a-1.2.0.tgz",
+            };
+            assert_eq!(a["filename"], filename, "{manager}: {one}");
+            assert_eq!(a["files"][0]["path"], "index.js", "{manager}: {one}");
+            // pnpm has them for a tarball that it wrote.
+            let bytes = std::fs::read(&tarball).unwrap();
+            let archive = match is_pnpm && is_dry {
+                true => [serde_json::Value::Null, serde_json::Value::Null],
+                false => [
+                    aube_store::sha512_integrity(&bytes).into(),
+                    bytes.len().into(),
+                ],
+            };
+            assert_eq!(
+                [&a["integrity"], &a["size"]],
+                [&archive[0], &archive[1]],
+                "{manager}: {one}"
+            );
+        }
 
-        let all = pack(&["-r"]);
+        // A person reads where the tarball is, in every project.
+        let (stdout, _, _) = ctx.run(&["pack", "--filter", "@acme/a"]);
+        assert!(
+            stdout.contains(tarball.to_str().unwrap()),
+            "{manager}: {stdout}"
+        );
+
+        let all = pack(&["-r", "--dry-run"]);
         let last = match shape {
             "by name" => &all["@acme/b"],
             _ => &all[2],
         };
         assert_eq!(last["version"], "2.0.0", "{manager}: {all}");
+        // The manifest in the tarball, which has a version for `workspace:*`.
+        let depends = &last["manifest"]["dependencies"]["@acme/a"];
+        assert_eq!(
+            depends.as_str(),
+            is_pnpm.then_some("1.2.0"),
+            "{manager}: {all}"
+        );
     }
 }
 

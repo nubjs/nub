@@ -247,7 +247,7 @@ nub install <package>...  # nub add <package>...
 | Option | Description |
 | --- | --- |
 | `--frozen-lockfile` | Fail if the lockfile is out of date (the default in CI). |
-| `--no-frozen-lockfile` | Resolve again and update the lockfile, keeping the versions it has. |
+| `--no-frozen-lockfile` | Update the lockfile when it is out of date, in CI too. |
 | `--prefer-frozen-lockfile` | Update the lockfile only when it is out of date (the default outside CI). |
 | `--fix-lockfile` | Repair the lockfile, keeping every version that still fits. |
 | `-P`, `--prod`, `--production` | Skip `devDependencies`. |
@@ -265,6 +265,7 @@ nub install <package>...  # nub add <package>...
 | `--shamefully-hoist` | Link every package into the top of `node_modules`, as npm does. |
 | `--registry <url>` | Registry to use for this command. |
 | `-C`, `--dir <dir>` | Run as if started in this directory. |
+| `-w`, `--workspace-root` | Install the dependencies of the workspace root. |
 | `--trust-lockfile` | Skip the release age and trust checks for versions in the lockfile. |
 
 Also takes the [workspace](#workspace-options), [version and platform](#version-and-platform-options), and [output](#output-options) options.
@@ -319,6 +320,7 @@ nub add [options] [package]...  # alias: a
 | `--no-save-types` | Don't save the matching `@types/*` package. |
 | `--no-save-workspace-protocol` | Save a version range instead of `workspace:`. |
 | `--pnpmfile <path>` | Use this pnpmfile instead of the project's. |
+| `--prod`, `--production` | Leave `devDependencies` out of `node_modules`. |
 | `--save-catalog` | Save the version to the workspace's default catalog. |
 | `--save-catalog-name <name>` | Save the version to this named catalog. |
 | `--save-peer` | Save to `peerDependencies`, and to `devDependencies` too unless the project uses npm. |
@@ -404,7 +406,9 @@ nub dedupe [options]
 | Option | Description |
 | --- | --- |
 | `--check` | Fail if there are duplicates to remove, and change nothing. |
+| `--ignore-pnpmfile` | Use no pnpmfile. |
 | `--ignore-scripts` | Skip lifecycle scripts, the project's own included. |
+| `--lockfile-only` | Update the lockfile and leave `node_modules` alone. |
 | `--offline` | Use only cached packages, and fail if one is missing. |
 | `--prefer-offline` | Use cached packages when possible, and the network for the rest. |
 | `-C`, `--dir <dir>` | Run as if started in this directory. |
@@ -441,6 +445,9 @@ nub fetch [options]
 | --- | --- |
 | `-D`, `--dev` | Download only `devDependencies`. |
 | `-P`, `--prod` | Skip `devDependencies`. |
+| `--no-optional` | Skip `optionalDependencies`. |
+| `--offline` | Use only cached packages, and fail if one is missing. |
+| `--prefer-offline` | Use cached packages when possible, and the network for the rest. |
 | `-C`, `--dir <dir>` | Run as if started in this directory. |
 | `--minimum-release-age <duration>` | Only pick versions published at least this long ago, such as `3d`. |
 | `--minimum-release-age-exclude <pkg>` | Exempt a package from the release age check. Repeatable. |
@@ -509,6 +516,7 @@ nub rebuild [options] [package]...  # alias: rb
 | Option | Description |
 | --- | --- |
 | `[package]...` | Packages to rebuild. Defaults to every approved one. |
+| `--pending` | Build only what hasn't been built yet, as after `--ignore-scripts`. |
 | `-C`, `--dir <dir>` | Run as if started in this directory. |
 | `--minimum-release-age <duration>` | Only pick versions published at least this long ago, such as `3d`. |
 | `--minimum-release-age-exclude <pkg>` | Exempt a package from the release age check. Repeatable. |

@@ -199,4 +199,4 @@ pub(crate) use workspace_helpers::{
     select_projects, select_workspace_packages, workspace_importer_path, workspace_linking,
     write_and_log_lockfile,
 };
-pub use workspace_helpers::{empty_selection_noop, select_workspace};
+pub use workspace_helpers::{add_workspace_root, empty_selection_noop, select_workspace};

@@ -238,6 +238,7 @@ async fn run_global_inner(
         // lockfile-only global add makes no sense, so the synthetic
         // inner add never sets it.
         lockfile_only: false,
+        prod: false,
         // Already absolutised against the caller's cwd (see
         // `GlobalAddOptions`); the throwaway dir has no default pnpmfile
         // of its own, so only an explicitly named one can apply here.

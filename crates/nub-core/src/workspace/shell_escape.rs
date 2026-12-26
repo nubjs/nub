@@ -190,12 +190,12 @@ pub fn command_to_copy(program: &str, args: &[impl AsRef<str>]) -> String {
 }
 
 /// On Windows the shell is `cmd`, PowerShell or Git Bash, and double quotes are all that
-/// the three read the same way.
+/// the three read the same way. Without them Git Bash takes a path's backslashes out.
 fn word_to_copy(arg: &str, windows: bool) -> String {
     if !windows {
         return sh(arg);
     }
-    let special = |c: char| c.is_whitespace() || "&|<>^(){};,'`$\"#*?~".contains(c);
+    let special = |c: char| c.is_whitespace() || "&|<>^(){};,'`$\"#*?~\\".contains(c);
     if arg.is_empty() || arg.contains(special) {
         double_quoted(arg)
     } else {
@@ -293,6 +293,7 @@ mod tests {
             ("ms@>=2", "'ms@>=2'", r#""ms@>=2""#),
             ("^1 || ^2", "'^1 || ^2'", r#""^1 || ^2""#),
             (r"C:\my app\", r"'C:\my app\'", r#""C:\my app\\""#),
+            (r"C:\mise.toml", r"'C:\mise.toml'", r#""C:\mise.toml""#),
             ("", "''", "\"\""),
         ] {
             assert_eq!(word_to_copy(arg, false), unix);

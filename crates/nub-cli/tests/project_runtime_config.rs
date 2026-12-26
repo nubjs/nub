@@ -1584,6 +1584,68 @@ fn a_script_gets_the_registry_its_package_manager_reads() {
     }
 }
 
+/// `--config.node-options` takes the place of what `.npmrc` says, as in pnpm. It comes after the
+/// options of `nub.jsonc` and `NODE_OPTIONS`, so it wins there.
+#[test]
+fn node_options_on_the_command_line_reach_whatever_runs() {
+    let temp = tempfile::tempdir_in(scratch::dir()).unwrap();
+    let root = temp.path();
+    let named = "--config.node-options=--max-old-space-size=2048 --no-warnings";
+    let scripts = serde_json::json!({
+        "show": "node -p process.env.NODE_OPTIONS",
+        "nested": "node nested.cjs",
+    });
+    let nested = format!(
+        "const {{ spawnSync }} = require('node:child_process');\n\
+         spawnSync(process.env.NUB, ['run', '{named}', 'show'], {{ stdio: 'inherit' }});\n"
+    );
+    std::fs::write(root.join("nested.cjs"), nested).unwrap();
+    let manifest = serde_json::json!({ "name": "app", "version": "1.0.0", "scripts": scripts });
+    std::fs::write(root.join("package.json"), manifest.to_string()).unwrap();
+    std::fs::write(root.join(".npmrc"), "node-options=--trace-warnings\n").unwrap();
+    let config = r#"{ "nodeOptions": ["--max-old-space-size=4096"] }"#;
+    std::fs::write(root.join("nub.jsonc"), config).unwrap();
+
+    let show = |args: &[&str]| {
+        let mut command = scratch::nub();
+        command.current_dir(root).args(args).stdin(Stdio::null());
+        command.env("NUB", env!("CARGO_BIN_EXE_nub"));
+        command.env("NODE_OPTIONS", "--max-old-space-size=1024");
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let options = stdout.lines().last().unwrap_or_default().to_string();
+        let heap = options.rfind("--max-old-space-size=").unwrap();
+        assert!(options.contains("--no-warnings"), "{args:?}: {options}");
+        assert!(
+            options[heap..].starts_with("--max-old-space-size=2048"),
+            "{args:?}: {options}"
+        );
+        options
+    };
+    show(&["run", "nested"]);
+    for args in [
+        &["run", named, "show"][..],
+        &["run", "--node", named, "show"],
+    ] {
+        assert!(!show(args).contains("--trace-warnings"), "{args:?}");
+    }
+
+    #[cfg(unix)]
+    for (name, program) in [
+        ("script", "#!/bin/sh\necho \"$NODE_OPTIONS\"\n"),
+        (
+            "module",
+            "#!/usr/bin/env node\nconsole.log(process.env.NODE_OPTIONS)\n",
+        ),
+    ] {
+        let bin = root.join("node_modules/.bin").join(name);
+        std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        nub_core::test_support::write_executable(&bin, program);
+        show(&["exec", named, name]);
+    }
+}
+
 /// npm/pnpm parity for the `node-options` npmrc field on `nub run`, plus the two
 /// places it is easy to get wrong. npm and pnpm ASSIGN `NODE_OPTIONS` from this
 /// field and destroy the ambient value; nub appends, so its own augmentation

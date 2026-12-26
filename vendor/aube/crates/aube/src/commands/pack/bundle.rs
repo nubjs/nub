@@ -93,7 +93,7 @@ pub(super) fn bundled_packages(
             purpose
         };
         let package_json = match purpose {
-            Purpose::Publish => rewritten_package_json(&dir, export_member)?.map(|(json, _)| json),
+            Purpose::Publish => rewritten_package_json(&dir, export_member)?.0,
             Purpose::Install => None,
         };
         let path = dir.join("package.json");

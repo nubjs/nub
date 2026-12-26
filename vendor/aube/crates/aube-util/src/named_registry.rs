@@ -37,18 +37,35 @@ pub fn is_registry_alias(alias: &str) -> bool {
         && !RESERVED.contains(&alias)
 }
 
+/// `version`, the one in a key, for an alias of `package`, where another package has that
+/// alias as its name at the same version: `npm:alt@1.1.0`. No lockfile has it.
+pub fn aliased_version(package: &str, version: &str) -> String {
+    format!("npm:{package}@{version}")
+}
+
+/// `version`, the one in a key or an edge, without the package that [`aliased_version`] put
+/// there.
+pub fn unaliased_version(version: &str) -> &str {
+    let aliased = version.strip_prefix("npm:");
+    let package_end = |it: &str| it.get(1..)?.find('@').map(|at| at + 2);
+    aliased.map_or(version, |it| {
+        package_end(it).map_or(version, |at| &it[at..])
+    })
+}
+
 /// The registry in the version of a key, and what follows it: `work` and `1.1.0(p@1.0.0)`
 /// of `work:1.1.0(p@1.0.0)`. pnpm writes it from 11.20 on.
 pub fn split_registry_version(version: &str) -> Option<(&str, &str)> {
-    let (alias, rest) = version.split_once(':')?;
+    let (alias, rest) = unaliased_version(version).split_once(':')?;
     let plain = rest.split('(').next()?;
     (is_registry_alias(alias) && node_semver::Version::parse(plain).is_ok())
         .then_some((alias, rest))
 }
 
-/// `version`, the one in a key or an edge, without its registry.
+/// `version`, the one in a key or an edge, without its registry and the package behind an
+/// alias.
 pub fn plain_version(version: &str) -> &str {
-    split_registry_version(version).map_or(version, |(_, version)| version)
+    split_registry_version(version).map_or(unaliased_version(version), |(_, version)| version)
 }
 
 /// An entry of `namedRegistries`.

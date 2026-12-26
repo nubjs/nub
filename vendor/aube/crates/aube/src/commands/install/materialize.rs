@@ -103,6 +103,20 @@ impl VirtualStorePlan {
     }
 }
 
+/// Whether the `entry` of a virtual store has the files of another package than `pkg`. An alias
+/// has the same key as the package of its name and version, as long as only one of the two is
+/// installed ([`aube_lockfile::LockfileGraph::tell_aliases_apart`]).
+fn holds_another(entry: &std::path::Path, pkg: &aube_lockfile::LockedPackage) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Manifest {
+        name: Option<String>,
+    }
+    let package = entry.join("node_modules").join(&pkg.name);
+    let manifest = aube_util::package_json::load::<Manifest>(package.join("package.json"));
+    let name = manifest.ok().and_then(|it| it.name);
+    name.is_some_and(|name| name != pkg.registry_name())
+}
+
 /// Everything [`plan_virtual_store`] needs to name each package's
 /// virtual-store subdir. These are the link phase's inputs to
 /// [`super::GraphHashing`], minus the content fingerprints of
@@ -182,6 +196,20 @@ pub(super) async fn plan_virtual_store(
         let linked = removes_outdated_entries
             .then(|| crate::state::read_state_subtree_hashes(cwd))
             .flatten();
+        if linked.is_none() {
+            // Only the folders themselves say what is in them then.
+            let packages = std::cell::LazyCell::new(|| {
+                let packages = graph.packages.iter();
+                let packages = packages.filter(|(_, pkg)| pkg.local_source.is_none());
+                let name = |key: &str| dep_path_to_filename(key, virtual_store_dir_max_length);
+                let packages = packages.map(|(key, pkg)| (name(key), pkg));
+                packages.collect::<std::collections::HashMap<_, _>>()
+            });
+            store.replace_project_copies_if(|name, entry| {
+                let package = packages.get(name);
+                package.is_some_and(|package| holds_another(entry, package))
+            });
+        }
         let outdated = linked.map_or_else(Vec::new, |linked| {
             let (_, current) = delta::compute_leaf_and_subtree_hashes(graph, &patch_hashes, cwd);
             delta::changed_subtree_roots(&linked, &current)
@@ -402,31 +430,9 @@ pub(super) async fn run_gvs_prewarm_materializer(
     let nested_link_targets =
         aube_linker::build_nested_link_targets(&cwd, &graph).map(std::sync::Arc::new);
 
-    // Channel emits `pkg.dep_path` (canonical on resolver first-pass,
-    // contextualized on post-pass). When the received key is canonical
-    // and fans out to one-or-more peer-contextualized variants in the
-    // graph, this map points canonical -> {contextualized}. Identity
-    // entries (canonical == dep_path) skip the map and fall back to a
-    // direct graph lookup at receive time.
-    let mut canonical_to_contextualized: aube_util::collections::FxMap<
-        String,
-        aube_util::collections::FxSet<String>,
-    > = aube_util::collections::FxMap::default();
-    for (dep_path, pkg) in &graph.packages {
-        if pkg.local_source.is_some() {
-            continue;
-        }
-        let canonical = pkg.source_key();
-        if canonical != *dep_path {
-            canonical_to_contextualized
-                .entry(canonical)
-                .or_default()
-                .insert(dep_path.clone());
-        }
-    }
-    canonical_to_contextualized.retain(|_, dep_paths| {
-        super::index_remap::share_an_archive(dep_paths.iter().map(|it| &graph.packages[it]))
-    });
+    // What a resolve streamed comes by its archive's key, and a package of the lockfile by its
+    // own.
+    let placements = super::index_remap::placements(&graph);
 
     // Packages whose graph hash folds in a content fingerprint — every
     // globally-shareable source dep (git / remote tarball) plus all of
@@ -457,18 +463,10 @@ pub(super) async fn run_gvs_prewarm_materializer(
         Vec::new();
     let mut rx = materialize_rx;
     while let Some((key, index)) = rx.recv().await {
-        // canonical_to_contextualized only stores entries where
-        // canonical != dep_path. Identity packages (the common case)
-        // fall through to a direct graph lookup. Without this fallback
-        // the lockfile path — which emits dep_path == canonical for
-        // every non-peer-suffixed package — would silently skip
-        // materialize for every identity entry.
-        let dep_paths: Vec<String> = if let Some(set) = canonical_to_contextualized.get(&key) {
-            set.iter().cloned().collect()
-        } else if graph.packages.contains_key(&key) {
-            vec![key.clone()]
-        } else {
-            continue;
+        let dep_paths: Vec<String> = match placements.get(&key) {
+            Some(copies) => copies.iter().map(|it| it.to_string()).collect(),
+            None if graph.packages.contains_key(&key) => vec![key.clone()],
+            None => continue,
         };
         let index = std::sync::Arc::new(index);
         for dep_path in dep_paths {
@@ -566,32 +564,9 @@ async fn run_aube_dir_materializer(
     let nested_link_targets =
         aube_linker::build_nested_link_targets(&cwd, &graph).map(std::sync::Arc::new);
 
-    // Channel emits `pkg.dep_path` (canonical on the resolver's
-    // first-pass packages, contextualized on post-pass). When the
-    // received key is a canonical that fans out to one-or-more
-    // peer-contextualized variants in the graph, this map points
-    // canonical -> {contextualized dep_paths}. Identity entries
-    // (canonical == dep_path) are skipped because the receive loop
-    // falls back to a direct graph lookup for those.
-    let mut canonical_to_contextualized: aube_util::collections::FxMap<
-        String,
-        aube_util::collections::FxSet<String>,
-    > = aube_util::collections::FxMap::default();
-    for (dep_path, pkg) in &graph.packages {
-        if pkg.local_source.is_some() {
-            continue;
-        }
-        let canonical = pkg.source_key();
-        if canonical != *dep_path {
-            canonical_to_contextualized
-                .entry(canonical)
-                .or_default()
-                .insert(dep_path.clone());
-        }
-    }
-    canonical_to_contextualized.retain(|_, dep_paths| {
-        super::index_remap::share_an_archive(dep_paths.iter().map(|it| &graph.packages[it]))
-    });
+    // What a resolve streamed comes by its archive's key, and a package of the lockfile by its
+    // own.
+    let placements = super::index_remap::placements(&graph);
 
     let linker = std::sync::Arc::new(linker);
     let sem = link_limit(link_concurrency, PER_PROJECT_LIMIT);
@@ -613,12 +588,10 @@ async fn run_aube_dir_materializer(
             total.files_linked += s.files_linked;
         }
 
-        let dep_paths: Vec<String> = if let Some(set) = canonical_to_contextualized.get(&key) {
-            set.iter().cloned().collect()
-        } else if graph.packages.contains_key(&key) {
-            vec![key.clone()]
-        } else {
-            continue;
+        let dep_paths: Vec<String> = match placements.get(&key) {
+            Some(copies) => copies.iter().map(|it| it.to_string()).collect(),
+            None if graph.packages.contains_key(&key) => vec![key.clone()],
+            None => continue,
         };
         let index = std::sync::Arc::new(index);
         for dep_path in dep_paths {

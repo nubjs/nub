@@ -74,7 +74,7 @@ use fetch::{fetch_packages_with_root, import_local_source, version_from_dep_path
 pub use frozen::{FrozenMode, FrozenOverride, GlobalVirtualStoreFlags};
 pub use git_prepare::{CheckoutPreparer, GitCheckout, prepare_checkout, set_checkout_preparer};
 pub(crate) use gvs::detect_existing_global_virtual_store;
-use index_remap::{remap_indices_to_contextualized, strip_peer_context_suffix};
+use index_remap::remap_indices_to_contextualized;
 pub(crate) use lifecycle::{
     BuildCandidates, JailBuildPolicy, build_policy_from_manifest_sources,
     run_dep_lifecycle_scripts, run_importer_lifecycle,
@@ -791,7 +791,7 @@ fn persist_no_integrity_index(
         .values()
         .filter(|pkg| pkg.local_source.is_none() && pkg.integrity.is_none())
         .filter_map(|pkg| {
-            let sri = computed.get(strip_peer_context_suffix(&pkg.dep_path))?;
+            let sri = computed.get(&pkg.archive_key())?;
             let url = crate::state::no_integrity_binding_key(
                 &client,
                 &crate::commands::locked_package(&client, pkg).ok()?,
@@ -823,8 +823,7 @@ fn apply_computed_integrities(
         if pkg.integrity.is_some() || pkg.local_source.is_some() || !takes(pkg) {
             continue;
         }
-        let canonical = strip_peer_context_suffix(&pkg.dep_path);
-        if let Some(integrity) = computed.get(canonical) {
+        if let Some(integrity) = computed.get(&pkg.archive_key()) {
             pkg.integrity = Some(integrity.clone());
             filled = true;
         }
@@ -1653,6 +1652,7 @@ async fn run_inner(
             rewrite_lockfile,
             peers_unlocked,
             picks: &opts.picks,
+            placements: &opts.placements,
             cwd: &cwd,
             mode,
             reuse,
@@ -2874,7 +2874,7 @@ async fn run_inner(
                     crate::state::no_integrity_read_dirs(&fetch_project_root);
                 let fetch_no_integrity_present = !fetch_no_integrity_dirs.is_empty();
 
-                while let Some(pkg) = resolved_rx.recv().await {
+                while let Some(mut pkg) = resolved_rx.recv().await {
                     if let Some(ref msg) = pkg.deprecated {
                         fetch_deprecations_tx.lock().unwrap().push(
                             crate::deprecations::DeprecationRecord {
@@ -2912,6 +2912,7 @@ async fn run_inner(
                             p.inc_estimated_bytes(&pkg.dep_path, sz);
                         }
                     }
+                    pkg.dep_path = pkg.archive_key();
 
                     // Defer packages that don't fit this host to the
                     // post-filter_graph catch-up pass: almost all of
@@ -3028,10 +3029,7 @@ async fn run_inner(
                         // What the lockfile records must not depend on the store
                         // having the package.
                         if let Some(integrity) = no_integrity_key {
-                            computed_integrities.insert(
-                                strip_peer_context_suffix(&pkg.dep_path).to_owned(),
-                                integrity,
-                            );
+                            computed_integrities.insert(pkg.dep_path.clone(), integrity);
                         }
                         indices.insert(pkg.dep_path, index);
                         cached_count += 1;
@@ -3260,8 +3258,7 @@ async fn run_inner(
                     let sent = materialize_tx.send((dep_path.clone(), index.clone()));
                     sent.await.map_err(|_| MaterializerExited)?;
                     if let Some(integrity) = computed_integrity {
-                        computed_integrities
-                            .insert(strip_peer_context_suffix(&dep_path).to_owned(), integrity);
+                        computed_integrities.insert(dep_path.clone(), integrity);
                     }
                     indices.insert(dep_path, index);
                 }
@@ -3320,6 +3317,7 @@ async fn run_inner(
             crate::commands::add::save_settled_ranges(
                 &cwd,
                 &opts.picks,
+                &opts.placements,
                 &mut graph,
                 &mut manifest,
                 &mut manifests,
@@ -3780,7 +3778,7 @@ async fn run_inner(
                 // (reused > resolved → WARN_AUBE_PROGRESS_OVERFLOW).
                 .filter(|(dep_path, pkg)| {
                     !indices.contains_key(*dep_path)
-                        && !unfetched.contains(dep_path)
+                        && !unfetched.contains(pkg)
                         && !skipped_by_selection(dep_path, pkg)
                         && (pkg.local_source.as_ref().is_none_or(|source| {
                             fetch_defer_scripts && runs_scripts_when_fetched(source)
@@ -3940,10 +3938,21 @@ async fn run_inner(
         prewarm_graph_hashes = None;
     }
     // npm's peers can give one version several entries, where the resolve had one.
-    let package_indices = match &link_scope.legacy_peers {
-        Some(_) => remap_indices_to_contextualized(package_indices, &graph_for_link),
-        None => package_indices,
-    };
+    let mut package_indices = package_indices;
+    if link_scope.legacy_peers.is_some() {
+        let read = graph.packages.iter();
+        let read = read.filter(|(dep_path, _)| package_indices.contains_key(*dep_path));
+        let read = read.map(|(dep_path, pkg)| (pkg.archive_key(), dep_path));
+        let read: BTreeMap<String, &String> = read.collect();
+        for (dep_path, pkg) in &graph_for_link.packages {
+            if !package_indices.contains_key(dep_path)
+                && let Some(read_as) = read.get(&pkg.archive_key())
+            {
+                let index = package_indices[*read_as].clone();
+                package_indices.insert(dep_path.clone(), index);
+            }
+        }
+    }
     // The hoisted linker takes nothing from the prewarm, and its graph has npm's tree
     // only since the lockfile was written.
     debug_assert!(
@@ -4592,8 +4601,11 @@ mod computed_integrity_tests {
             },
         );
         let computed = BTreeMap::from([
-            ("consumer@1.0.0".into(), "sha512-computed".into()),
-            ("already@1.0.0".into(), "sha512-new".into()),
+            (
+                "consumer@npm:consumer@1.0.0".into(),
+                "sha512-computed".into(),
+            ),
+            ("already@npm:already@1.0.0".into(), "sha512-new".into()),
         ]);
 
         apply_computed_integrities(&mut graph, &computed, |_| true);
