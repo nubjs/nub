@@ -3,11 +3,10 @@ mod filtered;
 mod global;
 mod manifest;
 mod request;
-mod rollback;
 mod spec;
 mod supply_chain;
 
-use super::install;
+use super::{install, rollback};
 use crate::diagnostic::IntoDiagnostic;
 use build_flags::{
     apply_allow_build_flags, apply_deny_build_flags, parse_allow_build_value,
@@ -827,20 +826,15 @@ pub async fn run(
     // fallout. With no pipeline error, surface the first restore
     // failure (subsequent ones are usually variants of the same
     // filesystem problem).
-    if no_save || pipeline_result.is_err() {
-        let restored = snapshot.restore();
-        if pipeline_result.is_err() {
-            rollback::warn_restore_failures(&restored.errors);
-            if restored.changed && restored.errors.is_empty() {
-                eprintln!("Install failed; restored package.json and lockfile");
-            }
-        } else if restored.errors.is_empty() {
-            eprintln!("Restored package.json and lockfile (--no-save)");
-        }
+    if pipeline_result.is_err() {
+        snapshot.restore_after_failure();
         pipeline_result?;
+    } else if no_save {
+        let restored = snapshot.restore();
         if let Some(first) = restored.errors.into_iter().next() {
             return Err(first);
         }
+        eprintln!("Restored package.json and lockfile (--no-save)");
     }
     ignored_builds.map_or(Ok(()), Err)
 }

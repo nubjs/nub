@@ -61,13 +61,14 @@ fn pnpmfile_default_enabled() -> bool {
 /// can emit a one-line "ignored" warning naming the file. Mirrors the
 /// `.mjs`-over-`.cjs` precedence [`detect`] uses.
 pub fn default_path(cwd: &Path) -> Option<PathBuf> {
-    for name in [PNPMFILE_MJS_NAME, PNPMFILE_CJS_NAME] {
-        let p = cwd.join(name);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    None
+    // pnpm 11 is the first to look for the `.mjs`.
+    let has_mjs = aube_util::engine_context().pnpm_reaches((11, 0, 0));
+    let names = has_mjs.then_some(PNPMFILE_MJS_NAME);
+    let mut paths = names
+        .into_iter()
+        .chain([PNPMFILE_CJS_NAME])
+        .map(|name| cwd.join(name));
+    paths.find(|path| path.is_file())
 }
 
 /// Flipped on by `main` when `--reporter=ndjson` is in effect. Read by
@@ -263,41 +264,32 @@ impl Pnpmfiles {
     }
 
     /// The `pnpmfileChecksum` a lockfile reused for this run must record.
-    pub async fn lockfile_checksum(&self) -> LockfileChecksum {
+    pub async fn lockfile_checksum(&self) -> Result<LockfileChecksum> {
         if self.ignored && aube_util::engine_context().ignored_pnpmfile_keeps_checksum {
-            return LockfileChecksum::Unchecked;
+            return Ok(LockfileChecksum::Unchecked);
         }
-        LockfileChecksum::Expected(self.checksum().await)
+        Ok(LockfileChecksum::Expected(self.checksum().await?))
     }
 
     /// pnpm's `pnpmfileChecksum`: the hash of the project's files, `None`
     /// unless one of the files that run, the global one included, exports
     /// hooks. A global file's hooks alone record the hash of no files. A file
-    /// that fails to load or read counts as hookless, with a warning. A
+    /// that fails to load is an error: nobody can say which hooks are missing. A
     /// project file that is also the global one is hashed as pnpm 11 does;
-    /// pnpm 10 loads it once, as the global, and leaves it out. pnpm 9 looks
-    /// at the project's file alone.
-    pub async fn checksum(&self) -> Option<aube_lockfile::pnpm::RecordedHash> {
+    /// pnpm 10 loads it once, as the global, and leaves it out. pnpm 9 goes by
+    /// the hooks of the project's file alone.
+    pub async fn checksum(&self) -> Result<Option<aube_lockfile::pnpm::RecordedHash>> {
         let context = aube_util::engine_context();
         let mut hooked = false;
-        for path in match context.pnpm_9_checksums {
-            true => self.local.clone(),
-            false => self.ordered(),
-        } {
-            match exports_hooks(&path).await {
-                Ok(exports) => hooked |= exports,
-                Err(e) => tracing::warn!(
-                    code = aube_codes::warnings::WARN_AUBE_PNPMFILE_CHECKSUM_FAILED,
-                    "failed to inspect pnpmfile {} for hooks: {e}",
-                    path.display()
-                ),
-            }
+        for path in self.ordered() {
+            let counts = !context.pnpm_9_checksums || self.local.contains(&path);
+            hooked |= exports_hooks(&path).await? && counts;
         }
         if !hooked {
-            return None;
+            return Ok(None);
         }
         let global_hashed = context.pnpm_9_checksums || context.global_pnpmfile_duplicate_hashed;
-        hash_off_worker(self.hashed_files(global_hashed)).await
+        Ok(hash_off_worker(self.hashed_files(global_hashed)).await)
     }
 
     /// The files `pnpmfileChecksum` covers: the project's, less one that is
@@ -731,6 +723,7 @@ async fn run_one_shot_hook(
     }
     if !output.status.success() {
         return Err(miette!(
+            code = aube_codes::errors::ERR_AUBE_PNPMFILE_FAIL,
             "pnpmfile hook `{hook_name}` exited with status {}",
             output.status
         ));
@@ -1325,7 +1318,8 @@ const HOOKS_GATE_SHIM: &str = r#"
 loadPnpmfile(process.env.AUBE_PNPMFILE)
   .then((mod) => { globalThis.__aubeRawStdout(mod != null && mod.hooks != null ? '1' : '0'); })
   .catch((err) => {
-    console.error('[pnpmfile] failed to load for checksum gate:', (err && err.stack) || err);
+    const lines = String((err && err.stack) || err).split('\n');
+    console.error(lines.filter((line) => !/^\s+at .*(node:|\[eval\])/.test(line)).join('\n'));
     process.exit(1);
   });
 "#;
@@ -1385,6 +1379,7 @@ pub async fn exports_hooks(pnpmfile: &Path) -> Result<bool> {
         )?;
     if !output.status.success() {
         return Err(miette!(
+            code = aube_codes::errors::ERR_AUBE_PNPMFILE_FAIL,
             "pnpmfile {} failed to load: {}",
             pnpmfile.display(),
             String::from_utf8_lossy(&output.stderr).trim()

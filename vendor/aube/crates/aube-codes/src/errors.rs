@@ -114,6 +114,7 @@ pub const ERR_AUBE_MANIFEST_YAML_PARSE: &str = "ERR_AUBE_MANIFEST_YAML_PARSE";
 pub const ERR_AUBE_INVALID_PACKAGE_EXTENSION: &str = "ERR_AUBE_INVALID_PACKAGE_EXTENSION";
 pub const ERR_AUBE_INVALID_OVERRIDE: &str = "ERR_AUBE_INVALID_OVERRIDE";
 pub const ERR_AUBE_PNPMFILE_NOT_FOUND: &str = "ERR_AUBE_PNPMFILE_NOT_FOUND";
+pub const ERR_AUBE_PNPMFILE_FAIL: &str = "ERR_AUBE_PNPMFILE_FAIL";
 
 // ── engine / cli ────────────────────────────────────────────────────
 pub const ERR_AUBE_UNSUPPORTED_ENGINE: &str = "ERR_AUBE_UNSUPPORTED_ENGINE";
@@ -673,6 +674,12 @@ pub const ALL: &[CodeMeta] = &[
         name: ERR_AUBE_PNPMFILE_NOT_FOUND,
         category: category::MANIFEST_WORKSPACE,
         description: "A pnpmfile named by `--pnpmfile`, `--global-pnpmfile` or the `pnpmfile` / `globalPnpmfile` settings does not exist.",
+        exit_code: None,
+    },
+    CodeMeta {
+        name: ERR_AUBE_PNPMFILE_FAIL,
+        category: category::MANIFEST_WORKSPACE,
+        description: "A pnpmfile couldn't be loaded, or one of its hooks failed.",
         exit_code: None,
     },
     CodeMeta {

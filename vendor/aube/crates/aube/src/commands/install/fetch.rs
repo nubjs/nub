@@ -1724,6 +1724,22 @@ where
     Ok((indices, cached_count, fetch_count, computed_integrities))
 }
 
+/// What the registry says about `package`, for the address of its locked `version`. Where the
+/// request fails, nothing is known about that address, so the error is the request's own.
+async fn locked_metadata(
+    client: &aube_registry::client::RegistryClient,
+    package: &RegistryPackage,
+    version: &str,
+    packument_cache_dir: &std::path::Path,
+) -> miette::Result<aube_registry::Packument> {
+    let packument = client.fetch_packument_cached(package, packument_cache_dir);
+    packument.await.map_err(|e| {
+        let name = package.name();
+        let chain = crate::dep_chain::format_chain_for(name, version);
+        fetch_failure(&e, format!("failed to fetch {name}@{version}: {e}{chain}"))
+    })
+}
+
 /// Where the registry says that the archive of `package` at `version` is.
 async fn registry_tarball_url(
     client: &aube_registry::client::RegistryClient,
@@ -1731,10 +1747,7 @@ async fn registry_tarball_url(
     version: &str,
     packument_cache_dir: &std::path::Path,
 ) -> miette::Result<String> {
-    let packument = client
-        .fetch_packument_cached(package, packument_cache_dir)
-        .await
-        .map_err(miette::Report::new)?;
+    let packument = locked_metadata(client, package, version, packument_cache_dir).await?;
     let dist = packument
         .versions
         .get(version)
@@ -1753,31 +1766,19 @@ async fn verify_lockfile_tarball_url(
     packument_cache_dir: &std::path::Path,
 ) -> miette::Result<()> {
     let registry_name = package.name();
-    let unverified = |message: String, unfetched| {
-        let code = aube_codes::errors::ERR_AUBE_TARBALL_URL_MISMATCH;
-        FetchFailure::report(
-            miette::MietteDiagnostic::new(message).with_code(code),
-            unfetched,
-        )
-    };
-    let packument = client
-        .fetch_packument_cached(package, packument_cache_dir)
-        .await
-        .map_err(|e| {
-            let message = format!(
-                "{registry_name}@{version}: failed to fetch registry metadata to verify lockfile \
-                 tarball URL: {e}"
-            );
-            unverified(message, (&e).into())
-        })?;
+    let packument = locked_metadata(client, package, version, packument_cache_dir).await?;
     let Some(meta) = packument.versions.get(version) else {
         let message = format!(
             "{registry_name}@{version}: registry metadata did not include this version while \
              lockfile pinned {}",
             aube_util::url::redact_url(lockfile_url)
         );
+        let code = aube_codes::errors::ERR_AUBE_TARBALL_URL_MISMATCH;
         let why = format!("the registry has no version {version} of it any more");
-        return Err(unverified(message, Unfetched::unpublished(why)));
+        return Err(FetchFailure::report(
+            miette::MietteDiagnostic::new(message).with_code(code),
+            Unfetched::unpublished(why),
+        ));
     };
     let Some(expected_url) = meta.dist.as_ref().map(|dist| dist.tarball.as_str()) else {
         return Err(miette!(

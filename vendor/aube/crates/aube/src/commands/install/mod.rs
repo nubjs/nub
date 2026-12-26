@@ -68,8 +68,8 @@ pub use control::{
 };
 pub(crate) use default_trust::{DefaultTrustFloor, complete_commits, decide_with_floor};
 pub use dep_selection::DepSelection;
-pub(crate) use fetch::coded;
 pub(super) use fetch::fetch_packages;
+pub(crate) use fetch::{coded, fetch_failure};
 use fetch::{fetch_packages_with_root, import_local_source, version_from_dep_path, whole_commits};
 pub use frozen::{FrozenMode, FrozenOverride, GlobalVirtualStoreFlags};
 pub use git_prepare::{CheckoutPreparer, GitCheckout, prepare_checkout, set_checkout_preparer};
@@ -1440,7 +1440,7 @@ async fn run_inner(
     // The `pnpmfileChecksum` a reused pnpm lockfile must record: the same
     // files and the same function the write path stamps with, so a lockfile
     // this install writes reads back fresh.
-    let pnpmfile_checksum = pnpmfiles.lockfile_checksum().await;
+    let pnpmfile_checksum = pnpmfiles.lockfile_checksum().await?;
 
     // `preResolution` runs here — once, on every install, before any
     // branch on frozen mode or lockfile freshness, which is where pnpm
@@ -3653,7 +3653,7 @@ async fn run_inner(
                     &settings_ctx,
                     &pnpmfiles,
                 )
-                .await;
+                .await?;
                 // Annotate the full (pre-host-filter) graph with pnpm-parity
                 // snapshot metadata (`optional: true`, `transitivePeerDependencies`)
                 // before the write and before the host-only `filter_graph` below.

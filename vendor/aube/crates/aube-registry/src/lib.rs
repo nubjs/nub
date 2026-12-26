@@ -1271,6 +1271,17 @@ pub enum Error {
     InvalidName(String),
 }
 
+impl Error {
+    /// Whether the registry works and only lacks this package, or refuses it.
+    pub fn is_about_one_package(&self) -> bool {
+        match self {
+            Self::NotFound(_) | Self::Forbidden { .. } => true,
+            Self::Http(error) => error.status() == Some(reqwest::StatusCode::FORBIDDEN),
+            _ => false,
+        }
+    }
+}
+
 /// Render a [`reqwest::Error`] for display with any embedded registry
 /// URL credential-scrubbed.
 ///

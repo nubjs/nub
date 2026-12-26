@@ -676,7 +676,9 @@ async fn write_fix_overrides(
         let packument = client
             .fetch_packument_cached(&RegistryPackage::configured(&name), &cache_dir)
             .await
-            .map_err(|e| miette!("failed to fetch packument for {name}: {e}"))?;
+            .map_err(|e| {
+                super::install::fetch_failure(&e, format!("failed to fetch {name}: {e}"))
+            })?;
         let installed: Vec<_> = graph
             .packages
             .values()

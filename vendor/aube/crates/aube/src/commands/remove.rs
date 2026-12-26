@@ -193,6 +193,50 @@ async fn remove_from_project(args: RemoveArgs, filtered: Option<bool>) -> miette
         .await?;
     }
 
+    let mut snapshot = super::rollback::Snapshot::default();
+    snapshot.capture_project(&cwd)?;
+    snapshot.capture_install_root(lock.project_dir())?;
+    let installed = remove_and_install(
+        &args,
+        &lock,
+        &manifest,
+        existing.as_ref(),
+        &workspace_catalogs,
+        locked_versions_checked,
+    )
+    .await;
+    // pnpm runs `postuninstall` before it reports an unapproved build.
+    let mut ignored_builds = None;
+    if let Err(error) = install::defer_ignored_builds(installed, &mut ignored_builds) {
+        snapshot.restore_after_failure();
+        return Err(error);
+    }
+    if uninstall_hooks {
+        run_uninstall_hooks(
+            scripts,
+            &cwd,
+            &[(cwd.clone(), manifest)],
+            &aube_scripts::POST_UNINSTALL_HOOKS,
+        )
+        .await?;
+    }
+
+    ignored_builds.map_or(Ok(()), Err)
+}
+
+/// Take `args.packages` out of the `package.json` and the lockfile, and install. `manifest` is
+/// the project's without them, and `existing` its lockfile, if it's one that can be edited.
+async fn remove_and_install(
+    args: &RemoveArgs,
+    lock: &super::project_lock::ProjectLock,
+    manifest: &aube_manifest::PackageJson,
+    existing: Option<&aube_lockfile::LockfileGraph>,
+    workspace_catalogs: &super::CatalogMap,
+    locked_versions_checked: bool,
+) -> miette::Result<()> {
+    let packages = &args.packages[..];
+    let cwd = crate::dirs::project_root()?;
+
     // Write updated package.json atomically. Crash mid-write would
     // otherwise truncate the user manifest, worst-case aube failure
     // mode. Tempfile + persist keeps the swap atomic.
@@ -216,7 +260,7 @@ async fn remove_from_project(args: RemoveArgs, filtered: Option<bool>) -> miette
             "peerDependencies",
         ]
     };
-    super::update_manifest_json_object(&manifest_path, |obj| {
+    super::update_manifest_json_object(&cwd.join("package.json"), |obj| {
         for section_key in dep_sections {
             let Some(section) = obj.get_mut(*section_key).and_then(|v| v.as_object_mut()) else {
                 continue;
@@ -257,33 +301,31 @@ async fn remove_from_project(args: RemoveArgs, filtered: Option<bool>) -> miette
     let lockfile_kind = aube_lockfile::detect_existing_lockfile_kind(&cwd)
         .unwrap_or(aube_lockfile::LockfileKind::Aube);
     let patch_status = existing
-        .as_ref()
         .map(|graph| crate::patches::patch_drift(&cwd, graph, lockfile_kind, false))
         .transpose()?;
     let mut graph = existing
-        .as_ref()
         .filter(|_| !aube_util::engine_context().read_branded_pnpm_config)
-        .and_then(|graph| prune_removed_dependencies(graph, &manifest, packages))
+        .and_then(|graph| prune_removed_dependencies(graph, manifest, packages))
         .filter(|graph| {
             matches!(patch_status, Some(aube_lockfile::DriftStatus::Fresh))
                 && matches!(
                     graph.check_drift_for_kind(
-                        &manifest,
+                        manifest,
                         &workspace_config.overrides,
                         &workspace_config.ignored_optional_dependencies,
-                        &workspace_catalogs,
+                        workspace_catalogs,
                         lockfile_kind,
                     ),
                     aube_lockfile::DriftStatus::Fresh
                 )
                 && matches!(
-                    graph.check_catalogs_drift(&workspace_catalogs),
+                    graph.check_catalogs_drift(workspace_catalogs),
                     aube_lockfile::DriftStatus::Fresh
                 )
                 && super::misplaced_packages(&cwd, graph).is_empty()
                 && install::lacks_what_projects_ask(
                     &cwd,
-                    &manifest,
+                    manifest,
                     &workspace_config,
                     graph,
                     lockfile_kind,
@@ -296,8 +338,8 @@ async fn remove_from_project(args: RemoveArgs, filtered: Option<bool>) -> miette
         if aube_lockfile::kept_lockfile_dir(&cwd).is_none() {
             eprintln!("Pruned lockfile to {} packages", graph.packages.len());
         }
-        install::finalize_lockfile_graph(&cwd, graph, &manifest, &Default::default()).await?;
-        super::write_and_log_lockfile(&cwd, graph, &manifest)?;
+        install::finalize_lockfile_graph(&cwd, graph, manifest, &Default::default()).await?;
+        super::write_and_log_lockfile(&cwd, graph, manifest)?;
     }
 
     // Without the fast path, re-resolve + relink through the install
@@ -369,23 +411,7 @@ async fn remove_from_project(args: RemoveArgs, filtered: Option<bool>) -> miette
     if used_lockfile_prune {
         install::sync_package_manager_pin(&cwd, opts.network_mode).await;
     }
-    // pnpm runs `postuninstall` before it reports an unapproved build.
-    let mut ignored_builds = None;
-    install::defer_ignored_builds(
-        install::run_with_project_lock(opts, &lock).await,
-        &mut ignored_builds,
-    )?;
-    if uninstall_hooks {
-        run_uninstall_hooks(
-            scripts,
-            &cwd,
-            &[(cwd.clone(), manifest)],
-            &aube_scripts::POST_UNINSTALL_HOOKS,
-        )
-        .await?;
-    }
-
-    ignored_builds.map_or(Ok(()), Err)
+    install::run_with_project_lock(opts, lock).await
 }
 
 /// Check the versions that stay in the lockfile once each project

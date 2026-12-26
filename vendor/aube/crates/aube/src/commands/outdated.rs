@@ -15,10 +15,7 @@
 //! Pure read: no state changes, no `node_modules/` writes, no project lock.
 
 use super::package_query::NamePatterns;
-use super::{
-    DepFilter, NamedRequests, locked_package, make_client, packument_cache_dir,
-    packument_full_cache_dir,
-};
+use super::{DepFilter, NamedRequests, fetch_packuments, locked_package, make_client};
 use crate::diagnostic::IntoDiagnostic;
 use aube_linker::PackageNameMatcher;
 use aube_lockfile::{DepType, DirectDep, LockfileKind, dep_type_label};
@@ -671,7 +668,6 @@ async fn collect_rows(
     }
 
     let client = std::sync::Arc::new(make_client(cwd));
-    let cache_dir = packument_cache_dir();
     // The age gate needs per-version publish times, and npmjs's abbreviated
     // (corgi) packument carries none — its document-level `modified` only
     // proves maturity for a package that has published NOTHING recently,
@@ -693,12 +689,9 @@ async fn collect_rows(
     // the abbreviated document out of the heavier fetch.
     let needs_time = gate.is_some()
         && !super::with_settings_ctx(cwd, aube_settings::resolved::registry_supports_time_field);
-    let full_cache_dir = packument_full_cache_dir();
 
     // An `npm:` alias carries the alias as `DirectDep.name`, which the
-    // registry has never heard of — fetching by it produced a bogus
-    // "failed to fetch packument for <alias>" warning and then reported
-    // the dep as up to date forever. The real name lives on the resolved
+    // registry has never heard of. The real name lives on the resolved
     // package, so key every fetch on `registry_name()` while rows keep
     // displaying the alias the user actually wrote in package.json. A spec that
     // names a registry has the last word, as in the update this is about.
@@ -723,62 +716,21 @@ async fn collect_rows(
         asked.push((dep, package));
     }
 
-    // Fetch every packument in parallel via a JoinSet. Failures are surfaced
-    // per-row so a single missing package doesn't sink the whole report.
-    // Deduplicated by registry name so two aliases of one package (or an
-    // alias alongside the real dep) don't fetch it twice.
-    let mut set = tokio::task::JoinSet::new();
-    let mut fetching: HashSet<RegistryPackage> = HashSet::new();
-    for (_, package) in &asked {
-        if !fetching.insert(package.clone()) {
-            continue;
-        }
-        let package = package.clone();
-        let client = client.clone();
-        let cache_dir = cache_dir.clone();
-        let full_cache_dir = full_cache_dir.clone();
-        set.spawn(async move {
-            let result = if needs_time {
-                client
-                    .fetch_packument_with_time_cached(&package, &full_cache_dir)
-                    .await
-            } else {
-                client.fetch_packument_cached(&package, &cache_dir).await
-            };
-            (package, result)
-        });
-    }
-    let mut packuments: HashMap<RegistryPackage, Result<Packument, aube_registry::Error>> =
-        HashMap::with_capacity(asked.len());
-    while let Some(res) = set.join_next().await {
-        let (package, result) = res.into_diagnostic().wrap_err("packument fetch panicked")?;
-        packuments.insert(package, result);
-    }
+    let packages = asked.iter().map(|(_, package)| package);
+    let packuments = fetch_packuments(cwd, &client, packages, needs_time).await?;
 
     let mut rows: Vec<Row> = Vec::new();
     let mut blocked_updates = BTreeMap::new();
-    // Several deps can share one registry name, and the lookup below reads
-    // the shared entry rather than consuming it, so a failed fetch would
-    // otherwise warn once per dep.
-    let mut warned: HashSet<&RegistryPackage> = HashSet::new();
+    let mut warned = HashSet::new();
     for (dep, package) in &asked {
         let registry_name = package.name();
-        // `get`, not `remove`: several deps can share one registry name.
-        let packument = packuments.get(package);
+        let Some(packument) = packuments.get(package) else {
+            continue;
+        };
         // `None` (dep absent from the graph) rather than the `(missing)`
         // sentinel: the sentinel is unparseable as semver, and the
         // never-downgrade clamp below would then pin the column to it.
         let current = graph.get_package(&dep.dep_path).map(|p| p.version.clone());
-        let packument = match packument {
-            Some(Ok(p)) => p,
-            Some(Err(e)) => {
-                if warned.insert(package) {
-                    eprintln!("warn: failed to fetch packument for {registry_name}: {e}");
-                }
-                continue;
-            }
-            None => continue,
-        };
         // Both columns run through the resolver's own picker so the report
         // cannot advertise a version `install`/`update` would then decline —
         // the promise `wanted_version`'s doc comment already makes, which
@@ -816,8 +768,7 @@ async fn collect_rows(
         // admits none of them and an install of this package hard-errors.
         // Reporting it as up to date would put this command at odds with the
         // installer, which is the disagreement #722 is about. Warn once per
-        // package, on stderr beside the fetch warning above, so stdout stays
-        // data.
+        // package, on stderr, so stdout stays data.
         //
         // Keyed on the `wanted` column ALONE. The `latest` column answers a
         // different question: it resolves the literal `latest` range, whose
