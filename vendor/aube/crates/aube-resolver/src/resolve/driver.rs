@@ -74,7 +74,9 @@ use aube_registry::client::RegistryClient;
 use aube_registry::{NetworkMode, RegistryPackage};
 use aube_util::adaptive::{AdaptiveLimit, PersistentState};
 use aube_util::name_match::NamePatternSet;
-use aube_util::named_registry::{is_registry_alias, plain_version, split_registry_version};
+use aube_util::named_registry::{
+    aliased_version, is_registry_alias, plain_version, split_registry_version, unaliased_version,
+};
 use aube_util::overrides::{Above, Blocks, Declared, Section};
 use aube_util::path::normalize_dep_path;
 use aube_util::pkg::{
@@ -1569,7 +1571,8 @@ impl<'a> ResolveDriver<'a> {
             && self.resolver.unlocked.contains_key(&task.importer)
             && node_semver::Version::parse(&task.range).is_ok()
         {
-            self.keep_by_update(&task.name, &task.keyed(&task.range), true);
+            let keyed = self.keyed(&task, task.registry_name(), &task.range);
+            self.keep_by_update(&task.name, &keyed, true);
         }
 
         if sibling.is_some()
@@ -1624,12 +1627,11 @@ impl<'a> ResolveDriver<'a> {
             && let Some(settled) = self.settled_version(&task)
             && sibling
                 .as_ref()
-                .is_none_or(|sibling| is_newer(&settled, &sibling.version))
+                .is_none_or(|sibling| is_newer(plain_version(&settled), &sibling.version))
         {
-            let keyed = task.keyed(&settled);
-            let dep_path = dep_path_for(&task.name, &keyed);
+            let dep_path = dep_path_for(&task.name, &settled);
             if !self.newly_reached(&task, &dep_path) {
-                self.link_to_existing_version(&task, &keyed);
+                self.link_to_existing_version(&task, &settled);
                 return Ok(());
             }
             if let Some(package) = self.resolved.get(&dep_path) {
@@ -1853,7 +1855,7 @@ impl<'a> ResolveDriver<'a> {
                         && task.dep_type != DepType::Optional
                         && self.is_taken(&task, &meta.version) =>
                 {
-                    let keyed = task.keyed(&meta.version);
+                    let keyed = self.keyed(&task, task.registry_name(), &meta.version);
                     self.link_to_existing_version(&task, &keyed);
                     return Ok(());
                 }
@@ -2127,7 +2129,10 @@ impl<'a> ResolveDriver<'a> {
         // and that block is short-circuited by the `visited` guard
         // later in this iteration — so running the hook here would
         // just burn an IPC round-trip whose result is discarded.
-        let prehook_dep_path = dep_path_for(&task.name, &task.keyed(&picked_ref.version));
+        let prehook_dep_path = dep_path_for(
+            &task.name,
+            &self.keyed(&task, task.registry_name(), &picked_ref.version),
+        );
         let already_visited = self.visited.contains(prehook_dep_path.as_str())
             && !self.newly_reached(&task, &prehook_dep_path);
 
@@ -2190,7 +2195,7 @@ impl<'a> ResolveDriver<'a> {
         }
 
         let version = version_meta.version.clone();
-        let keyed = task.keyed(&version);
+        let keyed = self.keyed(&task, task.registry_name(), &version);
         let dep_path = dep_path_for(&task.name, &keyed);
         if by_weight && let Some(choice) = &mut self.choice {
             choice.record_unweighed(&task, &version);
@@ -4080,7 +4085,7 @@ impl<'a> ResolveDriver<'a> {
         else {
             return Ok(false);
         };
-        let keyed = task.keyed(&locked_pkg.version);
+        let keyed = self.keyed(task, locked_pkg.registry_name(), &locked_pkg.version);
         let key = dep_path_for(&task.name, &keyed);
         let reused = self.reuse(task, locked_pkg, key).await?;
         if !reused {
@@ -4491,7 +4496,8 @@ impl<'a> ResolveDriver<'a> {
     /// Whether another dependency picked `version` too, so that all is there for `task`. What
     /// comes from the lockfile was not picked, and no policy has seen it.
     fn is_taken(&self, task: &ResolveTask, version: &str) -> bool {
-        let dep_path = dep_path_for(&task.name, &task.keyed(version));
+        let keyed = self.keyed(task, task.registry_name(), version);
+        let dep_path = dep_path_for(&task.name, &keyed);
         self.existing.is_none()
             && self.visited.contains(dep_path.as_str())
             && !self.newly_reached(task, &dep_path)
@@ -5496,10 +5502,8 @@ impl<'a> ResolveDriver<'a> {
         edge: &str,
         above: Above<'_>,
     ) -> Option<ReusedEdge> {
-        let (alias, version) = match split_registry_version(edge) {
-            Some((alias, version)) => (Some(alias), version),
-            None => (None, edge),
-        };
+        let alias = split_registry_version(edge).map(|(alias, _)| alias);
+        let version = plain_version(edge);
         let section = Some(locked_pkg.section_of(name));
         let below = self.resolver.override_selection.enter_installed(
             &self.resolver.override_rules,
@@ -5778,8 +5782,25 @@ impl<'a> ResolveDriver<'a> {
         (undeclared && !registries.is_empty()).then_some(alias)
     }
 
+    /// The version of `package`, which `task` installs, as its key and the edges to it have
+    /// it: [`ResolveTask::keyed`], unless another package is behind that.
+    fn keyed(&self, task: &ResolveTask, package: &str, version: &str) -> String {
+        let plain = task.keyed(version);
+        let told_apart = aliased_version(package, &plain);
+        let at = |keyed: &str| {
+            let key = dep_path_for(&task.name, keyed);
+            let settled = self.resolved.get(&key);
+            settled.or_else(|| self.existing?.packages.get(&key))
+        };
+        let is_another = at(&plain).is_some_and(|it| it.registry_name() != package);
+        match is_another || at(&told_apart).is_some() {
+            true => told_apart,
+            false => plain,
+        }
+    }
+
     /// The version another task already settled on this run that `task` can
-    /// share.
+    /// share, as the package's key has it.
     ///
     /// In the wave-based code this was a post-fetch check; in the
     /// pipelined loop it runs up-front so dedupable tasks never block
@@ -5792,9 +5813,11 @@ impl<'a> ResolveDriver<'a> {
             .get(&task.name)?
             .iter()
             .filter(|keyed| !unlocked || self.shares_unlocked(task, keyed))
-            .filter_map(|keyed| self.settled_for(task, keyed))
-            .find(|v| pin.is_none_or(|p| p.version == *v))?
-            .to_string();
+            .find(|keyed| {
+                let version = self.settled_for(task, keyed);
+                version.is_some_and(|version| pin.is_none_or(|pin| pin.version == version))
+            })?;
+        let version = plain_version(settled);
         // The highest version the lockfile holds for the range outranks
         // whichever one this resolve settled first, so the lockfile reuse that
         // follows binds the task to it. Under a Yarn dedupe the highest version
@@ -5803,7 +5826,7 @@ impl<'a> ResolveDriver<'a> {
             if self.resolver.highest_locked_version
                 && self
                     .locked_for_range(task)
-                    .is_some_and(|locked| locked.version != settled)
+                    .is_some_and(|locked| locked.version != version)
             {
                 return None;
             }
@@ -5814,7 +5837,7 @@ impl<'a> ResolveDriver<'a> {
                     .preferred_versions(task)
                     .first()
                     .is_some_and(|preferred| {
-                        *preferred != settled
+                        *preferred != version
                             && !is_vulnerable(
                                 registry_name,
                                 preferred,
@@ -5825,7 +5848,7 @@ impl<'a> ResolveDriver<'a> {
                 return None;
             }
         }
-        Some(settled)
+        Some(settled.clone())
     }
 
     /// The highest version this resolve took from another registry under the same name,
@@ -5895,21 +5918,47 @@ impl<'a> ResolveDriver<'a> {
     }
 
     /// Whether what is settled as `keyed` under the task's name is the package it asks for,
-    /// and not another one behind an alias. npm takes that too, other than for the peers of a
-    /// project's own dependencies, which it places first. So does Bun as long as it has no
-    /// lockfile, unless the task is an alias itself.
+    /// and not another one behind an alias. npm takes that too if it's at the root, where the
+    /// first to settle is, other than for the peers of a project's own dependencies, which it
+    /// places first. So does Bun, unless the task is an alias itself: any alias as long as it
+    /// has no lockfile, and then the one of a project ([`Self::follows_projects`]).
     fn is_settled_package(&self, task: &ResolveTask, keyed: &str) -> bool {
         let package = task.registry_name();
-        let goes_by_name = match self.resolver.peer_hoisting {
-            PeerHoisting::Npm => !task.auto_peer || task.ancestors.len() > 1,
-            PeerHoisting::Bun => self.existing.is_none() && package == task.name,
+        let key = dep_path_for(&task.name, keyed);
+        let settled = self.resolved.get(&key);
+        if settled.is_none_or(|settled| settled.registry_name() == package) {
+            return true;
+        }
+        let first = || self.resolved_versions.get(&task.name)?.first();
+        match self.resolver.peer_hoisting {
+            PeerHoisting::Npm => {
+                (!task.auto_peer || task.ancestors.len() > 1)
+                    && first().is_some_and(|it| it == keyed)
+            }
+            PeerHoisting::Bun => {
+                let mut direct = self.importers.values().flatten();
+                package == task.name
+                    && (self.existing.is_none()
+                        || direct.any(|dep| dep.dep_path == key) && self.follows_projects(task))
+            }
             _ => false,
+        }
+    }
+
+    /// Whether an alias that one of the projects has counts for `task` under Bun's rules, beside
+    /// a lockfile. It doesn't where an override names the package, or if the lockfile has the
+    /// package for the task. Nor does it for what the root depends on, which settles first.
+    fn follows_projects(&self, task: &ResolveTask) -> bool {
+        let mut rules = self.resolver.override_rules.iter();
+        let is_locked = || {
+            let (key, _) = self.locked_row(self.existing?, task)?;
+            let locked = self.existing?.packages.get(&key)?;
+            let fits = version_satisfies(&locked.version, &task.range);
+            Some(fits && self.is_wanted(task, locked))
         };
-        goes_by_name
-            || self
-                .resolved
-                .get(&dep_path_for(&task.name, keyed))
-                .is_none_or(|settled| settled.registry_name() == package)
+        !rules.any(|rule| rule.target.names(&task.name))
+            && !task.is_locked
+            && is_locked() != Some(true)
     }
 
     /// The peers of `locked_pkg` to supply again, as a fresh package's are, whatever the
@@ -6092,9 +6141,17 @@ impl<'a> ResolveDriver<'a> {
         let versions = self.resolved_versions.get(&task.name).into_iter();
         let versions = versions.flatten().map(String::as_str);
         let versions = versions.filter(|keyed| is_wanted(keyed));
-        let versions = versions.chain(self.aliased_versions(task.registry_name()));
-        let versions = versions.filter_map(|keyed| self.settled_for(task, keyed));
-        let highest = versions.max_by(|a, b| {
+        let versions =
+            versions.filter_map(|keyed| Some((self.settled_for(task, keyed)?, Some(keyed))));
+        let package = task.registry_name();
+        let aliased = self.aliased_versions(package).filter_map(|keyed| {
+            let version = task.version_of(keyed)?;
+            let vulnerable = &self.resolver.vulnerable_ranges;
+            let suits = version_satisfies(version, &task.range)
+                && !is_vulnerable(package, version, vulnerable);
+            suits.then_some((version, None))
+        });
+        let (version, keyed) = versions.chain(aliased).max_by(|(a, _), (b, _)| {
             match (
                 node_semver::Version::parse(a),
                 node_semver::Version::parse(b),
@@ -6102,8 +6159,13 @@ impl<'a> ResolveDriver<'a> {
                 (Ok(av), Ok(bv)) => av.cmp(&bv),
                 _ => a.cmp(b),
             }
-        });
-        highest.map(|version| task.keyed(version))
+        })?;
+        Some(
+            match keyed.filter(|keyed| self.is_installed(&task.name, keyed)) {
+                Some(keyed) => keyed.to_string(),
+                None => self.keyed(task, package, version),
+            },
+        )
     }
 
     /// Whether the tree has the version `keyed` under `name` itself.
@@ -6132,7 +6194,7 @@ impl<'a> ResolveDriver<'a> {
         }
         // The tree can have it under another name only.
         if !self.is_installed(&task.name, &best) {
-            task.stand_in(best);
+            task.stand_in(unaliased_version(&best).to_string());
             return false;
         }
         self.link_to_existing_version(task, &best);

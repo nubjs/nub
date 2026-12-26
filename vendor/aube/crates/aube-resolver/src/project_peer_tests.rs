@@ -1302,6 +1302,12 @@ const ALIASED_BESIDE: &[Recalled] = &[
 
 const HIGH_ALIAS: (&str, &str) = ("old", "npm:core@2.0.0");
 const NAMESAKE: (&str, &str) = ("core", "npm:other@1.0.0");
+/// Projects with another package as `core`, at its versions.
+const NAMESAKES: Projects = &[
+    ("0", &[("core", "npm:other@1.1.0")]),
+    ("1", &[("core", "npm:other@1.2.0")]),
+    ("2", &[("core", "npm:other@2.0.0")]),
+];
 
 fn registry() -> Vec<(String, Packument)> {
     let needs = |name: &str, range| (name.to_string(), required_peer(name, "core", range));
@@ -1364,7 +1370,7 @@ fn registry() -> Vec<(String, Packument)> {
         depends("pins-1.0", &[("core", "1.0.0")]),
         depends("pins-2", &[("core", "2.0.0")]),
         depends("nests-alias", &[ALIAS]),
-        depends("other", &[]),
+        ("other".into(), make_packument("other", &versions, "2.0.0")),
     ]
 }
 
@@ -1526,20 +1532,33 @@ async fn a_missing_peer_stays_where_the_lockfile_has_it_for_the_project_as_in_pn
 
 /// Check what an install and a dedupe give in each of `releases`.
 async fn check(table: &[Recalled], releases: &[&str]) {
+    check_beside([&[], &[]], table, releases).await;
+}
+
+/// As [`check`], in a workspace that also had and has these `others`.
+async fn check_beside(others: [Projects; 2], table: &[Recalled], releases: &[&str]) {
     let mut wrong = Vec::new();
     for (name, before, after, (installs, dedupes)) in table {
-        let (before, after) = (owned(before), owned(after));
+        let is_new = before.is_empty();
+        let [had, has] = others.map(owned);
+        let (before, all) = ([had, owned(before)].concat(), [has, owned(after)].concat());
+        let after = owned(after);
         let mut got = [Vec::new(), Vec::new()];
         for pnpm in releases {
             let resolver = |dedupe| resolver_of(pnpm, dedupe, registry());
             let locked = resolve(resolver(false), &before, None).await;
-            let installed = resolve(resolver(false), &after, Some(&locked)).await;
+            let installed = resolve(resolver(false), &all, Some(&locked)).await;
             let deduped = lockfile_gives_versions(resolver(true), &locked);
-            let deduped = resolve(deduped, &after, None).await;
+            let deduped = resolve(deduped, &all, None).await;
             let taken = peers_of_all(&installed, &after);
-            if before.is_empty() {
-                let fresh = resolve(resolver(false), &after, None).await;
+            let fresh = resolve(resolver(false), &all, None).await;
+            if is_new {
                 assert_eq!(peers_of_all(&fresh, &after), taken, "{name}, {pnpm}, fresh");
+            }
+            // Only an alias ever says in a key what it is.
+            for key in [&installed, &deduped, &fresh].map(|it| it.packages.keys()) {
+                let mut key = key.filter(|key| key.contains("core@npm:core@"));
+                assert_eq!(key.next(), None, "{name}, {pnpm}");
             }
             got[0].push(taken);
             got[1].push(peers_of_all(&deduped, &after));
@@ -1723,6 +1742,15 @@ async fn packages_that_come_together_share_a_missing_peer_as_in_pnpm() {
 #[tokio::test]
 async fn a_missing_peer_is_the_one_of_the_tree_or_of_the_lockfile_as_in_pnpm() {
     check(BROUGHT, &COMING_FIRST).await;
+}
+
+/// The expectations are those without the aliases.
+#[tokio::test]
+async fn an_alias_of_a_peers_name_and_version_changes_nothing_for_other_projects() {
+    for others in [[NAMESAKES, NAMESAKES], [NAMESAKES, &[]], [&[], NAMESAKES]] {
+        check_beside(others, BROUGHT, &COMING_FIRST).await;
+        check_beside(others, TOGETHER, &SHARING).await;
+    }
 }
 
 /// pnpm installs none for them.

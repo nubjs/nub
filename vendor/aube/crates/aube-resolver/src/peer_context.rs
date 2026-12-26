@@ -41,6 +41,7 @@ mod root_path;
 
 pub(crate) use copies::ProjectCopies;
 
+use crate::local_source::dep_path_for;
 use crate::satisfies_peer;
 use crate::semver_util::{peer_version_range, ranges_intersect, version_satisfies};
 use crate::{FxHashMap, FxHashSet, PackageExtension};
@@ -141,6 +142,21 @@ pub type AutoInstalledPeers = BTreeMap<String, BTreeSet<String>>;
 /// Project → peer → the version that the resolve has already picked for it.
 pub(crate) type PickedPeers = BTreeMap<String, BTreeMap<String, String>>;
 
+/// What was `picked`, by the keys that its packages have after the `renames`.
+pub(crate) fn follow_renames(
+    picked: &PickedPeers,
+    renames: &BTreeMap<String, String>,
+) -> PickedPeers {
+    let mut picked = picked.clone();
+    for (name, version) in picked.values_mut().flatten() {
+        if let Some(key) = renames.get(&dep_path_for(name, version)) {
+            let tail = key.strip_prefix(&dep_path_for(name, ""));
+            *version = tail.unwrap_or(version).to_string();
+        }
+    }
+    picked
+}
+
 /// As [`hoist_auto_installed_peers`], for those in `picked`.
 pub(crate) fn hoist_picked_peers(
     graph: &mut LockfileGraph,
@@ -152,7 +168,7 @@ pub(crate) fn hoist_picked_peers(
             continue;
         };
         for (name, version) in peers {
-            let dep_path = format!("{name}@{version}");
+            let dep_path = dep_path_for(name, version);
             if graph.packages.contains_key(&dep_path) {
                 deps.push(DirectDep {
                     name: name.clone(),

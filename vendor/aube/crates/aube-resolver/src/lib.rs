@@ -125,7 +125,7 @@ use types::format_iso8601_utc;
 use aube_lockfile::DepType;
 use aube_registry::client::RegistryClient;
 use aube_registry::{NamedRegistry, Packument, RegistryPackage};
-use aube_util::named_registry::split_registry_version;
+use aube_util::named_registry::{split_registry_version, unaliased_version};
 use aube_util::overrides::{Blocks, OverrideMap, Section};
 use aube_util::{PeerHoisting, RootPathPeers};
 use std::collections::{BTreeMap, BTreeSet};
@@ -473,7 +473,8 @@ impl ResolveTask {
         }
     }
 
-    /// `version` as the key of this task's package and the edges to it have it.
+    /// `version` as the key of this task's package and the edges to it have it, if no other
+    /// package is behind that name and version (`ResolveDriver::keyed`).
     fn keyed(&self, version: &str) -> String {
         match &self.registry {
             Some(registry) => format!("{}:{version}", registry.alias),
@@ -484,7 +485,7 @@ impl ResolveTask {
     /// The version in `keyed`, if that is from the registry this task asks.
     fn version_of<'v>(&self, keyed: &'v str) -> Option<&'v str> {
         match (split_registry_version(keyed), &self.registry) {
-            (None, None) => Some(keyed),
+            (None, None) => Some(unaliased_version(keyed)),
             (Some((alias, version)), Some(registry)) => {
                 (alias == registry.alias).then_some(version)
             }

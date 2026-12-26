@@ -11,6 +11,7 @@ use crate::{
     LockfileSettings, link_from_importer,
 };
 use aube_manifest::PackageJson;
+use aube_util::named_registry::unaliased_version;
 use aube_util::overrides::OverrideMap;
 use serde::Serialize;
 use serde::ser::{SerializeMap, Serializer};
@@ -46,7 +47,7 @@ enum WritablePatchedDependency {
 fn version_in_catalog(pkg: &LockedPackage) -> Option<String> {
     match &pkg.local_source {
         None if aube_util::engine_context().pnpm_reaches((12, 0, 0)) => {
-            Some(pkg.version_in_key().into_owned())
+            Some(pkg.registry_version().into_owned())
         }
         None => Some(pkg.version.clone()),
         Some(remote @ (LocalSource::Git(_) | LocalSource::RemoteTarball(_))) => {
@@ -56,11 +57,14 @@ fn version_in_catalog(pkg: &LockedPackage) -> Option<String> {
     }
 }
 
-/// The name `packages:` and `snapshots:` key `pkg` by: its own, where the format
-/// spells an alias on the edge.
+/// The name `packages:` and `snapshots:` key `pkg` by: its own, where the format spells an
+/// alias on the edge. Nub's own does that only for one that shares its name and version with
+/// another package.
 fn key_name(pkg: &LockedPackage, native_pnpm_aliases: bool) -> &str {
-    let own = pkg.alias_of.as_deref().filter(|_| native_pnpm_aliases);
-    own.unwrap_or(&pkg.name)
+    match native_pnpm_aliases || pkg.is_told_apart() {
+        true => pkg.registry_name(),
+        false => &pkg.name,
+    }
 }
 
 /// Write a LockfileGraph as pnpm-lock.yaml v9 format.
@@ -220,7 +224,8 @@ pub(super) fn build(
     for (dep_path, hash) in &hashes {
         let pkg = &graph.packages[*dep_path];
         for name in [pkg.registry_name(), &pkg.name] {
-            let key = version_to_dep_path(name, dep_path_tail(dep_path, &pkg.name));
+            let version = unaliased_version(dep_path_tail(dep_path, &pkg.name));
+            let key = version_to_dep_path(name, version);
             let version = remove_suffix(&key);
             if name != pkg.registry_name() && own_names.contains(version) {
                 continue;
@@ -301,7 +306,7 @@ pub(super) fn build(
         if name == pkg.name {
             spelling
         } else {
-            format!("{name}@{spelling}")
+            format!("{name}@{}", unaliased_version(&spelling))
         }
     };
     let mut importers = BTreeMap::new();
@@ -561,9 +566,8 @@ pub(super) fn build(
                 format!("{name}@{}", source_in_file(local))
             }
             None => {
-                if native_pnpm_aliases && let Some(real_name) = pkg.alias_of.as_deref() {
-                    version_to_dep_path(real_name, &pkg.version_in_key())
-                } else if url_keyed {
+                let name = key_name(pkg, native_pnpm_aliases);
+                if url_keyed && name == pkg.name {
                     // Strip any peer suffix; the packages section keys the
                     // canonical form (no peer contexts), the snapshots
                     // section keys the full dep_path.
@@ -571,7 +575,7 @@ pub(super) fn build(
                         .unwrap_or_else(|| (pkg.name.clone(), pkg.version.clone()));
                     format!("{name}@{version}")
                 } else {
-                    version_to_dep_path(&pkg.name, &pkg.version_in_key())
+                    version_to_dep_path(name, &pkg.registry_version())
                 }
             }
         };
@@ -804,7 +808,7 @@ pub(super) fn build(
                     BundledDeclaration::Names => (!pkg.bundled_dependencies.is_empty())
                         .then(|| serde_json::json!(pkg.bundled_dependencies)),
                 },
-                alias_of: (!native_pnpm_aliases)
+                alias_of: (key_name(pkg, native_pnpm_aliases) == pkg.name)
                     .then(|| pkg.alias_of.clone())
                     .flatten(),
             },
@@ -944,7 +948,8 @@ pub(super) fn build(
                 if name == pkg.name {
                     key
                 } else {
-                    format!("{name}@{}", dep_path_tail(&key, &pkg.name))
+                    let version = unaliased_version(dep_path_tail(&key, &pkg.name));
+                    format!("{name}@{version}")
                 }
             }
         };
@@ -1176,19 +1181,13 @@ fn pruned_time_entries(
             if pkg.local_source.is_some() {
                 continue;
             }
-            let name = if native_pnpm_aliases {
-                pkg.alias_of.as_deref().unwrap_or(dep.name.as_str())
-            } else {
-                dep.name.as_str()
-            };
-            let tail = dep_path_tail(&dep.dep_path, &dep.name);
-            let version = tail.split('(').next().unwrap_or(tail);
-            let key = version_to_dep_path(name, version);
-            let internal_key = version_to_dep_path(&dep.name, version);
+            let internal_key = remove_suffix(&dep.dep_path);
+            let version = unaliased_version(dep_path_tail(internal_key, &dep.name));
+            let key = version_to_dep_path(key_name(pkg, native_pnpm_aliases), version);
             let value = graph
                 .times
                 .get(&key)
-                .or_else(|| graph.times.get(&internal_key))
+                .or_else(|| graph.times.get(internal_key))
                 .or_else(|| {
                     (!native_pnpm_aliases)
                         .then_some(pkg.alias_of.as_deref())

@@ -2645,6 +2645,7 @@ fn carry_over_other_importers(
     mut previous: aube_lockfile::LockfileGraph,
     kind: aube_lockfile::LockfileKind,
 ) -> aube_lockfile::LockfileGraph {
+    updated.tell_aliases_apart_beside(Some(&previous));
     // npm lists what a project depends on for the root's link to it too. The project's own
     // rows are the ones that the update moved.
     for package in previous.packages.values_mut() {
@@ -2694,6 +2695,7 @@ fn carry_over_other_importers(
         }
     }
     let mut merged = updated.filter_deps(|_| true);
+    merged.tell_aliases_apart();
     retain_package_times(&mut merged);
     merged
 }

@@ -542,12 +542,10 @@ fn full_pkg_id(pkg: &LockedPackage, patch_hash: PatchHashFn<'_>, content: Option
         .map(|hex| format!(":content:{hex}"))
         .unwrap_or_default();
     // By the name that `LockedPackage::lookup_patch` goes by where the patch is applied.
-    match patch_hash(&pkg.name, &pkg.version) {
-        Some(hex) => format!(
-            "{}@{}:patch:{hex}{source}{content}:{integrity}",
-            pkg.name, pkg.version
-        ),
-        None => format!("{}@{}{source}{content}:{integrity}", pkg.name, pkg.version),
+    let (key, version) = (pkg.spec_key(), pkg.spec_version());
+    match patch_hash(&pkg.name, &version) {
+        Some(hex) => format!("{key}:patch:{hex}{source}{content}:{integrity}"),
+        None => format!("{key}{source}{content}:{integrity}"),
     }
 }
 

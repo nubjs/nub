@@ -15,6 +15,7 @@ use super::{
 use crate::{FxHashMap, FxHashSet};
 use aube_lockfile::patch_groups::patch_hashes;
 use aube_lockfile::{DirectDep, LocalSource, LockedPackage, LockfileGraph};
+use aube_util::named_registry::unaliased_version;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
@@ -318,7 +319,7 @@ impl Keys<'_, '_> {
     /// The version of a package as its key in the lockfile has it.
     fn written_version<'p>(&self, locked: &'p LockedPackage) -> Cow<'p, str> {
         match self.names_registries {
-            true => locked.version_in_key(),
+            true => locked.registry_version(),
             false => locked.version.as_str().into(),
         }
     }
@@ -402,16 +403,20 @@ impl Keys<'_, '_> {
                     written: written_source(locked, name).unwrap_or(written).into(),
                 },
                 _ => Key {
-                    plain: format!("{name}@{}", locked.version_in_key()).into(),
+                    plain: locked.registry_key().into(),
                     written: written.into(),
                 },
             };
         }
-        self.key(node)
-            .map(|key| match key.strip_prefix(locked.name.as_str()) {
-                Some(version) if locked.alias_of.is_some() => format!("{name}{version}").into(),
+        self.key(node).map(|key| {
+            let version = key.strip_prefix(locked.name.as_str());
+            match version.and_then(|it| it.strip_prefix('@')) {
+                Some(version) if locked.alias_of.is_some() || locked.is_told_apart() => {
+                    format!("{name}@{}", unaliased_version(version)).into()
+                }
                 _ => key,
-            })
+            }
+        })
     }
 }
 

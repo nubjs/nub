@@ -4,6 +4,7 @@ use crate::{
     DepType, DirectDep, Error, GitSource, LocalSource, LockedPackage, LockfileGraph,
     RemoteTarballSource, UnlockedResolution,
 };
+use aube_util::named_registry::aliased_version;
 use serde::Deserialize;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -611,11 +612,10 @@ pub(super) fn parse_berry_str(
         }
         match packages.get(target) {
             Some(real) if real.local_source.is_none() => {
-                aliases.insert(
-                    format!("{name}@{}", real.version),
-                    (target.to_string(), name.to_string()),
-                );
-                real.version.clone()
+                let version = aliased_version(real.registry_name(), &real.version);
+                let alias = (target.to_string(), name.to_string());
+                aliases.insert(format!("{name}@{version}"), alias);
+                version
             }
             _ => target.to_string(),
         }
@@ -892,17 +892,14 @@ pub(super) fn parse_berry_str(
             if real.local_source.is_some() || real.name == dep.name {
                 continue;
             }
-            let key = format!("{}@{}", dep.name, real.version);
-            match packages.get(&key) {
-                Some(existing) if existing.registry_name() != real.registry_name() => continue,
-                Some(_) => {}
-                None => {
-                    let mut alias = real.clone();
-                    alias.alias_of = Some(alias.registry_name().to_string());
-                    alias.name = dep.name.clone();
-                    alias.dep_path = key.clone();
-                    packages.insert(key.clone(), alias);
-                }
+            let version = aliased_version(real.registry_name(), &real.version);
+            let key = format!("{}@{version}", dep.name);
+            if !packages.contains_key(&key) {
+                let mut alias = real.clone();
+                alias.alias_of = Some(alias.registry_name().to_string());
+                alias.name = dep.name.clone();
+                alias.dep_path = key.clone();
+                packages.insert(key.clone(), alias);
             }
             dep.dep_path = key;
         }

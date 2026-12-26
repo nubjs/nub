@@ -10,7 +10,8 @@ use crate::asked::Overrides;
 use crate::local_source::{importer_specifier, is_non_registry_specifier};
 use crate::manifest_rewrite::rewrite_projects;
 use crate::peer_context::{
-    PickedPeers, ProjectCopies, hoist_missing_peers, hoist_picked_peers, hoist_required_peers,
+    PickedPeers, ProjectCopies, follow_renames, hoist_missing_peers, hoist_picked_peers,
+    hoist_required_peers,
 };
 use crate::semver_util::version_satisfies;
 use crate::{Error, FxHashMap, FxHashSet, PeerContextOptions, Resolver, catalog};
@@ -457,6 +458,9 @@ impl Resolver {
         if !canonical.names_registries() {
             canonical.merge_registries();
         }
+        let before = existing.or(self.recorded_lockfile.as_deref());
+        let renames = canonical.tell_aliases_apart_beside(before);
+        let picked_peers = &follow_renames(picked_peers, &renames);
         if let Some(existing) = existing.filter(|_| !self.lockfile_per_project) {
             canonical.keep_tree(existing, judged, |package, name| {
                 let above = [(package.name.clone(), package.version.clone())];
@@ -549,6 +553,7 @@ impl Resolver {
         } else {
             bind_peers(hoisted)
         };
+        contextualized.tell_aliases_apart();
         unlink_workspace_members(&mut contextualized, &member_links);
         drop(_diag_peer);
         tracing::debug!(

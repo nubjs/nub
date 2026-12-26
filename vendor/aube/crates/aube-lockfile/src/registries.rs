@@ -7,13 +7,13 @@
 //! the archive, and can't tell two registries apart that have one version. Nub reads and
 //! writes both, and a graph always has the first.
 
-use crate::pnpm::respell_reference;
-use crate::{LockedPackage, LockfileGraph};
-use aube_util::named_registry::split_registry_version;
+use crate::pnpm::{dep_path_tail, respell_reference};
+use crate::{LockedPackage, LockfileGraph, without_peers};
+use aube_util::named_registry::{aliased_version, split_registry_version, unaliased_version};
 use aube_util::overrides::{Above, Blocks, Declared};
 use aube_util::{NamedRegistries, NamedRegistry};
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// The first pnpm that writes the registry into a key.
@@ -70,8 +70,26 @@ impl LockedPackage {
         registry_in_key(&self.name, &self.dep_path)
     }
 
-    /// [`Self::version`] as this package's key has it: `work:1.1.0`, or `1.1.0`.
+    /// Whether this package says its own name in its key beside the one it's installed under,
+    /// as an alias does that shares the latter and its version with another package.
+    pub fn is_told_apart(&self) -> bool {
+        let version = self.dep_path.strip_prefix(&self.name);
+        let version = version.and_then(|it| it.strip_prefix('@'));
+        version.is_some_and(|it| unaliased_version(it).len() < it.len())
+    }
+
+    /// [`Self::version`] as this package's key has it: `work:1.1.0`, or `1.1.0`, and
+    /// `npm:alt@1.1.0` for an alias that [`LockfileGraph::tell_aliases_apart`] told from
+    /// another package.
     pub fn version_in_key(&self) -> Cow<'_, str> {
+        match self.is_told_apart() {
+            true => aliased_version(self.registry_name(), &self.registry_version()).into(),
+            false => self.registry_version(),
+        }
+    }
+
+    /// [`Self::version`] with the registry that this package's key names.
+    pub fn registry_version(&self) -> Cow<'_, str> {
         match self.named_registry() {
             Some(alias) => format!("{alias}:{}", self.version).into(),
             None => self.version.as_str().into(),
@@ -86,7 +104,35 @@ impl LockedPackage {
 
     /// [`Self::source_key`] by the name that the registry has the package under.
     pub fn registry_key(&self) -> String {
-        format!("{}@{}", self.registry_name(), self.version_in_key())
+        format!("{}@{}", self.registry_name(), self.registry_version())
+    }
+
+    /// What this package's archive goes by while an install fetches it. One from a registry
+    /// always has its own name in there, unlike in its key: which one of two packages has the
+    /// plain key is only known once all is resolved.
+    pub fn archive_key(&self) -> String {
+        let key = without_peers(&self.dep_path);
+        if key != self.source_key() {
+            return key.to_string();
+        }
+        let version = aliased_version(self.registry_name(), &self.registry_version());
+        format!("{}@{version}", self.name)
+    }
+
+    /// What this package's key starts with, and what it does if it's from `registry`. A peer
+    /// suffix names an aliased package by its own name, so that is there too.
+    fn heads_from(&self, registry: Option<&str>) -> [(String, String); 2] {
+        let version = match registry {
+            Some(alias) => format!("{alias}:{}", self.version),
+            None => self.version.clone(),
+        };
+        let of_package = format!("{}@{version}", self.registry_name());
+        let version = match self.is_told_apart() {
+            true => aliased_version(self.registry_name(), &version),
+            false => version,
+        };
+        let own = format!("{}@{version}", self.name);
+        [(self.registry_key(), of_package), (self.source_key(), own)]
     }
 
     /// Whether `other`, locked under the same key, is this package and not another of that
@@ -263,17 +309,60 @@ impl LockfileGraph {
             if registry.as_deref() == pkg.named_registry() {
                 continue;
             }
-            let version = match registry {
-                Some(alias) => format!("{alias}:{}", pkg.version),
-                None => pkg.version.clone(),
-            };
-            // A peer suffix names an aliased package by its own name.
-            for name in [pkg.registry_name(), &pkg.name] {
-                let head = format!("{name}@{}", pkg.version_in_key());
-                heads.insert(head, format!("{name}@{version}"));
-            }
+            heads.extend(pkg.heads_from(registry.as_deref()));
         }
         heads
+    }
+
+    /// Tell the packages apart that have one name and version: an alias and the package of
+    /// that name, or two aliases. Such an alias says in its key what it stands for,
+    /// `inner@npm:alt@1.1.0`. Anything else has the plain one, `inner@1.1.0`.
+    pub fn tell_aliases_apart(&mut self) {
+        self.tell_aliases_apart_beside(None);
+    }
+
+    /// The same for a graph that is compared with the lockfile `before` it. A key that is in
+    /// both means one package: which one has the plain key stays as it was there, even if that
+    /// is an alias. [`Self::tell_aliases_apart`] follows once nothing is compared any more.
+    /// Returns the keys that changed.
+    pub fn tell_aliases_apart_beside(
+        &mut self,
+        before: Option<&LockfileGraph>,
+    ) -> BTreeMap<String, String> {
+        let before = || before.into_iter().flat_map(|it| it.packages.values());
+        let mut all = self.packages.values().chain(before());
+        if all.all(|it| it.alias_of.is_none() && !it.is_told_apart()) {
+            return BTreeMap::new();
+        }
+        fn plain(pkg: &LockedPackage) -> &str {
+            unaliased_version(dep_path_tail(&pkg.dep_path, &pkg.name))
+        }
+        let source = |pkg: &LockedPackage| format!("{}@{}", pkg.name, without_peers(plain(pkg)));
+        let mut packages: BTreeMap<String, BTreeSet<&str>> = BTreeMap::new();
+        for pkg in self.packages.values().chain(before()) {
+            let packages = packages.entry(source(pkg)).or_default();
+            packages.insert(pkg.registry_name());
+        }
+        let had_plain = before().filter(|it| !it.is_told_apart());
+        let had_plain: BTreeMap<String, &str> = had_plain
+            .map(|it| (source(it), it.registry_name()))
+            .collect();
+        let keys = self.packages.iter().map(|(key, pkg)| {
+            let (source, package) = (source(pkg), pkg.registry_name());
+            let is_shared = packages[&source].len() > 1 && pkg.local_source.is_none();
+            let has_plain = match had_plain.get(&source) {
+                Some(had_plain) => *had_plain == package,
+                None => pkg.alias_of.is_none(),
+            };
+            let version = match is_shared && !has_plain {
+                true => aliased_version(package, plain(pkg)),
+                false => plain(pkg).to_string(),
+            };
+            (key.clone(), format!("{}@{version}", pkg.name))
+        });
+        let keys: BTreeMap<_, _> = keys.filter(|(old, new)| old != new).collect();
+        self.rename_packages(keys.clone());
+        keys
     }
 
     /// Let one package stand for each name and version, as a lockfile without registries
@@ -299,10 +388,7 @@ impl LockfileGraph {
             if pkg.local_source.is_some() || pkg.named_registry() == kept.named_registry() {
                 continue;
             }
-            for name in [pkg.registry_name(), &pkg.name] {
-                let head = format!("{name}@{}", pkg.version_in_key());
-                heads.insert(head, format!("{name}@{}", kept.version_in_key()));
-            }
+            heads.extend(pkg.heads_from(kept.named_registry()));
             let mut same = LockedPackage {
                 name: pkg.name.clone(),
                 alias_of: pkg.alias_of.clone(),
@@ -343,12 +429,8 @@ impl LockfileGraph {
         // neither it would be another package.
         let named =
             |pkg: &&LockedPackage| pkg.named_registry().is_some() && pkg.tarball_url.is_some();
-        let heads = self.packages.values().filter(named).flat_map(|pkg| {
-            [pkg.registry_name(), &pkg.name].map(|name| {
-                let head = format!("{name}@{}", pkg.version_in_key());
-                (head, format!("{name}@{}", pkg.version))
-            })
-        });
+        let heads = self.packages.values().filter(named);
+        let heads = heads.flat_map(|pkg| pkg.heads_from(None));
         let heads: BTreeMap<_, _> = heads.collect();
         if heads.is_empty() {
             return None;
@@ -421,6 +503,7 @@ impl LockfileGraph {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aube_util::named_registry::plain_version;
 
     /// `mine` and `tool` ask `work` for `tool`, which is a peer of `page` too.
     const OLD: &str = "\
@@ -574,5 +657,92 @@ snapshots:
             ("other", "tool")
         );
         assert!(graph.merge_registries().is_empty());
+    }
+
+    /// Packages as `inner@<their version in a key>`, with what an alias stands for. Whichever
+    /// has the plain key before, only one that shares its name and version says what it is.
+    #[test]
+    fn an_alias_says_what_it_is_beside_another_package_of_its_name_and_version() {
+        for (packages, expected) in [
+            (&[("alt", "1.1.0")][..], &["1.1.0"][..]),
+            (
+                &[("inner", "1.1.0"), ("alt", "1.1.0")],
+                &["1.1.0", "npm:alt@1.1.0"],
+            ),
+            (&[("inner", "1.0.0"), ("alt", "1.1.0")], &["1.0.0", "1.1.0"]),
+            (
+                &[("alt", "1.1.0"), ("@s/beta", "1.1.0")],
+                &["npm:alt@1.1.0", "npm:@s/beta@1.1.0"],
+            ),
+            (
+                &[("inner", "1.1.0(p@1.0.0)"), ("alt", "1.1.0(p@2.0.0)")],
+                &["1.1.0(p@1.0.0)", "npm:alt@1.1.0(p@2.0.0)"],
+            ),
+            (
+                &[("inner", "work:1.1.0"), ("alt", "1.1.0")],
+                &["work:1.1.0", "1.1.0"],
+            ),
+            (
+                &[("inner", "work:1.1.0"), ("alt", "work:1.1.0")],
+                &["work:1.1.0", "npm:alt@work:1.1.0"],
+            ),
+        ] {
+            for plain in 0..=packages.len() {
+                let case = format!("{packages:?}, {plain} plain");
+                let mut graph = LockfileGraph::default();
+                for (at, (package, version)) in packages.iter().enumerate() {
+                    let tail = match at == plain {
+                        true => version.to_string(),
+                        false => aliased_version(package, version),
+                    };
+                    let key = format!("inner@{tail}");
+                    let numbers = plain_version(without_peers(version)).to_string();
+                    let own = LockedPackage {
+                        name: "inner".into(),
+                        version: numbers,
+                        alias_of: Some(package.to_string()).filter(|it| it != "inner"),
+                        dep_path: key.clone(),
+                        ..Default::default()
+                    };
+                    let time = without_peers(&key).to_string();
+                    graph.times.insert(time, package.to_string());
+                    let place = crate::BunPlace {
+                        dep_path: key.clone(),
+                        entry: Vec::new(),
+                    };
+                    graph.bun_file.places.insert(package.to_string(), place);
+                    graph.unlocked_resolutions.push(crate::UnlockedResolution {
+                        entry: None,
+                        name: "leaf".into(),
+                        range: "1.0.0".into(),
+                        projects: Default::default(),
+                        packages: [key.clone()].into(),
+                    });
+                    graph.packages.insert(key, own);
+                    let dependent = LockedPackage {
+                        name: format!("of-{package}"),
+                        dep_path: format!("of-{package}@1.0.0"),
+                        dependencies: [("inner".to_string(), tail)].into(),
+                        ..Default::default()
+                    };
+                    let key = dependent.dep_path.clone();
+                    graph.packages.insert(key, dependent);
+                }
+
+                graph.tell_aliases_apart();
+                for (at, ((package, _), tail)) in packages.iter().zip(expected).enumerate() {
+                    let dependent = &graph.packages[&format!("of-{package}@1.0.0")];
+                    let edge = &dependent.dependencies["inner"];
+                    assert_eq!(edge, tail, "{case}");
+                    let place = &graph.bun_file.places[*package];
+                    assert_eq!(place.dep_path, format!("inner@{tail}"), "{case}");
+                    let unlocked = &graph.unlocked_resolutions[at].packages;
+                    assert_eq!(unlocked, &[place.dep_path.clone()].into(), "{case}");
+                    let locked = &graph.packages[&place.dep_path];
+                    assert_eq!(locked.registry_name(), *package, "{case}");
+                    assert_eq!(graph.times[&locked.source_key()], *package, "{case}");
+                }
+            }
+        }
     }
 }
