@@ -23,7 +23,7 @@ Nub mirrors pnpm most closely: the CLI, the isolated `node_modules` layout, and 
     { feature: <><code>audit</code> / <code>licenses</code> / <code>peers</code></>, status: 'yes' },
     { feature: <><code>publish</code> / <code>pack</code> / <code>version</code></>, status: 'yes' },
     { feature: <><code>store</code> / <code>config</code></>, status: 'yes' },
-    { feature: <><code>recursive</code> meta-verb</>, status: 'yes' },
+    { feature: <><code>recursive</code> meta-verb</>, status: 'no', note: 'Use -r or --filter on the command.' },
     { feature: <><code>deploy</code></>, status: 'no', note: 'Not wired; pnpm deploy stays the path for now.' },
   ]}
 />
@@ -38,19 +38,20 @@ Nub mirrors pnpm most closely: the CLI, the isolated `node_modules` layout, and 
     { feature: <><code>optionalDependencies</code></>, status: 'yes' },
     { feature: <><code>peerDependencies</code> / <code>peerDependenciesMeta</code></>, status: 'yes' },
     { feature: <><code>dependenciesMeta.injected</code></>, status: 'yes' },
-    { feature: <><code>pnpm.overrides</code></>, status: 'yes' },
-    { feature: <><code>pnpm.packageExtensions</code></>, status: 'yes' },
-    { feature: <><code>pnpm.patchedDependencies</code></>, status: 'yes' },
-    { feature: <><code>pnpm.supportedArchitectures</code></>, status: 'yes', note: 'Also settable per-invocation with --os / --cpu / --libc.' },
-    { feature: <><code>resolutions</code></>, status: 'yes' },
-    { feature: <><code>onlyBuiltDependencies</code> / <code>neverBuiltDependencies</code></>, status: 'yes' },
+    { feature: <><code>publishConfig.directory</code> / <code>publishConfig.linkDirectory</code></>, status: 'yes' },
+    { feature: <><code>pnpm.overrides</code></>, status: 'yes', note: 'pnpm 10 and unpinned projects; pnpm 11+ reads pnpm-workspace.yaml.' },
+    { feature: <><code>pnpm.packageExtensions</code></>, status: 'yes', note: 'pnpm 10 and unpinned projects; pnpm 11+ reads pnpm-workspace.yaml.' },
+    { feature: <><code>pnpm.patchedDependencies</code></>, status: 'yes', note: 'pnpm 10 and unpinned projects; pnpm 11+ reads pnpm-workspace.yaml.' },
+    { feature: <><code>pnpm.supportedArchitectures</code></>, status: 'yes', note: 'pnpm 10 and unpinned projects; pnpm 11+ reads pnpm-workspace.yaml. Also settable per-invocation with --os / --cpu / --libc.' },
+    { feature: <><code>resolutions</code></>, status: 'yes', note: 'pnpm 10 and unpinned projects; pnpm 11+ reads pnpm-workspace.yaml.' },
+    { feature: <><code>onlyBuiltDependencies</code> / <code>ignoredBuiltDependencies</code> / <code>neverBuiltDependencies</code></>, status: 'yes' },
     { feature: <><code>packageManager</code> / <code>engines</code></>, status: 'yes' },
     // ── Workspaces ────────────────────────────────────────────────────
-    { feature: <><code>workspaces</code> / <code>pnpm-workspace.yaml</code></>, status: 'yes', note: 'Workspace and resolution settings; layout keys are not read.' },
+    { feature: <><code>workspaces</code> / <code>pnpm-workspace.yaml</code></>, status: 'yes', note: 'Workspace and pnpm settings; layout, proxy, and TLS keys are not read.' },
     { feature: <><code>catalog:</code> / <code>catalogs:</code></>, status: 'yes' },
     { feature: <><code>workspace:</code> protocol</>, status: 'yes' },
-    { feature: <><code>namedRegistries</code></>, status: 'yes', note: 'Alias-to-registry map; built-in gh: alias for GitHub Packages.' },
-    { feature: <>workspace selectors</>, status: 'partial', note: 'No git-since ([ref]) selector.' },
+    { feature: <><code>namedRegistries</code></>, status: 'yes', note: 'Also the prefix of an entry in registries. The gh: and npmjs: aliases are built in.' },
+    { feature: <>workspace selectors</>, status: 'yes' },
     // ── Config files ──────────────────────────────────────────────────
     { feature: <code>.npmrc</code>, status: 'yes' },
     { feature: <><code>.pnpmfile.cjs</code> / <code>.pnpmfile.mjs</code></>, status: 'yes' },
@@ -99,7 +100,7 @@ Run `pnpm install` once under pnpm 9 or later to upgrade the lockfile, then `nub
 
 ## `pnpm-workspace.yaml`
 
-Nub reads the `packages:` globs, the `catalog:` and `catalogs:` maps, `namedRegistries`, and pnpm 11's resolution settings. Layout keys are [not read](#install-behavior).
+Nub reads the workspace's packages, its catalogs, and pnpm's settings for registries, the network, saving, scripts, and builds. Layout keys are [not read](#install-behavior), and a committed file can't set a proxy or turn off TLS checks.
 
 ```yaml title="pnpm-workspace.yaml"
 packages:
@@ -110,7 +111,13 @@ namedRegistries:
   work: https://npm.example.com/
 ```
 
-A `namedRegistries` alias routes a dependency spec with that prefix to its registry. The map can also live in pnpm's global `config.yaml`, and the built-in `gh:` alias points at GitHub Packages. Auth comes from the matching `//host/:_authToken=` entry in `.npmrc`.
+<Callout>
+Read the [full docs](https://pnpm.io/settings) on pnpm.io.
+</Callout>
+
+## Named registries
+
+A dependency with the prefix `work:` comes from the registry of that name:
 
 ```json title="package.json"
 {
@@ -118,19 +125,50 @@ A `namedRegistries` alias routes a dependency spec with that prefix to its regis
 }
 ```
 
-<Callout>
-Read the [full docs](https://pnpm.io/settings) on pnpm.io.
-</Callout>
+Use the same prefix to add one:
+
+```bash
+nub add work:@work/constants
+```
+
+The `gh:` alias points at GitHub Packages and `npmjs:` at the public registry. Auth comes from the matching `//host/:_authToken=` entry in `.npmrc`.
+
+From pnpm 11.23 on, the alias can also be the `prefix` of an entry in `registries`:
+
+```yaml title="pnpm-workspace.yaml"
+registries:
+  https://npm.example.com/:
+    prefix: work
+```
+
+Both settings can live in pnpm's global `config.yaml` too, from pnpm 11 on.
+
+Projects on pnpm 11.20 or later get the alias in their lockfile. Packages of the same name from two registries stay apart:
+
+```yaml title="pnpm-lock.yaml"
+packages:
+  tool@1.5.0:
+  tool@work:1.1.0:
+```
+
+In a pnpm 12 project, a build is approved by that whole key. Running `nub approve-builds` writes it:
+
+```yaml title="pnpm-workspace.yaml"
+allowBuilds:
+  tool@work:1.1.0: true
+```
 
 ## `package.json`
 
-Nub reads pnpm's settings from the `pnpm` object:
+In a project on pnpm 10 or earlier, or one that pins no version, Nub reads pnpm's settings from the `pnpm` object:
 
 - `pnpm.overrides` — version pins, written to the lockfile
 - `pnpm.packageExtensions` — dependency metadata repairs
 - `pnpm.patchedDependencies` — patch files, managed by `nub patch`
-- `pnpm.onlyBuiltDependencies`, `pnpm.allowBuilds`, `pnpm.neverBuiltDependencies` — [build-script policy](#install-behavior)
+- `pnpm.onlyBuiltDependencies`, `pnpm.allowBuilds`, `pnpm.ignoredBuiltDependencies`, `pnpm.neverBuiltDependencies` — [build-script policy](#install-behavior)
 - `pnpm.supportedArchitectures` — which platforms' optional dependencies install
+
+Top-level `resolutions` applies too. Top-level `overrides` is npm and Bun's field, so Nub ignores it with a warning.
 
 ```json title="package.json"
 {
@@ -138,7 +176,15 @@ Nub reads pnpm's settings from the `pnpm` object:
 }
 ```
 
-The `overrides`, `packageExtensions`, and `patchedDependencies` settings can also live in `pnpm-workspace.yaml`, as pnpm allows. Top-level `resolutions` applies too, as it does in pnpm. Top-level `overrides` is npm and Bun's field, so Nub ignores it here with a warning.
+These settings can also live in `pnpm-workspace.yaml`. When both files define the same one, `package.json` replaces it as a whole, as in pnpm. Only the build-script lists count from both.
+
+A project that pins pnpm 11 or 12 keeps these settings in `pnpm-workspace.yaml` alone. Nub ignores `pnpm` and `resolutions` in its `package.json`, and says what to move:
+
+```text wide
+nub: `pnpm` ignored — this project uses pnpm 11, which doesn't apply it. move `overrides` to `pnpm-workspace.yaml`.
+```
+
+The build-script lists still count there, so approvals from an earlier Nub keep working. New approvals and patches go to `pnpm-workspace.yaml`.
 
 Running `nub pm use nub` moves the project to Nub and migrates these pins to the top-level `overrides` and `patchedDependencies` fields.
 
@@ -147,7 +193,7 @@ Running `nub pm use nub` moves the project to Nub and migrates these pins to the
 Nub runs the `readPackage`, `preResolution`, and `afterAllResolved` hooks from `.pnpmfile.cjs` or `.pnpmfile.mjs`:
 
 - Dependency-map edits from `readPackage` apply.
-- Package-map edits from `afterAllResolved` apply.
+- Edits to a package's `dependencies` and `peerDependencies` from `afterAllResolved` apply.
 - The `preResolution` hook is read-only. It receives pnpm's lockfile object, but Nub runs it out of process, so edits to that object are reported and discarded.
 
 Adding importers or packages, identity rewrites, `updateConfig` hooks, and config-dependency pnpmfiles are not supported.
@@ -171,7 +217,9 @@ Nub does not read `nodeLinker` or the hoisting keys from `pnpm-workspace.yaml` o
 Read the [full docs](https://pnpm.io/settings/node-modules#nodelinker) on pnpm.io.
 </Callout>
 
-Dependency build scripts are skipped by default, and an install that skips one fails with [`ERR_NUB_IGNORED_BUILDS`](/docs/install#unapproved-build-scripts), as pnpm 11 and later do (`strictDepBuilds`). A package builds when it is listed in `pnpm.onlyBuiltDependencies` or `pnpm.allowBuilds`, or when the [default-trust floor](/docs/install#default-trust-floor) admits it. Running `nub approve-builds` adds the entry and builds the package in the same invocation. A package in `pnpm.neverBuiltDependencies` never builds, whatever allows it.
+Dependency build scripts are skipped by default, and an install that skips one fails with [`ERR_NUB_IGNORED_BUILDS`](/docs/install#unapproved-build-scripts), as pnpm 11 and later do (`strictDepBuilds`). A package builds when it is listed in `pnpm.onlyBuiltDependencies` or `pnpm.allowBuilds`, or when the [default-trust floor](/docs/install#default-trust-floor) admits it. Running `nub approve-builds` adds the entry and builds the package in the same invocation.
+
+A package in `pnpm.neverBuiltDependencies` never builds, whatever allows it. A package in `pnpm.ignoredBuiltDependencies` isn't covered by the default-trust floor, but an approval still lets it build.
 
 ## Gaps
 

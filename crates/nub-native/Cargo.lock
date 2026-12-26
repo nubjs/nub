@@ -577,7 +577,7 @@ version = "0.1.0"
 
 [[package]]
 name = "nub-native"
-version = "0.11.8"
+version = "0.11.9"
 dependencies = [
  "blake3",
  "libloading",
