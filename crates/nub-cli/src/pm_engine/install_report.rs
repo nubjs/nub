@@ -874,6 +874,8 @@ pub(super) enum Reason {
     ProjectContext,
     /// Vite below 8.1 cannot read the shared store's `.modules.yaml`.
     LegacyVite,
+    /// The project patches it with `patch-package`, which writes into the package.
+    Patched,
     /// Named by `install.linker.eject`, or by nub's own built-in seed.
     Configured,
     /// Depends on a package that only materializes per project, so a link from the
@@ -900,6 +902,7 @@ impl fmt::Display for Reason {
             Reason::PeerTypes => f.write_str("peer types resolved from the project root"),
             Reason::ProjectContext => f.write_str("build script reads the project"),
             Reason::LegacyVite => f.write_str("vite below 8.1"),
+            Reason::Patched => f.write_str("patched by the project"),
             Reason::Configured => f.write_str("named by config"),
             Reason::LocalDependency(name) => write!(f, "depends on local package {name}"),
             Reason::ImporterOf(spec) => write!(f, "imports {spec}"),

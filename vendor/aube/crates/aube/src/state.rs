@@ -1,6 +1,7 @@
 use crate::commands::inject::is_current;
 use crate::commands::install::DepSelection;
 use crate::commands::pack;
+use crate::patch_package;
 use aube_registry::RegistryPackage;
 use aube_util::{LockfilePlace, NamedRegistries};
 use rayon::prelude::*;
@@ -302,6 +303,10 @@ pub struct InstallState {
     /// is older than the check and may hold a package this Node rules out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub optional_engines: Option<BTreeMap<String, bool>>,
+    /// The patches of `patch-package`. A script of the project applies them, so a new one
+    /// takes an install that runs those scripts.
+    #[serde(default, skip_serializing_if = "patch_package::Recorded::is_empty")]
+    pub patch_package: patch_package::Recorded,
     /// The checksum each `file:` tarball was installed at, keyed like
     /// `local_directory_hashes`: the integrity the lockfile records for it,
     /// which the install verified or computed. A rebuild can keep the size,
@@ -384,6 +389,9 @@ struct FreshnessState {
     /// See [`InstallState::optional_engines`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     optional_engines: Option<BTreeMap<String, bool>>,
+    /// See [`InstallState::patch_package`].
+    #[serde(default, skip_serializing_if = "patch_package::Recorded::is_empty")]
+    patch_package: patch_package::Recorded,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     local_archive_integrity: Option<BTreeMap<String, String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -539,6 +547,7 @@ impl From<&InstallState> for FreshnessState {
             locked_versions_checked: state.locked_versions_checked,
             injected_copies: state.injected_copies.clone(),
             optional_engines: state.optional_engines.clone(),
+            patch_package: state.patch_package.clone(),
             local_archive_integrity: state.local_archive_integrity.clone(),
             git_prepare_forced: state.git_prepare_forced,
         }
@@ -1257,6 +1266,10 @@ fn check_needs_install_compute(
         {
             return Some(reason);
         }
+        let projects = recorded_projects(&state.package_json_hashes);
+        if state.patch_package.is_outdated(project_dir, projects) {
+            return Some("a patch for patch-package has changed".into());
+        }
     }
 
     // No settings_hash check when cli_flags is None. That path feeds
@@ -1403,6 +1416,13 @@ fn recorded_manifest(project_dir: &Path, rel: &str) -> PathBuf {
         "." => project_dir.join("package.json"),
         _ => project_dir.join(rel),
     }
+}
+
+/// The folders of the manifests that a state records.
+fn recorded_projects(manifests: &BTreeMap<String, String>) -> impl Iterator<Item = &str> {
+    manifests
+        .keys()
+        .map(|rel| rel.strip_suffix("package.json").unwrap_or(rel))
 }
 
 fn package_jsons_stale(project_dir: &Path, state: &FreshnessState) -> Option<String> {
@@ -1741,6 +1761,8 @@ pub struct WriteStateInput<'a> {
     pub injected_copies: crate::commands::inject::Copies,
     /// See [`InstallState::optional_engines`].
     pub optional_engines: Option<BTreeMap<String, bool>>,
+    /// See [`patch_package::folders_in_scripts`].
+    pub patch_folders: BTreeSet<String>,
 }
 
 pub fn write_state(project_dir: &Path, input: WriteStateInput<'_>) -> Result<(), std::io::Error> {
@@ -1761,6 +1783,7 @@ pub fn write_state(project_dir: &Path, input: WriteStateInput<'_>) -> Result<(),
         locked_versions_checked,
         injected_copies,
         optional_engines,
+        patch_folders,
     } = input;
 
     let state_path = state_dir(project_dir);
@@ -1803,6 +1826,11 @@ pub fn write_state(project_dir: &Path, input: WriteStateInput<'_>) -> Result<(),
         .into_iter()
         .map(|(rel, read)| (rel, read.hash))
         .collect();
+    let patch_package = patch_package::Recorded::new(
+        project_dir,
+        recorded_projects(&package_json_hashes),
+        patch_folders,
+    );
 
     // `sharedWorkspaceLockfile=false` writes one lockfile per member and
     // no shared root lockfile, so `lockfile_hash` is empty above.
@@ -1841,6 +1869,7 @@ pub fn write_state(project_dir: &Path, input: WriteStateInput<'_>) -> Result<(),
         locked_versions_checked,
         injected_copies,
         optional_engines,
+        patch_package,
         local_archive_integrity: Some(local_archive_integrity),
         git_prepare_forced,
     };
@@ -3605,8 +3634,8 @@ fn hash_settings(project_dir: &Path, cli_flags: &[(String, String)]) -> String {
         hasher.update(&std::fs::read(project_dir.join(file)).unwrap_or_default());
         hasher.update(b"\x1e");
     }
-    // Those of patch-package, which the project's own `postinstall` applies, and of Yarn,
-    // whose `patch:` ranges name them.
+    // Those that a script of the project may apply, and Yarn's, whose `patch:` ranges name
+    // them. For patch-package's, wherever they are, see `patch_package`.
     for dir in ["patches", ".yarn/patches"] {
         let Ok(entries) = std::fs::read_dir(project_dir.join(dir)) else {
             continue;
@@ -3735,10 +3764,11 @@ mod tests {
         fresh_state_file, gvs_nested_links_are_current, hash_file, hash_release_age_settings,
         hash_release_policy, hash_settings, install_state_file, linked_graph, links_outdated,
         member_lockfiles_stale, names_a_registry, new_workspace_member, outdated_links_lockfile,
-        package_json_reads, preview_list, read_hoisted_placements, read_or_migrate_fresh_state,
-        read_state, read_state_startup_snapshot, relative_path_or_original,
-        release_policy_changed_since_last_run, remove_state, state_dir, verify_install_layout,
-        write_build_keys, write_hoisted_placements, write_linked_graph, write_state,
+        package_json_reads, patch_package, preview_list, read_hoisted_placements,
+        read_or_migrate_fresh_state, read_state, read_state_startup_snapshot,
+        relative_path_or_original, release_policy_changed_since_last_run, remove_state, state_dir,
+        verify_install_layout, write_build_keys, write_hoisted_placements, write_linked_graph,
+        write_state,
     };
     use aube_registry::RegistryPackage;
     use aube_util::NamedRegistries;
@@ -3992,6 +4022,7 @@ mod tests {
             locked_versions_checked: false,
             injected_copies: BTreeMap::new(),
             optional_engines: Some(BTreeMap::new()),
+            patch_package: patch_package::Recorded::default(),
             local_archive_integrity: Some(BTreeMap::new()),
             git_prepare_forced: None,
         };
@@ -4682,6 +4713,7 @@ mod tests {
             locked_versions_checked: false,
             injected_copies: BTreeMap::new(),
             optional_engines: Some(BTreeMap::new()),
+            patch_package: patch_package::Recorded::default(),
             local_archive_integrity: Some(BTreeMap::new()),
             git_prepare_forced: None,
         };
@@ -4744,6 +4776,7 @@ mod tests {
             locked_versions_checked: false,
             injected_copies: BTreeMap::new(),
             optional_engines: Some(BTreeMap::new()),
+            patch_package: patch_package::Recorded::default(),
             local_archive_integrity: Some(BTreeMap::new()),
             git_prepare_forced: None,
         };
@@ -4801,6 +4834,7 @@ mod tests {
             locked_versions_checked: false,
             injected_copies: BTreeMap::new(),
             optional_engines: Some(BTreeMap::new()),
+            patch_package: patch_package::Recorded::default(),
             local_archive_integrity: Some(BTreeMap::new()),
             git_prepare_forced: None,
         };
@@ -5122,6 +5156,7 @@ mod tests {
             locked_versions_checked: false,
             injected_copies: BTreeMap::new(),
             optional_engines: Some(BTreeMap::new()),
+            patch_package: patch_package::Recorded::default(),
             local_archive_integrity: Some(BTreeMap::new()),
             git_prepare_forced: None,
         };
@@ -5195,6 +5230,7 @@ mod tests {
             locked_versions_checked: false,
             injected_copies: BTreeMap::new(),
             optional_engines: Some(BTreeMap::new()),
+            patch_package: patch_package::Recorded::default(),
             local_archive_integrity: Some(BTreeMap::new()),
             git_prepare_forced: None,
         };
@@ -5278,6 +5314,7 @@ mod tests {
             locked_versions_checked: false,
             injected_copies: BTreeMap::new(),
             optional_engines: Some(BTreeMap::new()),
+            patch_package: patch_package::Recorded::default(),
             local_archive_integrity: Some(BTreeMap::new()),
             git_prepare_forced: None,
         };
@@ -5345,6 +5382,7 @@ mod tests {
             locked_versions_checked: false,
             injected_copies: BTreeMap::new(),
             optional_engines: Some(BTreeMap::new()),
+            patch_package: patch_package::Recorded::default(),
             local_archive_integrity: Some(BTreeMap::new()),
             git_prepare_forced: None,
         };
@@ -5556,6 +5594,7 @@ mod tests {
                     locked_versions_checked: false,
                     injected_copies: BTreeMap::new(),
                     optional_engines: Some(BTreeMap::new()),
+                    patch_folders: BTreeSet::new(),
                 },
             )
             .expect("state should write");
@@ -5673,6 +5712,7 @@ mod tests {
                 locked_versions_checked: false,
                 injected_copies: BTreeMap::new(),
                 optional_engines: Some(BTreeMap::new()),
+                patch_package: patch_package::Recorded::default(),
                 local_archive_integrity: Some(BTreeMap::new()),
                 git_prepare_forced: None,
             }

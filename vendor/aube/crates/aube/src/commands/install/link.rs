@@ -7,7 +7,7 @@ use crate::commands::inject;
 use crate::diagnostic::IntoDiagnostic;
 use crate::state;
 use miette::{Context, miette};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Resolve the layout mode. CLI override wins, then `.npmrc` /
 /// `pnpm-workspace.yaml`, then default (Isolated). `pnp` is a hard error
@@ -123,6 +123,8 @@ pub(super) struct LinkPhaseOutput {
     pub(super) patch_hashes: BTreeMap<String, String>,
     pub(super) managed_bin_links: ManagedBinLinks,
     pub(super) injected_copies: inject::Copies,
+    /// See [`crate::patch_package::patched_packages`].
+    pub(super) patched: BTreeSet<String>,
 }
 
 /// Whether the link phase removes the entries of the project's virtual store whose
@@ -312,7 +314,9 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
     // collective project-local hidden hoist tree over the ejected set. Standalone
     // aube installs no hook, so the plan is the seed verbatim — byte-for-byte the
     // prior behavior.
-    let dm_plan = aube_linker::expand_disk_materialize(graph_for_link, &disk_materialize_packages);
+    let patched = crate::patch_package::patched_packages(cwd, manifests);
+    let dm_plan =
+        aube_linker::expand_disk_materialize(graph_for_link, &disk_materialize_packages, &patched);
 
     let mut linker = aube_linker::Linker::new(store, strategy)
         .with_shamefully_hoist(shamefully_hoist)
@@ -671,6 +675,7 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
         patch_hashes,
         managed_bin_links,
         injected_copies,
+        patched,
     })
 }
 

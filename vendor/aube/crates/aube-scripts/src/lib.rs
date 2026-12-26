@@ -2135,14 +2135,11 @@ pub fn has_dep_lifecycle_work(package_dir: &Path, manifest: &PackageJson) -> boo
 /// recursed into. Errors are surfaced so a half-broken copy never
 /// silently leaves a script writing through a live store link.
 ///
-/// Cheap on the common path: the walk only `lstat`s each entry and acts
-/// solely on the (few) files that are still store-linked. The byte copy
-/// cost is bounded by the size of the one package being built, and only
-/// paid on hardlink filesystems for packages that actually run a build.
-#[cfg(unix)]
+/// Cheap on the common path: the walk only `lstat`s each entry (Windows has
+/// to open a file to count its links) and acts solely on the (few) files that
+/// are still store-linked. The byte copy cost is bounded by the size of the one
+/// package, and only paid on hardlink filesystems.
 pub fn break_cas_hardlinks(package_dir: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-
     let mut stack = vec![package_dir.to_path_buf()];
     while let Some(dir) = stack.pop() {
         let entries = match std::fs::read_dir(&dir) {
@@ -2173,13 +2170,36 @@ pub fn break_cas_hardlinks(package_dir: &Path) -> std::io::Result<()> {
             // nlink == 1 means this file already owns its inode (reflink
             // or copy strategy, or already unshared): leave it untouched
             // so reflink/copy filesystems stay byte-for-byte unchanged.
-            if meta.nlink() <= 1 {
+            if hard_links(&path, &meta)? <= 1 {
                 continue;
             }
-            unshare_one_file(&path, meta.permissions().mode())?;
+            unshare_one_file(&path, meta.permissions())?;
         }
     }
     Ok(())
+}
+
+/// How many names the file has.
+#[cfg(unix)]
+fn hard_links(_path: &Path, meta: &std::fs::Metadata) -> std::io::Result<u64> {
+    Ok(std::os::unix::fs::MetadataExt::nlink(meta))
+}
+
+/// How many names the file has, which on Windows only an open file says.
+#[cfg(windows)]
+fn hard_links(path: &Path, _meta: &std::fs::Metadata) -> std::io::Result<u64> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+
+    let file = std::fs::File::open(path)?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the handle is open for as long as `file` lives, and `info` is ours to write.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(info.nNumberOfLinks.into())
 }
 
 /// Replace a single hardlinked file with a private copy on a fresh
@@ -2190,10 +2210,7 @@ pub fn break_cas_hardlinks(package_dir: &Path) -> std::io::Result<()> {
 /// inode for writing, so the store blob is never touched. A plain
 /// unlink+rewrite would also work but leaves a window where the file is
 /// absent; the temp+rename keeps the path continuously present.
-#[cfg(unix)]
-fn unshare_one_file(path: &Path, mode: u32) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-
+fn unshare_one_file(path: &Path, permissions: std::fs::Permissions) -> std::io::Result<()> {
     let bytes = std::fs::read(path)?;
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let file_name = path
@@ -2214,8 +2231,8 @@ fn unshare_one_file(path: &Path, mode: u32) -> std::io::Result<()> {
     // stay executable. The fresh inode owner is always us, so it is
     // owner-writable enough for the build to overwrite it (the store
     // blobs are 0o644 / 0o755, both owner-writable).
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))?;
-    if let Err(e) = std::fs::rename(&tmp, path) {
+    std::fs::set_permissions(&tmp, permissions)?;
+    if let Err(e) = aube_util::fs_atomic::rename_with_retry(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
@@ -3408,9 +3425,10 @@ mod non_zero_exit_display_tests {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod break_cas_hardlinks_tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     fn unique_dir(tag: &str) -> PathBuf {
@@ -3424,9 +3442,14 @@ mod break_cas_hardlinks_tests {
         base
     }
 
+    fn names_of(path: &Path) -> u64 {
+        hard_links(path, &std::fs::metadata(path).unwrap()).unwrap()
+    }
+
     /// Builds run side by side. What one starts has the file that another is writing, until
     /// it runs its own program. So the other tests here start theirs through
     /// `nub_given_files` too.
+    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
     async fn a_file_runs_while_other_builds_start_and_write() {
         let root = unique_dir("busy");
@@ -3477,7 +3500,7 @@ mod break_cas_hardlinks_tests {
         // the store blob's inode.
         std::fs::hard_link(&store_blob, &materialized).unwrap();
         assert_eq!(
-            std::fs::metadata(&materialized).unwrap().nlink(),
+            names_of(&materialized),
             2,
             "precondition: materialized file shares the store inode"
         );
@@ -3486,12 +3509,12 @@ mod break_cas_hardlinks_tests {
 
         // After unsharing, both files have their own inode.
         assert_eq!(
-            std::fs::metadata(&materialized).unwrap().nlink(),
+            names_of(&materialized),
             1,
             "materialized file should own a private inode after the break"
         );
         assert_eq!(
-            std::fs::metadata(&store_blob).unwrap().nlink(),
+            names_of(&store_blob),
             1,
             "store blob should no longer be shared"
         );
@@ -3516,6 +3539,7 @@ mod break_cas_hardlinks_tests {
     // On a reflink/copy filesystem the linker produces private inodes
     // (nlink == 1), so the pass must be a no-op: it must not touch the
     // file's inode identity, contents, or mode.
+    #[cfg(unix)]
     #[test]
     fn nlink_one_files_are_left_untouched() {
         let root = unique_dir("noop");
@@ -3539,6 +3563,7 @@ mod break_cas_hardlinks_tests {
 
     // The +x bit and nested-directory structure must survive the copy:
     // CLIs shipped via npm depend on their executable mode.
+    #[cfg(unix)]
     #[test]
     fn preserves_executable_mode_and_recurses_into_subdirs() {
         let root = unique_dir("mode");
@@ -3570,6 +3595,7 @@ mod break_cas_hardlinks_tests {
     // Symlinks must be left exactly as-is — they are recreated by the
     // linker and never share a store inode; following them could deref a
     // store path we must not edit or walk out of the package.
+    #[cfg(unix)]
     #[test]
     fn leaves_symlinks_in_place() {
         let root = unique_dir("symlink");
