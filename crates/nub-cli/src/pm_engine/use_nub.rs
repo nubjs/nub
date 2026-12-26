@@ -106,6 +106,7 @@ pub(super) const NPMRC_KEYS: &[&str] = &[
     "lockfileIncludeTarballUrl",
     "loglevel",
     "maxsockets",
+    "mergeGitBranchLockfiles",
     "mergeGitBranchLockfilesBranchPattern",
     "minimumReleaseAge",
     "minimumReleaseAgeExclude",
@@ -259,10 +260,6 @@ pub(super) const ENGINE_UNSUPPORTED: &[(&str, &str)] = &[
     (
         "fetchingConcurrency",
         "use network-concurrency in .npmrc instead",
-    ),
-    (
-        "mergeGitBranchLockfiles",
-        "only the pattern form (mergeGitBranchLockfilesBranchPattern) is supported",
     ),
 ];
 

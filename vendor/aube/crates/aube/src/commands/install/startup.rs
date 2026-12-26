@@ -302,12 +302,16 @@ pub(super) fn emit_up_to_date(cwd: &Path, opts: &InstallOptions) -> miette::Resu
 }
 
 /// Whether this install merges branch lockfiles: on `--merge-git-branch-lockfiles`,
-/// or on a branch that `mergeGitBranchLockfilesBranchPattern` names.
+/// else as `mergeGitBranchLockfiles` says, else on a branch that
+/// `mergeGitBranchLockfilesBranchPattern` names, as pnpm's `shouldMergeGitBranchLockfiles`.
 fn merges_branch_lockfiles(
     cwd: &Path,
     settings_ctx: &aube_settings::ResolveCtx<'_>,
     force_merge: bool,
 ) -> bool {
+    if let Some(merges) = aube_settings::resolved::merge_git_branch_lockfiles(settings_ctx) {
+        return force_merge || merges;
+    }
     let patterns = aube_settings::resolved::merge_git_branch_lockfiles_branch_pattern(settings_ctx)
         .unwrap_or_default();
     force_merge || aube_lockfile::merge::current_branch_matches(cwd, &patterns)

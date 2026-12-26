@@ -1958,16 +1958,33 @@ sources.npmrc = ["gitBranchLockfile"]
 sources.workspaceYaml = ["gitBranchLockfile"]
 examples = []
 
+[mergeGitBranchLockfiles]
+description = "Merge the branch lockfiles on every install, or on none."
+type = "bool"
+default = "undefined"
+docs = """
+Complements `gitBranchLockfile`. `true` merges the branch lockfiles of the
+project's lockfile into it on every install and deletes them, whatever the
+branch. `false` merges on no branch, `mergeGitBranchLockfilesBranchPattern`
+included. Unset, the pattern decides. The `--merge-git-branch-lockfiles`
+install flag merges whatever this says.
+"""
+sources.cli = []
+sources.env = ["npm_config_merge_git_branch_lockfiles", "NPM_CONFIG_MERGE_GIT_BRANCH_LOCKFILES", "AUBE_MERGE_GIT_BRANCH_LOCKFILES"]
+sources.npmrc = ["merge-git-branch-lockfiles", "mergeGitBranchLockfiles"]
+sources.workspaceYaml = ["mergeGitBranchLockfiles"]
+examples = []
+
 [mergeGitBranchLockfilesBranchPattern]
-description = "Branch-name glob list for auto-merging branch lockfiles."
+description = "Branch-name patterns for auto-merging branch lockfiles."
 type = "list<string>"
 default = "null"
 docs = """
-Complements `gitBranchLockfile`. Accepts a list of glob patterns. When
-`aube install` runs on a branch whose name matches any pattern, aube
-discovers every `aube-lock.*.yaml` file in the project directory,
-merges their package graphs into `aube-lock.yaml`, and deletes the
-branch-specific files. Typical usage:
+Complements `gitBranchLockfile`. When `aube install` runs on a branch whose
+name matches, aube merges the branch lockfiles of the project's lockfile
+(`aube-lock.<branch>.yaml`, or `pnpm-lock.<branch>.yaml` in a pnpm project)
+into it and deletes them. An install that is otherwise up to date merges too.
+Typical usage:
 
 ```yaml
 mergeGitBranchLockfilesBranchPattern:
@@ -1976,10 +1993,10 @@ mergeGitBranchLockfilesBranchPattern:
   - "!release/legacy-*"
 ```
 
-`!`-prefixed patterns are negations — a branch that matches any
-positive pattern AND does NOT match any negative pattern triggers the
-merge. The `--merge-git-branch-lockfiles` install flag forces the
-same merge regardless of the pattern list.
+The list reads as pnpm reads it: `*` is any run of characters, `?` one
+character from pnpm 11, and a leading `!` takes names out. A list of `!`
+patterns alone matches every other branch, and a mixed list goes in order.
+`mergeGitBranchLockfiles` set to `true` or `false` decides over the list.
 
 Conflict rule: when two branch lockfiles record the same `dep_path`
 with different `version` or `integrity`, the higher semver version
@@ -2749,10 +2766,11 @@ type = "object"
 default = "undefined"
 docs = """
 Package-pattern map of extra privileges for approved dependency scripts
-that still run inside the build jail. Keys use the same package glob
-forms as `allowBuilds` (`sharp`, `@scope/*`, `*-native`,
-`pkg@1.2.3 || 1.2.4`). Values may grant specific environment variables,
-extra readable paths, extra writable paths, or network access.
+that still run inside the build jail. Keys are package names, exact
+versions (`sharp`, `pkg@1.2.3 || 1.2.4`), or names with `*` for any run
+of characters (`@scope/*`, `*-native`). Values may grant specific
+environment variables, extra readable paths, extra writable paths, or
+network access.
 
 `env` entries are exact variable names inherited from the parent process.
 Use this sparingly: explicit env grants can expose secrets. `write` entries
@@ -2844,13 +2862,15 @@ default = "undefined"
 docs = """
 Per-package review map for dependency lifecycle scripts. Read from
 `package.json`'s `pnpm.allowBuilds` field and workspace yaml's
-`allowBuilds`. Keys are package name patterns (`esbuild`, `@scope/*`,
+`allowBuilds`. Keys name a package as written (`esbuild`,
 `pkg@1.0.0 || 2.0.0`, exact non-registry sources like
 `pkg@https://example.com/pkg.tgz`); values are `true` to allow `preinstall` /
 `install` / `postinstall` scripts for that package or `false` to record
-an intentional skip. Packages not listed are skipped by default, and
-install adds unreviewed build packages to workspace `allowBuilds` as
-`false` for later review.
+an intentional skip. A `false` key may also hold `*` for any run of
+characters, so `@scope/*` skips a whole scope, while a `true` key with
+`*` approves nothing, as in pnpm. Packages not listed are skipped by
+default, and install adds unreviewed build packages to workspace
+`allowBuilds` as `false` for later review.
 """
 sources.cli = []
 sources.env = []

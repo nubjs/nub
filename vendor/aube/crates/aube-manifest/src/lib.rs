@@ -112,6 +112,19 @@ pub struct UpdateConfig {
 /// source, which is a security call, not a parsing one.
 pub const ROOT_ALLOW_SCRIPTS_KEY: &str = "allowScripts";
 
+/// An `allowScripts` key as npm 12 reads it, which takes `name@*` and `name@` for the
+/// bare name.
+fn npm_bare_name(key: &str) -> &str {
+    let at = key
+        .get(1..)
+        .and_then(|rest| rest.find('@'))
+        .map(|it| it + 1);
+    match at {
+        Some(at) if matches!(&key[at + 1..], "*" | "") => &key[..at],
+        _ => key,
+    }
+}
+
 /// The pre-cutover manifest-root spelling of [`ROOT_ALLOW_SCRIPTS_KEY`]. No
 /// package manager reads a top-level `allowBuilds` — pnpm reads it from
 /// `pnpm-workspace.yaml` or `package.json#pnpm`, npm reads `allowScripts`, bun
@@ -715,7 +728,7 @@ impl PackageJson {
                 .and_then(|v| v.as_object())
         {
             for (k, v) in map {
-                out.insert(k.clone(), AllowBuildRaw::from_json(v));
+                out.insert(npm_bare_name(k).to_string(), AllowBuildRaw::from_json(v));
             }
         }
         out

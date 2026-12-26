@@ -1,6 +1,7 @@
 //! pnpm's matcher for lists of name patterns (`@pnpm/matcher`): branch names in
 //! `mergeGitBranchLockfilesBranchPattern`, package names in the hoist patterns,
-//! in `--filter` and in the names given to `list`, `why`, `outdated` and `update`.
+//! `ignoredOptionalDependencies`, `peerDependencyRules.ignoreMissing` and `allowAny`,
+//! `--filter` and the names given to `list`, `why`, `outdated` and `update`.
 //!
 //! `*` is any run of characters, `/` included, and from pnpm 11 `?` is one
 //! character. Everything else is literal, case included. A leading `!` ignores:
@@ -37,6 +38,15 @@ impl NameMatcher {
         Self::new(patterns, one_char())
     }
 
+    /// For a list kept as a set, whose order is gone: its includes are read before its
+    /// ignores, as a list that takes some names out of others is written.
+    pub fn for_set(patterns: &std::collections::BTreeSet<String>) -> Self {
+        let (ignores, includes): (Vec<&String>, Vec<&String>) =
+            patterns.iter().partition(|it| it.starts_with('!'));
+        let ordered: Vec<&String> = includes.into_iter().chain(ignores).collect();
+        Self::for_project(&ordered)
+    }
+
     /// Whether no name matches: there is no pattern.
     pub fn is_empty(&self) -> bool {
         self.patterns.is_empty()
@@ -55,6 +65,23 @@ impl NameMatcher {
             }
         }
         matched
+    }
+}
+
+/// A set of names that may hold patterns, as a lockfile records
+/// `ignoredOptionalDependencies`.
+pub trait NamePatternSet {
+    /// Whether `name` matches, as [`NameMatcher::for_set`] reads the set.
+    fn matches_name(&self, name: &str) -> bool;
+}
+
+impl NamePatternSet for std::collections::BTreeSet<String> {
+    fn matches_name(&self, name: &str) -> bool {
+        let pattern = |it: &String| it.starts_with('!') || it.contains(['*', '?']);
+        match self.iter().any(pattern) {
+            true => NameMatcher::for_set(self).matches(name),
+            false => self.contains(name),
+        }
     }
 }
 
@@ -121,6 +148,12 @@ mod tests {
             let matcher = NameMatcher::new(patterns, true);
             assert_eq!(matcher.matches(name), *matched, "{patterns:?} on {name}");
         }
+        // A set has no order: its includes come first.
+        let set: std::collections::BTreeSet<String> = ["*", "!fsevents"].map(String::from).into();
+        assert!(!set.matches_name("fsevents"));
+        assert!(set.matches_name("chokidar"));
+        let set: std::collections::BTreeSet<String> = ["fsevents".to_string()].into();
+        assert!(set.matches_name("fsevents") && !set.matches_name("fsevent"));
         assert!(NameMatcher::new(&["m?in"], true).matches("main"));
         assert!(!NameMatcher::new(&["m?in"], false).matches("main"));
         assert!(NameMatcher::new(&["m?in"], false).matches("m?in"));

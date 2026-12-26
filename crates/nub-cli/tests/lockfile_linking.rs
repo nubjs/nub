@@ -10379,6 +10379,79 @@ fn a_switch_records_the_overrides_the_new_package_manager_reads() {
     }
 }
 
+/// An approval takes the package name as written, as pnpm, npm 12 and Bun do, and npm 12
+/// reads `name@*` in `allowScripts` as the name. A denial keeps its `*`, over allowing
+/// every build.
+#[test]
+fn an_approval_takes_the_name_as_written() {
+    let registry = Registry::start(&[Package {
+        spec: "buildy@1.0.0",
+        builds: true,
+        ..Package::default()
+    }]);
+    let project = |scripts: Value, allow_all: bool| {
+        let project = registry.project();
+        let manifest = json!({ "name": "app", "version": "1.0.0", "packageManager": "npm@12.2.1",
+            "dependencies": { "buildy": "1.0.0" }, "allowScripts": scripts });
+        project.write("package.json", &manifest.to_string());
+        if allow_all {
+            let npmrc = project.read(".npmrc");
+            project.write(
+                ".npmrc",
+                &format!("{npmrc}dangerouslyAllowAllBuilds=true\n"),
+            );
+        }
+        project
+    };
+    let built = |project: &Project| project.dir.join("node_modules/buildy/built").exists();
+
+    let pattern = project(json!({ "build*": true }), false);
+    let stderr = pattern.nub_fails(&["install"]);
+    assert!(stderr.contains("`build*` approves no build"), "{stderr}");
+    assert!(!built(&pattern));
+
+    let any_version = project(json!({ "buildy@*": true }), false);
+    any_version.nub(&["install"]);
+    assert!(built(&any_version));
+
+    for (denial, runs) in [("build*", false), ("other*", true)] {
+        let project = project(json!({ denial: false }), true);
+        project.nub(&["install"]);
+        assert_eq!(built(&project), runs, "{denial}");
+    }
+}
+
+/// `ignoredOptionalDependencies` is a list of patterns to pnpm: ignores alone take every
+/// other name, and a mixed list takes some out of others.
+#[test]
+fn ignored_optional_dependencies_are_patterns() {
+    let package = |spec| Package {
+        spec,
+        ..Package::default()
+    };
+    let registry = Registry::start(&[
+        Package {
+            spec: "parent@1.0.0",
+            optional: &["opt-a@1.0.0", "keep@1.0.0"],
+            ..Package::default()
+        },
+        package("opt-a@1.0.0"),
+        package("keep@1.0.0"),
+    ]);
+    for list in ["['opt-*']", "['!keep']", "['*', '!keep']"] {
+        let project = registry.project();
+        let manifest = json!({ "name": "app", "packageManager": "pnpm@11.29.1",
+            "dependencies": { "parent": "1.0.0" } });
+        project.write("package.json", &manifest.to_string());
+        let yaml = format!("ignoredOptionalDependencies: {list}\n");
+        project.write("pnpm-workspace.yaml", &yaml);
+        project.nub(&["install", "--lockfile-only"]);
+        let lockfile = project.read("pnpm-lock.yaml");
+        assert!(!lockfile.contains("opt-a@1.0.0"), "{list}:\n{lockfile}");
+        assert!(lockfile.contains("keep@1.0.0"), "{list}:\n{lockfile}");
+    }
+}
+
 /// pnpm 11 began to read `?` in a name pattern as one character, where pnpm 10 takes it
 /// as itself.
 #[test]
@@ -10440,6 +10513,40 @@ fn an_install_merges_the_branch_lockfiles_of_pnpms_lockfile() {
     project.nub(&["install"]);
     assert!(!project.dir.join("pnpm-lock.feature.yaml").exists());
     assert!(project.dir.join("nub.feature.lock").exists());
+}
+
+/// `mergeGitBranchLockfiles` decides over the pattern, as pnpm's
+/// `shouldMergeGitBranchLockfiles` reads them.
+#[test]
+fn merge_git_branch_lockfiles_decides_over_the_pattern() {
+    let registry = Registry::start(&[Package {
+        spec: "leaf@1.0.0",
+        ..Package::default()
+    }]);
+    let gitconfig = registry.root.join("gitconfig");
+    let identity = "[user]\n\tname = t\n\temail = t@example.com\n[commit]\n\tgpgsign = false\n";
+    std::fs::write(&gitconfig, identity).unwrap();
+    for (settings, merged) in [
+        ("mergeGitBranchLockfiles: true\n", true),
+        (
+            "mergeGitBranchLockfiles: false\nmergeGitBranchLockfilesBranchPattern: ['main']\n",
+            false,
+        ),
+    ] {
+        let project = registry.project();
+        git(&project.dir, &gitconfig, "init -q -b main --template=");
+        git(&project.dir, &gitconfig, "commit -q --allow-empty -m init");
+        let manifest = json!({ "name": "app", "packageManager": "pnpm@11.29.1",
+            "dependencies": { "leaf": "1.0.0" } });
+        project.write("package.json", &manifest.to_string());
+        project.write("pnpm-workspace.yaml", settings);
+        project.nub(&["install"]);
+        let lockfile = project.read("pnpm-lock.yaml");
+        project.write("pnpm-lock.feature.yaml", &lockfile);
+        project.nub(&["install"]);
+        let left = project.dir.join("pnpm-lock.feature.yaml").exists();
+        assert_eq!(left, !merged, "{settings}");
+    }
 }
 
 /// A merge writes back what a branch lockfile records, so a package of a named registry

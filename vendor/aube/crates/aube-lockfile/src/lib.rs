@@ -47,6 +47,7 @@ pub use source::{
 
 pub(crate) const EXTRA_PRESERVE_TARBALL_URL: &str = "__aube_preserve_tarball_url";
 
+use aube_util::name_match::NamePatternSet;
 use aube_util::overrides::OverrideMap;
 use aube_util::pkg::PlainRanges;
 use std::borrow::Cow;
@@ -618,7 +619,7 @@ pub fn declared_dependencies<'m>(
                 !in_production(name.as_str()) && !in_optional(name.as_str())
             } else {
                 npm || if in_optional(name.as_str()) {
-                    ignored_optional_dependencies.contains(*name)
+                    ignored_optional_dependencies.matches_name(name)
                 } else {
                     !in_production(name.as_str())
                 }
@@ -632,7 +633,7 @@ pub fn declared_dependencies<'m>(
             if member(name.as_str()) {
                 !in_production(name.as_str())
             } else {
-                !ignored_optional_dependencies.contains(*name) && !in_dev(name.as_str())
+                !ignored_optional_dependencies.matches_name(name) && !in_dev(name.as_str())
             }
         })
         .map(move |(name, own)| {

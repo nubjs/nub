@@ -167,7 +167,9 @@ pub(super) fn approvals_dir(project_dir: &std::path::Path) -> std::path::PathBuf
 
 /// What the settings in `approvals_dir` say about builds. These are the install's own
 /// policy inputs, member manifests and the allow-all setting included.
-fn build_policy(approvals_dir: &std::path::Path) -> miette::Result<aube_scripts::BuildPolicy> {
+pub(crate) fn build_policy(
+    approvals_dir: &std::path::Path,
+) -> miette::Result<aube_scripts::BuildPolicy> {
     let manifest = super::load_manifest_or_default(approvals_dir)?;
     let workspace = aube_manifest::WorkspaceConfig::load(approvals_dir)
         .map_err(miette::Report::new)

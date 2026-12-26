@@ -2,6 +2,7 @@ use crate::local_source::importer_specifier;
 use crate::{ResolveTask, Unlocked};
 use aube_lockfile::{DepType, DirectDep, LocalSource, LockfileGraph, SectionPrecedence};
 use aube_manifest::PackageJson;
+use aube_util::name_match::NamePatternSet;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Seed the BFS queue with direct deps from every importer manifest, each
@@ -30,7 +31,7 @@ pub(super) fn seed_direct_deps(
         for name in manifest
             .optional_dependencies
             .keys()
-            .filter(|name| ignored_optional_dependencies.contains(*name))
+            .filter(|name| ignored_optional_dependencies.matches_name(name))
         {
             tracing::debug!(
                 "ignoring optional dependency {name} (pnpm.ignoredOptionalDependencies)"

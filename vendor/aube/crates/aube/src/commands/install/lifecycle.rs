@@ -1891,6 +1891,8 @@ pub(super) async fn fetch_and_import_tarball_streaming(
 pub(in crate::commands::install) struct UnreviewedBuild {
     pub spec_key: String,
     pub suspicions: Vec<aube_scripts::Suspicion>,
+    /// An entry that allows with a `*` and looks like this package's name.
+    pub look_alike: Option<String>,
 }
 
 /// What one pass over the linked graph found in the way of dependency
@@ -1977,6 +1979,7 @@ pub(super) fn unreviewed_dep_builds(
             unreviewed.push(UnreviewedBuild {
                 spec_key,
                 suspicions: aube_scripts::sniff_lifecycle(&dep_manifest),
+                look_alike: policy.look_alike_allow(&pkg.name).map(str::to_string),
             });
         }
     }
