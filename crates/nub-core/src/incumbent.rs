@@ -26,6 +26,9 @@ pub struct IncumbentProbe {
     pub enclosing_workspace: fn(&Path) -> Option<PathBuf>,
     /// Whether a member's own `.npmrc` layers over the workspace root's.
     pub member_npmrc: fn(&Path) -> MemberNpmrc,
+    /// The folder of the user's `.npmrc`, by the rule of the package manager of the
+    /// project a command at `dir` acts on.
+    pub npmrc_home: fn(&Path) -> Option<PathBuf>,
     /// The user-level `.npmrc` the engine reads (`NPM_CONFIG_USERCONFIG` or
     /// `~/.npmrc`), so the package-manager download reads the same file.
     pub user_npmrc: fn() -> Option<PathBuf>,
@@ -78,11 +81,19 @@ pub(crate) fn member_npmrc(dir: &Path) -> MemberNpmrc {
         .map_or(MemberNpmrc::Layered, |p| (p.member_npmrc)(dir))
 }
 
+/// See [`IncumbentProbe::npmrc_home`]. Unregistered, npm's rule.
+pub(crate) fn npmrc_home(dir: &Path) -> Option<PathBuf> {
+    match PROBE.get() {
+        Some(p) => (p.npmrc_home)(dir),
+        None => crate::home::npm_home(),
+    }
+}
+
 /// See [`IncumbentProbe::user_npmrc`]. Unregistered, `~/.npmrc`.
 pub(crate) fn user_npmrc() -> Option<PathBuf> {
     match PROBE.get() {
         Some(p) => (p.user_npmrc)(),
-        None => dirs_next::home_dir().map(|h| h.join(".npmrc")),
+        None => crate::home::npm_home().map(|home| home.join(".npmrc")),
     }
 }
 

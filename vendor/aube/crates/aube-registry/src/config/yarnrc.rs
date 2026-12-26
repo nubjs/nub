@@ -3,6 +3,7 @@ use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use super::load::npmrc_home;
 use super::url::{normalize_registry_url, registry_uri_key};
 use super::util::{read_pem, resolve_config_path};
 
@@ -55,7 +56,7 @@ pub(super) fn load_project_yarnrc_entries(starting_dir: &Path) -> Vec<(String, S
     if !aube_util::engine_context().read_yarn_config {
         return Vec::new();
     }
-    load_project_yarnrc_entries_with_home(aube_util::env::home_dir().as_deref(), starting_dir)
+    load_project_yarnrc_entries_with_home(npmrc_home().as_deref(), starting_dir)
 }
 
 fn load_project_yarnrc_entries_with_home(

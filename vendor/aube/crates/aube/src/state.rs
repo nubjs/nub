@@ -3335,7 +3335,7 @@ fn hash_settings(project_dir: &Path, cli_flags: &[(String, String)]) -> String {
         // (see `aube_registry::config::load_npmrc_entries`). Hash it so
         // a token swap or registry change invalidates the fast-path
         // verdict the same way a project-level edit does.
-        if let Some(home) = aube_util::env::home_dir() {
+        if let Some(home) = aube_registry::config::npmrc_home() {
             paths.push(home.join(".npmrc"));
         }
         for path in &paths {

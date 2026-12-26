@@ -1,0 +1,23 @@
+# Where a home folder is, with a name for each question that has an answer of its own.
+# Shared by nub-core, the CLI, the launcher and the vendored engine (through
+# aube-util), so that a file one of them writes is the file another one reads.
+#
+# SELF-CONTAINED MANIFEST (no `*.workspace = true`), for the reason given in
+# crates/nub-host-guard/Cargo.toml: nub-launcher and vendor/aube reach this crate
+# from workspaces of their own.
+[package]
+name = "nub-home"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+repository = "https://github.com/nubjs/nub"
+
+# The account's folder from Windows itself. The standard library asks `USERPROFILE` first.
+[target.'cfg(windows)'.dependencies]
+dirs-next = "2"
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"

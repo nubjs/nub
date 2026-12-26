@@ -44,7 +44,7 @@ pub fn seed_node_gyp_cache(node_execpath: &Path, version: &str) -> Option<PathBu
         return None;
     }
     let store = super::discovery::node_store_dir()?;
-    let home = dirs_next::home_dir()?;
+    let home = crate::home::user_home()?;
     let env = std::env::vars_os()
         .filter_map(|(key, value)| Some((key.into_string().ok()?, value)))
         .collect::<Vec<_>>();

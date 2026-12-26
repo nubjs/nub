@@ -379,8 +379,7 @@ async fn run_filtered(
 }
 
 async fn run_global(args: OutdatedArgs) -> miette::Result<Option<i32>> {
-    let layout = super::global::GlobalLayout::resolve()?;
-    let mut packages = super::global::scan_packages(&layout.pkg_dir);
+    let mut packages = super::global::scan_packages(&super::global::pkg_dir()?);
     packages.sort_by(|a, b| a.aliases.first().cmp(&b.aliases.first()));
 
     if packages.is_empty() {

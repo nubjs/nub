@@ -518,9 +518,9 @@ impl JailBuildPolicy {
 fn resolve_jail_grant_path(project_dir: &std::path::Path, raw: &str) -> std::path::PathBuf {
     let path = raw.trim();
     if let Some(rest) = path.strip_prefix("~/")
-        && let Some(home) = std::env::var_os("HOME")
+        && let Some(home) = aube_util::home::user_home()
     {
-        return std::path::PathBuf::from(home).join(rest);
+        return home.join(rest);
     }
     let path = std::path::Path::new(path);
     if path.is_absolute() {

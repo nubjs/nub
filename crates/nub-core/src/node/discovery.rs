@@ -799,7 +799,7 @@ fn walk_up_for_pin_noting(
     cwd: &Path,
     ignored: &mut Option<IgnoredPin>,
 ) -> Option<(String, VersionPin, String)> {
-    let home = dirs_next::home_dir();
+    let home = crate::home::user_home();
     let mut dir = cwd.to_path_buf();
     let max_depth = 16;
 
@@ -1951,7 +1951,7 @@ fn cached_node_executable_override() -> Option<ResolvedNode> {
 /// depending on where the user stood), and an absolute path is used as written.
 fn resolve_against(root: &Path, raw: &str) -> PathBuf {
     if let Some(rest) = raw.strip_prefix("~/")
-        && let Some(home) = dirs_next::home_dir()
+        && let Some(home) = crate::home::user_home()
     {
         return windows_exe(home.join(rest));
     }
@@ -2023,7 +2023,7 @@ pub fn cache_dir() -> Option<PathBuf> {
             }
             value
         },
-        dirs_next::home_dir(),
+        crate::home::account_home(),
         cfg!(windows),
     )?;
     resolve_like_node(&root).ok()
@@ -2087,7 +2087,7 @@ pub fn config_dir() -> Option<PathBuf> {
     #[cfg(windows)]
     {
         windows_config_dir(
-            dirs_next::home_dir(),
+            crate::home::account_home(),
             env::var_os("APPDATA")
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from)
@@ -2099,7 +2099,7 @@ pub fn config_dir() -> Option<PathBuf> {
     }
     #[cfg(not(windows))]
     {
-        dirs_next::home_dir().map(|h| h.join(".config").join("nub"))
+        crate::home::account_home().map(|h| h.join(".config").join("nub"))
     }
 }
 
@@ -2668,7 +2668,7 @@ fn nvm_dir() -> Option<PathBuf> {
             return Some(path);
         }
     }
-    dirs_next::home_dir()
+    crate::home::user_home()
         .map(|home| home.join(".nvm"))
         .filter(|default| default.is_dir())
 }

@@ -1120,13 +1120,8 @@ mod npmrc_first {
         if let Some(err) = no_npmrc_home_refusal(key) {
             return Err(err);
         }
-        let Some(home) = home_dir() else {
-            return Err(anyhow!(
-                "nub config set --global: could not locate the home directory\n\
-                 \x20\x20set HOME (or USERPROFILE on Windows) to point at your user config"
-            ));
-        };
-        let path = home.join(".npmrc");
+        let path = aube::commands::npmrc::user_npmrc_path()
+            .map_err(|err| anyhow!("nub config set --global: {err}"))?;
         let (sweep, write_key) = write_plan(key);
         npmrc_set(&path, &sweep, &write_key, value)?;
         report_set(&write_key, value, &path);
@@ -1152,14 +1147,6 @@ mod npmrc_first {
     /// The same map-refusal error as the project path, by meta.
     pub(super) fn map_setting_error_for(meta: &SettingMeta) -> anyhow::Error {
         map_setting_error(meta.name)
-    }
-
-    /// `~/.npmrc` home, honoring `HOME` (Unix) / `USERPROFILE` (Windows).
-    fn home_dir() -> Option<PathBuf> {
-        std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("USERPROFILE"))
-            .map(PathBuf::from)
-            .filter(|p| !p.as_os_str().is_empty())
     }
 
     /// Mirror of the engine's `is_npm_shared_key` (crate-private at the
