@@ -274,6 +274,7 @@ rayon = "1"
 
 [dev-dependencies]
 nub-core = { path = "../nub-core", features = ["test-support"] }
+sha1 = "0.11"
 
 [target.'cfg(unix)'.dependencies]
 # fd-level capture of the engine's raw println/eprintln hint lines so the

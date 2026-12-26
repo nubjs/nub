@@ -10,14 +10,12 @@
 //
 // Run: node --test scripts/package-json-readers.test.mts
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { join, relative } from "node:path";
+import { join } from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
-
-const repo = fileURLToPath(new URL("..", import.meta.url));
+import { close, functions, read, rustSources, shipped, sources } from "./lib/rust-source.mts";
 
 // `file: function` of the reads and parses that stay, and why the mark can't hurt there.
 const ALLOWED: Record<string, string> = {
@@ -32,23 +30,6 @@ const FILE = "package.json";
 const SINK = /\b(?:(?:std::)?fs::read(?:_to_string)?|File::open|(?:serde_json|sonic_rs)::from_(?:str|slice|reader))\s*(?=::<|\()/g;
 // A value one of these made is parsed already, or has no mark.
 const DONE = /\bpackage_json::(?:load|parse|read|text|bytes)\b|\b(?:serde_json|sonic_rs|toml|yaml_serde)::from_|\b\w*(?:PackageJson|Manifest)::\w+\(|\b(?:parse_json|load|read)_?\w*manifest\w*\(/;
-
-/** `source` at its own length, with comments, and strings other than a path to the file, blanked. */
-function mask(source: string): string {
-  const token = /\/\/[^\n]*|\/\*[\s\S]*?\*\/|\bb?r(#*)"[\s\S]*?"\1|\bb?"(?:\\[\s\S]|[^"\\])*"|"(?:\\[\s\S]|[^"\\])*"|\bb?'(?:\\(?:u\{[^}]*\}|[\s\S])|[^\\'])'|'(?:\\(?:u\{[^}]*\}|[\s\S])|[^\\'])'/g;
-  return source.replace(token, (text) => (text === `"${FILE}"` ? text : text.replace(/[^\n]/g, " ")));
-}
-
-/** The index after the bracket that closes the one at `open`. */
-function close(code: string, open: number): number {
-  const pairs: Record<string, string> = { "(": ")", "{": "}", "[": "]", "<": ">" };
-  const [from, to] = [code[open]!, pairs[code[open]!]!];
-  for (let i = open, depth = 0; i < code.length; i++) {
-    if (code[i] === from) depth++;
-    else if (code[i] === to && --depth === 0) return i + 1;
-  }
-  return code.length;
-}
 
 /** The end of the expression that starts at `at`: its `;`, or the `{`, `else` or `&&` that ends a condition. */
 function expressionEnd(code: string, at: number, condition: boolean): number {
@@ -67,26 +48,13 @@ interface Found {
 }
 
 function scan(file: string, source: string): Found[] {
-  let code = mask(source);
-  for (const m of [...code.matchAll(/#\[cfg\(test\)\]\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*\{/g)].reverse()) {
-    const end = close(code, m.index + m[0].length - 1);
-    code = code.slice(0, m.index) + code.slice(m.index, end).replace(/[^\n]/g, " ") + code.slice(end);
-  }
+  const code = shipped(source, (text) => text === `"${FILE}"`);
   const typed = [...code.matchAll(/\bimpl\b[^{;]*\b\w*(?:PackageJson|Manifest)\w*\s*\{/g)].map((m) => [m.index, close(code, m.index + m[0].length - 1)] as const);
   const found = new Map<number, Found>();
-  for (const fn of code.matchAll(/\bfn\s+(\w+)/g)) {
-    let paren = code.indexOf("(", fn.index);
-    // Past the generics, whose bounds may hold parentheses of their own.
-    if (/^\s*</.test(code.slice(fn.index + fn[0].length))) {
-      const generics = code.slice(fn.index).replace(/->/g, "  ");
-      paren = code.indexOf("(", fn.index + close(generics, generics.indexOf("<")));
-    }
-    const params = code.slice(paren + 1, close(code, paren) - 1);
-    const open = code.slice(close(code, paren)).search(/[{;]/) + close(code, paren);
-    if (code[open] !== "{") continue;
-    const body = code.slice(open, close(code, open));
+  for (const { name: fn, index: declared, params, open, end } of functions(code)) {
+    const body = code.slice(open, end);
 
-    const ours = NAMED.test(fn[1]!) || typed.some(([from, to]) => from < fn.index && fn.index < to);
+    const ours = NAMED.test(fn) || typed.some(([from, to]) => from < declared && declared < to);
     const named = new Set<string>();
     for (const [, name, type] of params.matchAll(/(\w+)\s*:\s*([^,]+)/g)) {
       if (/\b(?:Path|PathBuf|str|String|Vec<u8>|AsRef)\b|\[u8\]/.test(type!) && (ours || NAMED.test(name!))) named.add(name!);
@@ -109,7 +77,7 @@ function scan(file: string, source: string): Found[] {
       if (!(argument.includes(FILE) || (whole && named.has(whole[1]!)))) continue;
       const index = open + m.index;
       // An inner function is seen from the outer one too: the innermost names it.
-      found.set(index, { key: `${file}: ${fn[1]}`, at: `${file}:${code.slice(0, index).split("\n").length}: ${m[0].trim()}(${argument.replace(/\s+/g, " ")})` });
+      found.set(index, { key: `${file}: ${fn}`, at: `${file}:${code.slice(0, index).split("\n").length}: ${m[0].trim()}(${argument.replace(/\s+/g, " ")})` });
     }
   }
   return [...found.values()];
@@ -137,17 +105,8 @@ function scanRuntime(file: string, source: string): Found[] {
   });
 }
 
-function sources(root: string, extension: RegExp): string[] {
-  return readdirSync(join(repo, root), { withFileTypes: true }).flatMap((entry) => {
-    const path = join(root, entry.name);
-    if (entry.isDirectory()) return /^(?:target|node_modules|tests?|benches|examples)$/.test(entry.name) ? [] : sources(path, extension);
-    return extension.test(entry.name) && !/(?:^|_)tests?\.rs$/.test(entry.name) ? [relative("", path).replaceAll("\\", "/")] : [];
-  });
-}
-
-const rust = [...sources("crates", /\.rs$/), ...sources("vendor/aube/crates", /\.rs$/)].filter((file) => !file.startsWith("crates/nub-package-json/"));
+const rust = rustSources().filter((file) => !file.startsWith("crates/nub-package-json/"));
 const runtime = sources("runtime", /\.[mc]?js$/);
-const read = (file: string) => readFileSync(join(repo, file), "utf8");
 const found = [...rust.flatMap((file) => scan(file, read(file))), ...runtime.flatMap((file) => scanRuntime(file, read(file)))];
 
 void test("the scan sees the ways a reader goes past the shared one (instrument check)", () => {

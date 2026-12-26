@@ -12,13 +12,7 @@ use std::collections::HashMap;
 
 type Projects<'a> = &'a [(&'a str, &'a [(&'a str, &'a str)])];
 
-/// Resolve `projects`, from what `locked` holds if there is a lockfile.
-async fn resolve(
-    rules: PeerHoisting,
-    overrides: &[(&str, &str)],
-    projects: Projects<'_>,
-    locked: Option<&LockfileGraph>,
-) -> LockfileGraph {
+fn registry(rules: PeerHoisting, overrides: &[(&str, &str)]) -> Resolver {
     let versions = |name: &str, versions: &[&str]| {
         let latest = versions.last().unwrap();
         (name.to_string(), make_packument(name, versions, latest))
@@ -31,7 +25,7 @@ async fn resolve(
         PeerHoisting::Bun => OverrideSelection::BUN,
         _ => OverrideSelection::CURRENT,
     };
-    let mut resolver = resolver([
+    resolver([
         versions("inner", &["1.0.0", "1.1.0"]),
         versions("alt", &["1.0.0", "1.5.0"]),
         versions("third", &["1.0.0", "1.7.0"]),
@@ -42,10 +36,24 @@ async fn resolve(
             "peers".to_string(),
             required_peer("peers", "inner", "^1.0.0"),
         ),
+        pkg("has-needs", "1.0.0", &[], &[("needs", "1.0.0")]),
+        pkg("has-aliases", "1.0.0", &[], &[("aliases", "1.0.0")]),
+        pkg("has-peers", "1.0.0", &[], &[("peers", "1.0.0")]),
+        pkg("states", "1.0.0", &[], &[("inner", "npm:inner@^1.0.0")]),
+        pkg("has-states", "1.0.0", &[], &[("states", "1.0.0")]),
     ])
     .with_peer_hoisting(rules)
     .with_override_selection(selection)
-    .with_overrides(overrides.collect());
+    .with_overrides(overrides.collect())
+}
+
+/// Resolve `projects`, from what `locked` holds if there is a lockfile.
+async fn resolve(
+    rules: PeerHoisting,
+    overrides: &[(&str, &str)],
+    projects: Projects<'_>,
+    locked: Option<&LockfileGraph>,
+) -> LockfileGraph {
     let mut manifests: Vec<(String, PackageJson)> = vec![(".".to_string(), manifest(&[]))];
     for (path, deps) in projects {
         if *path == "." {
@@ -64,7 +72,7 @@ async fn resolve(
         }
         graph
     });
-    let mut graph = resolver
+    let mut graph = registry(rules, overrides)
         .resolve_workspace(&manifests, locked.as_ref(), &HashMap::new())
         .await
         .unwrap();
@@ -379,6 +387,90 @@ async fn a_projects_own_dependency_follows_its_override() {
             let locked = resolve(rules, before, projects, None).await;
             let graph = resolve(rules, after, projects, Some(&locked)).await;
             assert_eq!(inner(&graph), *expected, "{case}");
+        }
+    }
+}
+
+/// Every package that is installed as `inner`.
+fn installed(graph: &LockfileGraph) -> Vec<String> {
+    let packages = graph.packages.values();
+    let packages = packages.filter(|package| package.name == "inner");
+    let packages = packages.map(|it| format!("{} {}", it.registry_name(), it.version));
+    packages.collect()
+}
+
+/// npm goes by the folder, also for a package that has to be resolved again because a second
+/// path brings an override to what is below it.
+#[tokio::test]
+async fn a_package_that_a_nested_override_reaches_stays_the_one_in_its_folder() {
+    let has_needs = ("has-needs", "1.0.0");
+    let has_aliases = ("has-aliases", "1.0.0");
+    let overrides = [
+        ("has-needs>**>third", "1.0.0"),
+        ("has-aliases>**>third", "1.0.0"),
+    ];
+    let cases = [
+        // `inner` has this version as well.
+        ([ALIAS, has_needs], "alt 1.0.0"),
+        ([ALIASES, has_needs], "alt 1.5.0"),
+        ([REAL, has_aliases], "inner 1.1.0"),
+    ];
+    for (project, expected) in cases {
+        let rules = PeerHoisting::Npm;
+        let projects: Projects = &[(".", &project)];
+        let fresh = resolve(rules, &overrides, projects, None).await;
+        assert_eq!(installed(&fresh), [expected], "{project:?}");
+        let first = resolve(rules, &overrides, &[(".", &project[..1])], None).await;
+        for locked in [&fresh, &first] {
+            let again = resolve(rules, &overrides, projects, Some(locked)).await;
+            assert_eq!(
+                installed(&again),
+                [expected],
+                "{project:?}, from a lockfile"
+            );
+        }
+    }
+}
+
+/// An alias that the project has replaced, or the package it has replaced by one, is still in
+/// the lockfile. A second path to what is in its place now doesn't bring it back.
+#[tokio::test]
+async fn a_package_that_the_project_has_replaced_does_not_come_back_from_the_lockfile() {
+    let users = ["has-needs", "has-aliases", "has-states"];
+    let overrides = [
+        ("has-needs>**>third", "1.0.0"),
+        ("has-aliases>**>third", "1.0.0"),
+        ("has-states>**>third", "1.0.0"),
+    ];
+    let real = ("inner", "1.0.0");
+    for (before, now, expected) in [(ALIAS, real, "inner 1.0.0"), (real, ALIAS, "alt 1.0.0")] {
+        let rules = PeerHoisting::Npm;
+        let locked = resolve(rules, &overrides, &[(".", &[before])], None).await;
+        for user in users {
+            let projects: Projects = &[(".", &[now, (user, "1.0.0")])];
+            let graph = resolve(rules, &overrides, projects, Some(&locked)).await;
+            assert_eq!(installed(&graph), [expected], "{now:?} with {user}");
+        }
+    }
+}
+
+/// An advisory on `alt` keeps other packages off the alias, and one on `inner` doesn't.
+#[tokio::test]
+async fn an_alias_is_held_to_the_advisories_of_its_own_package() {
+    for user in ["needs", "has-peers"] {
+        for (vulnerable, expected) in [
+            ("alt", &["alt 1.0.0", "inner 1.1.0"][..]),
+            ("inner", &["alt 1.0.0"]),
+        ] {
+            let ranges = [(vulnerable.to_string(), vec!["<=1.0.0".to_string()])];
+            let mut resolver =
+                registry(PeerHoisting::Npm, &[]).with_vulnerable_ranges(ranges.into());
+            let projects = [("a", &[ALIAS]), ("b", &[(user, "1.0.0")])];
+            let manifests = projects.map(|(path, deps)| (path.to_string(), manifest(deps)));
+            let members = HashMap::new();
+            let graph = resolver.resolve_workspace(&manifests, None, &members);
+            let installed = installed(&graph.await.unwrap());
+            assert_eq!(installed, expected, "{user}, {vulnerable}");
         }
     }
 }
