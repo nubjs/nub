@@ -2768,12 +2768,12 @@ fn dispatch_subcommand(rest: Vec<String>) -> Result<i32> {
             // `--workspace <name>` is npm's member selection; it desugars to a
             // name filter and composes with any `--filter`/`-F` selectors.
             filter.extend(workspace);
-            // `--include-workspace-root` / `--resume-from` imply a workspace run
-            // even without `-r`/`--filter` (they only mean anything across the
-            // member set); promote to recursive so run_script routes correctly.
-            // `--parallel` and `--sequential` are promoted there, once it knows
-            // whether there is a workspace to reach across.
-            let recursive = recursive || include_workspace_root || resume_from.is_some();
+            // `--resume-from` implies a workspace run even without `-r`/`--filter`
+            // (it only means anything across the member set); promote to recursive
+            // so run_script routes correctly. `--parallel` and `--sequential` are
+            // promoted there, once it knows whether there is a workspace to reach
+            // across. `--include-workspace-root` starts none, as in pnpm and npm.
+            let recursive = recursive || resume_from.is_some();
             let ws_opts = WorkspaceOpts {
                 recursive,
                 filter,
@@ -2831,10 +2831,10 @@ fn dispatch_subcommand(rest: Vec<String>) -> Result<i32> {
             }
             // `--workspace <name>` desugars to a name filter, exactly as on `run`.
             filter.extend(workspace);
-            // `--include-workspace-root`/`--parallel` imply a workspace run even
-            // without `-r`/`--filter` (they only mean anything across the member
-            // set); promote to recursive so run_exec_target routes correctly.
-            let recursive = recursive || parallel || include_workspace_root;
+            // `--parallel` implies a workspace run even without `-r`/`--filter`
+            // (it only means anything across the member set); promote to recursive
+            // so run_exec_target routes correctly.
+            let recursive = recursive || parallel;
             // Exec scope is exactly `-r`/`--filter`/`--parallel`; the script-only
             // WorkspaceOpts fields ride at inert defaults. `bail: false` is the one
             // load-bearing choice: `nub exec -r tsc` runs the bin in EVERY selected
@@ -2917,9 +2917,8 @@ fn dispatch_subcommand(rest: Vec<String>) -> Result<i32> {
             age_gate.apply();
             platform.apply();
             filter.extend(workspace);
-            let recursive = recursive || parallel || include_workspace_root;
-            let workspace_run =
-                recursive || !filter.is_empty() || !filter_prod.is_empty() || parallel;
+            let recursive = recursive || parallel;
+            let workspace_run = recursive || !filter.is_empty() || !filter_prod.is_empty();
 
             // `--ignore-existing` was removed from npm v9+; accept it for muscle
             // memory but warn that it does nothing (matches real npx, which prints
