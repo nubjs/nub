@@ -199,11 +199,12 @@ fn nub_internal_seed(resolved_seed: &[String]) -> Vec<String> {
 fn expand(
     graph: &LockfileGraph,
     indices: &BTreeMap<String, PackageIndex>,
+    no_integrity_read_keys: &BTreeMap<String, String>,
     seed_names: &[String],
     patched: &BTreeSet<String>,
 ) -> DiskMaterializePlan {
     let seed = nub_internal_seed(seed_names);
-    let flags = dynamic_phantom_flags(graph, indices);
+    let flags = dynamic_phantom_flags(graph, indices, no_integrity_read_keys);
     let plan = plan_from_flags(graph, &seed, patched, &flags);
     // The install report's digest names what moved and why. Labelling runs as a
     // second pass over the FINISHED plan rather than inside the planner, so the
@@ -548,6 +549,7 @@ fn plan_from_flags(
 fn dynamic_phantom_flags(
     graph: &LockfileGraph,
     indices: &BTreeMap<String, PackageIndex>,
+    no_integrity_read_keys: &BTreeMap<String, String>,
 ) -> Vec<FlaggedImporter> {
     if !enabled() {
         return Vec::new();
@@ -571,13 +573,15 @@ fn dynamic_phantom_flags(
         .into_par_iter()
         .filter_map(|(dep_path, pkg)| {
             // The install has read this index, unless the package was linked already.
-            // `registry_name()` + `integrity` key it the same way the linker does, so
-            // npm-alias deps resolve to the right blob.
+            // The key is the linker's: `registry_name()`, so npm-alias deps resolve to the
+            // right blob, and the integrity, or what was computed where the lockfile has none.
             let stored;
             let index = match indices.get(dep_path) {
                 Some(index) if pkg.local_source.is_none() => index,
                 _ => {
-                    let integrity = pkg.integrity.as_deref();
+                    let computed = || no_integrity_read_keys.get(&pkg.registry_key());
+                    let integrity = pkg.integrity.as_ref().or_else(computed);
+                    let integrity = integrity.map(String::as_str);
                     stored = store.peek_index(pkg.registry_name(), &pkg.version, integrity)?;
                     &stored
                 }

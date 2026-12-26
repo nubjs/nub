@@ -1215,6 +1215,20 @@ fn an_undeclared_import_works_in_the_shared_store() {
             assert_eq!(found, "guest", "from {from}, with hashes: {hashes}");
             std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
         }
+
+        // An earlier version of Nub linked it to the shared store, and it's still there.
+        let install = ["install", "--frozen-lockfile"];
+        let earlier = project
+            .command(&install)
+            .envs([("CI", "false"), ("__NUB_PHANTOM_EJECT_DISABLE", "1")])
+            .output()
+            .unwrap();
+        assert!(earlier.status.success(), "with hashes: {hashes}");
+        let found = project.load("host");
+        assert!(found.contains("Cannot find module 'guest'"), "{found}");
+        project.nub_shared_store(&install);
+        let found = project.load("host");
+        assert_eq!(found, "guest", "linked before, with hashes: {hashes}");
     }
 }
 
