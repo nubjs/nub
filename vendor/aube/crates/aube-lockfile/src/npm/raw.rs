@@ -156,6 +156,9 @@ pub(super) struct RawNpmPackage {
     /// See [`crate::AppliedExtension`].
     #[serde(default)]
     pub(super) package_extensions_applied: Option<serde_json::Value>,
+    /// See [`crate::NpmPatch`].
+    #[serde(default)]
+    pub(super) patched: Option<serde_json::Value>,
     /// `resolved` is known to be an archive's own address and not a registry's,
     /// which only an entry of a `lockfileVersion: 1` file says.
     #[serde(skip)]

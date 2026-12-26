@@ -267,7 +267,7 @@ pub struct LockfileGraph {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NpmHeader {
     /// npm keeps the version of the file it finds. From 12 on it raises that to 4 for a
-    /// project with `packageExtensions`.
+    /// project with `packageExtensions` or patches.
     pub lockfile_version: Option<u32>,
     /// The `name` and `version` above the entries. At version 4 npm leaves them as they
     /// are, and out of a file it begins.
@@ -1127,6 +1127,18 @@ pub struct LockedPackage {
     /// What the `packageExtensions` of an npm or Bun project added to the package. It is in
     /// [`Self::declared_dependencies`] and the peers like the rest, as in those lockfiles.
     pub applied_extension: Option<Box<AppliedExtension>>,
+    /// The patch that an npm project applies to the package. Only npm's lockfile has it here,
+    /// from npm 12 on. The others list the project's patches by their keys.
+    pub npm_patch: Option<Box<NpmPatch>>,
+}
+
+/// npm's `patched`: what it checks a patch by before it installs the lockfile.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct NpmPatch {
+    /// As the project's `patchedDependencies` has it.
+    pub path: String,
+    /// The sha512 of the file.
+    pub integrity: String,
 }
 
 /// A package shipped inside another package's tarball, as npm's lockfile
@@ -1318,29 +1330,11 @@ impl LockedPackage {
         format!("{}@{}", self.name, self.version)
     }
 
-    /// Resolve a patch entry for this package from a `name@version`-keyed
-    /// map, returning the matched key alongside the value.
-    ///
-    /// Tries the alias-qualified [`Self::spec_key`] first, then falls
-    /// back to the registry identity (`registry_name()@version`).
-    /// `patchedDependencies` are declared against the *real* package
-    /// name, so an npm-aliased entry (`"odd-alias": "npm:is-odd@3.0.1"`)
-    /// carries `name = "odd-alias"` while the patch is keyed
-    /// `is-odd@3.0.1`; the fallback is what lets the patch reach the
-    /// aliased install. Mirrors pnpm, which resolves patches on the
-    /// resolved manifest name and keeps no separate alias node.
+    /// This package's entry in a map that [`patch_groups::resolve_patched_by_version`] made,
+    /// with its key. That one settles which patch an alias gets.
     pub fn lookup_patch<'a, V>(&self, map: &'a BTreeMap<String, V>) -> Option<(String, &'a V)> {
         let spec_key = self.spec_key();
-        if let Some(value) = map.get(&spec_key) {
-            return Some((spec_key, value));
-        }
-        let registry_key = format!("{}@{}", self.registry_name(), self.version);
-        if registry_key != spec_key
-            && let Some(value) = map.get(&registry_key)
-        {
-            return Some((registry_key, value));
-        }
-        None
+        map.get(&spec_key).map(|value| (spec_key, value))
     }
 
     /// Exact approval key for non-registry package sources, and in a pnpm 12
@@ -1591,6 +1585,7 @@ mod locked_package_tests {
             bundled_packages: None,
             deprecated: None,
             applied_extension: None,
+            npm_patch: None,
         }
     }
 
@@ -1613,40 +1608,18 @@ mod locked_package_tests {
     }
 
     #[test]
-    fn lookup_patch_falls_back_to_registry_name_for_alias() {
-        // `"odd-alias": "npm:is-odd@3.0.1"` records name = alias,
-        // alias_of = registry name. The patch is declared against the
-        // registry identity, so the aliased entry must resolve it via
-        // the fallback (this is the discussion #1082 bug).
+    fn lookup_patch_takes_an_alias_by_its_folder() {
         let mut pkg = pkg();
         pkg.name = "odd-alias".to_string();
         pkg.version = "3.0.1".to_string();
         pkg.alias_of = Some("is-odd".to_string());
 
-        let map = BTreeMap::from([("is-odd@3.0.1".to_string(), "patch".to_string())]);
+        let mut map = BTreeMap::from([("is-odd@3.0.1".to_string(), "registry-patch")]);
+        assert_eq!(pkg.lookup_patch(&map), None);
+        map.insert("odd-alias@3.0.1".to_string(), "alias-patch");
         assert_eq!(
             pkg.lookup_patch(&map),
-            Some(("is-odd@3.0.1".to_string(), &"patch".to_string()))
-        );
-    }
-
-    #[test]
-    fn lookup_patch_prefers_alias_qualified_key_over_registry_key() {
-        // A patch declared against the alias identity wins over one
-        // declared against the registry identity — spec_key is tried
-        // first.
-        let mut pkg = pkg();
-        pkg.name = "odd-alias".to_string();
-        pkg.version = "3.0.1".to_string();
-        pkg.alias_of = Some("is-odd".to_string());
-
-        let map = BTreeMap::from([
-            ("odd-alias@3.0.1".to_string(), "alias-patch".to_string()),
-            ("is-odd@3.0.1".to_string(), "registry-patch".to_string()),
-        ]);
-        assert_eq!(
-            pkg.lookup_patch(&map),
-            Some(("odd-alias@3.0.1".to_string(), &"alias-patch".to_string()))
+            Some(("odd-alias@3.0.1".to_string(), &"alias-patch"))
         );
     }
 

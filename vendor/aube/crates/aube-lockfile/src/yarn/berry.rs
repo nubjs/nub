@@ -1573,6 +1573,7 @@ pub(crate) fn render_berry(
     let resolved_patched = crate::patch_groups::resolve_patched_by_version(
         &graph.patched_dependencies,
         &graph.packages,
+        crate::patch_groups::PatchNames::Registry,
     )
     .map_err(|e| match e {
         crate::patch_groups::PatchResolveError::InvalidRange(r) => {

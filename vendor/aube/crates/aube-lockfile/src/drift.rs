@@ -1,3 +1,4 @@
+use crate::patch_groups::{PatchKeyForm, classify_patch_key};
 use crate::{
     DepType, DirectDep, LocalSource, LockfileGraph, LockfileKind, Projects, SectionPrecedence,
     dep_type_label,
@@ -548,11 +549,9 @@ impl LockfileGraph {
     /// lockfile doesn't record, a moved patch path, or an edited
     /// patch file (hash mismatch) all mean the lockfile is stale.
     ///
-    /// Skipped entirely for lockfile formats that have no
-    /// patched-dependency construct (npm, yarn) — same rule as
-    /// [`kind_records_resolution_metadata`]: a `package-lock.json`
-    /// can never record the block, so comparing against it would
-    /// re-resolve (or frozen-fail) on every install. Hash comparison
+    /// Skipped for npm, whose lockfile records a patch with the package
+    /// ([`crate::LockedPackage::npm_patch`]), and for yarn, whose
+    /// lockfile Nub doesn't write. Hash comparison
     /// is also skipped for lockfile entries that never recorded a
     /// hash (bun.lock, pnpm v8's bare-path form) — those formats
     /// carry no hash to compare against.
@@ -595,8 +594,12 @@ impl LockfileGraph {
         }
         // Bun records only the patches that match an installed package.
         let selectors = effective_paths.keys().map(String::as_str);
-        let unused =
-            crate::patch_groups::unused_patch_keys(selectors, &self.packages).unwrap_or_default();
+        let unused = crate::patch_groups::unused_patch_keys(
+            selectors,
+            &self.packages,
+            crate::patch_groups::PatchNames::Registry,
+        )
+        .unwrap_or_default();
         for (selector, path) in effective_paths {
             match self.patched_dependencies.get(selector) {
                 None if unused.iter().any(|key| key.source_key == selector) => {}
@@ -690,6 +693,28 @@ impl LockfileGraph {
                     };
                 }
                 Some(_) => {}
+            }
+        }
+        // Earlier versions of this tool wrote a git package without its version, and the
+        // patch wouldn't find it.
+        for pkg in self.packages.values() {
+            if !matches!(pkg.local_source, Some(LocalSource::Git(_))) || !pkg.version_unrecorded {
+                continue;
+            }
+            let name = pkg.registry_name();
+            let goes_by_version = |selector: &&String| match classify_patch_key(selector) {
+                Ok(PatchKeyForm::Exact { name: of, .. } | PatchKeyForm::Range { name: of, .. }) => {
+                    of == name
+                }
+                _ => false,
+            };
+            if let Some(selector) = effective_hashes.keys().find(goes_by_version) {
+                return DriftStatus::Stale {
+                    reason: format!(
+                        "patchedDependencies.{selector}: the lockfile lacks the version of {name}, \
+                         which comes from a git repository"
+                    ),
+                };
             }
         }
         DriftStatus::Fresh
@@ -4430,6 +4455,40 @@ mod drift_tests {
             graph.check_patched_dependencies_drift(LockfileKind::Pnpm, &map(&[]), &map(&[])),
             DriftStatus::Stale { .. }
         ));
+    }
+
+    /// pnpm writes the version of a git package beside its address. A folder has none there.
+    #[test]
+    fn a_patched_git_package_needs_its_version_in_the_lockfile() {
+        let git = "git+ssh://git@git.example.com/acme/dep.git#abc";
+        let git = LocalSource::parse(git, Path::new("")).unwrap();
+        let folder = LocalSource::Directory("dep".into());
+        for (source, is_recorded, selector, fresh) in [
+            (&git, false, "dep@1.0.0", false),
+            (&git, false, "dep@^1.0.0", false),
+            (&git, false, "dep", true),
+            (&git, false, "other@1.0.0", true),
+            (&git, true, "dep@1.0.0", true),
+            (&folder, false, "dep@1.0.0", true),
+        ] {
+            let mut dep = LockedPackage::without_version("dep", source.clone());
+            dep.version_unrecorded = !is_recorded;
+            let hashes = map(&[(selector, "abc123")]);
+            let graph = LockfileGraph {
+                patched_dependency_hashes: hashes.clone(),
+                packages: BTreeMap::from([(dep.dep_path.clone(), dep)]),
+                ..Default::default()
+            };
+            let paths = map(&[(selector, "dep.patch")]);
+            for kind in [LockfileKind::Pnpm, LockfileKind::Aube] {
+                let status = graph.check_patched_dependencies_drift(kind, &paths, &hashes);
+                assert_eq!(
+                    status == DriftStatus::Fresh,
+                    fresh,
+                    "{selector}: {status:?}"
+                );
+            }
+        }
     }
 
     #[test]

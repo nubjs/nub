@@ -961,8 +961,17 @@ fn records_same_config(kind: LockfileKind, a: &LockfileGraph, b: &LockfileGraph)
                 && extended(packages) == extended(&b.packages)
         }
         LockfileKind::Npm | LockfileKind::NpmShrinkwrap => {
+            fn patched(
+                packages: &BTreeMap<String, LockedPackage>,
+            ) -> BTreeMap<String, &crate::NpmPatch> {
+                let packages = packages.values();
+                packages
+                    .filter_map(|pkg| Some((pkg.source_key(), pkg.npm_patch.as_deref()?)))
+                    .collect()
+            }
             let hash = &b.npm_header.package_extensions_hash;
             npm_header.package_extensions_hash == *hash
+                && patched(packages) == patched(&b.packages)
                 && b.unlinked_members.is_empty()
                 && *nested_peers == b.nested_peers
                 && a.npm_copies() == b.npm_copies()

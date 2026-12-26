@@ -2776,6 +2776,37 @@ fn test_write_byte_identical_to_native_npm_with_importer_peers() {
     }
 }
 
+/// npm 12.2.3's lockfile of a project that patches a dependency, a package below two others,
+/// and one by a range: each has the patch in its entry, and the version is 4.
+#[test]
+fn test_write_byte_identical_to_native_npm_with_patches() {
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/npm-native-patched.json");
+    let original = std::fs::read_to_string(&fixture)
+        .unwrap()
+        .replace("\r\n", "\n");
+    let graph = parse(&fixture).unwrap();
+    let manifest: aube_manifest::PackageJson = serde_json::from_str(
+        r#"{
+            "name": "p",
+            "version": "1.0.0",
+            "dependencies": {
+                "react": "18.3.1",
+                "react-dom": "18.3.1",
+                "use-sync-external-store": "1.2.0"
+            }
+        }"#,
+    )
+    .unwrap();
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    write(tmp.path(), &graph, &manifest).unwrap();
+    let written = std::fs::read_to_string(tmp.path()).unwrap();
+    assert!(
+        written == original,
+        "expected:\n{original}\ngot:\n{written}"
+    );
+}
+
 /// npm formats a lockfile as it finds the project's `package.json`, whatever
 /// the lockfile it replaces had: with its indentation and line ending, or with
 /// two spaces and `\n` where that is on one line.

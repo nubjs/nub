@@ -2147,7 +2147,7 @@ fn manifest_extensions(
     let has_newer_lockfile = || match dialect {
         ExtensionDialect::Npm => ["npm-shrinkwrap.json", "package-lock.json"]
             .iter()
-            .any(|name| npm::records_extensions(&dir.join(name))),
+            .any(|name| npm::is_from_npm_12(&dir.join(name))),
         ExtensionDialect::Bun => bun::records_extensions(&dir.join("bun.lock")),
     };
     if is_older && !has_newer_lockfile() {
