@@ -94,7 +94,7 @@ pub(super) fn guard_against_foreign_importers(
         format!(
             "lockfile already records importers from other projects ({}); \
              aube does not yet support multi-project shared lockfiles outside a workspace. \
-             Use a `pnpm-workspace.yaml` workspace, or point each project at its own `--lockfile-dir`.",
+             Use a `pnpm-workspace.yaml` workspace, or give each project a `lockfileDir` of its own.",
             foreign.join(", ")
         ),
     ))
