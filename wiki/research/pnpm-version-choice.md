@@ -229,7 +229,7 @@ The peers of a package that is only there as an optional peer are settled after 
 
 - The resolver asks for each range before it looks for a version that is already settled. It remembers the first package that led to each one, and what the lockfile has in that place.
 - What the resolve and the lockfile have at hand mostly settles it. Metadata is read only if a manifest's range could prefer a version that nothing has yet, or if two versions at hand weigh the same, so adding a package whose dependencies are all locked asks the registry for that package alone.
-- The bundled primer ([[metadata-primer]]) and cached metadata can lack a version. They only confirm the one that is ahead, and the registry decides everything else.
+- Cached metadata can lack a version. It only confirms the one that is ahead, and the registry decides everything else.
 - pnpm reads the manifest of every locked package that it reaches by a new way. Nub does so only if some reason speaks for another version than the locked one, since that one is sure to win otherwise.
 - A resolve has one copy of each package for the whole workspace until its peers are bound. `RecordedPeers` therefore reads from the lockfile what each project had, and `LockedPlaces` which packages pnpm 12 takes whole.
 - The peer pass follows the lockfile from each project down, so it knows what every package had in its place. pnpm 11.8 to 11.29 lose that place for a provider without dependencies when they hoist the same version again, and move the peer then. Nub leaves it.
@@ -251,3 +251,4 @@ Revision history.
 - 2026-12-25 — Added which of two versions with the same weight comes first in each release.
 - 2026-12-25 — Corrected what pnpm 12 does without `auto-install-peers`, where all releases but the first ones were said to drop the peer.
 - 2026-12-25 — Added what the recorded version of a catalog's entry counts for.
+- 2026-12-25 — Nub no longer embeds registry metadata, so cached metadata is the only kind that can lack a version.

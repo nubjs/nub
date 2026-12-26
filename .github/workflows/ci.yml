@@ -849,20 +849,6 @@ jobs:
           cp -R node_modules/@oxc-project/runtime runtime/node_modules/@oxc-project/
           cp -R node_modules/@petamoriken/float16 runtime/node_modules/@petamoriken/
           cp -R node_modules/jsbi node_modules/urlpattern-polyfill runtime/node_modules/
-      # Without the typosquat corpus, aube-resolver/build.rs ships an EMPTY primer and
-      # says so only in a cargo warning — the binary then falls back to network
-      # packument fetches at exit 0, which would silently turn any install benchmark
-      # run against this artifact into a measurement of the network. AUBE_REQUIRE_PRIMER
-      # on the build below turns that warning into a hard failure; this step supplies
-      # what it then demands. Same pair as mac-build.yml, and the reason is the same.
-      - name: Generate typosquat popularity corpus
-        run: |
-          set -euo pipefail
-          cd vendor/aube
-          node scripts/generate-primer.mjs \
-            --top 1 \
-            --out "$RUNNER_TEMP/primer-discard.json" \
-            --popular-names-out crates/aube-resolver/data/popular-top100000-v1.json
       - name: Build + stage release nub-native addon
         shell: bash
         run: |
@@ -871,8 +857,6 @@ jobs:
           mkdir -p runtime/addons
           cp target/release/libnub_native.dylib runtime/addons/nub-native.node
       - name: Build release nub (--features embed-runtime)
-        env:
-          AUBE_REQUIRE_PRIMER: "1"
         run: cargo build -p nub-cli --release --features embed-runtime
       # The libsui signing-determinism test is `cfg(target_vendor = "apple")`, and the
       # per-OS launcher step in the test job reaches macOS only on push:main and

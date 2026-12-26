@@ -255,17 +255,8 @@ impl MinimumReleaseAge {
     /// falls back rather than fail, so it takes them.
     pub fn undated(&self) -> UndatedVersions {
         match self.undated {
-            UndatedVersions::Refused => self.undated_in_primer(),
+            UndatedVersions::Refused if !self.strict => UndatedVersions::Passed,
             undated => undated,
-        }
-    }
-
-    /// The same for the bundled metadata, whose gaps say nothing about the registry.
-    pub(crate) fn undated_in_primer(&self) -> UndatedVersions {
-        if self.strict {
-            UndatedVersions::Refused
-        } else {
-            UndatedVersions::Passed
         }
     }
 

@@ -292,34 +292,19 @@ impl<'a> ResolveDriver<'a> {
             return Ok(best.map(|(version, _)| version));
         }
         let package = task.package();
-        self.await_packument(&package, &task.range).await?;
-        // The primer and a cached copy can lack a version, so that both only confirm the one
-        // that is ahead.
-        let (packument, times) = loop {
-            let Some(packument) = self.resolver.cache.get(&package) else {
-                return Ok(best.map(|(version, _)| version));
-            };
-            let times = PublishTimes::read(packument, self.undated_versions(&package));
-            let is_ahead = |(version, _): &(String, u64)| {
-                times.clear(version, self.cutoff_of(task, version))
-                    || !packument.versions.contains_key(version)
-                        && !self.fetcher.is_primer_seeded(&package)
-            };
-            if is_settled && best.as_ref().is_some_and(is_ahead) {
-                return Ok(best.map(|(version, _)| version));
-            }
-            if !self.fetcher.is_primer_seeded(&package) {
-                break (packument, times);
-            }
-            let replaced = self
-                .fetcher
-                .replace_primer(&package, &mut self.resolver.cache);
-            match replaced.await {
-                // Without a network the primer's word on the equals has to do.
-                Err(Error::Registry(..)) if has_equal => {}
-                replaced => replaced?,
-            }
+        self.await_packument(&package).await?;
+        let Some(packument) = self.resolver.cache.get(&package) else {
+            return Ok(best.map(|(version, _)| version));
         };
+        let times = PublishTimes::read(packument, self.undated_versions());
+        // A cached copy can lack a version, so that it only confirms the one that is ahead.
+        let is_ahead = |(version, _): &(String, u64)| {
+            times.clear(version, self.cutoff_of(task, version))
+                || !packument.versions.contains_key(version)
+        };
+        if is_settled && best.as_ref().is_some_and(is_ahead) {
+            return Ok(best.map(|(version, _)| version));
+        }
         let clears = |version: &str| times.clear(version, self.cutoff_of(task, version));
         let published = packument.versions.keys().map(String::as_str);
         let published = published.filter(|version| {

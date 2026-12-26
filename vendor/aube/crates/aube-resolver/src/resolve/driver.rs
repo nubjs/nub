@@ -51,9 +51,8 @@ use crate::named_registry::{abandoned_packages, is_from, misplaced_packages};
 use crate::peer_context::{OwnPath, PickedPeers, ProjectCopies, names_a_path, peers_in_scope};
 use crate::platform::{DeclaredBy, LeftOut, leave_out_what_needs, required_packages};
 use crate::semver_util::{
-    AgeGateCause, AgeVerdict, PickResult, PublishTimes, Regime, classify_regime,
-    highest_stable_version, is_newer, is_semver_range, normalize_range, peer_version_range,
-    pick_version, range_resolves_via_dist_tag, sparse_pick_needs_refetch, version_satisfies,
+    AgeGateCause, AgeVerdict, PickResult, PublishTimes, highest_stable_version, is_newer,
+    is_semver_range, normalize_range, peer_version_range, pick_version, version_satisfies,
 };
 use crate::unfetched::{AddedLater, Gap, Unfetched};
 use crate::workspace_spec::range_binds_member;
@@ -215,9 +214,6 @@ pub(crate) struct ResolveDriver<'a> {
     /// Borrowed set of names present in the existing lockfile. See
     /// [`Self::may_be_reused`].
     existing_names: FxHashSet<&'a str>,
-    /// The range each package was first wanted for, which a primer seed is
-    /// judged by when it lands.
-    first_ranges: FxHashMap<RegistryPackage, String>,
     /// By-name index over `existing`'s packages. Collapses the three
     /// per-task `existing.packages.values().find(..)` scans (lockfile
     /// reuse, the `locked_version` hint, local-source integrity) from
@@ -655,7 +651,6 @@ impl<'a> ResolveDriver<'a> {
             importer_member_links: BTreeMap::new(),
             abandoned,
             existing_names,
-            first_ranges: FxHashMap::default(),
             locked_index,
             locked_commits,
             reached_in_lockfile: Default::default(),
@@ -815,7 +810,7 @@ impl<'a> ResolveDriver<'a> {
     /// popped. What a named registry is asked for is among them, also by an
     /// override, which can apply below a package that is yet to be read.
     fn seed_initial_prefetches(&mut self) {
-        let mut wanted: Vec<(RegistryPackage, String)> = Vec::new();
+        let mut wanted: Vec<RegistryPackage> = Vec::new();
         let names_registries = !self.resolver.client.named_registries().is_empty();
         if names_registries {
             let rules = self.resolver.override_rules.iter();
@@ -823,15 +818,16 @@ impl<'a> ResolveDriver<'a> {
                 let name = &rule.target.name;
                 let spec = rule.replacement.as_deref();
                 let spec = spec.and_then(|spec| self.expand_catalog(name, spec));
-                wanted.extend(spec.and_then(|spec| self.named_request(name, &spec)));
+                let asked = spec.and_then(|spec| self.named_request(name, &spec));
+                wanted.extend(asked.map(|(package, _)| package));
             }
         }
         for task in self.queue.iter() {
             if names_registries
                 && let Some(spec) = self.asked_range(task)
-                && let Some(asked) = self.named_request(&task.name, &spec)
+                && let Some((package, _)) = self.named_request(&task.name, &spec)
             {
-                wanted.push(asked);
+                wanted.push(package);
                 continue;
             }
             if self.range_at_root(task).is_some() {
@@ -863,12 +859,11 @@ impl<'a> ResolveDriver<'a> {
             {
                 continue;
             }
-            wanted.push((package, task.range.clone()));
+            wanted.push(package);
         }
-        for (package, range) in wanted {
+        for package in wanted {
             if !self.may_be_reused(package.name()) && !self.resolver.cache.contains_key(&package) {
                 self.fetcher.ensure_fetch(&package, false);
-                self.first_ranges.entry(package).or_insert(range);
             }
         }
     }
@@ -959,8 +954,8 @@ impl<'a> ResolveDriver<'a> {
                 Missing::Refused(_) => {}
                 Missing::Unfetched {
                     wanted,
-                    error: Error::NoMatch(_),
-                } => {
+                    error: error @ Error::NoMatch(_),
+                } if !error.is_unanswered() => {
                     if is_new && unfetched_optionals != UnfetchedOptionals::Ignored {
                         tracing::warn!(
                             code = aube_codes::warnings::WARN_AUBE_SKIPPED_OPTIONAL_NO_MATCHING_VERSION,
@@ -1023,14 +1018,11 @@ impl<'a> ResolveDriver<'a> {
     /// Gated *only* on in-flight + cache — callers that want to skip
     /// prefetching names already covered by the lockfile check
     /// [`Self::may_be_reused`] explicitly before invoking this.
-    fn ensure_fetch(&mut self, package: &RegistryPackage, range: &str) {
+    fn ensure_fetch(&mut self, package: &RegistryPackage) {
         let force_refresh = self.trust_histories.contains_key(package);
         let needs_full = !self.resolver.cache.contains_key(package) || force_refresh;
         let key = FetchKey::Full(package.clone());
         if needs_full && !self.failed_fetches.contains_key(&key) {
-            self.first_ranges
-                .entry(package.clone())
-                .or_insert_with(|| range.to_string());
             self.fetcher.ensure_fetch(package, force_refresh);
         }
     }
@@ -1054,7 +1046,7 @@ impl<'a> ResolveDriver<'a> {
         } else if !self.may_be_reused(name)
             && self.resolver.is_prefetchable(name, range, self.members)
         {
-            self.ensure_fetch(&self.plain_package(name), range);
+            self.ensure_fetch(&self.plain_package(name));
         }
     }
 
@@ -1125,7 +1117,7 @@ impl<'a> ResolveDriver<'a> {
         let parent = parent.and_then(|key| self.resolved.get_mut(key));
         let is_own = parent.as_deref().is_none_or(crate::trust::is_local);
         let unfetched_optionals = self.resolver.unfetched_optionals;
-        let is_unanswered = matches!(error, Error::Registry(..));
+        let is_unanswered = error.is_unanswered();
         if unfetched_optionals.stops(is_own && is_unanswered, is_locked) {
             return Err(Error::UnfetchedOptional {
                 wanted,
@@ -1135,7 +1127,7 @@ impl<'a> ResolveDriver<'a> {
         }
         match &error {
             // The registry has other versions. What nobody ever had, nobody misses.
-            Error::NoMatch(_) => {
+            Error::NoMatch(_) if !is_unanswered => {
                 if unfetched_optionals != UnfetchedOptionals::Ignored {
                     tracing::warn!(
                         code = aube_codes::warnings::WARN_AUBE_SKIPPED_OPTIONAL_NO_MATCHING_VERSION,
@@ -1347,14 +1339,10 @@ impl<'a> ResolveDriver<'a> {
 
 impl<'a> ResolveDriver<'a> {
     /// Wait until the packument of `package` is there, or can't be had.
-    async fn await_packument(
-        &mut self,
-        package: &RegistryPackage,
-        range: &str,
-    ) -> Result<(), Error> {
+    async fn await_packument(&mut self, package: &RegistryPackage) -> Result<(), Error> {
         let fetch = FetchKey::Full(package.clone());
         while !self.cache_satisfies(package, None) && !self.failed_fetches.contains_key(&fetch) {
-            self.ensure_fetch(package, range);
+            self.ensure_fetch(package);
             self.record_next_fetch(package).await?;
         }
         Ok(())
@@ -1371,17 +1359,6 @@ impl<'a> ResolveDriver<'a> {
             Some(Ok((key, Ok((package, packument, source, trust_history))))) => {
                 if let FetchKey::Exact(exact, _) = &key {
                     self.failed_fetches.remove(&FetchKey::Full(exact.clone()));
-                }
-                if let FetchSource::Primer { sparse } = source {
-                    if self.primer_seed_will_be_refetched(&package, &packument, sparse) {
-                        // Picks are made one at a time, so a request that waits
-                        // for its pick overlaps with no other.
-                        self.fetcher.ensure_fetch(&package, true);
-                        self.fetcher.fetched += 1;
-                        return Ok(());
-                    }
-                    self.fetcher
-                        .note_primer_seeded(package.clone(), super::fetch::PrimerSeed { sparse });
                 }
                 if source == FetchSource::Network {
                     self.fetcher.live.insert(package.clone());
@@ -1453,138 +1430,10 @@ impl<'a> ResolveDriver<'a> {
         Some((package.ok()?, parent.version.clone()))
     }
 
-    /// Decide whether a primer-seeded `Found` pick must be refetched
-    /// live before we trust it (the always-on pick-site freshness gate).
-    /// Only consulted when the pick came from the bundled primer (checked
-    /// by the caller).
-    ///
-    /// Returns `true` (refetch) when the resolved spec was a dist-tag
-    /// (the offline seed's tag pointer may be stale — see below), when
-    /// the pick is at the live frontier (`Current`) and the offline seed
-    /// is stale for the active cutoff, or when a `SoftFrozen` pick
-    /// coincides with `trustPolicy=NoDowngrade` (the sparse-seed
-    /// fail-open hazard). Returns `false` (accept the offline pick) for
-    /// frozen picks whose history is settled. See the big comment on the
-    /// matching arm in the pick loop for the full rationale.
-    #[allow(clippy::too_many_arguments)]
-    fn primer_pick_needs_refetch(
-        &self,
-        packument: &aube_registry::Packument,
-        picked_version: &str,
-        range_str: &str,
-        cutoff_for_pkg: Option<&str>,
-        pick_lowest: bool,
-        preferred: &[&str],
-        sparse_seed: bool,
-    ) -> bool {
-        let range_is_dist_tag = range_resolves_via_dist_tag(packument, range_str);
-        // A dist-tag (`latest`, `next`, a custom tag) is a MUTABLE pointer
-        // the publisher can repoint between builds. The primer bakes the
-        // tag's value at build time, and `classify_regime` — which keys
-        // freshness on the picked version's position in the version
-        // history — cannot see that the *pointer* moved: the baked
-        // `dist_tags.latest` is itself the frontier of the seed, so a
-        // stale `latest` always classifies as `Current` with nothing
-        // newer beside it, and (absent a cutoff) the `Current` arm below
-        // would accept it. That is issue #135: a binary built when
-        // `vite@latest` = 8.0.16 keeps resolving `"vite": "latest"` to
-        // 8.0.16 long after the registry repointed `latest` to 8.1.0
-        // (`aube update` served the stale primer pick; `aube install`'s
-        // fresh-resolve refetched, so the two diverged and `update`
-        // downgraded). Refetch unconditionally so the tag is re-read live.
-        if range_is_dist_tag {
-            return true;
-        }
-        // An age-pruned seed has holes in settled history, so the regime
-        // argument below ("a refetch could never surface a newer
-        // satisfying version") does not hold when the range could match
-        // a version the prune dropped above the pick.
-        if sparse_seed
-            && sparse_pick_needs_refetch(
-                packument,
-                picked_version,
-                range_str,
-                pick_lowest,
-                preferred,
-            )
-        {
-            return true;
-        }
-        match classify_regime(packument, picked_version) {
-            // Live edge: refetch only if the offline seed predates the
-            // active cutoff (the staleness the legacy gate keyed on,
-            // now scoped to just the frontier pick that can actually be
-            // wrong). No cutoff active → nothing can be stale → accept.
-            Regime::Current => cutoff_for_pkg.is_some_and(|c| !crate::primer::covers_cutoff(c)),
-            // Settled history below a newer major: trustworthy for the
-            // version pick, BUT the no-downgrade check needs the older
-            // trusted neighbors the truncated seed may have dropped —
-            // so refetch when that policy is active. Otherwise accept.
-            Regime::SoftFrozen => self.resolver.dependency_policy.trust_check.is_some(),
-            // Settled history within the same major: a refetch could
-            // never surface a newer satisfying version, and the seed's
-            // window covers the relevant neighbors. Always accept.
-            Regime::HardFrozen => false,
-        }
-    }
-
-    /// What the age limit does with the versions of `package` that its metadata doesn't
-    /// date.
-    fn undated_versions(&self, package: &RegistryPackage) -> UndatedVersions {
-        match &self.resolver.minimum_release_age {
-            Some(age) if self.fetcher.is_primer_seeded(package) => age.undated_in_primer(),
-            Some(age) => age.undated(),
-            None => UndatedVersions::Refused,
-        }
-    }
-
-    /// Whether the pick from a primer seed that just landed will be refetched, going
-    /// by the range the package was first wanted for. When another range is picked
-    /// first, a wrong guess costs time or a request: the pick reads the registry's
-    /// answer, as it does without a primer.
-    fn primer_seed_will_be_refetched(
-        &self,
-        package: &RegistryPackage,
-        packument: &aube_registry::Packument,
-        sparse: bool,
-    ) -> bool {
-        // The other modes' cutoffs and directions, and a locked version, are
-        // known at the pick only.
-        if self.resolver.resolution_mode != ResolutionMode::Highest
-            || self.resolver.client.network_mode() != NetworkMode::Online
-            || self.existing_names.contains(package.name())
-        {
-            return false;
-        }
-        let Some(range) = self.first_ranges.get(package) else {
-            return false;
-        };
+    /// What the age limit does with versions that their package's metadata doesn't date.
+    fn undated_versions(&self) -> UndatedVersions {
         let age = self.resolver.minimum_release_age.as_ref();
-        let cutoff = self.published_by.as_deref();
-        let pick = pick_version(
-            packument,
-            range,
-            &[],
-            false,
-            cutoff,
-            None,
-            age.is_none_or(|age| age.strict),
-            age.map_or_else(Default::default, MinimumReleaseAge::undated_in_primer),
-            |version, parsed| age.is_some_and(|age| age.exempts(package.name(), version, parsed)),
-        );
-        let PickResult::Found(picked) = pick else {
-            return true;
-        };
-        (self.packument_need.needs_time() && !packument.time.contains_key(&picked.version))
-            || self.primer_pick_needs_refetch(
-                packument,
-                &picked.version,
-                range,
-                cutoff,
-                false,
-                &[],
-                sparse,
-            )
+        age.map_or(UndatedVersions::Refused, MinimumReleaseAge::undated)
     }
 
     /// Direct deps in time-based and lowest-direct modes pick the lowest
@@ -1823,7 +1672,7 @@ impl<'a> ResolveDriver<'a> {
             if let Some(version) = exact_optional_version {
                 self.ensure_exact_optional_fetch(&package, version);
             } else {
-                self.ensure_fetch(&package, &task.range);
+                self.ensure_fetch(&package);
             }
             self.record_next_fetch(&package).await?;
         }
@@ -1966,7 +1815,7 @@ impl<'a> ResolveDriver<'a> {
             let packument = self.resolver.cache.get(&package).ok_or_else(|| {
                 Error::Registry(registry_name.clone(), "packument not in cache".to_string())
             })?;
-            let undated = self.undated_versions(&package);
+            let undated = self.undated_versions();
             let range = match &chosen {
                 Some(version) => version,
                 None if prefers_release && highest_stable_version(packument).is_some() => ">=0.0.0",
@@ -1984,89 +1833,6 @@ impl<'a> ResolveDriver<'a> {
                 is_age_exempt,
             );
             match pick {
-                // A primer-seeded pick that satisfies the range still
-                // needs a live full-packument fetch when `needs_time`
-                // is on and the seed carries no publish time for the
-                // picked version: the bundled primer's `time` data is
-                // sparse, and without it the graph's `time:` map (and
-                // every consumer of it — the `defaultTrust` floor, the
-                // lockfile round-trip) silently drops the entry. The
-                // refetch only fires once per package (it consumes the
-                // primer-seeded flag), so a registry whose full
-                // packument also lacks the time is not retried.
-                PickResult::Found(meta)
-                    if self.packument_need.needs_time()
-                        && !packument.time.contains_key(&meta.version)
-                        && self.fetcher.is_primer_seeded(&package) =>
-                {
-                    self.fetcher
-                        .replace_primer(&package, &mut self.resolver.cache)
-                        .await?;
-                }
-                // Pick-site freshness gate — the always-on correctness
-                // layer beneath the primer TTL. Only the top-level TTL
-                // (`primer_within_ttl`, unlimited by default) decides
-                // whether the primer is consulted at all; once a name is
-                // primer-seeded, *this* arm decides per-pick whether the
-                // offline pick must be refetched live, keyed on the
-                // picked version's regime.
-                //
-                // This is the fix for the cold-install regression: the
-                // legacy fetch-time `covers_cutoff` gate keyed freshness
-                // on the primer *build date*, so once the moving
-                // `published_by` cutoff overtook it (~24h post-build),
-                // every primer hit was suppressed and a cold install
-                // went all-network. The regime of the *picked version*
-                // is the right key instead:
-                //
-                //  - FROZEN (a higher minor in the same major exists →
-                //    HardFrozen; only a higher major exists →
-                //    SoftFrozen): the slice we picked from is immutable
-                //    history — a refetch could never surface a *newer*
-                //    satisfying version than what we already hold, so we
-                //    serve the offline primer pick indefinitely.
-                //    Cooling is NOT bypassed: the age cutoff was already
-                //    applied inside `pick_version` against the primer's
-                //    own `time` map, so a `minimumReleaseAge` floor still
-                //    holds. This is a correctness fix, not a security
-                //    weakening.
-                //
-                //  - CURRENT (the pick sits at the visible frontier —
-                //    nothing newer in the packument we hold): a newer
-                //    publish could exist upstream that the offline seed
-                //    can't see, so we KEEP the freshness gate — if the
-                //    seed is stale (`covers_cutoff` false for the active
-                //    cutoff) we refetch live before trusting it.
-                //
-                //  - SOFT-FROZEN + trustPolicy=NoDowngrade: conservative
-                //    posture-preserving exception. `check_no_downgrade`
-                //    scans *older* versions of the packument for stronger
-                //    trust evidence; on a truncated primer seed an older
-                //    trusted version may be ABSENT, so the check
-                //    silently fails open. A HardFrozen pick is deep
-                //    enough in settled history that the seed's window
-                //    still covers the relevant neighbors, but a
-                //    SoftFrozen pick (a maintenance line under a newer
-                //    major) is exactly where the seed is most likely to
-                //    have dropped the older trusted release — so we
-                //    refetch rather than trust the sparse offline seed.
-                //    Security posture is never weakened by the new path.
-                PickResult::Found(meta)
-                    if self.fetcher.is_primer_seeded(&package)
-                        && self.primer_pick_needs_refetch(
-                            packument,
-                            &meta.version,
-                            range,
-                            cutoff_for_pkg,
-                            pick_lowest,
-                            &preferred,
-                            self.fetcher.primer_seed_is_sparse(&package),
-                        ) =>
-                {
-                    self.fetcher
-                        .replace_primer(&package, &mut self.resolver.cache)
-                        .await?;
-                }
                 // Whatever led to the version first had it checked.
                 PickResult::Found(meta)
                     if sibling.is_none()
@@ -2078,14 +1844,6 @@ impl<'a> ResolveDriver<'a> {
                     return Ok(());
                 }
                 PickResult::Found(meta) => break meta.clone(),
-                PickResult::AgeGated(_) | PickResult::NoMatch
-                    if self.fetcher.is_primer_seeded(&package) =>
-                {
-                    self.fetcher
-                        .replace_primer(&package, &mut self.resolver.cache)
-                        .await?;
-                    self.trust_histories.remove(&package);
-                }
                 PickResult::AgeGated(_) if chosen.is_some() => chosen = None,
                 PickResult::AgeGated(_) | PickResult::NoMatch if sibling.is_some() => {
                     let member = sibling.expect("checked by the guard");
@@ -2119,9 +1877,9 @@ impl<'a> ResolveDriver<'a> {
                             ))));
                         }
                         (None, _) => {
-                            return Err(Error::NoMatch(Box::new(error::build_no_match(
-                                &task, packument,
-                            ))));
+                            let mode = self.resolver.client.network_mode();
+                            let err = error::build_no_match(&task, packument, mode);
+                            return Err(Error::NoMatch(Box::new(err)));
                         }
                     }
                 }
@@ -2153,15 +1911,16 @@ impl<'a> ResolveDriver<'a> {
                 // fatal on purpose — that's a supply-chain signal the
                 // user opted into, not a package the registry lacks.
                 PickResult::NoMatch => {
-                    let details = error::build_no_match(&task, packument);
-                    return self.go_without(&task, Error::NoMatch(Box::new(details)));
+                    let mode = self.resolver.client.network_mode();
+                    let err = error::build_no_match(&task, packument, mode);
+                    return self.go_without(&task, Error::NoMatch(Box::new(err)));
                 }
             }
         };
         let packument = self.resolver.cache.get(&package).ok_or_else(|| {
             Error::Registry(registry_name.clone(), "packument not in cache".to_string())
         })?;
-        let undated = self.undated_versions(&package);
+        let undated = self.undated_versions();
         let mut picked_ref = prefer_non_vulnerable_pick(
             task.registry_name(),
             packument,
@@ -2742,7 +2501,7 @@ impl<'a> ResolveDriver<'a> {
                     self.members,
                 )
             {
-                self.ensure_fetch(&self.plain_package(dep_name), dep_range);
+                self.ensure_fetch(&self.plain_package(dep_name));
             }
             self.queue.push_back(ResolveTask::transitive(
                 dep_name.clone(),
@@ -3642,7 +3401,7 @@ impl<'a> ResolveDriver<'a> {
                     .resolver
                     .is_prefetchable(dep_name.as_str(), dep_range, self.members)
             {
-                self.ensure_fetch(&self.plain_package(dep_name), dep_range);
+                self.ensure_fetch(&self.plain_package(dep_name));
             }
             // Park, don't enqueue: bound only after the main tree drains
             // (see `deferred_auto_peers` / the drain in `bfs_loop`), so the
@@ -5813,7 +5572,7 @@ impl<'a> ResolveDriver<'a> {
             while !self.resolver.cache.contains_key(package)
                 && !self.failed_fetches.contains_key(&full)
             {
-                self.ensure_fetch(package, version);
+                self.ensure_fetch(package);
                 self.record_next_fetch(package).await?;
             }
             let key = FetchKey::Exact(package.clone(), version.to_string());

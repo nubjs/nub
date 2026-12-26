@@ -607,39 +607,21 @@ impl ResolveDriver<'_> {
             return Ok(false);
         }
         let package = task.package();
-        self.await_packument(&package, &task.range).await?;
-        loop {
-            let Some(packument) = self.resolver.cache.get(&package) else {
-                return Ok(false);
-            };
-            let times = PublishTimes::read(packument, self.undated_versions(&package));
-            let is_new = !times.clear(version, self.cutoff_of(task, version));
-            if !is_new || !self.fetcher.is_primer_seeded(&package) {
-                return Ok(is_new);
-            }
-            self.fetcher
-                .replace_primer(&package, &mut self.resolver.cache)
-                .await?;
-        }
+        self.await_packument(&package).await?;
+        let Some(packument) = self.resolver.cache.get(&package) else {
+            return Ok(false);
+        };
+        let times = PublishTimes::read(packument, self.undated_versions());
+        Ok(!times.clear(version, self.cutoff_of(task, version)))
     }
 
     /// Whether the registry has a version in the range of `task`.
     async fn is_offered(&mut self, task: &ResolveTask) -> Result<bool, Error> {
         let package = task.package();
-        self.await_packument(&package, &task.range).await?;
-        loop {
-            let packument = self.resolver.cache.get(&package);
-            let mut versions = packument.into_iter().flat_map(|it| it.versions.keys());
-            if versions.any(|version| version_satisfies(version, &task.range)) {
-                return Ok(true);
-            }
-            if !self.fetcher.is_primer_seeded(&package) {
-                return Ok(false);
-            }
-            self.fetcher
-                .replace_primer(&package, &mut self.resolver.cache)
-                .await?;
-        }
+        self.await_packument(&package).await?;
+        let packument = self.resolver.cache.get(&package);
+        let mut versions = packument.into_iter().flat_map(|it| it.versions.keys());
+        Ok(versions.any(|version| version_satisfies(version, &task.range)))
     }
 }
 

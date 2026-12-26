@@ -327,9 +327,7 @@ fn package_lookup_error(error: aube_registry::Error) -> miette::Report {
 }
 
 pub(crate) fn package_not_found_error(name: String) -> miette::Report {
-    let corpus = aube_resolver::popular_package_names_are_ranked()
-        .then(aube_resolver::popular_package_names);
-    package_not_found_error_with_corpus(name, corpus)
+    package_not_found_error_with_corpus(name, aube_resolver::popular_package_names())
 }
 
 pub(crate) fn package_not_found_error_with_corpus(
@@ -1052,16 +1050,9 @@ struct PackageNameSuggestion {
 }
 
 async fn similar_name_gate(names: &[String], prompt: &LowDownloadPrompt) -> miette::Result<()> {
-    // The gate reads ABSENCE from the corpus as "nobody installs this", which
-    // only holds for the real 100,000-name list. Builds without it fall back to
-    // the metadata-primer names — alphabetical, and 100 entries in dev or 2000 in
-    // release — where absence means nothing and the reported "top-100,000
-    // popularity rank #N" is an alphabetical position. Refusing an install on
-    // that is worse than not checking.
-    if !aube_resolver::popular_package_names_are_ranked() {
+    let Some(corpus) = aube_resolver::popular_package_names() else {
         return Ok(());
-    }
-    let corpus = aube_resolver::popular_package_names();
+    };
     for name in names {
         let Some(suggestion) = find_similar_package_name(name, corpus) else {
             continue;
@@ -1858,8 +1849,10 @@ mod tests {
         // The corpus is live download data, and a squat that ranks into it is a
         // package by design (`lodahs` did, at #95918). Take a misspelling the
         // corpus doesn't hold, so this checks the embedded data rather than
-        // which squats are popular this week.
-        let corpus = aube_resolver::popular_package_names();
+        // which squats are popular this week. A build without network has none.
+        let Some(corpus) = aube_resolver::popular_package_names() else {
+            return;
+        };
         let held = |name: &str| corpus.lines().any(|n| n == name);
         assert!(
             held("lodash"),

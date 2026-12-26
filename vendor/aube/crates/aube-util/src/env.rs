@@ -148,7 +148,7 @@ pub fn embedder_env(suffix: &str) -> Option<std::ffi::OsString> {
 ///
 /// This is the deliberate, minimal exception to the debug-toggle gate: the
 /// handful of knobs a host legitimately wants under its OWN brand — the cache
-/// dir, the fetch concurrency, the primer TTL — rather than hidden. Distinct
+/// dir and the fetch concurrency — rather than hidden. Distinct
 /// from [`embedder_env`]: that family vanishes under an embedder with no
 /// `env_prefix`; this family follows the host's `config_env_prefix`, so a host
 /// reads its own brand for exactly these knobs and the branded `AUBE_*` form is
@@ -175,48 +175,6 @@ pub fn config_env(suffix: &str) -> Option<std::ffi::OsString> {
 pub fn diag_env(suffix: &str) -> Option<std::ffi::OsString> {
     let prefix = embedder().diag_env_prefix?;
     std::env::var_os(format!("{prefix}_{suffix}"))
-}
-
-/// Parse a primer-TTL env value into an *override* of the embedder's default.
-///
-/// Returns:
-/// - `None` — the value is unset/empty/unrecognized; the caller keeps the
-///   embedder's `primer_ttl` default.
-/// - `Some(None)` — an explicit *unlimited* TTL (`0`, `unlimited`, `inf`,
-///   `infinite`, `never`); the primer never expires.
-/// - `Some(Some(d))` — a finite duration, e.g. `30d`, `720h`, `45m`, `90s`.
-///
-/// A bare integer with no unit is read as *seconds* (so `0` → unlimited, any
-/// other bare number → that many seconds). Units: `s` seconds, `m` minutes,
-/// `h` hours, `d` days, `w` weeks. Case-insensitive, surrounding whitespace
-/// trimmed. An unparseable value falls through to `None` (embedder default) —
-/// a typo never silently disables or un-disables the primer.
-pub fn parse_primer_ttl(value: Option<&str>) -> Option<Option<std::time::Duration>> {
-    use std::time::Duration;
-    let raw = value?.trim();
-    if raw.is_empty() {
-        return None;
-    }
-    let lower = raw.to_ascii_lowercase();
-    if matches!(
-        lower.as_str(),
-        "0" | "unlimited" | "inf" | "infinite" | "never"
-    ) {
-        return Some(None);
-    }
-    // Split a trailing alphabetic unit off the leading numeric magnitude.
-    let split = raw.find(|c: char| !c.is_ascii_digit()).unwrap_or(raw.len());
-    let (num, unit) = raw.split_at(split);
-    let n: u64 = num.parse().ok()?;
-    let secs = match unit.trim().to_ascii_lowercase().as_str() {
-        "" | "s" | "sec" | "secs" | "second" | "seconds" => n,
-        "m" | "min" | "mins" | "minute" | "minutes" => n.checked_mul(60)?,
-        "h" | "hr" | "hrs" | "hour" | "hours" => n.checked_mul(3600)?,
-        "d" | "day" | "days" => n.checked_mul(86_400)?,
-        "w" | "wk" | "wks" | "week" | "weeks" => n.checked_mul(604_800)?,
-        _ => return None,
-    };
-    Some(Some(Duration::from_secs(secs)))
 }
 
 /// Whether this runs in CI. Where `CI` is set to anything, it decides that alone, and
@@ -606,52 +564,6 @@ mod tests {
                 Some(std::ffi::OsStr::new("/tmp/p.json")),
             );
         });
-    }
-
-    /// `parse_primer_ttl` distinguishes the three outcomes the gate needs:
-    /// unset/typo → keep the embedder default (`None`); explicit-unlimited →
-    /// `Some(None)`; a unit'd duration → `Some(Some(d))`. A bare integer is
-    /// seconds, and `0` is the unlimited sentinel, not a zero-second TTL.
-    #[test]
-    fn parse_primer_ttl_classifies_unlimited_finite_and_default() {
-        use std::time::Duration;
-        // Unset / empty / unrecognized → embedder default.
-        assert_eq!(parse_primer_ttl(None), None);
-        assert_eq!(parse_primer_ttl(Some("")), None);
-        assert_eq!(parse_primer_ttl(Some("   ")), None);
-        assert_eq!(parse_primer_ttl(Some("garbage")), None);
-        assert_eq!(parse_primer_ttl(Some("30x")), None); // unknown unit
-        // Explicit unlimited.
-        assert_eq!(parse_primer_ttl(Some("0")), Some(None));
-        assert_eq!(parse_primer_ttl(Some("unlimited")), Some(None));
-        assert_eq!(parse_primer_ttl(Some("INF")), Some(None));
-        assert_eq!(parse_primer_ttl(Some("never")), Some(None));
-        // Finite durations.
-        assert_eq!(
-            parse_primer_ttl(Some("90")),
-            Some(Some(Duration::from_secs(90)))
-        );
-        assert_eq!(
-            parse_primer_ttl(Some("45m")),
-            Some(Some(Duration::from_secs(45 * 60)))
-        );
-        assert_eq!(
-            parse_primer_ttl(Some("720h")),
-            Some(Some(Duration::from_secs(720 * 3600)))
-        );
-        assert_eq!(
-            parse_primer_ttl(Some("30d")),
-            Some(Some(Duration::from_secs(30 * 86_400)))
-        );
-        assert_eq!(
-            parse_primer_ttl(Some(" 2w ")),
-            Some(Some(Duration::from_secs(2 * 604_800)))
-        );
-        // 30d and 720h are the same window.
-        assert_eq!(
-            parse_primer_ttl(Some("30d")),
-            parse_primer_ttl(Some("720h"))
-        );
     }
 
     /// The pnpm-compat env family (`pnpm_config_*` / `PNPM_CONFIG_*`) is

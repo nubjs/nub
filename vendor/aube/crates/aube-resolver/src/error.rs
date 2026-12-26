@@ -4,11 +4,11 @@ use crate::semver_util::{highest_stable_version, star_as_latest};
 use crate::trust::{MissingTimeDetails, TrustDowngradeDetails};
 use crate::{AgeGateCause, AgeLimit, MinimumReleaseAge, ResolveTask, UndatedVersions};
 use aube_codes::errors::*;
-use aube_registry::Packument;
+use aube_registry::{NetworkMode, Packument};
 
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum Error {
-    #[error("no version of {} matches range `{}`", .0.name, .0.range)]
+    #[error("{}", format_no_match(.0))]
     NoMatch(Box<NoMatchDetails>),
     #[error(
         "no version of {} matching {} {}",
@@ -170,6 +170,8 @@ pub struct NoMatchDetails {
     /// beta / rc builds. Help text steers them toward `name@next` or a
     /// prerelease range.
     pub only_prereleases: bool,
+    /// Only the cache was asked, so the registry may well have such a version.
+    pub is_offline: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -249,6 +251,16 @@ pub struct ExoticSubdepDetails {
 }
 
 impl Error {
+    /// Whether it's unknown if the registry has what was asked for: the request failed, or
+    /// only the cache was asked.
+    pub(crate) fn is_unanswered(&self) -> bool {
+        match self {
+            Self::Registry(..) => true,
+            Self::NoMatch(d) => d.is_offline,
+            _ => false,
+        }
+    }
+
     /// Whether the limit for new versions or the trust policy refuses a version.
     pub(crate) fn is_refusal(&self) -> bool {
         matches!(
@@ -294,6 +306,7 @@ impl Error {
 impl miette::Diagnostic for Error {
     fn code<'a>(&'a self) -> Option<Box<dyn std::fmt::Display + 'a>> {
         Some(Box::new(match self {
+            Self::NoMatch(d) if d.is_offline => ERR_AUBE_OFFLINE,
             Self::NoMatch(_) => ERR_AUBE_NO_MATCHING_VERSION,
             Self::AgeGate(_) => ERR_AUBE_NO_MATURE_MATCHING_VERSION,
             Self::ReleaseAgeMissingTime(_) => ERR_AUBE_RELEASE_AGE_MISSING_TIME,
@@ -324,6 +337,7 @@ impl miette::Diagnostic for Error {
 
     fn help<'a>(&'a self) -> Option<Box<dyn std::fmt::Display + 'a>> {
         match self {
+            Self::NoMatch(d) if d.is_offline => Some(Box::new(format_not_cached_help(d))),
             Self::NoMatch(d) => Some(Box::new(format_no_match_help(d))),
             Self::AgeGate(d) => Some(Box::new(format_age_gate_help(d))),
             Self::ReleaseAgeMissingTime(d) => Some(Box::new(format_undated_help(d))),
@@ -476,18 +490,26 @@ fn format_trust_missing_time_help(d: &MissingTimeDetails) -> String {
 /// the original package.json spec (if rewritten by catalog/override/
 /// alias), and a sample of the highest non-prerelease versions so the
 /// diagnostic can tell the user how close they were.
-pub(crate) fn build_no_match(task: &ResolveTask, packument: &Packument) -> NoMatchDetails {
+pub(crate) fn build_no_match(
+    task: &ResolveTask,
+    packument: &Packument,
+    mode: NetworkMode,
+) -> NoMatchDetails {
     NoMatchDetails {
         name: task.name.clone(),
         importer: task.importer.clone(),
         ancestors: task.ancestors.to_vec(),
         original_spec: task.original_specifier.clone(),
-        ..no_match_for(&task.range, packument)
+        ..no_match_for(&task.range, packument, mode)
     }
 }
 
 /// What [`build_no_match`] says of `packument`, whoever asks for `range`.
-pub(crate) fn no_match_for(range: &str, packument: &Packument) -> NoMatchDetails {
+pub(crate) fn no_match_for(
+    range: &str,
+    packument: &Packument,
+    mode: NetworkMode,
+) -> NoMatchDetails {
     let mut stable: Vec<(node_semver::Version, &str)> = Vec::new();
     let mut prerelease: Vec<(node_semver::Version, &str)> = Vec::new();
     for v in packument.versions.keys() {
@@ -529,6 +551,7 @@ pub(crate) fn no_match_for(range: &str, packument: &Packument) -> NoMatchDetails
         available,
         total_versions: packument.versions.len(),
         only_prereleases,
+        is_offline: mode == NetworkMode::Offline,
     }
 }
 
@@ -673,6 +696,27 @@ fn format_no_match_help(d: &NoMatchDetails) -> String {
     s
 }
 
+const OFFLINE_HELP: &str = "`--offline` uses only what earlier installs left in the cache — run the command once without it";
+
+fn format_no_match(d: &NoMatchDetails) -> String {
+    let NoMatchDetails { name, range, .. } = d;
+    match d.is_offline {
+        true => format!("offline: no version of {name} in the local cache matches `{range}`"),
+        false => format!("no version of {name} matches range `{range}`"),
+    }
+}
+
+fn format_not_cached_help(d: &NoMatchDetails) -> String {
+    let mut s = String::new();
+    push_importer(&mut s, &d.importer);
+    push_chain(&mut s, &d.ancestors, &d.name);
+    if !d.available.is_empty() {
+        s.push_str(&format!("known versions: {}\n", d.available.join(", ")));
+    }
+    s.push_str(OFFLINE_HELP);
+    s
+}
+
 fn format_age_gate_help(d: &AgeGateDetails) -> String {
     let mut s = String::new();
     push_importer(&mut s, &d.importer);
@@ -796,12 +840,10 @@ pub(crate) fn format_registry_help_for(
         s.push_str(&format!("package: {name}\n"));
     }
     let help: &str = match kind {
+        RegistryErrorKind::Offline => OFFLINE_HELP,
         RegistryErrorKind::NetworkDenied => {
             s.push_str(&aube_util::agent_sandbox::network_denied_help_for(sandbox));
             return s;
-        }
-        RegistryErrorKind::Offline => {
-            "`--offline` uses only what earlier installs left in the cache — run the command once without it"
         }
         RegistryErrorKind::Tarball => {
             "tarball download or integrity check failed — try `aube store prune` to clear the cache; if the lockfile references a tarball that moved, delete the lockfile entry for this package and re-resolve"

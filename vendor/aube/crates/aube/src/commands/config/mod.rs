@@ -508,8 +508,8 @@ fn read_env_entries() -> Vec<(String, String)> {
     // embedder gains its brand for exactly this knob and not for aube's whole
     // branded-alias surface. Reporting it here keeps `config get cache-dir`
     // honest about the value the install will use. It is a single-member
-    // special case on purpose — the other two config-env knobs
-    // (`CONCURRENCY`, `PRIMER_TTL`) are not settings-table settings, so a
+    // special case on purpose — the other config-env knob
+    // (`CONCURRENCY`) is not a settings-table setting, so a
     // general mapping would be machinery for a set of one.
     if let Some(raw) = aube_util::env::config_env("CACHE_DIR")
         && let Some(raw) = raw.to_str()

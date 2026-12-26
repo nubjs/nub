@@ -1046,9 +1046,8 @@ pub(crate) fn resolved_cache_dir_with_ctx(
     // rather than introducing one. Under an embedder with its own
     // `config_env_prefix` it is the ONLY spelling that reaches the cache:
     // aube's branded alias is gated off by `env_prefix = None`, and the host's
-    // form (`NUB_CACHE_DIR`) is not in the table, so without this the resolver
-    // primer — which reads `config_env` directly — was the knob's sole
-    // consumer and the cache it names silently ignored it (#654).
+    // form (`NUB_CACHE_DIR`) is not in the table, so without this the cache it
+    // names silently ignores it (#654).
     // `cacheDir` carries no `managedPolicy`, so returning early here skips no
     // hardening pass. A setting that grows one must not be short-circuited
     // this way, and the assert is what turns that from a note into a tripwire:

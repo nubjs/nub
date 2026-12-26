@@ -590,11 +590,11 @@ aube stores all packuments in a single flat directory (unlike pnpm's per-host la
     cmd path help="Print the directory used for metadata and policy caches." effect=read {
         flag "-h --help" help="Print help" action=help builtin=#true
     }
-    cmd prune help="Remove stale extracted primer files from the metadata cache." effect=write {
-        flag --age-days help="Minimum age in days before an old primer file is removed." default="30" {
+    cmd prune help="Delete files that older versions left in the metadata cache." effect=write {
+        flag --age-days help="Delete files older than this many days." default="30" {
             arg <AGE_DAYS>
         }
-        flag --dry-run help="Do not actually delete anything."
+        flag --dry-run help="Print what would be deleted without deleting it."
         flag "-h --help" help="Print help" action=help builtin=#true
     }
     cmd view help="View the cached metadata for a single package." effect=read {

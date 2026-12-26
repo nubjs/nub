@@ -54,14 +54,13 @@
 ///   separately by `read_branded_settings_env = false`. The diagnostics `DIAG_*`
 ///   knobs are split out onto `diag_env_prefix` so nub can expose THEM under its
 ///   own brand without re-admitting this whole family — see below.)
-/// - `config_env_prefix` = `Some("NUB")` — nub's three FIRST-CLASS config knobs
+/// - `config_env_prefix` = `Some("NUB")` — nub's two FIRST-CLASS config knobs
 ///   are read under nub's own brand via `aube_util::env::config_env`:
-///   `NUB_CACHE_DIR` (the PM cache dir), `NUB_CONCURRENCY` (the tarball-fetch
-///   fan-out, the env override of the neutral `network-concurrency` setting),
-///   and `NUB_PRIMER_TTL` (the offline-primer staleness bound). These are the
-///   deliberate, minimal exception to the brand boundary: a handful of knobs nub
-///   legitimately owns under its own name. The corresponding `AUBE_*` forms are
-///   never read under nub.
+///   `NUB_CACHE_DIR` (the PM cache dir) and `NUB_CONCURRENCY` (the tarball-fetch
+///   fan-out, the env override of the neutral `network-concurrency` setting).
+///   These are the deliberate, minimal exception to the brand boundary: knobs
+///   nub legitimately owns under its own name. The corresponding `AUBE_*` forms
+///   are never read under nub.
 /// - `diag_env_prefix` = `Some("NUB")` — exposes aube's rich diagnostics layer
 ///   (per-phase/per-op spans, JSONL output, end-of-run summary table,
 ///   critical-path analyzer, `getrusage` kernel deltas) under nub's OWN brand
@@ -126,19 +125,6 @@
 ///   `NPM_CONFIG_*` aliases and bare external vars are unaffected. (Mirrors the
 ///   brand boundary on the settings-env surface — symmetric with nub's
 ///   `read_branded_pnpm_config` posture.)
-/// - `primer_ttl` = `None` (unlimited) — nub ships an evergreen offline
-///   metadata primer. The pick-site regime gate (a FROZEN pick is served from
-///   the primer, a live-frontier pick refetches when stale) is the always-on
-///   correctness layer; `primer_ttl` only governs whether the primer is
-///   consulted at all, keyed on the binary's age relative to the primer build
-///   date. `None` = never expire — frozen resolution data is immutable, so an
-///   aged binary's frozen picks are still correct ("evergreen" is just an ∞
-///   TTL). This replaces the old `primer_evergreen` boolean and its
-///   `AUBE_PRIMER_PICK_GATE` override. Cooling (`minimumReleaseAge`) is still
-///   enforced inside the pick against the primer's own `time` map regardless of
-///   TTL, so this is a cold-install correctness fix, not a security weakening. A
-///   user can set a finite `NUB_PRIMER_TTL` (e.g. `30d`) to make the primer
-///   expire after that window.
 /// - `tty_progress` = `true` — nub makes the in-place single-line animated
 ///   install bar its first-class UX on an interactive, non-CI terminal (the
 ///   `uv`-for-Node feel), instead of standalone aube's append-only default.
@@ -206,7 +192,6 @@ pub(crate) const NUB: aube_util::Embedder = aube_util::Embedder {
     // user setting) vetoes GVS. Nub therefore no longer pushes `hoist=false`;
     // see `nub_setting_defaults`.
     gvs_over_default_hoist: true,
-    primer_ttl: None,
     // Cap aube's CPU-bound pools (linker rayon pool, tokio worker seed) to the
     // real cgroup CFS-CPU-quota budget on a constrained box; `None` on an
     // unconstrained box leaves them at full cores. Same detector the nub-side
@@ -425,7 +410,6 @@ const _: () = {
     assert!(!NUB.read_branded_settings_env);
     assert!(!NUB.gvs_incompatible_warning);
     assert!(NUB.gvs_over_default_hoist);
-    assert!(NUB.primer_ttl.is_none());
     assert!(NUB.tty_progress);
     assert!(matches!(NUB.trust_policy_ignore_after_default, Some(20160)));
     assert!(NUB.extra_settings_fingerprint.is_some());

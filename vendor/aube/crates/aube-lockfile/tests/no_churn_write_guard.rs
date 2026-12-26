@@ -50,7 +50,6 @@ static NO_CHURN_TOOL: Embedder = Embedder {
     read_branded_settings_env: true,
     gvs_incompatible_warning: true,
     gvs_over_default_hoist: false,
-    primer_ttl: None,
     cpu_budget: None,
     run_child: None,
     tty_progress: false,

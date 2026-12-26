@@ -25,7 +25,7 @@ pub use aube_util::overrides as override_rule;
 mod package_ext;
 mod peer_context;
 pub mod platform;
-mod primer;
+mod popular_names;
 mod recorded_extensions;
 mod resolve;
 mod semver_util;
@@ -66,10 +66,7 @@ pub use peer_context::{
     remove_auto_installed_peers, repair_lockfile_peers, resolve_lockfile_peers,
 };
 pub use platform::{OptionalFilter, SupportedArchitectures, is_supported};
-pub use primer::{
-    PruneStats as PrimerPruneStats, popular_package_names, popular_package_names_are_ranked,
-    prune_cache as prune_primer_cache,
-};
+pub use popular_names::popular_package_names;
 pub use recorded_extensions::RecordedExtensions;
 pub use resolve::set_manifest_fields;
 pub use semver_util::{
@@ -358,12 +355,6 @@ pub struct Resolver {
     registry_supports_time_field: bool,
     /// See [`Resolver::with_full_metadata`].
     full_metadata: bool,
-    /// Use the bundled metadata primer even when the configured
-    /// registry is not npmjs.org. Intended for npm-compatible mirrors
-    /// and controlled benchmarks; tarball URLs are rewritten to the
-    /// active registry before cache seeding so installs still fetch
-    /// package bytes from the configured source.
-    force_metadata_primer: bool,
     pub(crate) packument_network_concurrency: Option<usize>,
 }
 

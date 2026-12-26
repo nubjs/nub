@@ -540,142 +540,6 @@ pub(crate) fn star_as_latest<'r>(packument: &Packument, range_str: &'r str) -> &
     }
 }
 
-/// True when `range_str` is a dist-tag reference (`latest`, `next`, a
-/// custom tag) rather than a semver range — i.e. `pick_version` would
-/// resolve it through `packument.dist_tags` (or the bare-`latest`
-/// highest-stable fallback) instead of parsing it as a range.
-///
-/// A dist-tag is a *mutable pointer* the publisher can repoint at any
-/// time, so the primer's build-time snapshot of it cannot be trusted the
-/// way an immutable semver-range pick can: `classify_regime` (which keys
-/// freshness on the picked version's position in settled history) is the
-/// right gate for a range, but it has no way to see that a dist-tag's
-/// *target* moved on the registry since the binary was built. The
-/// pick-site freshness gate uses this to force a live refetch for any
-/// primer-seeded dist-tag pick. Mirrors the dist-tag branch in
-/// `pick_version`: a protocol-shaped spec is never a tag.
-#[inline]
-pub(crate) fn range_resolves_via_dist_tag(packument: &Packument, range_str: &str) -> bool {
-    if aube_semver::parse_range(normalize_range(range_str)).is_ok() {
-        return false;
-    }
-    if looks_like_protocol_range(range_str) {
-        return false;
-    }
-    packument.dist_tags.contains_key(range_str) || range_str == "latest"
-}
-
-/// Could a version the primer's age prune DROPPED be what the full
-/// packument picks for `range_str`? `packument` is the sparse seed and
-/// `picked_version` what `pick_version` chose from it.
-///
-/// The prune (`scripts/generate-primer.mjs`, `--prune-age-days`) keeps the
-/// highest version of every `major.minor` line (prereleases on their own
-/// line) and every dist-tag target, and drops other old versions. So a
-/// dropped version lies below the highest held version of a line the
-/// seed still holds, and a `^x` / `~x.y` pick, which lands on a line's
-/// highest, has nothing dropped above it. A range with an explicit upper
-/// bound (`<4.17.21` against lodash: 4.17.20 dropped, 4.16.6 held) can,
-/// and refetches.
-///
-/// Conservative wherever the seed cannot prove the pick: `pick_lowest`
-/// (the floor of a range is exactly what was dropped), a preferred version
-/// the seed does not hold, and a deprecated pick (`outranks` prefers any
-/// live version, so a dropped live one anywhere in the range beats it)
-/// refetch outright, so does anything unparseable, and the gap check is
-/// `Range::overlaps`, which compares bounds without npm's prerelease rule
-/// (npm's `intersects` would let a named prerelease of another patch of
-/// the line skip the refetch).
-pub(crate) fn sparse_pick_needs_refetch(
-    packument: &Packument,
-    picked_version: &str,
-    range_str: &str,
-    pick_lowest: bool,
-    preferred: &[&str],
-) -> bool {
-    let mut passed_over = preferred.iter().take_while(|it| **it != picked_version);
-    if pick_lowest || passed_over.any(|it| !packument.versions.contains_key(*it)) {
-        return true;
-    }
-    let Ok(picked) = node_semver::Version::parse(picked_version) else {
-        return true;
-    };
-    // An exact pin the seed holds is the full packument's pick too.
-    if node_semver::Version::parse(range_str.trim().trim_start_matches(['=', 'v']))
-        .is_ok_and(|pinned| pinned == picked)
-    {
-        return false;
-    }
-    if packument
-        .versions
-        .get(picked_version)
-        .is_some_and(|meta| meta.deprecated.is_some())
-    {
-        return true;
-    }
-    let Ok(range) = aube_semver::parse_range(normalize_range(range_str)) else {
-        return true;
-    };
-    // Highest held version per line, keyed `(major, minor, prerelease)`.
-    let mut lines: std::collections::BTreeMap<(u64, u64, bool), node_semver::Version> =
-        std::collections::BTreeMap::new();
-    for v in packument
-        .versions
-        .keys()
-        .filter_map(|v| node_semver::Version::parse(v).ok())
-    {
-        let slot = lines
-            .entry((v.major, v.minor, !v.pre_release.is_empty()))
-            .or_insert_with(|| v.clone());
-        if v > *slot {
-            *slot = v;
-        }
-    }
-    let picked_line = (picked.major, picked.minor, !picked.pre_release.is_empty());
-    for (&(major, minor, pre), highest) in &lines {
-        if *highest <= picked {
-            continue;
-        }
-        // Where a dropped version of this line could sit above the pick.
-        // `overlaps` compares bounds only, so a prerelease line is
-        // consulted just when the range names a prerelease of that
-        // `major.minor` — npm's rule for admitting one at all.
-        let gap = if (major, minor, pre) == picked_line {
-            format!(">{picked} <{highest}")
-        } else if pre {
-            if !range_names_prerelease_of(range_str, major, minor) {
-                continue;
-            }
-            format!(">={major}.{minor}.0-0 <{highest}")
-        } else if highest.patch == 0 {
-            continue;
-        } else {
-            format!(">={major}.{minor}.0 <{highest}")
-        };
-        match aube_semver::parse_range(&gap) {
-            Ok(gap) if range.overlaps(&gap) => return true,
-            Ok(_) => {}
-            Err(_) => return true,
-        }
-    }
-    false
-}
-
-fn range_names_prerelease_of(range_str: &str, major: u64, minor: u64) -> bool {
-    range_str
-        .split(|c: char| c.is_whitespace() || c == '|')
-        .map(|token| token.trim_start_matches(['<', '>', '=', '~', '^', 'v']))
-        .filter_map(|token| node_semver::Version::parse(token).ok())
-        .any(|v| !v.pre_release.is_empty() && v.major == major && v.minor == minor)
-}
-
-/// Walk the packument's versions and return the highest non
-/// prerelease version string. Used as the `latest` tag fallback
-/// when the registry response lacks `dist-tags.latest`. Some
-/// private mirrors and mid-publish races drop the tag briefly
-/// and returning NoMatch there would break `aube install foo` for
-/// no real reason. npm and pnpm both fall back to highest stable.
-#[inline]
 /// True when `range_str` carries a URL-scheme-shaped prefix and so must
 /// never reach the dist-tag fallback — workspace / catalog / file / link
 /// / npm-alias / jsr-alias / git / http(s), but also any scheme aube
@@ -694,6 +558,7 @@ fn range_names_prerelease_of(range_str: &str, major: u64, minor: u64) -> bool {
 /// followed by `:`. A bare dist-tag (`latest`, `next`, `beta-1`) has no
 /// colon and so is never blocked; this strengthens the existing guard
 /// without rejecting anything that legitimately resolved before.
+#[inline]
 fn looks_like_protocol_range(range_str: &str) -> bool {
     let Some(idx) = range_str.find(':') else {
         return false;
@@ -705,86 +570,12 @@ fn looks_like_protocol_range(range_str: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
 }
 
-/// Freshness regime of a picked version *relative to the rest of the
-/// packument we can see*. Used by the primer pick-site gate to decide
-/// whether an offline (primer-seeded) pick is safe to serve without a
-/// freshness refetch.
-///
-/// The intuition: a pick is "frozen" when newer releases already exist
-/// past it, so the registry can never produce a *newer* satisfying
-/// answer than what we already hold — the slice we picked from is
-/// immutable history and a refetch would change nothing. A pick is
-/// "current/live" when nothing newer exists past it, so the registry
-/// *could* have published a newer version since the primer was built
-/// and a stale offline pick would silently miss it.
-///
-/// `HardFrozen` (a higher minor exists in the same major) is the
-/// strongest signal — the user's caret range almost certainly would
-/// have moved to that higher minor were it reachable, so the fact that
-/// we picked below it means the range is pinned to an older line whose
-/// history is settled. `SoftFrozen` (only a higher *major* exists) is
-/// weaker: the next publish on the picked major line is still possible,
-/// but the existence of a whole newer major strongly implies the
-/// picked line is in maintenance, not active churn.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Regime {
-    /// A higher minor (or patch within a higher minor) exists in the
-    /// same major as the pick. History below it is settled.
-    HardFrozen,
-    /// No higher minor in the pick's major, but a higher major exists.
-    /// The picked line is plausibly in maintenance.
-    SoftFrozen,
-    /// The pick is at (or above) the visible frontier — nothing newer
-    /// exists in the packument we hold. A newer publish could exist
-    /// upstream that the offline seed can't see.
-    Current,
-}
-
-/// Classify the freshness regime of `picked_version` against the
-/// other versions present in `packument`. Pure + total: an unparseable
-/// pick, or one with no comparable peers, is treated as `Current`
-/// (the conservative/posture-preserving default — never assume frozen
-/// when we can't prove it).
-///
-/// Only *stable* (non-prerelease) versions are considered when scanning
-/// for "something higher exists", to match the way ranges resolve in
-/// practice — a dangling `2.0.0-rc.1` shouldn't make a `1.x` pick look
-/// frozen, nor should it count as a higher major over a stable `1.x`.
-#[inline]
-pub(crate) fn classify_regime(packument: &Packument, picked_version: &str) -> Regime {
-    let Ok(picked) = node_semver::Version::parse(picked_version) else {
-        return Regime::Current;
-    };
-    let mut higher_minor_same_major = false;
-    let mut higher_major = false;
-    for ver_str in packument.versions.keys() {
-        let Ok(v) = node_semver::Version::parse(ver_str) else {
-            continue;
-        };
-        // Ignore prereleases — they don't gate a stable pick's regime.
-        if !v.pre_release.is_empty() {
-            continue;
-        }
-        if v <= picked {
-            continue;
-        }
-        if v.major == picked.major {
-            // Strictly newer within the same major (higher minor, or a
-            // higher patch on a higher minor): hard-frozen evidence.
-            higher_minor_same_major = true;
-        } else if v.major > picked.major {
-            higher_major = true;
-        }
-    }
-    if higher_minor_same_major {
-        Regime::HardFrozen
-    } else if higher_major {
-        Regime::SoftFrozen
-    } else {
-        Regime::Current
-    }
-}
-
+/// Walk the packument's versions and return the highest non
+/// prerelease version string. Used as the `latest` tag fallback
+/// when the registry response lacks `dist-tags.latest`. Some
+/// private mirrors and mid-publish races drop the tag briefly
+/// and returning NoMatch there would break `aube install foo` for
+/// no real reason. npm and pnpm both fall back to highest stable.
 #[inline]
 pub(crate) fn highest_stable_version(packument: &Packument) -> Option<String> {
     let mut best: Option<(node_semver::Version, String)> = None;

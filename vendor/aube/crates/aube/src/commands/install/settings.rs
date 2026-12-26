@@ -587,10 +587,6 @@ fn resolve_registry_supports_time_field(ctx: &aube_settings::ResolveCtx<'_>) -> 
     aube_settings::resolved::registry_supports_time_field(ctx)
 }
 
-pub(crate) fn resolve_force_metadata_primer(ctx: &aube_settings::ResolveCtx<'_>) -> bool {
-    aube_settings::resolved::force_metadata_primer(ctx)
-}
-
 /// The `packageExtensions` an install applies, in precedence order: the
 /// project's and the compatibility databases, unless `ignoreCompatibilityDb`.
 pub(crate) fn resolve_package_extensions(
@@ -1479,7 +1475,6 @@ pub(crate) fn configure_resolver(
     let dedupe_peers = resolve_dedupe_peers(settings_ctx);
     let resolve_peers_from_workspace_root_opt = resolve_peers_from_workspace_root(settings_ctx);
     let registry_supports_time_field = resolve_registry_supports_time_field(settings_ctx);
-    let force_metadata_primer = resolve_force_metadata_primer(settings_ctx);
     // The full funnel, not the manifest-only reader: this is a filter input
     // like every other site, so an `.npmrc`-sourced object and a `--os`/`--cpu`
     // /`--libc` flag have to reach it too. Only the non-portable-lockfile arm
@@ -1613,7 +1608,6 @@ pub(crate) fn configure_resolver(
         .with_resolve_peers_from_workspace_root(resolve_peers_from_workspace_root_opt)
         .with_lockfile_per_project(resolve_lockfile_per_project(settings_ctx))
         .with_registry_supports_time_field(registry_supports_time_field)
-        .with_force_metadata_primer(force_metadata_primer)
         .with_supported_architectures(supported_architectures)
         .with_overrides(effective_overrides)
         .with_override_selection(aube_util::engine_context().override_selections[0])

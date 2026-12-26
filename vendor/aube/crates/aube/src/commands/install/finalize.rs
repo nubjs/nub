@@ -986,6 +986,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
         }
         phase_timings.record("sweep", phase_start.elapsed());
     }
+    crate::commands::cache::tidy_unpacked_metadata();
 
     let elapsed = start.elapsed();
     tracing::debug!(

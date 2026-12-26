@@ -1,5 +1,5 @@
 use super::*;
-use aube_registry::{Dist, Packument, VersionMetadata};
+use aube_registry::{Dist, NetworkMode, Packument, VersionMetadata};
 use aube_util::overrides::{Above, Section};
 use aube_workspace::Members;
 use miette::Diagnostic;
@@ -44,6 +44,7 @@ fn no_match_help_renders_context() {
         available: vec!["1.0.1".into(), "1.0.0".into(), "0.1.0".into()],
         total_versions: 3,
         only_prereleases: false,
+        is_offline: false,
     }));
     let help = err.help().expect("help set").to_string();
     assert!(help.contains("importer: packages/app"));
@@ -63,6 +64,7 @@ fn no_match_help_flags_empty_packument() {
         available: vec![],
         total_versions: 0,
         only_prereleases: false,
+        is_offline: false,
     }));
     let help = err.help().expect("help set").to_string();
     assert!(help.contains("packument has no versions"));
@@ -80,6 +82,7 @@ fn no_match_help_flags_prerelease_only_packument() {
         available: vec!["2.0.0-rc.3".into(), "2.0.0-rc.2".into()],
         total_versions: 2,
         only_prereleases: true,
+        is_offline: false,
     }));
     let help = err.help().expect("help set").to_string();
     assert!(help.contains("no stable versions published"));
@@ -202,7 +205,7 @@ fn build_no_match_falls_back_to_prereleases() {
         names_registry: false,
         override_decided: false,
     };
-    let d = build_no_match(&task, &packument);
+    let d = build_no_match(&task, &packument, NetworkMode::Online);
     assert!(d.only_prereleases);
     assert_eq!(d.total_versions, 2);
     assert_eq!(
@@ -1335,80 +1338,6 @@ fn test_pick_version_prefers_locked() {
 }
 
 #[test]
-fn classify_regime_hard_frozen_when_higher_minor_in_same_major() {
-    // Picking 1.0.0 while 1.1.0 / 1.2.0 exist: the same-major line has
-    // moved on, so history below is settled — a refetch can't surface a
-    // newer satisfying answer for `~1.0`.
-    use crate::semver_util::{Regime, classify_regime};
-    let packument = make_packument("foo", &["1.0.0", "1.1.0", "1.2.0", "2.0.0"], "2.0.0");
-    assert_eq!(classify_regime(&packument, "1.0.0"), Regime::HardFrozen);
-}
-
-#[test]
-fn classify_regime_soft_frozen_when_only_higher_major_exists() {
-    // Picking the top of the 1.x line while a 2.x exists: no higher
-    // minor in-major, but a whole newer major — maintenance line.
-    use crate::semver_util::{Regime, classify_regime};
-    let packument = make_packument("foo", &["1.0.0", "1.2.0", "2.0.0", "2.1.0"], "2.1.0");
-    assert_eq!(classify_regime(&packument, "1.2.0"), Regime::SoftFrozen);
-}
-
-#[test]
-fn classify_regime_current_at_the_frontier() {
-    // Picking the highest stable version: nothing newer is visible, so
-    // a newer upstream publish the offline seed can't see is possible.
-    use crate::semver_util::{Regime, classify_regime};
-    let packument = make_packument("foo", &["1.0.0", "1.1.0", "1.2.0"], "1.2.0");
-    assert_eq!(classify_regime(&packument, "1.2.0"), Regime::Current);
-}
-
-#[test]
-fn classify_regime_ignores_prereleases() {
-    // A dangling `2.0.0-rc.1` must not make a stable 1.x pick look
-    // soft-frozen, nor should it count as a higher major: the frontier
-    // for regime purposes is the highest *stable* release.
-    use crate::semver_util::{Regime, classify_regime};
-    let packument = make_packument("foo", &["1.0.0", "1.1.0", "2.0.0-rc.1"], "1.1.0");
-    assert_eq!(classify_regime(&packument, "1.1.0"), Regime::Current);
-}
-
-#[test]
-fn classify_regime_unparseable_pick_is_current() {
-    // Total + conservative: an unparseable pick can't be proven frozen,
-    // so it defaults to Current (keeps the freshness gate).
-    use crate::semver_util::{Regime, classify_regime};
-    let packument = make_packument("foo", &["1.0.0"], "1.0.0");
-    assert_eq!(
-        classify_regime(&packument, "not-a-version"),
-        Regime::Current
-    );
-}
-
-#[test]
-fn range_resolves_via_dist_tag_detection() {
-    use crate::semver_util::range_resolves_via_dist_tag;
-    let mut packument = make_packument("foo", &["1.0.0", "2.0.0"], "2.0.0");
-    packument
-        .dist_tags
-        .insert("next".to_string(), "2.0.0".to_string());
-
-    // Dist-tags: `latest` (always, even absent the tag) + any tag the
-    // packument carries.
-    assert!(range_resolves_via_dist_tag(&packument, "latest"));
-    assert!(range_resolves_via_dist_tag(&packument, "next"));
-    // Semver ranges are never dist-tags.
-    assert!(!range_resolves_via_dist_tag(&packument, "^1.0.0"));
-    assert!(!range_resolves_via_dist_tag(&packument, "1.2.3"));
-    assert!(!range_resolves_via_dist_tag(&packument, "*"));
-    // An unknown bareword that isn't a published tag is not a dist-tag
-    // (pick_version returns NoMatch for it; it must not force a refetch).
-    assert!(!range_resolves_via_dist_tag(&packument, "beta"));
-    // Protocol-shaped specs are never tags (dependency-confusion guard).
-    assert!(!range_resolves_via_dist_tag(&packument, "workspace:*"));
-    assert!(!range_resolves_via_dist_tag(&packument, "evil:steal"));
-}
-
-#[test]
 fn test_pick_version_locked_out_of_range() {
     let packument = make_packument("foo", &["1.0.0", "2.0.0"], "2.0.0");
     // Locked version doesn't satisfy range, should pick highest match
@@ -1854,9 +1783,7 @@ async fn minimum_release_age_fetches_full_packument_directly() {
 /// `time:` PERSISTENCE (still time-based-only, gated at the write site).
 /// A future `git merge upstream/main` that re-narrows
 /// `should_keep_in_memory_times` would re-break the floor; this test
-/// catches it. Uses a direct mock registry (no primer path) so it
-/// exercises the normal pick-site recording, not the primer-refetch
-/// heal the sibling test covers.
+/// catches it.
 #[tokio::test]
 async fn highest_mode_with_minimum_release_age_keeps_in_memory_times() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -2043,764 +1970,6 @@ async fn minimum_release_age_holds_without_full_packument_cache() {
         "the fresh 1.1.0 must stay behind the minimumReleaseAge cutoff \
          even without the full-packument cache"
     );
-    server.abort();
-    let _ = std::fs::remove_dir_all(base);
-}
-
-/// Regression: a primer-seeded pick that satisfies the range must still
-/// record the package's publish time when `minimumReleaseAge` is active.
-/// The bundled primer's `time` data is sparse, so a primer hit could
-/// leave `graph.times` empty for an aged stable package — silently
-/// disabling every `time:` consumer (the `defaultTrust` build floor, the
-/// lockfile round-trip). The resolver must refetch the full packument to
-/// recover the time. Found via the brand-sweep gate (esbuild floored on
-/// the warm install only, ignored on the fresh one) 2026-06-10.
-#[tokio::test]
-async fn primer_seeded_pick_records_publish_time_for_the_age_floor() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    // Pick a real primer entry whose seed carries NO publish time for
-    // its latest version AND has no runtime deps for it — exactly the
-    // shape that strands the floor, while staying resolvable against a
-    // single-package mock registry. An empty primer or an
-    // all-times-present primer leaves nothing to regress, so skip
-    // honestly (matching `bundled_primer_loads`).
-    let Some((name, version)) = crate::primer::names().find_map(|name| {
-        let pkt = crate::primer::get(name)?.packument();
-        let latest = pkt.dist_tags.get("latest")?;
-        let meta = pkt.versions.get(latest)?;
-        (!pkt.time.contains_key(latest)
-            && meta.dependencies.is_empty()
-            && meta.optional_dependencies.is_empty()
-            && meta.peer_dependencies.is_empty())
-        .then(|| (name.to_string(), latest.clone()))
-    }) else {
-        return;
-    };
-
-    // The mock registry serves a full packument for that exact
-    // (name, version) WITH a time entry — the data the resolver must
-    // recover by refetching past the time-less primer seed.
-    let mut full = make_packument(&name, &[&version], &version);
-    full.modified = Some("2024-01-01T00:00:00.000Z".to_string());
-    full.time
-        .insert(version.clone(), "2024-01-01T00:00:00.000Z".to_string());
-    let full_body = serde_json::to_vec(&full).unwrap();
-
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let registry = format!("http://{}/", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move {
-        loop {
-            let Ok((mut socket, _)) = listener.accept().await else {
-                break;
-            };
-            let full_body = full_body.clone();
-            tokio::spawn(async move {
-                let mut buf = vec![0_u8; 4096];
-                let _ = socket.read(&mut buf).await;
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-                    full_body.len()
-                );
-                socket.write_all(response.as_bytes()).await.unwrap();
-                socket.write_all(&full_body).await.unwrap();
-            });
-        }
-    });
-
-    let base = std::env::temp_dir().join(format!(
-        "aube-resolver-primer-time-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(base.join("packuments")).unwrap();
-    std::fs::create_dir_all(base.join("packuments-full")).unwrap();
-
-    let client = Arc::new(aube_registry::client::RegistryClient::new(&registry));
-    // `force_metadata_primer` routes the non-default mock registry
-    // through the primer; a long window keeps the cutoff old enough
-    // that the primer is eligible (covers_cutoff) so the primer seeds
-    // the pick — the exact path that strands the time.
-    let mut resolver = Resolver::new(client)
-        .with_packument_cache(base.join("packuments"))
-        .with_packument_full_cache(base.join("packuments-full"))
-        .with_force_metadata_primer(true)
-        .with_minimum_release_age(Some(MinimumReleaseAge {
-            limit: AgeLimit::Minutes(10 * 365 * 24 * 60),
-            ..Default::default()
-        }));
-    let mut manifest = PackageJson::default();
-    manifest.dependencies.insert(name.clone(), version.clone());
-
-    let graph = resolver.resolve(&manifest, None).await.expect("resolve");
-
-    assert!(
-        graph
-            .times
-            .values()
-            .any(|t| t.as_str() == "2024-01-01T00:00:00.000Z"),
-        "primer-seeded pick of {name}@{version} dropped its publish time \
-         from graph.times (the defaultTrust floor would fail closed): {:?}",
-        graph.times
-    );
-
-    server.abort();
-    let _ = std::fs::remove_dir_all(base);
-}
-
-/// Empirical proof that the cold-install "24h self-disable" regression is
-/// fixed by the always-on pick-site gate + default-unlimited primer TTL,
-/// observed via *registry hit count* against a request-counting mock
-/// registry. The bundled primer's `AUBE_PRIMER_GENERATED_AT` is baked at
-/// build time (the primer data file's mtime). The active `minimumReleaseAge`
-/// cutoff is `now - minutes`, so:
-///
-///   - a LARGE window (cutoff far in the past) → simulates a freshly-built
-///     binary (cutoff predates the build);
-///   - a 24h window (cutoff = now - 1 day) → once the binary is older than
-///     ~24h, `now - 1day` lands AFTER `generated_at` → simulates the aged
-///     binary, the case the legacy fetch-site gate used to self-disable on.
-///
-/// Both cases must now serve a FROZEN pick from the primer with NO registry
-/// hit: the pick-site gate is the always-on correctness layer, and the
-/// default primer TTL is unlimited, so an aged binary's frozen picks stay
-/// offline (evergreen) — the cold-install fix.
-#[tokio::test]
-async fn primer_serves_frozen_pick_offline_even_on_an_aged_binary() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    // Pick a real primer entry that is FROZEN (a newer version exists past
-    // the version a `^picked` range would resolve to) and resolves
-    // standalone (latest has no runtime/peer/optional deps). Frozen is
-    // what the pick-gate serves offline; standalone keeps the mock
-    // single-package. Skip honestly on an empty primer.
-    let Some((name, range, picked)) = crate::primer::names().find_map(|name| {
-        let pkt = crate::primer::get(name)?.packument();
-        // Collect parseable stable versions, ascending.
-        let mut stable: Vec<node_semver::Version> = pkt
-            .versions
-            .keys()
-            .filter_map(|v| node_semver::Version::parse(v).ok())
-            .filter(|v| v.pre_release.is_empty())
-            .collect();
-        stable.sort();
-        // Need a version in the SAME major with a strictly-higher minor
-        // *present in the primer's slice* — so `classify_regime` (which
-        // runs against the primer packument under the gate) sees the
-        // pick as HardFrozen. Pin the range to that exact lower version
-        // (`=lower`) so the pick is deterministic and leaves the higher
-        // minor sitting above it.
-        let lower = stable.iter().find(|low| {
-            stable
-                .iter()
-                .any(|hi| hi.major == low.major && hi.minor > low.minor)
-        })?;
-        let picked_str = lower.to_string();
-        let meta = pkt.versions.get(&picked_str)?;
-        (meta.dependencies.is_empty()
-            && meta.optional_dependencies.is_empty()
-            && meta.peer_dependencies.is_empty())
-        .then(|| (name.to_string(), format!("={picked_str}"), picked_str))
-    }) else {
-        return;
-    };
-
-    // A request-counting registry. Any request that reaches it means the
-    // primer did NOT serve the pick. The body is a full packument the
-    // resolver could resolve `range` against, so the test never errors —
-    // it only measures whether the network was touched.
-    fn spawn_counting_registry(
-        full_body: Vec<u8>,
-    ) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
-        let hits = Arc::new(AtomicUsize::new(0));
-        let seen = hits.clone();
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let addr = listener.local_addr().unwrap();
-        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
-        let registry = format!("http://{addr}/");
-        let server = tokio::spawn(async move {
-            loop {
-                let Ok((mut socket, _)) = listener.accept().await else {
-                    break;
-                };
-                seen.fetch_add(1, Ordering::Relaxed);
-                let full_body = full_body.clone();
-                tokio::spawn(async move {
-                    let mut buf = vec![0_u8; 8192];
-                    let _ = socket.read(&mut buf).await;
-                    let response = format!(
-                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-                        full_body.len()
-                    );
-                    let _ = socket.write_all(response.as_bytes()).await;
-                    let _ = socket.write_all(&full_body).await;
-                });
-            }
-        });
-        (registry, hits, server)
-    }
-
-    // Build a full packument that carries both the picked version and a
-    // strictly-higher one (so the range resolves regardless of which path
-    // is taken) plus a `time` entry for the pick (so the needs_time floor
-    // doesn't force a refetch and contaminate the measurement).
-    let make_full = || {
-        let higher = {
-            let p = node_semver::Version::parse(&picked).unwrap();
-            format!("{}.{}.0", p.major, p.minor + 1)
-        };
-        let mut full = make_packument(&name, &[&picked, &higher], &higher);
-        full.modified = Some("2024-01-01T00:00:00.000Z".to_string());
-        full.time
-            .insert(picked.clone(), "2024-01-01T00:00:00.000Z".to_string());
-        full.time
-            .insert(higher.clone(), "2024-01-02T00:00:00.000Z".to_string());
-        serde_json::to_vec(&full).unwrap()
-    };
-
-    let temp_base = |tag: &str| {
-        let base = std::env::temp_dir().join(format!(
-            "aube-resolver-primer-disable-{tag}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(base.join("packuments")).unwrap();
-        std::fs::create_dir_all(base.join("packuments-full")).unwrap();
-        base
-    };
-
-    let run = |minutes: u64, base: std::path::PathBuf, registry: String| {
-        let name = name.clone();
-        let range = range.clone();
-        async move {
-            let client = Arc::new(aube_registry::client::RegistryClient::new(&registry));
-            let mut resolver = Resolver::new(client)
-                .with_packument_cache(base.join("packuments"))
-                .with_packument_full_cache(base.join("packuments-full"))
-                .with_force_metadata_primer(true)
-                // Time field on: keeps `needs_time` false so the only
-                // reason to touch the registry is the primer being
-                // *skipped* — isolating the covers_cutoff gate from the
-                // unrelated sparse-time refetch heal. Cooling is still
-                // fully applied (cutoff computed + filtered in pick_version
-                // against the primer's own time map).
-                .with_registry_supports_time_field(true)
-                .with_minimum_release_age(Some(MinimumReleaseAge {
-                    limit: AgeLimit::Minutes(minutes),
-                    ..Default::default()
-                }));
-            let mut manifest = PackageJson::default();
-            manifest.dependencies.insert(name.clone(), range);
-            let graph = resolver.resolve(&manifest, None).await.expect("resolve");
-            (graph, base)
-        }
-    };
-
-    // Sanity: the bundled `generated_at` must be in the past relative to a
-    // 24h-ago cutoff (i.e. the binary is "older than a day"). If a brand
-    // new build is under test (generated_at within the last day), the
-    // legacy gate wouldn't fire yet — skip honestly rather than assert a
-    // false negative.
-    let day_ago = MinimumReleaseAge {
-        limit: AgeLimit::Minutes(1440),
-        ..Default::default()
-    }
-    .cutoff()
-    .unwrap();
-    if crate::primer::covers_cutoff(&day_ago) {
-        // Binary built within the last 24h — self-disable not yet active.
-        return;
-    }
-
-    // (A) Fresh-binary simulation: 10-year window → cutoff far in the past
-    // → covers_cutoff TRUE → primer serves → ZERO registry hits.
-    // The pick-path determines which version is chosen (primer slice vs
-    // mock registry), so we measure *only* the hit count, not the version.
-    let (reg_a, hits_a, srv_a) = spawn_counting_registry(make_full());
-    let (graph_a, base_a) = run(10 * 365 * 24 * 60, temp_base("fresh"), reg_a).await;
-    srv_a.abort();
-    assert!(
-        graph_has_package_named(&graph_a, &name),
-        "fresh-window resolve did not resolve {name} at all"
-    );
-    let fresh_hits = hits_a.load(Ordering::Relaxed);
-
-    // (B) Aged-binary simulation: 24h window → cutoff is AFTER generated_at.
-    // Under the old legacy fetch-site gate this would self-disable the primer
-    // and hit the registry; under the always-on pick-site gate with the
-    // default unlimited TTL, a FROZEN pick is served from the primer offline
-    // even on an aged binary — no registry hit.
-    let (reg_b, hits_b, srv_b) = spawn_counting_registry(make_full());
-    let (graph_b, base_b) = run(1440, temp_base("aged"), reg_b).await;
-    srv_b.abort();
-    assert!(
-        graph_has_package_named(&graph_b, &name),
-        "aged-window resolve did not resolve {name} at all"
-    );
-    let aged_hits = hits_b.load(Ordering::Relaxed);
-
-    let _ = std::fs::remove_dir_all(base_a);
-    let _ = std::fs::remove_dir_all(base_b);
-
-    // Evergreen-by-default: the pick-site gate is always on and the default
-    // primer TTL is unlimited, so a FROZEN pick is served from the primer in
-    // BOTH the fresh and aged cases — no registry hit either way. This is the
-    // cold-install fix; the old "aged binary self-disables to the network"
-    // regression is gone.
-    assert_eq!(
-        fresh_hits, 0,
-        "fresh window should serve the frozen pick from the primer"
-    );
-    assert_eq!(
-        aged_hits, 0,
-        "evergreen default: aged binary must STILL serve the frozen pick \
-         offline (unlimited TTL + always-on pick-gate), but the registry was hit"
-    );
-}
-
-/// Regression for issue #135: a `latest` (dist-tag) spec must be
-/// re-read LIVE when the pick was served from the bundled primer — the
-/// primer bakes the tag's value at build time, and a dist-tag is a
-/// mutable pointer the publisher can repoint afterwards. The reported
-/// symptom: a binary built when `vite@latest` = 8.0.16 kept resolving
-/// `"vite": "latest"` to 8.0.16 long after the registry repointed
-/// `latest` to 8.1.0 (`aube update` served the stale primer pick while
-/// `aube install`'s fresh-resolve refetched — so the two diverged and
-/// `update` silently DOWNGRADED a correctly-installed 8.1.0).
-///
-/// Setup: pick a real primer entry, stand up a registry whose `latest`
-/// points to a version STRICTLY NEWER than the primer's baked latest,
-/// request `"latest"`, and assert the resolver picks the live newer
-/// version. Before the dist-tag arm in `primer_pick_needs_refetch` this
-/// resolved to the primer's stale latest with zero registry hits.
-#[tokio::test]
-async fn primer_dist_tag_pick_refetches_when_registry_repointed_latest() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    // A real primer entry whose baked `latest` parses as semver AND
-    // resolves standalone (no runtime/peer/optional deps on the latest
-    // version), so the single-package mock registry is sufficient and the
-    // only failure mode is the version assertion below. Skip honestly on
-    // an empty primer.
-    let Some((name, primer_latest)) = crate::primer::names().find_map(|name| {
-        let pkt = crate::primer::get(name)?.packument();
-        let latest = pkt.dist_tags.get("latest")?.clone();
-        node_semver::Version::parse(&latest).ok()?;
-        let meta = pkt.versions.get(&latest)?;
-        (meta.dependencies.is_empty()
-            && meta.optional_dependencies.is_empty()
-            && meta.peer_dependencies.is_empty())
-        .then(|| (name.to_string(), latest))
-    }) else {
-        return;
-    };
-    let live_latest = {
-        let p = node_semver::Version::parse(&primer_latest).unwrap();
-        // A strictly-higher version the primer's slice does NOT carry, so
-        // the only way to resolve it is reading the live registry.
-        format!("{}.{}.{}", p.major, p.minor, p.patch + 1)
-    };
-
-    // Live registry: serves a full packument whose `latest` = the newer
-    // version. Any request reaching it means the dist-tag was re-read
-    // live (the fix); zero requests means the stale primer pick was
-    // served (the bug).
-    let mut full = make_packument(&name, &[&primer_latest, &live_latest], &live_latest);
-    full.modified = Some("2024-01-01T00:00:00.000Z".to_string());
-    full.time.insert(
-        primer_latest.clone(),
-        "2024-01-01T00:00:00.000Z".to_string(),
-    );
-    full.time
-        .insert(live_latest.clone(), "2024-01-02T00:00:00.000Z".to_string());
-    let full_body = serde_json::to_vec(&full).unwrap();
-
-    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let seen = hits.clone();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let registry = format!("http://{}/", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move {
-        loop {
-            let Ok((mut socket, _)) = listener.accept().await else {
-                break;
-            };
-            seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let full_body = full_body.clone();
-            tokio::spawn(async move {
-                let mut buf = vec![0_u8; 8192];
-                let _ = socket.read(&mut buf).await;
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-                    full_body.len()
-                );
-                let _ = socket.write_all(response.as_bytes()).await;
-                let _ = socket.write_all(&full_body).await;
-            });
-        }
-    });
-
-    let base = std::env::temp_dir().join(format!(
-        "aube-resolver-disttag-refetch-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(base.join("packuments")).unwrap();
-
-    let client = Arc::new(aube_registry::client::RegistryClient::new(&registry));
-    // `force_metadata_primer` routes the mock registry through the primer
-    // seed so the offline `latest` is the baked value; no cutoff, so only
-    // the dist-tag arm can force the refetch.
-    let mut resolver = Resolver::new(client)
-        .with_packument_cache(base.join("packuments"))
-        .with_force_metadata_primer(true);
-    let mut manifest = PackageJson::default();
-    manifest
-        .dependencies
-        .insert(name.clone(), "latest".to_string());
-
-    let graph = resolver
-        .resolve(&manifest, None)
-        .await
-        .unwrap_or_else(|e| panic!("resolve of {name}@latest failed: {e}"));
-    server.abort();
-    let _ = std::fs::remove_dir_all(base);
-
-    assert!(
-        graph_has_package(&graph, &name, &live_latest),
-        "`{name}@latest` resolved to the primer's stale baked latest \
-         ({primer_latest}) instead of the registry's repointed latest \
-         ({live_latest}); the dist-tag pick was not re-read live \
-         ({} registry requests seen)",
-        hits.load(std::sync::atomic::Ordering::Relaxed)
-    );
-    assert!(
-        hits.load(std::sync::atomic::Ordering::Relaxed) > 0,
-        "a primer-seeded `latest` pick must touch the registry to \
-         re-validate the dist-tag pointer; zero requests means the stale \
-         primer value was served"
-    );
-}
-
-/// Measurement (not a regression — `#[ignore]` so CI skips it): of the
-/// bundled primer's entries, what fraction of `latest`-tag picks are
-/// FROZEN — i.e. a strictly-newer stable version already exists past the
-/// pick, so the resolution is immutable and stays correct no matter how
-/// old the binary is. Run with `cargo test -p aube-resolver
-/// primer_frozen_fraction -- --ignored --nocapture` to print the split.
-///
-/// Note: `latest`-tag picks under-report the frozen fraction, because the
-/// latest tag is by definition near the live frontier. A realistic cold
-/// install resolves *caret ranges that pin older lines*, which the
-/// pick-gate classifies as frozen far more often. This number is a
-/// conservative floor on how much permanently-valid data the 24h cutoff
-/// throws away.
-#[test]
-#[ignore = "measurement, not a regression"]
-fn primer_frozen_fraction() {
-    use crate::semver_util::{Regime, classify_regime};
-
-    // (1) `latest`-tag proxy — the live-frontier pick. A FLOOR on the
-    // frozen fraction: latest is by definition near `Current`, so this
-    // badly under-counts what a real install (resolving caret ranges that
-    // pin older lines) classifies as frozen.
-    let (mut lh, mut ls, mut lc, mut lt) = (0u32, 0u32, 0u32, 0u32);
-    // (2) Every stable version in every primer slice, classified against
-    // its own packument. This is the population a cold install draws from
-    // when its lockfile / caret ranges pin historical lines — the realistic
-    // shape. Each version is one would-be primer pick.
-    let (mut ah, mut as_, mut ac, mut at) = (0u32, 0u32, 0u32, 0u32);
-    for name in crate::primer::names() {
-        let Some(pkt) = crate::primer::get(name).map(|s| s.packument()) else {
-            continue;
-        };
-        if let Some(latest) = pkt.dist_tags.get("latest") {
-            lt += 1;
-            match classify_regime(&pkt, latest) {
-                Regime::HardFrozen => lh += 1,
-                Regime::SoftFrozen => ls += 1,
-                Regime::Current => lc += 1,
-            }
-        }
-        for ver in pkt.versions.keys() {
-            // Skip prereleases: caret ranges don't resolve to them.
-            if node_semver::Version::parse(ver).is_ok_and(|v| !v.pre_release.is_empty()) {
-                continue;
-            }
-            at += 1;
-            match classify_regime(&pkt, ver) {
-                Regime::HardFrozen => ah += 1,
-                Regime::SoftFrozen => as_ += 1,
-                Regime::Current => ac += 1,
-            }
-        }
-    }
-    let lfrozen = lh + ls;
-    let afrozen = ah + as_;
-    eprintln!(
-        "[latest-tag, FLOOR] {lt} pkgs: HardFrozen={lh} SoftFrozen={ls} \
-         Current={lc} => frozen={lfrozen} ({:.1}%)",
-        100.0 * f64::from(lfrozen) / f64::from(lt.max(1)),
-    );
-    eprintln!(
-        "[all-stable-versions, realistic] {at} versions: HardFrozen={ah} \
-         SoftFrozen={as_} Current={ac} => frozen(immutable)={afrozen} \
-         ({:.1}%), current(live)={ac} ({:.1}%)",
-        100.0 * f64::from(afrozen) / f64::from(at.max(1)),
-        100.0 * f64::from(ac) / f64::from(at.max(1)),
-    );
-}
-
-/// Regression: a primer hit must not poison the full-packument cache with
-/// the registry's validators. The bundled primer is a *truncated* slice
-/// (newest `version_cap` versions) but carries the full document's real
-/// ETag/Last-Modified. If the primer seeds those into the full-packument
-/// cache, the driver's range-miss heal (a satisfying version lives outside
-/// the primer window) sends `If-None-Match`, the registry answers
-/// `304 Not Modified`, and the *truncated* body is resurrected as
-/// authoritative — so a range the registry can plainly satisfy fails with
-/// `ERR_AUBE_NO_MATCHING_VERSION`. Surfaced by the time-bearing primer,
-/// which sorts the kept window by publish time and so drops older stable
-/// lines for high-churn packages (e.g. `eslint-plugin-react-hooks`, whose
-/// `^5` stable sits 700+ publishes behind a flood of experimental builds).
-/// The seed must drop the validators so the heal is an unconditional GET.
-#[tokio::test]
-async fn primer_range_miss_heals_past_a_304_on_the_seeded_full_cache() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    // Any real primer entry will do — we ask for a version the primer
-    // never carries (`99999.0.0`) so the pick is always a range miss that
-    // must heal against the registry. Skip honestly on an empty primer.
-    let Some(name) = crate::primer::names().next().map(str::to_string) else {
-        return;
-    };
-    let healed_version = "99999.0.0";
-    let mut full = make_packument(&name, &[healed_version], healed_version);
-    full.modified = Some("2024-01-01T00:00:00.000Z".to_string());
-    full.time.insert(
-        healed_version.to_string(),
-        "2024-01-01T00:00:00.000Z".to_string(),
-    );
-    let full_body = serde_json::to_vec(&full).unwrap();
-
-    // The registry 304s any *conditional* request (`If-None-Match` /
-    // `If-Modified-Since`) — i.e. it claims "unchanged since the primer
-    // built" — and serves the full body only to an unconditional GET.
-    // A heal that wrongly carries the primer's validators gets the 304
-    // and never sees `99999.0.0`.
-    let conditional_hits = Arc::new(AtomicUsize::new(0));
-    let conditional_seen = conditional_hits.clone();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let registry = format!("http://{}/", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move {
-        loop {
-            let Ok((mut socket, _)) = listener.accept().await else {
-                break;
-            };
-            let full_body = full_body.clone();
-            let conditional_seen = conditional_seen.clone();
-            tokio::spawn(async move {
-                let mut buf = vec![0_u8; 8192];
-                let n = socket.read(&mut buf).await.unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]).to_lowercase();
-                let conditional =
-                    req.contains("if-none-match:") || req.contains("if-modified-since:");
-                if conditional {
-                    conditional_seen.fetch_add(1, Ordering::Relaxed);
-                    let response = "HTTP/1.1 304 Not Modified\r\netag: \"primer\"\r\nconnection: close\r\n\r\n";
-                    let _ = socket.write_all(response.as_bytes()).await;
-                } else {
-                    let response = format!(
-                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\netag: \"live\"\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-                        full_body.len()
-                    );
-                    let _ = socket.write_all(response.as_bytes()).await;
-                    let _ = socket.write_all(&full_body).await;
-                }
-            });
-        }
-    });
-
-    let base = std::env::temp_dir().join(format!(
-        "aube-resolver-primer-304-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(base.join("packuments")).unwrap();
-    std::fs::create_dir_all(base.join("packuments-full")).unwrap();
-
-    let client = Arc::new(aube_registry::client::RegistryClient::new(&registry));
-    // `force_metadata_primer` routes the mock registry through the primer
-    // seed; a long window keeps the cutoff old enough that the primer is
-    // eligible, so the primer seeds the (truncated) full cache — the exact
-    // setup that strands the heal behind a 304.
-    let mut resolver = Resolver::new(client)
-        .with_packument_cache(base.join("packuments"))
-        .with_packument_full_cache(base.join("packuments-full"))
-        .with_force_metadata_primer(true)
-        .with_minimum_release_age(Some(MinimumReleaseAge {
-            limit: AgeLimit::Minutes(10 * 365 * 24 * 60),
-            ..Default::default()
-        }));
-    let mut manifest = PackageJson::default();
-    manifest
-        .dependencies
-        .insert(name.clone(), format!("={healed_version}"));
-
-    let graph = resolver
-        .resolve(&manifest, None)
-        .await
-        .unwrap_or_else(|e| panic!("range-miss heal failed for {name}@{healed_version}: {e}"));
-
-    assert!(
-        graph_has_package(&graph, &name, healed_version),
-        "heal did not resolve {name}@{healed_version}; the seeded full cache \
-         was resurrected behind a 304 ({} conditional requests seen)",
-        conditional_hits.load(Ordering::Relaxed)
-    );
-
-    server.abort();
-    let _ = std::fs::remove_dir_all(base);
-}
-
-/// The ABBREVIATED tier needs the same validator-dropping as the full tier
-/// above. It is the tier in play whenever `needs_time` is false — no
-/// `minimumReleaseAge`, no `NoDowngrade`, or `registry-supports-time-field`
-/// set — and it was seeded WITH the primer's ETag until this was fixed.
-///
-/// The seed writes `fresh: false`, so the entry is stale immediately and the
-/// NEXT resolve revalidates it. Carrying the primer's validators makes that
-/// revalidation conditional, the registry answers `304`, and the *truncated*
-/// primer body is resurrected as authoritative — and because a disk-cache hit
-/// is not flagged primer-seeded, the driver's range-miss heal never fires, so
-/// a version the registry plainly has fails with `ERR_AUBE_NO_MATCHING_VERSION`.
-/// Two resolves against one cache dir is what reproduces it.
-#[tokio::test]
-async fn primer_seeded_abbreviated_cache_does_not_strand_a_range_miss_behind_a_304() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    // A primer entry with a DEPENDENCY-FREE version: the mock registry below
-    // serves one synthetic body, so any transitive edge would resolve against
-    // a packument that cannot satisfy it and fail pass 1 for unrelated reasons.
-    let Some((name, primer_version)) = crate::primer::names().find_map(|n| {
-        let packument = crate::primer::get(n)?.packument();
-        let (version, _) = packument.versions.iter().find(|(_, meta)| {
-            meta.dependencies.is_empty()
-                && meta.optional_dependencies.is_empty()
-                && meta.peer_dependencies.is_empty()
-        })?;
-        Some((n.to_string(), version.clone()))
-    }) else {
-        return;
-    };
-    let healed_version = "99999.0.0";
-    let live = make_packument(&name, &[healed_version], healed_version);
-    let live_body = serde_json::to_vec(&live).unwrap();
-
-    let conditional_hits = Arc::new(AtomicUsize::new(0));
-    let conditional_seen = conditional_hits.clone();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let registry = format!("http://{}/", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move {
-        loop {
-            let Ok((mut socket, _)) = listener.accept().await else {
-                break;
-            };
-            let live_body = live_body.clone();
-            let conditional_seen = conditional_seen.clone();
-            tokio::spawn(async move {
-                let mut buf = vec![0_u8; 8192];
-                let n = socket.read(&mut buf).await.unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]).to_lowercase();
-                if req.contains("if-none-match:") || req.contains("if-modified-since:") {
-                    conditional_seen.fetch_add(1, Ordering::Relaxed);
-                    let response = "HTTP/1.1 304 Not Modified\r\netag: \"primer\"\r\nconnection: close\r\n\r\n";
-                    let _ = socket.write_all(response.as_bytes()).await;
-                } else {
-                    let response = format!(
-                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\netag: \"live\"\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-                        live_body.len()
-                    );
-                    let _ = socket.write_all(response.as_bytes()).await;
-                    let _ = socket.write_all(&live_body).await;
-                }
-            });
-        }
-    });
-
-    let base = std::env::temp_dir().join(format!(
-        "aube-resolver-primer-abbrev-304-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let cache_dir = base.join("packuments");
-    std::fs::create_dir_all(&cache_dir).unwrap();
-
-    // Pass 1 must be SATISFIED BY THE PRIMER: a range miss or a live-edge
-    // freshness refetch both heal by REPLACING the cache with the live body,
-    // which would repair the very state pass 2 needs to exercise.
-    //
-    // Pass 1: served from the primer, which seeds the abbreviated cache.
-    {
-        let client = Arc::new(aube_registry::client::RegistryClient::new(&registry));
-        let mut resolver = Resolver::new(client)
-            .with_packument_cache(cache_dir.clone())
-            .with_registry_supports_time_field(true)
-            .with_force_metadata_primer(true);
-        let mut manifest = PackageJson::default();
-        manifest
-            .dependencies
-            .insert(name.clone(), format!("={primer_version}"));
-        resolver
-            .resolve(&manifest, None)
-            .await
-            .expect("pass 1 should resolve straight from the primer");
-    }
-
-    // Pass 2: the seeded entry is stale (`fresh: false`), so it revalidates.
-    // With the primer's validators attached that revalidation is conditional,
-    // the registry 304s, and the truncated body comes back as authoritative —
-    // and a disk hit is not primer-seeded, so no heal rescues it.
-    let client = Arc::new(aube_registry::client::RegistryClient::new(&registry));
-    let mut resolver = Resolver::new(client)
-        .with_packument_cache(cache_dir.clone())
-        .with_registry_supports_time_field(true)
-        .with_force_metadata_primer(true);
-    let mut manifest = PackageJson::default();
-    manifest
-        .dependencies
-        .insert(name.clone(), format!("={healed_version}"));
-    let graph = resolver.resolve(&manifest, None).await.unwrap_or_else(|e| {
-        panic!(
-            "pass 2 failed to resolve {name}@{healed_version}: {e} — the seeded \
-             abbreviated cache was resurrected behind a 304 ({} conditional \
-             request(s) seen)",
-            conditional_hits.load(Ordering::Relaxed)
-        )
-    });
-    assert!(
-        graph_has_package(&graph, &name, healed_version),
-        "pass 2 did not resolve {name}@{healed_version}"
-    );
-
     server.abort();
     let _ = std::fs::remove_dir_all(base);
 }
@@ -11186,9 +10355,9 @@ async fn reuse_reads_meta_only_peers_from_the_manifest_a_fresh_resolve_sees() {
     for pkg in existing.packages.values_mut() {
         pkg.meta_only_peers.clear();
     }
-    // A primer copy that predates the locked version.
-    let primer = make_packument("debug", &["4.4.1"], "4.4.1");
-    let second = resolve(&["debug", "chalk", "picocolors"], primer, Some(existing)).await;
+    // A copy that predates the locked version.
+    let older = make_packument("debug", &["4.4.1"], "4.4.1");
+    let second = resolve(&["debug", "chalk", "picocolors"], older, Some(existing)).await;
     assert!(
         second.packages.contains_key("debug@4.4.3"),
         "{:#?}",
@@ -11673,7 +10842,7 @@ async fn optional_dep_with_both_fetches_in_flight() {
     server.abort();
 }
 
-/// With a client that asks no registry, what the cache lacks doesn't exist.
+/// A client that asks no registry, so that what the cache lacks can't be had.
 fn no_registry() -> Arc<aube_registry::client::RegistryClient> {
     let client = aube_registry::client::RegistryClient::new("http://127.0.0.1:1/");
     Arc::new(client.with_network_mode(aube_registry::NetworkMode::Offline))
@@ -11807,7 +10976,7 @@ fn no_match_for_a_prerelease_range_lists_prereleases() {
         DepType::Production,
         ".".to_string(),
     );
-    let details = crate::error::build_no_match(&task, &packument);
+    let details = crate::error::build_no_match(&task, &packument, NetworkMode::Online);
     assert_eq!(details.available, ["7.1.0-beta", "7.0.2", "7.0.1-rc"]);
 
     let task = ResolveTask::root(
@@ -11816,7 +10985,7 @@ fn no_match_for_a_prerelease_range_lists_prereleases() {
         DepType::Production,
         ".".to_string(),
     );
-    let details = crate::error::build_no_match(&task, &packument);
+    let details = crate::error::build_no_match(&task, &packument, NetworkMode::Online);
     assert_eq!(details.available, ["7.0.2"]);
 }
 
@@ -11843,275 +11012,39 @@ async fn required_dep_with_no_matching_version_still_fails() {
     assert!(matches!(err, Error::NoMatch(_)), "got {err:?}");
 }
 
-#[test]
-fn sparse_pick_refetches_only_when_a_dropped_version_could_outrank_it() {
-    // lodash after the age prune: 4.16.6 and 4.17.21 are the highest of
-    // their lines and stay, 4.17.0..4.17.20 are dropped. The full
-    // packument picks 4.17.20 for every range in the first group; the
-    // seed picked 4.16.6.
-    let seed = make_packument("lodash", &["3.10.1", "4.16.6", "4.17.21"], "4.17.21");
-    let refetch = |range: &str, picked: &str| {
-        crate::semver_util::sparse_pick_needs_refetch(&seed, picked, range, false, &[])
-    };
-    assert!(refetch("<4.17.21", "4.16.6"));
-    assert!(refetch("4.10.0 - 4.17.20", "4.16.6"));
-    assert!(refetch(">=4.16.0 <4.17.5", "4.16.6"));
-    // A pick at the top of its line has nothing dropped above it.
-    assert!(!refetch("^4.0.0", "4.17.21"));
-    assert!(!refetch("*", "4.17.21"));
-    assert!(!refetch("~4.16.0", "4.16.6"));
-    assert!(!refetch("4.16.6", "4.16.6"));
-    assert!(!refetch("^3.0.0", "3.10.1"));
-
-    // A dist-tag target held below its line's highest: the versions
-    // between them may be dropped.
-    let seed = make_packument("foo", &["1.2.0", "1.2.5"], "1.2.0");
-    let refetch = |range: &str, picked: &str, lowest: bool, locked: Option<&str>| {
-        crate::semver_util::sparse_pick_needs_refetch(
-            &seed,
-            picked,
-            range,
-            lowest,
-            locked.as_slice(),
-        )
-    };
-    assert!(refetch("<1.2.5", "1.2.0", false, None));
-    // The floor of a range, and a locked version the seed lacks, are
-    // exactly what the prune drops.
-    assert!(refetch("^1.2.0", "1.2.0", true, None));
-    assert!(refetch("^1.2.0", "1.2.5", false, Some("1.2.3")));
-    assert!(!refetch("^1.2.0", "1.2.5", false, Some("1.2.5")));
-
-    // A deprecated line end loses to a dropped live version below it
-    // (`outranks` prefers live over deprecated before comparing versions),
-    // so it is not authoritative even with nothing above it. An exact pin
-    // has no other candidate.
-    let mut seed = make_packument("baz", &["1.0.1"], "1.0.1");
-    seed.versions.get_mut("1.0.1").unwrap().deprecated = Some("use 2.x".to_string());
-    let refetch = |range: &str, picked: &str| {
-        crate::semver_util::sparse_pick_needs_refetch(&seed, picked, range, false, &[])
-    };
-    assert!(refetch("^1.0.0", "1.0.1"));
-    assert!(!refetch("1.0.1", "1.0.1"));
-
-    // Prereleases sit on their own line. A stable pick ignores a held
-    // next-major beta unless the range names a prerelease of that line;
-    // an exact prerelease pin the seed holds is final; a prerelease range
-    // below its line's highest may have lost a candidate to the prune.
-    let seed = make_packument(
-        "bar",
-        &["7.21.4-esm.4", "7.21.8", "8.0.0-beta.1", "8.0.0-beta.3"],
-        "7.21.8",
-    );
-    let refetch = |range: &str, picked: &str| {
-        crate::semver_util::sparse_pick_needs_refetch(&seed, picked, range, false, &[])
-    };
-    assert!(!refetch("^7.21.0", "7.21.8"));
-    assert!(!refetch("=7.21.4-esm.4", "7.21.4-esm.4"));
-    assert!(refetch(">=8.0.0-beta.1 <8.0.0-beta.3", "8.0.0-beta.1"));
-    assert!(refetch("^7.21.0 || 8.0.0-beta.2", "7.21.8"));
-
-    // The check is an overlap of bounds, wider than npm's `intersects`: a
-    // prerelease named in another patch of the line could still have been
-    // dropped, so it refetches.
-    let seed = make_packument("qux", &["1.0.0", "1.1.2-beta.3"], "1.0.0");
-    let refetch = |range: &str, picked: &str| {
-        crate::semver_util::sparse_pick_needs_refetch(&seed, picked, range, false, &[])
-    };
-    assert!(refetch("1.0.0 || 1.1.1-beta.2", "1.0.0"));
-}
-
-/// Picks are made one at a time. A package whose primer seed won't do has to be
-/// asked for before its pick, or every such request waits for the one before it.
+/// The registry may well have what the cache lacks, and a login doesn't help.
 #[tokio::test]
-async fn packages_the_primer_cannot_answer_are_fetched_together() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    let names: Vec<&str> = crate::primer::names().take(2).collect();
-    if names.len() < 2 {
-        return;
+async fn an_offline_miss_says_that_only_the_cache_was_asked() {
+    let cache = tempfile::tempdir().unwrap();
+    let client = no_registry();
+    let packument = make_packument("foo", &["1.0.0"], "1.0.0");
+    let foo = RegistryPackage::configured("foo");
+    client.replace_full_packument_cache(&foo, cache.path(), &packument);
+    for (name, message, help) in [
+        (
+            "foo",
+            "offline: no version of foo in the local cache matches `^2.0.0`",
+            "known versions: 1.0.0\n`--offline` uses only what earlier installs left in the cache — run the command once without it",
+        ),
+        (
+            "bar",
+            "registry error for bar: offline: packument for bar is not available in the local cache",
+            "package: bar\n`--offline` uses only what earlier installs left in the cache — run the command once without it",
+        ),
+    ] {
+        let mut manifest = PackageJson::default();
+        manifest
+            .dependencies
+            .insert(name.to_string(), "^2.0.0".to_string());
+        let err = Resolver::new(client.clone())
+            .with_packument_full_cache(cache.path().to_path_buf())
+            .resolve(&manifest, None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), message);
+        assert_eq!(err.code().unwrap().to_string(), "ERR_AUBE_OFFLINE");
+        assert_eq!(err.help().unwrap().to_string(), help);
     }
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let registry = format!("http://{}/", listener.local_addr().unwrap());
-    // Answers only once both packages have been asked for.
-    let server = tokio::spawn(async move {
-        let mut waiting = Vec::new();
-        while waiting.len() < 2 {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut buf = vec![0_u8; 8192];
-            let read = socket.read(&mut buf).await.unwrap();
-            let request = String::from_utf8_lossy(&buf[..read]).into_owned();
-            let path = request.split(' ').nth(1).unwrap();
-            waiting.push((socket, path[1..].replace("%2F", "/").replace("%2f", "/")));
-        }
-        for (mut socket, name) in waiting {
-            let packument = make_packument(&name, &["99999.0.0"], "99999.0.0");
-            let body = serde_json::to_string(&packument).unwrap();
-            let response = format!(
-                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            socket.write_all(response.as_bytes()).await.unwrap();
-        }
-    });
-
-    let client = Arc::new(aube_registry::client::RegistryClient::new(&registry));
-    let mut resolver = Resolver::new(client)
-        .with_force_metadata_primer(true)
-        .with_dependency_policy(crate::DependencyPolicy {
-            trust_check: None,
-            ..Default::default()
-        });
-    let mut manifest = PackageJson::default();
-    for name in &names {
-        // A dist-tag is always read from the registry.
-        let range = "latest".to_string();
-        manifest.dependencies.insert((*name).to_string(), range);
-    }
-    let resolve = resolver.resolve(&manifest, None);
-    let graph = tokio::time::timeout(std::time::Duration::from_secs(20), resolve)
-        .await
-        .expect("the second request waited for the first")
-        .unwrap();
-    assert!(graph.packages.values().all(|p| p.version == "99999.0.0"));
-    server.abort();
-}
-
-/// A range whose best match the age prune dropped must not settle on the
-/// older version the seed still holds: the resolver refetches the full
-/// packument and picks from it. Uses the bundled primer, so it looks for
-/// a sparse seed with a stable line end `lower` and a higher line of the
-/// same major whose highest `upper` has a patch above 0 — then
-/// `<upper` resolves to `upper - 1 patch` on the registry and to `lower`
-/// on the seed. Skips honestly when the primer has no such entry.
-#[tokio::test]
-async fn primer_sparse_pick_refetches_when_a_dropped_version_outranks_it() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    let Some((name, lower, dropped, upper)) = crate::primer::names().find_map(|name| {
-        let seed = crate::primer::get(name)?;
-        if !seed.sparse {
-            return None;
-        }
-        let pkt = seed.packument();
-        let mut stable: Vec<node_semver::Version> = pkt
-            .versions
-            .keys()
-            .filter_map(|v| node_semver::Version::parse(v).ok())
-            .filter(|v| v.pre_release.is_empty())
-            .collect();
-        stable.sort();
-        stable.iter().find_map(|lower| {
-            let line_end = !stable
-                .iter()
-                .any(|h| h > lower && h.major == lower.major && h.minor == lower.minor);
-            let meta = pkt.versions.get(&lower.to_string())?;
-            let standalone = meta.dependencies.is_empty()
-                && meta.optional_dependencies.is_empty()
-                && meta.peer_dependencies.is_empty();
-            if !line_end || !standalone {
-                return None;
-            }
-            let upper = stable.iter().find(|h| {
-                h.major == lower.major
-                    && h.minor > lower.minor
-                    && h.patch > 0
-                    && !stable
-                        .iter()
-                        .any(|o| o.major == h.major && o.minor == h.minor && o.patch == h.patch - 1)
-            })?;
-            let dropped = format!("{}.{}.{}", upper.major, upper.minor, upper.patch - 1);
-            Some((
-                name.to_string(),
-                lower.to_string(),
-                dropped,
-                upper.to_string(),
-            ))
-        })
-    }) else {
-        return;
-    };
-
-    fn spawn_counting_registry(
-        full_body: Vec<u8>,
-    ) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
-        let hits = Arc::new(AtomicUsize::new(0));
-        let seen = hits.clone();
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let addr = listener.local_addr().unwrap();
-        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
-        let registry = format!("http://{addr}/");
-        let server = tokio::spawn(async move {
-            loop {
-                let Ok((mut socket, _)) = listener.accept().await else {
-                    break;
-                };
-                seen.fetch_add(1, Ordering::Relaxed);
-                let full_body = full_body.clone();
-                tokio::spawn(async move {
-                    let mut buf = vec![0_u8; 8192];
-                    let _ = socket.read(&mut buf).await;
-                    let response = format!(
-                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-                        full_body.len()
-                    );
-                    let _ = socket.write_all(response.as_bytes()).await;
-                    let _ = socket.write_all(&full_body).await;
-                });
-            }
-        });
-        (registry, hits, server)
-    }
-
-    let full = make_packument(&name, &[&lower, &dropped, &upper], &upper);
-    let (registry, hits, server) = spawn_counting_registry(serde_json::to_vec(&full).unwrap());
-
-    let resolve = |range: String| {
-        let name = name.clone();
-        let registry = registry.clone();
-        async move {
-            let client = Arc::new(aube_registry::client::RegistryClient::new(&registry));
-            let mut resolver = Resolver::new(client)
-                .with_force_metadata_primer(true)
-                .with_registry_supports_time_field(true);
-            let mut manifest = PackageJson::default();
-            manifest.dependencies.insert(name.clone(), range);
-            let graph = resolver.resolve(&manifest, None).await.expect("resolve");
-            graph
-                .packages
-                .values()
-                .find(|p| p.name == name)
-                .map(|p| p.version.clone())
-                .expect("package resolved")
-        }
-    };
-
-    // The seed alone would answer `lower`; the registry holds `dropped`.
-    let picked = resolve(format!("<{upper}")).await;
-    assert_eq!(
-        picked, dropped,
-        "{name}: sparse seed pick was served without a refetch"
-    );
-    assert_eq!(
-        hits.load(Ordering::Relaxed),
-        1,
-        "{name}: expected one live refetch"
-    );
-
-    // A tilde range lands on the line's highest, which the prune keeps:
-    // served from the seed, no registry traffic.
-    let line = node_semver::Version::parse(&lower).unwrap();
-    let picked = resolve(format!("~{}.{}.0", line.major, line.minor)).await;
-    assert_eq!(picked, lower, "{name}: tilde pick must come from the seed");
-    assert_eq!(
-        hits.load(Ordering::Relaxed),
-        1,
-        "{name}: tilde pick must not refetch"
-    );
-
-    server.abort();
 }
 
 /// Resolves `foo` and the optional `maybe` at `^2.0.0`, and `bar` at `^1.0.0`, over a cache
@@ -12129,7 +11062,7 @@ async fn resolve_over_old_metadata(
     for name in names {
         let packument = make_packument(name, &["1.0.0"], "1.0.0");
         let package = RegistryPackage::configured(*name);
-        client.seed_full_packument_cache(&package, cache.path(), &packument, None, None, true);
+        client.replace_full_packument_cache(&package, cache.path(), &packument);
         if let Some(fetched_at) = fetched_at {
             let origin = std::fs::read_dir(cache.path()).unwrap().next().unwrap();
             let file = origin.unwrap().path().join(format!("{name}.json"));
@@ -12191,21 +11124,26 @@ async fn the_registry_is_asked_once_for_a_version_the_cache_lacks() {
         "the first answer came from the registry"
     );
     let (graph, requests) = resolve_over_old_metadata(Offline, None, &newer, &["foo"]).await;
-    assert!(matches!(graph, Err(Error::NoMatch(_))), "{graph:?}");
+    assert!(
+        matches!(&graph, Err(Error::NoMatch(it)) if it.is_offline),
+        "{graph:?}"
+    );
     assert!(requests.is_empty(), "{requests:?}");
 }
 
 /// The registry gave no answer, so nobody knows that the version doesn't exist.
 #[tokio::test]
 async fn a_failed_request_for_a_version_is_not_reported_as_a_missing_version() {
-    use aube_registry::NetworkMode::Online;
-    let (graph, _) = resolve_over_old_metadata(Online, None, &[], &["maybe"]).await;
-    let graph = graph.unwrap();
-    assert!(graph.packages.is_empty(), "{:?}", graph.packages);
-    assert!(
-        graph.skipped_optional_dependencies.is_empty(),
-        "a skip is for a known miss"
-    );
+    use aube_registry::NetworkMode::{Offline, Online};
+    for mode in [Online, Offline] {
+        let (graph, _) = resolve_over_old_metadata(mode, None, &[], &["maybe"]).await;
+        let graph = graph.unwrap();
+        assert!(graph.packages.is_empty(), "{mode:?}: {:?}", graph.packages);
+        assert!(
+            graph.skipped_optional_dependencies.is_empty(),
+            "{mode:?}: a skip is for a known miss"
+        );
+    }
     let (graph, _) = resolve_over_old_metadata(Online, None, &[], &["foo"]).await;
     assert!(matches!(graph, Err(Error::Unpublished(..))), "{graph:?}");
 }
