@@ -1385,6 +1385,36 @@ fn prune_keeps_what_public_hoist_pattern_hoists() {
     }
 }
 
+/// The flag is for one install, over the setting. The next install without it goes back.
+#[test]
+fn shamefully_hoist_links_every_package_to_the_top_for_one_install() {
+    let registry = two_releases_of_each();
+    let project = registry.project();
+    let direct = json!(ranges(&["direct@^1.0.0"]));
+    project.depend_on("pnpm@12.30.1", direct);
+    let hoists = |setting: &str, args: &[&str]| {
+        let npmrc = project.read(".npmrc");
+        project.configure(setting);
+        project.nub_outside_ci(args);
+        project.write(".npmrc", &npmrc);
+        project.dir.join("node_modules/deep").exists()
+    };
+    for (setting, flag, expected) in [
+        ("", None, false),
+        ("", Some("--shamefully-hoist"), true),
+        ("", None, false),
+        ("shamefully-hoist=true", None, true),
+        (
+            "shamefully-hoist=true",
+            Some("--shamefully-hoist=false"),
+            false,
+        ),
+    ] {
+        let args: Vec<&str> = ["install"].into_iter().chain(flag).collect();
+        assert_eq!(hoists(setting, &args), expected, "{setting:?}, {flag:?}");
+    }
+}
+
 /// pnpm documents one `public-hoist-pattern[]=` line per pattern. Under pnpm 11,
 /// whose `.npmrc` otherwise carries only auth and network keys, Nub still reads
 /// it as a layout key.
@@ -1716,6 +1746,70 @@ fn a_switch_set_to_false_is_false() {
     std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
     project.nub(&["install", "--prod=false"]);
     assert!(project.dir.join("node_modules/tool").exists());
+}
+
+/// `--save-prefix` is for a version nobody gave a range for. pnpm keeps the shape of a range
+/// that was typed or is there already, npm doesn't.
+#[test]
+fn add_saves_a_version_behind_the_prefix_as_its_package_manager_does() {
+    const PNPM_10: &str = "pnpm@10.34.10";
+    const PNPM_12: &str = "pnpm@12.30.1";
+    const NPM: &str = "npm@11.6.2";
+    let registry = two_releases_of_each();
+    for (manager, setting, commands, expected) in [
+        (PNPM_10, "", "add left --save-prefix=~", "~1.1.0"),
+        (PNPM_12, "", "add --save-prefix ~ left", "~1.1.0"),
+        (PNPM_12, "", "add left --tilde", "~1.1.0"),
+        (PNPM_12, "", "install left --save-prefix=", "1.1.0"),
+        (NPM, "", "add left --save-prefix=~", "~1.1.0"),
+        // `=` is a prefix since pnpm 11.14.
+        (PNPM_10, "", "add left --save-prefix==", "^1.1.0"),
+        (PNPM_12, "", "add left --save-prefix==", "=1.1.0"),
+        (PNPM_12, "savePrefix: '='", "add left", "=1.1.0"),
+        // Only npm takes whatever makes a range.
+        (PNPM_12, "", "add left --save-prefix=>=", "^1.1.0"),
+        (NPM, "", "add left --save-prefix=>=", ">=1.1.0"),
+        (NPM, "", "add left --save-prefix=foo", "^1.1.0"),
+        // `--save-exact` always wins, the setting only before pnpm 12.6 and in npm.
+        (PNPM_12, "", "add left -E --save-prefix=~", "1.1.0"),
+        (
+            PNPM_10,
+            "save-exact=true",
+            "add left --save-prefix=~",
+            "1.1.0",
+        ),
+        (
+            PNPM_12,
+            "saveExact: true",
+            "add left --save-prefix=~",
+            "~1.1.0",
+        ),
+        (NPM, "save-exact=true", "add left --save-prefix=~", "1.1.0"),
+        (PNPM_12, "", "add left@^1.0.0 --save-prefix=~", "^1.1.0"),
+        (NPM, "", "add left@^1.0.0 --save-prefix=~", "~1.1.0"),
+        (
+            PNPM_12,
+            "",
+            "add left@1.0.0 && add left --save-prefix=~",
+            "1.0.0",
+        ),
+    ] {
+        let project = registry.project();
+        let manifest = json!({ "name": "app", "private": true, "packageManager": manager });
+        project.write("package.json", &manifest.to_string());
+        // pnpm 11 and later read it from their own file.
+        match setting.contains(": ") {
+            true => project.write("pnpm-workspace.yaml", setting),
+            false => project.configure(setting),
+        }
+        for command in commands.split(" && ") {
+            let words: Vec<&str> = command.split(' ').collect();
+            project.nub(&words);
+        }
+        let written: Value = serde_json::from_str(&project.read("package.json")).unwrap();
+        let saved = &written["dependencies"]["left"];
+        assert_eq!(saved, expected, "{manager}, {setting:?}, {commands}");
+    }
 }
 
 /// `add` for a dependency the project has: npm and pnpm keep to the range it
@@ -7138,6 +7232,9 @@ fn a_command_that_names_the_lockfile_goes_by_it_in_an_npm_project() {
     project.nub(&["add", "left", "--lockfile-only"]);
     let added = project.read(file);
     assert!(added.contains("node_modules/left"), "{added}");
+    project.nub(&["remove", "left", "--lockfile-only"]);
+    let removed = project.read(file);
+    assert!(!removed.contains("node_modules/left"), "{removed}");
     std::fs::remove_file(project.dir.join(file)).unwrap();
     project.nub_fails(&["ci"]);
     project.nub(&["install", "--lockfile-only"]);
@@ -25353,6 +25450,122 @@ fn a_frozen_lockfile_keeps_its_packages() {
         assert!(error.contains("ERR_NUB_OUTDATED_LOCKFILE"), "{error}");
         let after = files.map(|file| project.read(file));
         assert_eq!(before, after, "{remove:?}");
+    }
+}
+
+/// pnpm changes only the manifests and the lockfile then, so nothing is uninstalled that
+/// a `preuninstall` could be about.
+#[test]
+fn a_removal_from_the_lockfile_alone_leaves_the_installed_packages() {
+    let registry = two_releases_of_each();
+    let depends = json!({ "scripts": { "preuninstall": "exit 1" },
+        "dependencies": ranges(&["left@1.0.0", "right@1.0.0"]) });
+    for (manager, lockfile) in [
+        ("", "nub.lock"),
+        ("npm@11.6.0", "package-lock.json"),
+        ("bun@1.3.0", "bun.lock"),
+        ("pnpm@10.34.10", "pnpm-lock.yaml"),
+        ("pnpm@11.29.1", "pnpm-lock.yaml"),
+    ] {
+        for members in [&[][..], &[("one", depends.clone())]] {
+            let case = format!("{manager}, {} members", members.len());
+            let project = registry.workspace(manager, &depends, members);
+            project.nub(&["install"]);
+            let recursive = if members.is_empty() { &[][..] } else { &["-r"] };
+            project.nub(&[&["remove", "left", "--lockfile-only"], recursive].concat());
+            let mut files = vec!["package.json".to_string()];
+            files.extend(
+                members
+                    .iter()
+                    .map(|(name, _)| format!("packages/{name}/package.json")),
+            );
+            for file in files {
+                assert!(!project.read(&file).contains("left"), "{case}: {file}");
+            }
+            assert_eq!(project.load("left"), "1.0.0", "{case}");
+            let text = project.read(lockfile);
+            assert!(
+                !text.contains("left") && text.contains("right"),
+                "{case}: {text}"
+            );
+            project.nub(&["ci"]);
+            assert!(!project.dir.join("node_modules/left").exists(), "{case}");
+        }
+    }
+}
+
+/// `-r` and `--filter` choose from the project alone.
+#[test]
+fn a_recursive_command_outside_a_workspace_takes_the_project() {
+    let registry = two_releases_of_each();
+    for (manager, lockfile) in [
+        ("", "nub.lock"),
+        ("npm@11.6.0", "package-lock.json"),
+        ("bun@1.3.0", "bun.lock"),
+        ("pnpm@10.34.10", "pnpm-lock.yaml"),
+        ("pnpm@11.29.1", "pnpm-lock.yaml"),
+    ] {
+        let project = registry.project();
+        let mut manifest = json!({ "name": "app", "dependencies": ranges(&["right@1.0.0"]) });
+        if !manager.is_empty() {
+            manifest["packageManager"] = manager.into();
+        }
+        project.write("package.json", &manifest.to_string());
+        project.write("tools/package.json", r#"{ "name": "tools" }"#);
+        project.nub(&["install", "--filter", "nope"]);
+        assert!(!project.dir.join("node_modules").exists(), "{manager}");
+        for (args, range) in [
+            (&["add", "-r", "left@~1.0.0"][..], "~1.0.0"),
+            (&["update", "--filter", "nope", "--latest"], "~1.0.0"),
+            (&["update", "-r", "--latest", "left"], "~1.1.0"),
+            (&["remove", "-r", "left"], ""),
+            (&["add", "--filter", "app", "left@~1.0.0"], "~1.0.0"),
+            (&["remove", "--filter", "app", "left"], ""),
+            (&["add", "--filter", "!other", "left@~1.0.0"], "~1.0.0"),
+        ] {
+            project.nub(args);
+            let case = format!("{manager} {args:?}");
+            let manifest: Value = serde_json::from_str(&project.read("package.json")).unwrap();
+            let declared = manifest["dependencies"]["left"].as_str();
+            assert_eq!(declared.unwrap_or_default(), range, "{case}");
+            let lockfile = std::fs::read_to_string(project.dir.join(lockfile));
+            let is_locked = lockfile.is_ok_and(|text| text.contains("left"));
+            assert_eq!(is_locked, !range.is_empty(), "{case}");
+            let listed = project.nub(&["list", "-r"]);
+            assert_eq!(listed.contains("left"), is_locked, "{case}: {listed}");
+            let why = project.nub(&["why", "-r", "left"]);
+            let is_found = !why.contains("not in the dependency graph");
+            assert_eq!(is_found, is_locked, "{case}: {why}");
+        }
+        assert_eq!(project.read("tools/package.json"), r#"{ "name": "tools" }"#);
+    }
+}
+
+/// pnpm refuses it where a workspace has more than one pattern, whatever they match.
+#[test]
+fn an_add_at_a_workspace_root_needs_a_flag_where_it_has_several_patterns() {
+    let registry = two_releases_of_each();
+    for manager in ["", "pnpm@10.34.10", "pnpm@11.29.1"] {
+        for (patterns, adds) in [
+            (json!(["."]), true),
+            (json!(["packages/*"]), true),
+            (json!(["packages/*", "tools/*"]), false),
+            (json!(["packages/*", "!packages/old"]), false),
+        ] {
+            let project = registry.project();
+            project.depend(manager, &[]);
+            if manager.is_empty() {
+                let manifest = json!({ "name": "app", "workspaces": patterns });
+                project.write("package.json", &manifest.to_string());
+            } else {
+                project.write("pnpm-workspace.yaml", &format!("packages: {patterns}\n"));
+            }
+            let add = project.run(&["add", "left"]);
+            let stderr = String::from_utf8_lossy(&add.stderr);
+            assert_eq!(add.status.success(), adds, "{manager} {patterns}: {stderr}");
+            assert!(adds || stderr.contains("workspace root"), "{stderr}");
+            project.nub(&["add", "-w", "left"]);
+        }
     }
 }
 

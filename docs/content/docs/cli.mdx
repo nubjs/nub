@@ -262,6 +262,7 @@ nub install <package>...  # nub add <package>...
 | `--lockfile-only` | Update the lockfile and leave `node_modules` alone. |
 | `--force` | Install again even when everything is up to date. |
 | `--node-linker <mode>` | Layout of `node_modules`: `isolated` or `hoisted`. |
+| `--shamefully-hoist` | Link every package into the top of `node_modules`, as npm does. |
 | `--registry <url>` | Registry to use for this command. |
 | `-C`, `--dir <dir>` | Run as if started in this directory. |
 | `--trust-lockfile` | Skip the release age and trust checks for versions in the lockfile. |
@@ -321,8 +322,10 @@ nub add [options] [package]...  # alias: a
 | `--save-catalog` | Save the version to the workspace's default catalog. |
 | `--save-catalog-name <name>` | Save the version to this named catalog. |
 | `--save-peer` | Save to `peerDependencies`, and to `devDependencies` too unless the project uses npm. |
+| `--save-prefix <prefix>` | Save a new version with `^`, `~`, or `=` in front, or with nothing. |
 | `--save-types` | Also save the matching `@types/*` package to `devDependencies`. |
 | `--save-workspace-protocol` | Save a workspace package as `workspace:`. |
+| `--tilde` | Same as `--save-prefix=~`. |
 | `-w`, `--workspace` | Add to the workspace root package. |
 | `-W`, `--ignore-workspace-root-check` | Allow adding dependencies directly to the workspace root. |
 | `--offline` | Use only cached packages, and fail if one is missing. |
@@ -346,6 +349,7 @@ nub remove [options] [package]...  # aliases: rm, uninstall, un, uni
 | `-D`, `--save-dev` | Remove only from `devDependencies`. |
 | `-g`, `--global` | Remove globally installed packages. |
 | `--ignore-scripts` | Skip the project's lifecycle scripts. |
+| `--lockfile-only` | Update `package.json` and the lockfile, and leave `node_modules` alone. |
 | `-w`, `--workspace` | Remove from the workspace root package. |
 | `--offline` | Use only cached packages, and fail if one is missing. |
 | `--prefer-offline` | Use cached packages when possible, and the network for the rest. |

@@ -18,6 +18,8 @@ pub(super) struct AddManifestOptions {
     pub(super) save_dev: bool,
     /// `None` follows the `save-exact` setting.
     pub(super) save_exact: Option<bool>,
+    /// `None` follows the `save-prefix` setting.
+    pub(super) save_prefix: Option<String>,
     pub(super) save_optional: bool,
     pub(super) save_peer: bool,
     pub(super) save_prod: bool,
@@ -44,6 +46,7 @@ impl AddManifestOptions {
         Self {
             save_dev: args.save_dev,
             save_exact: flag_pair(args.save_exact, args.no_save_exact),
+            save_prefix: args.prefix(),
             save_optional: args.save_optional,
             save_peer: args.save_peer,
             save_prod: args.save_prod,
@@ -83,6 +86,7 @@ impl AddManifestOptions {
         Self {
             save_dev: false,
             save_exact: None,
+            save_prefix: None,
             save_optional: false,
             save_peer: false,
             save_prod: false,
@@ -256,24 +260,28 @@ pub(super) async fn update_manifest_for_add(
         // `--save-exact` (CLI) OR a resolved `.npmrc`/env `save-exact=true`
         // both pin to the exact version (empty prefix). npm and pnpm both
         // honor the `save-exact` config knob, so reading it here is the
-        // npm/pnpm-compatible behavior, not nub-specific.
+        // npm/pnpm-compatible behavior, not nub-specific. pnpm 12.6 made
+        // `--save-prefix` go before that knob.
+        let engine = aube_util::engine_context();
+        let flag_first = opts.save_prefix.is_some()
+            && convention == AddConvention::Pnpm
+            && engine.pnpm_reaches((12, 6, 0));
         let save_exact = opts
             .save_exact
-            .unwrap_or_else(|| aube_settings::resolved::save_exact(ctx));
+            .unwrap_or_else(|| !flag_first && aube_settings::resolved::save_exact(ctx));
         let prefix = if save_exact {
             String::new()
         } else {
-            let raw = aube_settings::resolved::save_prefix(ctx);
-            // Validate: only ^, ~, or empty are valid prefixes.
-            match raw.as_str() {
-                "^" | "~" | "" => raw,
-                _ => {
-                    tracing::warn!(
-                        code = aube_codes::warnings::WARN_AUBE_INVALID_SAVE_PREFIX,
-                        "ignoring invalid save-prefix={raw:?}, falling back to ^"
-                    );
-                    "^".to_string()
-                }
+            let raw = opts.save_prefix.clone();
+            let raw = raw.unwrap_or_else(|| aube_settings::resolved::save_prefix(ctx));
+            if specifier::is_save_prefix(convention, &raw, &engine) {
+                raw
+            } else {
+                tracing::warn!(
+                    code = aube_codes::warnings::WARN_AUBE_INVALID_SAVE_PREFIX,
+                    "ignoring invalid save-prefix={raw:?}, falling back to ^"
+                );
+                "^".to_string()
             }
         };
         // The version this function writes into the manifest must

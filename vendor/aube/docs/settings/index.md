@@ -147,7 +147,7 @@ aube generates this page from [`settings.toml`](https://github.com/aubepkg/aube/
 | [`nodeDownloadMirrors`](#setting-nodedownloadmirrors) | `object` | Custom Node.js download mirror URLs. |
 | [`runtimeInstaller`](#setting-runtimeinstaller) | `"auto" \| "mise" \| "aube"` | Who installs a missing runtime: Node.js versions and, with `managePackageManagerVersions`, pinned aube versions. |
 | [`runtimeOnFail`](#setting-runtimeonfail) | `"download" \| "error" \| "warn" \| "ignore"` | Override the `onFail` policy applied when the active Node.js doesn't satisfy the project's runtime requirement. |
-| [`savePrefix`](#setting-saveprefix) | `"^" \| "~" \| ""` | Version prefix used when installing a package. |
+| [`savePrefix`](#setting-saveprefix) | `"^" \| "~" \| "=" \| ""` | Version prefix used when installing a package. |
 | [`saveExact`](#setting-saveexact) | `bool` | Save dependencies with an exact version instead of a range prefix. |
 | [`linkWorkspacePackages`](#setting-linkworkspacepackages) | `"false" \| "true" \| "deep"` | Link workspace siblings to plain version ranges, and to `aube add &lt;name&gt;`. |
 | [`preferWorkspacePackages`](#setting-preferworkspacepackages) | `bool` | Link a workspace sibling even when the registry has a newer version. |
@@ -3021,13 +3021,14 @@ auto-fetch.
 
 Version prefix used when installing a package.
 
-- Type: `"^" | "~" | ""`
+- Type: `"^" | "~" | "=" | ""`
 - Default: `"^"`
+- CLI flags: `--save-prefix`
 - Environment: `npm_config_save_prefix`, `pnpm_config_save_prefix`, `NPM_CONFIG_SAVE_PREFIX`, `PNPM_CONFIG_SAVE_PREFIX`, `AUBE_SAVE_PREFIX`
 - .npmrc keys: `save-prefix`, `savePrefix`
 - Workspace YAML keys: `savePrefix`
 
-Resolved from `.npmrc`. `--save-exact` overrides it to an empty prefix.
+Resolved from `.npmrc`. `--save-prefix` overrides it, and `--save-exact` makes it empty.
 
 ### `saveExact` {#setting-saveexact}
 

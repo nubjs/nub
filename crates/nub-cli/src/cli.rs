@@ -1529,6 +1529,10 @@ pub enum Command {
         #[usage(long, value_name = "MODE")]
         node_linker: Option<String>,
 
+        /// Link every package into the top of `node_modules`, as npm does.
+        #[usage(long, value_name = "BOOL", require_equals, default_missing = "true")]
+        shamefully_hoist: Option<bool>,
+
         /// Registry to use for this command.
         #[usage(long, value_name = "URL")]
         registry: Option<String>,
@@ -3152,6 +3156,7 @@ fn dispatch_subcommand(rest: Vec<String>) -> Result<i32> {
             lockfile_only,
             force,
             node_linker,
+            shamefully_hoist,
             registry,
             dir,
             filter,
@@ -3179,6 +3184,7 @@ fn dispatch_subcommand(rest: Vec<String>) -> Result<i32> {
                 lockfile_only,
                 force,
                 node_linker,
+                shamefully_hoist,
                 registry,
                 dir,
                 allow_all_builds: false,

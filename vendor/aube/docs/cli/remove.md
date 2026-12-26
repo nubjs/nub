@@ -14,6 +14,7 @@ Remove a dependency
 - **`-D --save-dev`** — Remove only from devDependencies
 - **`-g --global`** — Remove from the global install directory instead of the project
 - **`--ignore-scripts`** — Skip root lifecycle scripts during the chained reinstall
+- **`--lockfile-only`** — Update `package.json` and the lockfile, and leave `node_modules` alone.
 - **`-w --workspace`** — Remove the dependency from the workspace root's `package.json`.
 
   Applies regardless of the current working directory: walks up from cwd looking for `aube-workspace.yaml`, `pnpm-workspace.yaml`, or a `package.json` with a `workspaces` field and runs the remove against that directory. Takes precedence over `--filter` when both are supplied (same as `add --workspace`).

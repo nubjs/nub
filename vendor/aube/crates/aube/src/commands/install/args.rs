@@ -135,8 +135,8 @@ pub struct InstallArgs {
     ///
     /// Overrides `shamefully-hoist` / `shamefullyHoist` from
     /// `.npmrc` / `aube-workspace.yaml` when set.
-    #[usage(long)]
-    pub shamefully_hoist: bool,
+    #[usage(long, value_name = "BOOL", require_equals, default_missing = "true")]
+    pub shamefully_hoist: Option<bool>,
     /// Cache post-build side effects for dependency packages.
     ///
     /// Defaults to on and only applies to packages allowed by
@@ -196,8 +196,8 @@ impl InstallArgs {
         for pattern in &self.public_hoist_pattern {
             out.push(("public-hoist-pattern".to_string(), pattern.to_string()));
         }
-        if self.shamefully_hoist {
-            out.push(("shamefully-hoist".to_string(), "true".to_string()));
+        if let Some(hoists) = self.shamefully_hoist {
+            out.push(("shamefully-hoist".to_string(), hoists.to_string()));
         }
         out.extend(global_gvs.to_cli_flag_bag());
         if let Some(ovr) = global {

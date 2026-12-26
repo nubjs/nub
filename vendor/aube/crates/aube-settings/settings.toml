@@ -3085,10 +3085,10 @@ examples = []
 
 [savePrefix]
 description = "Version prefix used when installing a package."
-type = '"^" | "~" | ""'
+type = '"^" | "~" | "=" | ""'
 default = "\"^\""
-docs = "Resolved from `.npmrc`. `--save-exact` overrides it to an empty prefix."
-sources.cli = []
+docs = "Resolved from `.npmrc`. `--save-prefix` overrides it, and `--save-exact` makes it empty."
+sources.cli = ["--save-prefix"]
 sources.env = ["npm_config_save_prefix", "NPM_CONFIG_SAVE_PREFIX", "AUBE_SAVE_PREFIX"]
 sources.npmrc = ["save-prefix", "savePrefix"]
 sources.workspaceYaml = ["savePrefix"]
