@@ -16,8 +16,11 @@ type Line = { text: string; prompt?: boolean; dim?: boolean };
 
 const lines: Line[] = [
   { text: 'nub pm shim', prompt: true },
-  { text: 'nub pm shim: 6 entries in ~/.local/share/nub/shims (6 created)', dim: true },
-  { text: '  PATH: added ~/.local/share/nub/shims to PATH (~/.zshrc) — restart your shell', dim: true },
+  { text: '6 entries in ~/.local/share/nub/shims (6 created)', dim: true },
+  { text: '  added ~/.local/share/nub/shims to PATH in ~/.zshrc', dim: true },
+  { text: '  restart your shell, or run: source ~/.zshrc', dim: true },
+  { text: '  (login/non-interactive profiles are wired automatically too, so', dim: true },
+  { text: '  IDE- and GUI-spawned package managers see the shims)', dim: true },
   { text: '' },
   { text: 'which pnpm', prompt: true },
   { text: '~/.local/share/nub/shims/pnpm' },

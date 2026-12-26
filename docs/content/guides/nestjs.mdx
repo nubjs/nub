@@ -32,12 +32,16 @@ The tsconfig that `nest new` generates sets both. Without `emitDecoratorMetadata
 ```console
 Error: Nub: Stage 3 decorators are not supported by the transpiler yet.
 This is an upstream limitation in oxc (oxc-project/oxc#9170).
-  in src/main.ts
+  in /app/src/app.module.ts
 
 Workarounds:
   1. Set "decorators": "legacy" in nub.jsonc, or set
      "experimentalDecorators": true in tsconfig.json
      (the shape NestJS / TypeORM / class-validator are written against).
+  2. Wait for Stage 3 decorator support in oxc; tracked upstream at
+     https://github.com/oxc-project/oxc/issues/9170.
+
+See: https://www.typescriptlang.org/tsconfig/#experimentalDecorators
 ```
 
 The metadata also needs `reflect-metadata` at runtime, which Nest imports for you.
