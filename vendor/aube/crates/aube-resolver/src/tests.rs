@@ -591,8 +591,8 @@ fn exotic_subdep_help_shows_chain_and_fix() {
     }));
     let help = err.help().expect("help set").to_string();
     assert!(help.contains("chain: some-pkg@1.0.0 > xlsx"));
-    assert!(help.contains("pin `xlsx`"));
-    assert!(help.contains("blockExoticSubdeps=false"));
+    assert!(help.contains("an override for `xlsx`"));
+    assert!(help.contains("config set blockExoticSubdeps false`"));
 }
 
 #[test]

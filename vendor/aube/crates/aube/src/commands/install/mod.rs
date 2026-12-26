@@ -1721,6 +1721,10 @@ async fn run_inner(
         super::refuse_misplaced_packages(&cwd, &selected.graph, opts.network_mode).await?;
     }
     let selected = lockfile_result.as_ref().ok();
+    if let Some(selected) = selected {
+        let policy = &dependency_policy;
+        resolve::refuse_exotic_subdeps(&selected.graph, &manifests, policy, &settings_ctx)?;
+    }
     resolve::warn_unlinked_members(
         &crate::state::members_installed_as_packages(&cwd),
         selected

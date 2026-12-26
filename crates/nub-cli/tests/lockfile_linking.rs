@@ -16880,6 +16880,147 @@ fn a_published_package_cannot_link_a_workspace_project() {
     }
 }
 
+/// pnpm 11.29 and 12.23 began to hold a lockfile to `blockExoticSubdeps`. It can't tell who
+/// asked for a link to a project, so that one passes.
+#[test]
+fn an_install_holds_a_lockfile_to_block_exotic_subdeps_as_its_pnpm_does() {
+    let package = |spec| Package {
+        spec,
+        ..Default::default()
+    };
+    let registry = Registry::start(&[package("tool@1.0.0"), package("ui@1.0.0")]);
+    let archive = format!("{}{}", registry.url, archive_path("ui", "1.0.0"));
+    let (to_folder, to_project) = ("link:vendored", "link:packages/ui");
+    let old = "pnpm@11.28.12";
+    let new = "pnpm@11.29.0";
+    for (manager, setting, to, installs) in [
+        ("pnpm", "", to_folder, true),
+        ("pnpm@10.34.4", "", to_folder, true),
+        (old, "", to_folder, true),
+        (old, "", &archive, true),
+        (new, "", to_project, true),
+        (new, "", to_folder, false),
+        (new, "", &archive, false),
+        (new, "trustLockfile: true", &archive, true),
+        ("pnpm@12.22.0", "", to_folder, true),
+        ("pnpm@12.23.0", "", to_folder, false),
+        ("pnpm@12.23.0", "", &archive, false),
+    ] {
+        let project = registry.workspace(manager, &json!({}), &[("ui", json!({}))]);
+        project.depend(manager, &["tool"]);
+        project.write("vendored/package.json", r#"{ "name": "ui" }"#);
+        let yaml = format!("{}{setting}\n", project.read("pnpm-workspace.yaml"));
+        project.write("pnpm-workspace.yaml", &yaml);
+        project.nub(&["install", "--lockfile-only"]);
+        let mut lockfile = project.read("pnpm-lock.yaml");
+        let snapshot = "  tool@1.0.0: {}\n";
+        assert!(lockfile.contains(snapshot), "{lockfile}");
+        let edge = format!("  tool@1.0.0:\n    dependencies:\n      ui: {to}\n");
+        lockfile = lockfile.replace(snapshot, &edge);
+        if to == archive {
+            let integrity = &registry.integrity["ui@1.0.0"];
+            let entry = format!(
+                "  ui@{to}:\n    resolution: {{integrity: {integrity}, tarball: {to}}}\n    version: 1.0.0\n"
+            );
+            lockfile = lockfile.replace("\nsnapshots:\n", &format!("{entry}\nsnapshots:\n"));
+            lockfile += &format!("\n  ui@{to}: {{}}\n");
+        }
+        for args in [
+            &["install", "--frozen-lockfile"][..],
+            &["install"],
+            &["install", "--lockfile-only"],
+        ] {
+            let case = format!("{manager}, {setting:?}, {to}, {args:?}");
+            project.write("pnpm-lock.yaml", &lockfile);
+            let _ = std::fs::remove_dir_all(project.dir.join("node_modules"));
+            let out = project.command(args).env("CI", "false").output().unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.success(), installs, "{case}:\n{stderr}");
+            for part in [
+                "ERR_NUB_BLOCKED_EXOTIC_SUBDEP",
+                "run `nub config set blockExoticSubdeps false`",
+            ] {
+                let is_said = one_line(&stderr).contains(part);
+                assert_eq!(is_said, !installs, "{case}, {part}:\n{stderr}");
+            }
+            let links = installs && !args.contains(&"--lockfile-only");
+            let tool = project.dir.join("node_modules/tool");
+            assert_eq!(tool.exists(), links, "{case}");
+        }
+        if !installs {
+            // What the message says to run.
+            project.nub(&["config", "set", "blockExoticSubdeps", "false"]);
+            project.nub(&["install", "--frozen-lockfile"]);
+        }
+    }
+}
+
+/// What a project gets by its own doing is not exotic in its lockfile either: another
+/// project, by `workspace:` and from wherever that one is published, and the archive that
+/// it gives a package for a peer.
+#[test]
+fn a_locked_project_or_peer_is_not_exotic() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "wants@1.0.0",
+            dependencies: &["ui@workspace:^1.0.0"],
+            source: "module.exports = require('ui');",
+            ..Default::default()
+        },
+        Package {
+            spec: "page@1.0.0",
+            peers: &["theme@^1.0.0"],
+            source: "module.exports = require('theme');",
+            ..Default::default()
+        },
+        Package {
+            spec: "theme@1.0.0",
+            source: "module.exports = 'theme';",
+            ..Default::default()
+        },
+    ]);
+    let archive = format!("{}{}", registry.url, archive_path("theme", "1.0.0"));
+    let app = json!({ "dependencies": {
+        "page": "1.0.0", "theme": archive, "wants": "1.0.0" } });
+    for (setting, publish) in [
+        ("", json!({})),
+        ("", json!({ "directory": "dist" })),
+        ("sharedWorkspaceLockfile: false", json!({})),
+        (
+            "sharedWorkspaceLockfile: false",
+            json!({ "directory": "dist" }),
+        ),
+    ] {
+        let ui = json!({ "publishConfig": publish });
+        let members = [("app", app.clone()), ("ui", ui)];
+        let project = registry.workspace("pnpm@11.29.1", &json!({}), &members);
+        let yaml = format!("{}{setting}\n", project.read("pnpm-workspace.yaml"));
+        project.write("pnpm-workspace.yaml", &yaml);
+        let published = publish["directory"].as_str().unwrap_or_default();
+        let ui = project.dir.join("packages/ui").join(published);
+        std::fs::create_dir_all(&ui).unwrap();
+        std::fs::write(ui.join("index.js"), "module.exports = 'project';").unwrap();
+        project.nub(&["install"]);
+        let app = project.member("app");
+        for (at, args) in [
+            (&project, &["install", "--frozen-lockfile"][..]),
+            (&app, &["install", "--frozen-lockfile"]),
+            (
+                &project,
+                &["--filter", "app", "install", "--frozen-lockfile"],
+            ),
+        ] {
+            for folder in [&project, &app] {
+                let _ = std::fs::remove_dir_all(folder.dir.join("node_modules"));
+            }
+            at.nub(args);
+            let case = format!("{setting:?}, {publish}, {args:?}");
+            assert_eq!(app.load("wants"), "project", "{case}");
+            assert_eq!(app.load("page"), "theme", "{case}");
+        }
+    }
+}
+
 /// An override replaces what `blockExoticSubdeps` refuses, so nothing is left to refuse.
 #[test]
 fn an_override_replaces_an_exotic_dependency() {

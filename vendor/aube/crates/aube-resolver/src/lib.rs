@@ -7,6 +7,7 @@ mod git_workspace;
 mod local_drift;
 mod local_source;
 mod locked_commits;
+mod locked_subdeps;
 mod locked_versions;
 mod named_registry;
 mod npm_links;
@@ -39,6 +40,7 @@ pub use local_source::{
     LocalManifest, fetch_bun_archive, fetch_tarball_package_json, is_non_registry_specifier,
     read_local_manifest, read_tarball_package_json, resolve_exec_script_path,
 };
+pub use locked_subdeps::refuse_locked_exotic_subdeps;
 pub use locked_versions::{
     LISTED, LockedCheck, LockedFindings, LockedVersion, listed, warn_undated,
 };

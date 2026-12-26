@@ -246,6 +246,9 @@ pub(super) async fn run_lockfile_only(input: LockfileOnlyInput<'_>) -> miette::R
         |_| None,
     );
     if fresh {
+        if let Some(graph) = locked {
+            refuse_exotic_subdeps(graph, manifests, dependency_policy, settings_ctx)?;
+        }
         locked_gate.pass(None).await?;
         tracing::debug!("--lockfile-only: lockfile already up to date");
         if let Some(p) = prog_ref {
@@ -870,6 +873,22 @@ pub(crate) fn warn_replaced_members(kind: LockfileKind, replaced: &ReplacedMembe
             kind.filename(),
         );
     }
+}
+
+/// Refuse a lockfile that an install takes as it is for what `blockExoticSubdeps` keeps a
+/// resolve from writing, where the project's pnpm does.
+pub(super) fn refuse_exotic_subdeps(
+    graph: &LockfileGraph,
+    manifests: &[(String, aube_manifest::PackageJson)],
+    policy: &aube_resolver::DependencyPolicy,
+    settings_ctx: &aube_settings::ResolveCtx<'_>,
+) -> miette::Result<()> {
+    if policy.block_exotic_subdeps && aube_util::engine_context().checks_locked_subdependencies() {
+        let trusted = aube_settings::resolved::trust_lockfile(settings_ctx);
+        let extensions = &policy.package_extensions;
+        aube_resolver::refuse_locked_exotic_subdeps(graph, manifests, extensions, trusted)?;
+    }
+    Ok(())
 }
 
 /// Name the workspace members that this install links and that a registry's package
