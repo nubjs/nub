@@ -1083,23 +1083,20 @@ impl PackageJson {
     }
 
     /// Return the set of dependency names marked
-    /// `dependenciesMeta.<name>.built = false`. Yarn and pnpm read this
+    /// `dependenciesMeta.<name>.built = <built>`. Yarn and pnpm read `false`
     /// as a per-package directive to skip that dependency's lifecycle
-    /// (build) scripts — equivalent to a `neverBuiltDependencies` entry
-    /// for the named package. Only `false` is a directive: `true` and
-    /// absence both mean "build per the normal allow rules" (pnpm does
-    /// not treat `built: true` as a force-allow), so this reader returns
-    /// just the explicit `false` set, which the caller folds into the
-    /// `BuildPolicy` denylist. `dependenciesMeta` is a neutral
-    /// package.json field, so this applies for every incumbent.
-    pub fn dependencies_meta_built_false(&self) -> BTreeSet<String> {
+    /// (build) scripts, equivalent to a `neverBuiltDependencies` entry
+    /// for the named package. `dependenciesMeta` is a neutral
+    /// package.json field, so that applies for every incumbent. `true` is
+    /// an approval to Yarn 2 and later, and nothing to the others.
+    pub fn dependencies_meta_built(&self, built: bool) -> BTreeSet<String> {
         let Some(meta) = self.dependencies_meta() else {
             return BTreeSet::new();
         };
         meta.iter()
             .filter_map(|(k, v)| {
-                let built_false = v.get("built").and_then(|b| b.as_bool()) == Some(false);
-                built_false.then(|| k.clone())
+                let set = v.get("built").and_then(|b| b.as_bool());
+                (set == Some(built)).then(|| k.clone())
             })
             .collect()
     }
@@ -2663,10 +2660,7 @@ mod tests {
     }
 
     #[test]
-    fn dependencies_meta_built_false_collects_only_explicit_false() {
-        // Yarn/pnpm: `built: false` = skip that dep's build scripts;
-        // `built: true` and absence are the default (build normally) and
-        // must NOT appear in the deny set.
+    fn dependencies_meta_built_collects_only_what_is_set() {
         let p = parse(
             r#"{
                 "name": "x",
@@ -2678,16 +2672,13 @@ mod tests {
                 }
             }"#,
         );
-        let denied = p.dependencies_meta_built_false();
-        assert!(denied.contains("esbuild"));
-        assert!(!denied.contains("sharp"));
-        assert!(!denied.contains("lodash"));
-        assert!(!denied.contains("node-gyp"));
-        assert_eq!(denied.len(), 1);
+        let named = |built| p.dependencies_meta_built(built).into_iter();
+        assert_eq!(named(false).collect::<Vec<_>>(), ["esbuild"]);
+        assert_eq!(named(true).collect::<Vec<_>>(), ["sharp"]);
         // No `dependenciesMeta` at all → empty set.
         assert!(
             parse(r#"{"name":"y"}"#)
-                .dependencies_meta_built_false()
+                .dependencies_meta_built(false)
                 .is_empty()
         );
     }

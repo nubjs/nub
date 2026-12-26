@@ -32,6 +32,16 @@ const BUILD_LISTS: &[&str] = &[
     "ignoredBuiltDependencies",
 ];
 
+/// The settings about builds, except the one for all of them, that the pnpm of the project
+/// at `root` has.
+pub(super) fn build_settings_of(root: &Path) -> impl Iterator<Item = &'static str> {
+    let pnpm = nub_core::pm::resolve::declared_pm_version(root, "pnpm");
+    let pnpm = pnpm.map(|version| Pnpm::of(&version));
+    let settings = ["allowBuilds", "onlyBuiltDependenciesFile"];
+    let settings = BUILD_LISTS.iter().copied().chain(settings);
+    settings.filter(move |name| pnpm.is_none_or(|pnpm| pnpm.has(name)))
+}
+
 /// The rest of what pnpm 10 reads from `pnpm-workspace.yaml` and not from `.npmrc`.
 const YAML_ONLY: &[&str] = &["cleanupUnusedCatalogs", "httpProxy", "maxSockets"];
 
@@ -891,9 +901,16 @@ impl SettingsMove {
     }
 
     /// pnpm before 10.26 has no `allowBuilds`, only a list of what may build and one of what
-    /// is known not to.
+    /// is known not to. With `neverBuiltDependencies` it builds everything else, and pnpm 10
+    /// stops over `allowBuilds` or an approval beside that list.
     fn split_builds(&mut self) {
-        if self.pnpm.has("allowBuilds") {
+        const ALL_BUT: &str = "neverBuiltDependencies";
+        let homes = [(Home::Manifest, &self.manifest), (Home::Yaml, &self.yaml)];
+        let all_but = homes.into_iter().find_map(|(home, settings)| {
+            let list = settings.get(ALL_BUT).filter(|it| it.is_array())?;
+            Some((home, list.clone()))
+        });
+        if self.pnpm.has("allowBuilds") && all_but.is_none() {
             return;
         }
         let mut builds = Map::new();
@@ -905,8 +922,14 @@ impl SettingsMove {
         if builds.is_empty() {
             return;
         }
+        if let Some((_, list)) = &all_but {
+            let list = (ALL_BUT.to_string(), list.clone());
+            let map = ("allowBuilds".to_string(), Value::Object(builds));
+            builds = fold_build_lists(&Map::from_iter([list, map]));
+            builds.retain(|_, approved| *approved == false);
+        }
         // An older one takes a name alone: without its version, more would be approved.
-        let versions_taken = self.pnpm.0 >= (10, 19, 0);
+        let versions_taken = self.pnpm.0 >= (10, 19, 0) && all_but.is_none();
         let (names, versions): (Vec<_>, Vec<_>) = (builds.into_iter())
             .partition(|(package, _)| versions_taken || !package[1..].contains('@'));
         let list = |approved: bool| {
@@ -917,24 +940,31 @@ impl SettingsMove {
         };
         let (approved, denied) = (list(true), list(false));
         let denials = match self.pnpm.has("ignoredBuiltDependencies") {
+            _ if all_but.is_some() => Some(ALL_BUT),
             true => Some("ignoredBuiltDependencies"),
             // Beside a list of approvals, which leaves out everything else, pnpm 9 refuses it.
-            false => approved.is_empty().then_some("neverBuiltDependencies"),
+            false => approved.is_empty().then_some(ALL_BUT),
         };
         // Both are among the settings of `package.json`, where pnpm 10.5 began to read the yaml.
         let home = match self.pnpm.home("onlyBuiltDependencies", &Value::Null) {
             Some(Home::Yaml) => Home::Yaml,
             _ => Home::Manifest,
         };
+        let home = all_but.as_ref().map_or(home, |(home, _)| *home);
         let mut written = Vec::new();
         for (name, packages) in [(Some("onlyBuiltDependencies"), approved), (denials, denied)] {
-            let Some(name) = name.filter(|_| !packages.is_empty()) else {
+            let is_all_but = all_but.is_some() && name == Some(ALL_BUT);
+            let Some(name) = name.filter(|_| is_all_but || !packages.is_empty()) else {
                 continue;
             };
             let settings = match home {
                 Home::Yaml => &mut self.yaml,
                 _ => &mut self.manifest,
             };
+            if is_all_but {
+                // An approval took its package off the list.
+                settings.insert(name.into(), json!([]));
+            }
             add_to_list(settings, name, Value::Array(packages));
             written.push(name);
         }
@@ -1413,6 +1443,54 @@ mod tests {
             ".npmrc: kept, though pnpm@9.15.9 doesn't read strict-dep-builds",
         ] {
             assert!(lines.iter().any(|it| it == line), "{line}: {lines:?}");
+        }
+    }
+
+    /// pnpm 10 builds everything that isn't on `neverBuiltDependencies`, and stops if it finds
+    /// `allowBuilds` or another list beside it.
+    #[test]
+    fn a_denial_joins_the_list_of_all_that_pnpm_10_may_not_build() {
+        let _context = context(false);
+        let builds = json!({ "bcrypt": true, "sharp": false, "ms@2.1.3": false, "core-js": true });
+        let listed = json!({ "neverBuiltDependencies": ["esbuild", "bcrypt"] });
+        let now = json!({ "neverBuiltDependencies": ["esbuild", "sharp"] });
+        for (version, in_yaml) in [
+            ("9.15.9", false),
+            ("10.20.0", false),
+            ("10.34.10", false),
+            ("10.34.10", true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut yaml_before = json!({ "allowBuilds": builds });
+            let mut manifest_before = json!({});
+            match in_yaml {
+                true => (yaml_before.as_object_mut().unwrap())
+                    .extend(listed.as_object().unwrap().clone()),
+                false => manifest_before = json!({ "pnpm": listed }),
+            }
+            let files = [
+                ("package.json", &*manifest_before.to_string()),
+                ("pnpm-workspace.yaml", &*yaml_before.to_string()),
+            ];
+            let lines = switch(dir.path(), &files, (false, true), version);
+
+            let case = format!("{version}, {in_yaml}: {lines:?}");
+            let manifest: Value = serde_json::from_str(&read(dir.path(), "package.json")).unwrap();
+            match in_yaml {
+                true => assert_eq!(
+                    (manifest, yaml(dir.path())),
+                    (json!({}), now.clone()),
+                    "{case}"
+                ),
+                false => {
+                    assert_eq!(manifest, json!({ "pnpm": now }), "{case}");
+                    assert_eq!(read(dir.path(), "pnpm-workspace.yaml"), "", "{case}");
+                }
+            }
+            let left_out = lines
+                .iter()
+                .filter(|it| it.contains("left out `ms@2.1.3`,"));
+            assert_eq!(left_out.count(), 1, "{case}");
         }
     }
 

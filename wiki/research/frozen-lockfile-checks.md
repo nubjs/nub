@@ -271,6 +271,26 @@ Where the next package manager would install a package without its patch, the sw
 
 Bun reads the keys of pnpm's `overrides`, but not `pnpm-workspace.yaml` or the `pnpm` part of `package.json`. So a switch from pnpm to Bun moves `overrides` and `packageExtensions` to the fields of these names in `package.json` ([[crates/nub-cli/src/pm_engine/use_nub.rs#RulesForBun]]), where Bun's own migration copies them too. Bun ignores `resolutions` beside `overrides`, and pnpm 10 applies both, so they become one. `bun.lock` records what an extension adds to each package, so a conversion applies them to the manifests as it reads them.
 
+Each package manager reads what a project decided about builds from a field of its own. So a switch writes it into the field that the next one reads ([[crates/nub-cli/src/pm_engine/builds_move.rs#BuildsMove]]). The old field stays, unless the switch moves the settings around it too, as from pnpm to Nub.
+
+| Field | Read by | An entry is for |
+| --- | --- | --- |
+| `allowBuilds`, and the lists of pnpm 10 | pnpm | A name, one or more versions, or one source. A name is for packages from a registry. |
+| `allowScripts` | npm, and Nub in every project | The same |
+| `trustedDependencies` | Bun | A name, with all its versions and sources |
+| `built` in `dependenciesMeta` | Yarn 2 and later | A name or an exact version, with all its sources |
+
+No approval gets wider in a switch:
+
+- **A narrow approval can be left out.** Bun has no form for one version or one source. It also builds an archive or a git package that a project depends on under a listed name, and so does Yarn. So a switch leaves out what would approve more there, and prints a note.
+- **A denial goes where it counts.** Nub also builds the packages on a default list, such as `esbuild`, and an explicit denial is what stops it. Bun has no field for one, and Yarn none for a pattern or a source. These go into `allowScripts`, or `nub ci` would build a package that the project denies. npm 11 and 12 read that field too, and a `false` there stops a script that npm 11 would run. A denied package also goes off a `trustedDependencies` list that the project has already.
+- **Without a list, Bun goes by one of its own,** and builds a package on it, such as `bufferutil`, although the project denies it. So a project that only denies builds gets an empty list. A project whose settings don't mention builds gets no list, as in Bun's own migration. Whatever the list says, Bun skips the scripts of `esbuild` and `sharp`, since the package for the platform has what they would fetch.
+- **In Yarn, the entry for a version outranks the one for the name.** Everywhere else a denial of the name wins. So a switch to Yarn leaves out the approval of a version whose name is denied.
+
+What a project doesn't mention isn't copied, so the default of the next package manager decides. Yarn 3 builds everything then.
+
+Bun's own migration from pnpm copies `onlyBuiltDependencies`, a version included, which it then matches with nothing. It doesn't read `allowBuilds`, the only one of these settings that pnpm 11 has.
+
 A `pnpm-lock.yaml` can open with a document of its own that pins pnpm. pnpm 11 and later write it. `nub.lock` has none. pnpm 9, and 10 before 10.33, can't read a lockfile that has one, and pnpm 10 from 10.33 on writes the file without it. So [[vendor/aube/crates/aube/src/package_manager_pin.rs#record_pnpm_env_lockfile]] takes it off once the project pins a pnpm below 11, whether a switch or an edit changed the pin.
 
 ## Settings `pnpm-lock.yaml` records
@@ -546,20 +566,19 @@ Which folders are projects is decided in one place, [[vendor/aube/crates/aube-wo
 
 Revision history.
 
-- 2026-12-23 — Added what a locked package may depend on, measured with seven pnpm releases.
 - 2026-12-22 — Initial publication.
+- 2026-12-23 — Added what a locked package may depend on, measured with seven pnpm releases.
 - 2026-12-23 — Added what a linked directory bundles, and the declarations a plain install of an npm project compares.
 - 2026-12-23 — Added what a package ships in its tarball.
 - 2026-12-23 — A copy counts as shipped where npm's or Bun's lockfile marks it, no longer wherever the package lists it.
 - 2026-12-23 — Added which manifests a project rewrites.
 - 2026-12-23 — Added the `packageExtensions` of npm 12 and Bun 1.4.4.
+- 2026-12-23 — Added what becomes of a listed package that the tarball lacks, also outside npm's format.
+- 2026-12-23 — Corrected the order: the compatibility database comes before the project's own extensions in pnpm and Yarn. Added how `yarn.lock` is read with both.
 - 2026-12-24 — Added what a plain install updates, projects without a name, and how an npm project's overrides are compared.
 - 2026-12-24 — Added which changes to a workspace's projects are refused, and which wrong copies `npm ci` accepts.
 - 2026-12-24 — Added when a resolve keeps a git or archive dependency of a locked package.
 - 2026-12-24 — Added the document that pins pnpm.
-- 2026-12-25 — Added what happens to an optional package whose version, archive, or required dependency can't be had.
-- 2026-12-23 — Added what becomes of a listed package that the tarball lacks, also outside npm's format.
-- 2026-12-23 — Corrected the order: the compatibility database comes before the project's own extensions in pnpm and Yarn. Added how `yarn.lock` is read with both.
 - 2026-12-24 — Added what each package manager does when a project that the lockfile links has changed.
 - 2026-12-24 — Added a registry package in the place of a workspace's project.
 - 2026-12-24 — Added the project that Bun before 1.4.4 leaves out of its lockfile.
@@ -578,6 +597,7 @@ Revision history.
 - 2026-12-24 — Several of Yarn's patches on a package are applied now, not refused.
 - 2026-12-24 — Added what a switch does with `patchedDependencies`.
 - 2026-12-24 — **REVERSAL:** `npm ci` does look at the packages below the root, and refuses a lockfile in which one lacks an override. The page said that it looks only at what the projects declare. That holds below a link. Added which wrong copies `npm ci` takes, what npm does where nested overrides meet, and how many projects need a record for each copy.
+- 2026-12-25 — Added what happens to an optional package whose version, archive, or required dependency can't be had.
 - 2026-12-25 — Added what pnpm does with an optional dependency that its trust policy refuses.
 - 2026-12-25 — Added the hash beside a Git package.
 - 2026-12-25 — Added the `file:` folders that npm copies under `install-links`.
@@ -595,5 +615,8 @@ Revision history.
 - 2026-12-25 — Added the packages that only optional peers bring in, compared with the lockfiles that Bun 1.5 repaired in five public projects.
 - 2026-12-25 — Added the peers of packages in Yarn's lockfile.
 - 2026-12-25 — Added what happens if an install links nothing for a dependency.
+- 2026-12-25 — Added what happens to pnpm's denied builds in a switch to another package manager, measured on npm 11.21 and 12.2, Yarn 1.22, and Bun 1.5.
+- 2026-12-25 — Added what a switch from pnpm to Bun does with approved builds, measured on pnpm 10.34, 11.29, and 12.30, and Bun 1.5.
+- 2026-12-25 — Added what the other switches do with approved and denied builds, measured on npm 11.21 and 12.2, pnpm 10.34 and 11.29, Yarn 1.22, 3.8, and 4.19, and Bun 1.5.
 - 2026-12-25 — Added how a path in an npm project's override is compared.
 - 2026-12-25 — Added the entries for `resolutions` in Yarn 1's lockfile, measured on Yarn 1.22.

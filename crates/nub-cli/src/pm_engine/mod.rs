@@ -51,6 +51,7 @@
 //! branding in the document body — info_family module doc) — which error
 //! with honest per-verb messages in their family dispatchers.
 
+pub(crate) mod builds_move;
 mod bun_config;
 mod compat_db;
 pub mod config_scope;

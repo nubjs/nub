@@ -1157,6 +1157,11 @@ impl EngineContext {
         self.declared_pnpm.is_some() && self.pnpm_reaches((12, 0, 0))
     }
 
+    /// Whether Yarn 2 or later installs the project. A Yarn of unknown version counts.
+    pub fn is_yarn_berry(&self) -> bool {
+        self.read_yarn_config && !self.yarn_is_classic
+    }
+
     /// Whether the project's pnpm has `addMissingPeerTypes`.
     pub fn adds_missing_peer_types(&self) -> bool {
         self.read_branded_pnpm_config && self.pnpm_reaches((12, 0, 0))

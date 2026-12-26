@@ -81,6 +81,8 @@ The settings that approve a package's build scripts changed shape:
 
 A version in a package's name, as `esbuild@0.25.0`, counts from 10.19.
 
+With `neverBuiltDependencies`, pnpm builds everything that isn't on that list, and takes names without a version there. pnpm 10 stops if `onlyBuiltDependencies` or `allowBuilds` is beside it. So where a project has the list, a switch to pnpm 9 or 10 adds the denials from `allowScripts` to it, and an approval takes a package off ([[crates/nub-cli/src/pm_engine/pnpm_settings.rs#SettingsMove#split_builds]]).
+
 `nub approve-builds` and `nub add --allow-build` write a decision where the project's pnpm reads it, through [[vendor/aube/crates/aube-manifest/src/workspace/mutations.rs#set_allow_builds]]:
 
 - For a pinned 10.0 to 10.25 the package goes to `onlyBuiltDependencies`: in `pnpm-workspace.yaml` from 10.5, and in the `pnpm` field of `package.json` before, or where the project already has the list there. Those releases skip the build of a package that only `allowBuilds` approves.
@@ -144,3 +146,4 @@ Revision history.
 - 2026-12-24 — Added which of pnpm's peer settings count in npm and Bun projects.
 - 2026-12-24 — Added what `nub config set` names where no file sets a value.
 - 2026-12-24 — Added `lockfileDir` as a setting that npm and Bun projects don't have.
+- 2026-12-25 — Added what goes beside `neverBuiltDependencies`, measured on pnpm 9.15, 10.20, and 10.34.

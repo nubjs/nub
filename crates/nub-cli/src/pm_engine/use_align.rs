@@ -491,6 +491,11 @@ impl Alignment {
         Ok(alignment)
     }
 
+    /// The lockfile that gets converted, if there is one.
+    pub(crate) fn source(&self) -> Option<&LockfileGraph> {
+        self.source.as_ref()
+    }
+
     /// Every package that the lockfiles have which go on as they are, if each can be read.
     fn kept_lockfiles(&self, root: &Path) -> Option<LockfileGraph> {
         let mut all = self.plan.kept_lockfile(root)?;
