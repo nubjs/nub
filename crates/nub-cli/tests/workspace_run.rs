@@ -246,7 +246,10 @@ fn a_script_that_no_selected_project_has_is_an_error() {
             let why = format!("{manager} {options:?} {script}: {stdout}{stderr}");
             assert_eq!(code, i32::from(fails), "{why}");
             let text = if fails { &stderr } else { &stdout };
-            let said = format!("None of the {which} has a \"{script}\" script");
+            let said = match which {
+                "" => "None of the".to_string(),
+                _ => format!("None of the {which} has a \"{script}\" script"),
+            };
             assert_eq!(text.contains(&said), !which.is_empty(), "{why}");
         }
     }
