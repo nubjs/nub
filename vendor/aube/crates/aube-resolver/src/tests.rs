@@ -3,6 +3,35 @@ use aube_registry::{Dist, Packument, VersionMetadata};
 use aube_util::overrides::Above;
 use miette::Diagnostic;
 
+/// With the rule of Nub's own limit for undated versions.
+#[allow(clippy::too_many_arguments)]
+fn pick_version<'a>(
+    packument: &'a Packument,
+    range: &str,
+    locked: Option<&str>,
+    pick_lowest: bool,
+    cutoff: Option<&str>,
+    exempt_cutoff: Option<&str>,
+    strict: bool,
+    is_age_exempt: impl Fn(&str, Option<&node_semver::Version>) -> bool,
+) -> PickResult<'a> {
+    let limit = MinimumReleaseAge {
+        strict,
+        ..Default::default()
+    };
+    semver_util::pick_version(
+        packument,
+        range,
+        locked.as_slice(),
+        pick_lowest,
+        cutoff,
+        exempt_cutoff,
+        strict,
+        limit.undated(),
+        is_age_exempt,
+    )
+}
+
 #[test]
 fn no_match_help_renders_context() {
     let err = Error::NoMatch(Box::new(NoMatchDetails {
@@ -133,7 +162,7 @@ fn builders_store_the_registry_name_for_an_aliased_task() {
 
     // The undated builder shares the field and the same failure mode.
     let undated_pack = make_packument("real-pkg", &["1.0.0"], "1.0.0");
-    let u = build_release_age_missing_time(&task, &undated_pack);
+    let u = build_release_age_missing_time(&task, &undated_pack, UndatedVersions::Refused);
     assert_eq!(u.name, "foo");
     assert_eq!(
         u.registry_name, "real-pkg",
@@ -389,6 +418,7 @@ fn exclude_remedies_name_the_registry_identity_not_the_alias() {
         importer: ".".into(),
         ancestors: vec![],
         undated: vec!["1.2.3".into()],
+        by_setting: false,
     }));
     let help = undated.help().expect("help set").to_string();
     assert!(
@@ -404,14 +434,18 @@ fn exclude_remedies_name_the_registry_identity_not_the_alias() {
 /// likewise not offered — it installs the newest match with no age evidence.
 #[test]
 fn release_age_missing_time_names_the_registry_as_the_cause() {
-    let err = Error::ReleaseAgeMissingTime(Box::new(UndatedDetails {
-        name: "lodash".into(),
-        registry_name: "lodash".into(),
-        range: "^4".into(),
-        importer: ".".into(),
-        ancestors: vec![],
-        undated: vec!["4.17.21".into(), "4.17.20".into()],
-    }));
+    let refused = |by_setting| {
+        Error::ReleaseAgeMissingTime(Box::new(UndatedDetails {
+            name: "lodash".into(),
+            registry_name: "lodash".into(),
+            range: "^4".into(),
+            importer: ".".into(),
+            ancestors: vec![],
+            undated: vec!["4.17.21".into(), "4.17.20".into()],
+            by_setting,
+        }))
+    };
+    let err = refused(false);
     assert_eq!(
         err.code().expect("code set").to_string(),
         "ERR_AUBE_RELEASE_AGE_MISSING_TIME",
@@ -431,9 +465,12 @@ fn release_age_missing_time_names_the_registry_as_the_cause() {
         !help.contains("minimumReleaseAgeStrict"),
         "loosening strictness picks an undated version, so it is not a remedy: {help}"
     );
-    assert!(help.contains("undated matching versions: 4.17.21, 4.17.20"));
+    assert!(help.contains("undated versions: 4.17.21, 4.17.20"));
     assert!(help.contains("`lodash` to `minimumReleaseAgeExclude`"));
     assert!(help.contains("minimumReleaseAge=0"));
+    let setting = "minimumReleaseAgeIgnoreMissingTime";
+    assert!(!help.contains(setting));
+    assert!(refused(true).help().unwrap().to_string().contains(setting));
 }
 
 /// The mixed case stays an ordinary age gate: a populated `time` map with a
@@ -470,8 +507,20 @@ fn age_gate_lists_only_versions_the_registry_dated() {
         ["4.17.20"]
     );
     assert_eq!(
-        build_release_age_missing_time(&task, &packument).undated,
+        build_release_age_missing_time(&task, &packument, UndatedVersions::Refused).undated,
         ["4.17.21"]
+    );
+
+    // By pnpm 11's rule an undated version refuses the ones the range admits, too.
+    let task = ResolveTask {
+        range: "4.17.20".into(),
+        ..task
+    };
+    let rule = UndatedVersions::ByPackage { pass: false };
+    let refused = build_release_age_missing_time(&task, &packument, rule);
+    assert_eq!(
+        (refused.undated, refused.by_setting),
+        (vec!["4.17.21".to_string()], true)
     );
 }
 
@@ -4170,6 +4219,67 @@ fn pick_version_lenient_mode_keeps_undated_versions_eligible() {
         |_, _| false,
     );
     assert_eq!(picked.unwrap().version, "1.1.0");
+}
+
+/// Measured with pnpm 10.34, 11.29 and 12.30, npm 11.20 and 12.2, and Bun 1.4.
+#[test]
+fn each_package_manager_has_its_own_rule_for_an_undated_version() {
+    use UndatedVersions::{ByPackage, Passed, Refused};
+    const OLD: &str = "2019-01-01T00:00:00.000Z";
+    const YOUNG: &str = "2999-01-01T00:00:00.000Z";
+    let times = [("1.0.0", OLD), ("1.1.0", OLD), ("1.2.0", YOUNG)];
+    for (undated, expected) in [
+        // pnpm 10, and Nub's own limit.
+        (Refused, ["1.1.0", "unknown", "1.1.0", "1.1.0"]),
+        // npm and Bun.
+        (Passed, ["1.1.0", "1.2.0", "1.2.0", "1.1.0"]),
+        // pnpm 11 and 12, and with `minimumReleaseAgeIgnoreMissingTime: false`.
+        (
+            ByPackage { pass: true },
+            ["1.1.0", "1.2.0", "1.2.0", "1.2.0"],
+        ),
+        (
+            ByPackage { pass: false },
+            ["1.1.0", "unknown", "unknown", "unknown"],
+        ),
+    ] {
+        let without = [
+            &[][..],
+            &["1.0.0", "1.1.0", "1.2.0"],
+            &["1.2.0"],
+            &["1.0.0"],
+        ];
+        for (left_out, expected) in without.into_iter().zip(expected) {
+            for strict in [true, false] {
+                let mut packument = make_packument("foo", &["1.0.0", "1.1.0", "1.2.0"], "1.2.0");
+                let dated = times.iter().filter(|(it, _)| !left_out.contains(it));
+                packument.time =
+                    (dated.map(|(it, time)| (it.to_string(), time.to_string()))).collect();
+                let limit = MinimumReleaseAge {
+                    limit: AgeLimit::Minutes(24 * 60),
+                    strict,
+                    undated,
+                    ..Default::default()
+                };
+                let pick =
+                    pick_direct_version(&packument, "foo", "^1.0.0", Some(&limit), None, false);
+                let picked = match &pick {
+                    PickResult::Found(meta) => &meta.version,
+                    PickResult::AgeGated(AgeGateCause::Undeterminable) => "unknown",
+                    other => panic!("{other:?}"),
+                };
+                // A lenient limit of Nub's or pnpm 10's takes them as npm does.
+                let expected = match (undated, left_out) {
+                    (Refused, [_, ..]) if !strict && left_out != ["1.0.0"] => "1.2.0",
+                    _ => expected,
+                };
+                assert_eq!(
+                    picked, expected,
+                    "{undated:?} without {left_out:?}, {strict}"
+                );
+            }
+        }
+    }
 }
 
 /// npm's full `time` map always carries `created`/`modified` bookkeeping keys
@@ -9016,6 +9126,7 @@ fn mra(minutes: u64, strict: bool, exclude: &[&str]) -> MinimumReleaseAge {
         limit: AgeLimit::Minutes(minutes),
         exclude,
         strict,
+        undated: UndatedVersions::Refused,
     }
 }
 
@@ -9102,6 +9213,30 @@ fn pick_gated<'a>(packument: &'a Packument, range: &str, strict: bool) -> PickRe
         strict,
         |_, _| false,
     )
+}
+
+/// As in pnpm, both where the limit leaves something and as its last resort.
+#[test]
+fn a_preferred_version_comes_before_any_other() {
+    let pick = |old: &[&str], fresh: &[&str], preferred: &[&str]| {
+        let packument = make_timed_packument("foo", old, fresh, "1.2.0");
+        let cutoff = Some(GATE_CUTOFF);
+        let rule = UndatedVersions::Refused;
+        let exempt = |_: &str, _: Option<&node_semver::Version>| false;
+        semver_util::pick_version(
+            &packument, "^1.0.0", preferred, false, cutoff, None, false, rule, exempt,
+        )
+        .unwrap()
+        .version
+        .clone()
+    };
+    let (old, fresh) = (&["1.0.0", "1.1.0"], &["1.2.0"]);
+    assert_eq!(pick(old, fresh, &[]), "1.1.0");
+    assert_eq!(pick(old, fresh, &["1.2.0"]), "1.1.0");
+    assert_eq!(pick(old, fresh, &["1.2.0", "1.0.0"]), "1.0.0");
+    let fresh = &["1.0.0", "1.1.0", "1.2.0"];
+    assert_eq!(pick(&[], fresh, &[]), "1.0.0");
+    assert_eq!(pick(&[], fresh, &["2.0.0", "1.1.0"]), "1.1.0");
 }
 
 /// The reported case (#681): `nubx <tool>` synthesizes a `latest` range, and a
@@ -11351,7 +11486,7 @@ fn sparse_pick_refetches_only_when_a_dropped_version_could_outrank_it() {
     // seed picked 4.16.6.
     let seed = make_packument("lodash", &["3.10.1", "4.16.6", "4.17.21"], "4.17.21");
     let refetch = |range: &str, picked: &str| {
-        crate::semver_util::sparse_pick_needs_refetch(&seed, picked, range, false, None)
+        crate::semver_util::sparse_pick_needs_refetch(&seed, picked, range, false, &[])
     };
     assert!(refetch("<4.17.21", "4.16.6"));
     assert!(refetch("4.10.0 - 4.17.20", "4.16.6"));
@@ -11367,7 +11502,13 @@ fn sparse_pick_refetches_only_when_a_dropped_version_could_outrank_it() {
     // between them may be dropped.
     let seed = make_packument("foo", &["1.2.0", "1.2.5"], "1.2.0");
     let refetch = |range: &str, picked: &str, lowest: bool, locked: Option<&str>| {
-        crate::semver_util::sparse_pick_needs_refetch(&seed, picked, range, lowest, locked)
+        crate::semver_util::sparse_pick_needs_refetch(
+            &seed,
+            picked,
+            range,
+            lowest,
+            locked.as_slice(),
+        )
     };
     assert!(refetch("<1.2.5", "1.2.0", false, None));
     // The floor of a range, and a locked version the seed lacks, are
@@ -11383,7 +11524,7 @@ fn sparse_pick_refetches_only_when_a_dropped_version_could_outrank_it() {
     let mut seed = make_packument("baz", &["1.0.1"], "1.0.1");
     seed.versions.get_mut("1.0.1").unwrap().deprecated = Some("use 2.x".to_string());
     let refetch = |range: &str, picked: &str| {
-        crate::semver_util::sparse_pick_needs_refetch(&seed, picked, range, false, None)
+        crate::semver_util::sparse_pick_needs_refetch(&seed, picked, range, false, &[])
     };
     assert!(refetch("^1.0.0", "1.0.1"));
     assert!(!refetch("1.0.1", "1.0.1"));
@@ -11398,7 +11539,7 @@ fn sparse_pick_refetches_only_when_a_dropped_version_could_outrank_it() {
         "7.21.8",
     );
     let refetch = |range: &str, picked: &str| {
-        crate::semver_util::sparse_pick_needs_refetch(&seed, picked, range, false, None)
+        crate::semver_util::sparse_pick_needs_refetch(&seed, picked, range, false, &[])
     };
     assert!(!refetch("^7.21.0", "7.21.8"));
     assert!(!refetch("=7.21.4-esm.4", "7.21.4-esm.4"));
@@ -11410,7 +11551,7 @@ fn sparse_pick_refetches_only_when_a_dropped_version_could_outrank_it() {
     // dropped, so it refetches.
     let seed = make_packument("qux", &["1.0.0", "1.1.2-beta.3"], "1.0.0");
     let refetch = |range: &str, picked: &str| {
-        crate::semver_util::sparse_pick_needs_refetch(&seed, picked, range, false, None)
+        crate::semver_util::sparse_pick_needs_refetch(&seed, picked, range, false, &[])
     };
     assert!(refetch("1.0.0 || 1.1.1-beta.2", "1.0.0"));
 }

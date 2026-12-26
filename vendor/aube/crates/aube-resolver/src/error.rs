@@ -1,7 +1,7 @@
 use crate::git_workspace::GitWorkspaceDetails;
 use crate::semver_util::highest_stable_version;
 use crate::trust::{MissingTimeDetails, TrustDowngradeDetails};
-use crate::{AgeGateCause, AgeLimit, ResolveTask};
+use crate::{AgeGateCause, AgeLimit, MinimumReleaseAge, ResolveTask, UndatedVersions};
 use aube_codes::errors::*;
 use aube_registry::Packument;
 
@@ -180,8 +180,11 @@ pub struct UndatedDetails {
     pub ancestors: Vec<(String, String)>,
     /// Range-satisfying versions the packument carries no publish time for,
     /// sorted newest-first. Shown so the reader can see the range itself
-    /// matched.
+    /// matched. All others where only one of those makes the registry count as
+    /// one without times, see [`UndatedVersions::ByPackage`].
     pub undated: Vec<String>,
+    /// Whether they are refused because `minimumReleaseAgeIgnoreMissingTime` is off.
+    pub by_setting: bool,
 }
 
 #[derive(Debug)]
@@ -213,14 +216,19 @@ pub struct ExoticSubdepDetails {
 
 impl Error {
     /// The refusal of a version that `add` picks for the project, before any resolve.
-    pub fn age_gated(name: &str, range: &str, cause: AgeGateCause, limit: AgeLimit) -> Self {
+    pub fn age_gated(
+        name: &str,
+        range: &str,
+        cause: AgeGateCause,
+        age: &MinimumReleaseAge,
+    ) -> Self {
         let (name, range) = (name.to_string(), range.to_string());
         match cause {
             AgeGateCause::TooNew => Self::AgeGate(Box::new(AgeGateDetails {
                 registry_name: name.clone(),
                 name,
                 range,
-                limit,
+                limit: age.limit,
                 importer: String::new(),
                 ancestors: Vec::new(),
                 gated: Vec::new(),
@@ -232,6 +240,7 @@ impl Error {
                 importer: String::new(),
                 ancestors: Vec::new(),
                 undated: Vec::new(),
+                by_setting: age.undated.is_off(),
             })),
         }
     }
@@ -505,8 +514,13 @@ pub(crate) fn build_age_gate(
 pub(crate) fn build_release_age_missing_time(
     task: &ResolveTask,
     packument: &Packument,
+    rule: UndatedVersions,
 ) -> UndatedDetails {
-    let (_, undated) = satisfying_versions(task, packument);
+    let (_, mut undated) = satisfying_versions(task, packument);
+    if undated.is_empty() {
+        let versions = packument.versions.keys().cloned();
+        undated.extend(versions.filter(|version| !packument.time.contains_key(version)));
+    }
     UndatedDetails {
         name: task.name.clone(),
         registry_name: task.registry_name().to_string(),
@@ -514,6 +528,7 @@ pub(crate) fn build_release_age_missing_time(
         importer: task.importer.clone(),
         ancestors: task.ancestors.to_vec(),
         undated,
+        by_setting: rule.is_off(),
     }
 }
 
@@ -620,7 +635,7 @@ fn format_undated_help(d: &UndatedDetails) -> String {
     push_chain(&mut s, &d.ancestors, &d.name);
     if !d.undated.is_empty() {
         s.push_str(&format!(
-            "undated matching versions: {}\n",
+            "undated versions: {}\n",
             d.undated
                 .iter()
                 .take(5)
@@ -633,6 +648,9 @@ fn format_undated_help(d: &UndatedDetails) -> String {
         "the minimumReleaseAge window is checked against the registry's `time` metadata, which \
          omits these versions — no window would admit them\n",
     );
+    if d.by_setting {
+        s.push_str("`minimumReleaseAgeIgnoreMissingTime` is off, which refuses them\n");
+    }
     s.push_str(
         "to proceed: unset `registry-supports-time-field` if it is on (it suppresses the \
          full-packument fetch that carries `time`), check the registry config in .npmrc, add `",

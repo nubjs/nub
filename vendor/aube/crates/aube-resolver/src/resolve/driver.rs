@@ -30,18 +30,19 @@ use crate::local_source::{
 };
 use crate::locked_commits::{GitDependency, HeldCommit, LockedCommits};
 use crate::locked_index::LockedIndex;
+use crate::locked_versions::warn_undated;
 use crate::named_registry::{abandoned_packages, is_from, misplaced_packages};
 use crate::package_ext::apply_package_extensions;
 use crate::semver_util::{
-    AgeGateCause, PickResult, Regime, classify_regime, is_newer, is_semver_range,
-    peer_version_range, pick_version, range_resolves_via_dist_tag, sparse_pick_needs_refetch,
-    version_satisfies,
+    AgeGateCause, AgeVerdict, PickResult, PublishTimes, Regime, classify_regime, is_newer,
+    is_semver_range, peer_version_range, pick_version, range_resolves_via_dist_tag,
+    sparse_pick_needs_refetch, version_satisfies,
 };
 use crate::workspace_spec::range_binds_member;
 use crate::{
-    Error, ExoticSubdepDetails, FxHashMap, FxHashSet, Pick, ResolutionMode, ResolveTask,
-    ResolvedPackage, Resolver, WorkspacePkgNotFoundDetails, WorkspaceVersionMismatchDetails, error,
-    is_deprecation_allowed, is_supported, override_rule,
+    Error, ExoticSubdepDetails, FxHashMap, FxHashSet, MinimumReleaseAge, Pick, ResolutionMode,
+    ResolveTask, ResolvedPackage, Resolver, UndatedVersions, WorkspacePkgNotFoundDetails,
+    WorkspaceVersionMismatchDetails, error, is_deprecation_allowed, is_supported, override_rule,
 };
 use aube_lockfile::pnpm::linked_dir;
 use aube_lockfile::{
@@ -267,8 +268,10 @@ pub(crate) struct ResolveDriver<'a> {
     /// Packages that require a version the trust policy refuses, by dep path. Which of them an
     /// optional dependency brings is known only once everything is resolved.
     refused_below: BTreeMap<String, crate::trust::TrustDowngradeDetails>,
-    /// Packages named in the warning that nothing dates their versions.
-    trust_unanswered: FxHashSet<String>,
+    /// The picks that passed the age limit and the trust check only because their
+    /// registry keeps no publish times.
+    undated_by_limit: BTreeSet<String>,
+    undated_by_trust: BTreeSet<String>,
     /// Catalog picks gathered as the BFS rewrites `catalog:` task
     /// ranges. Outer key: catalog name. Inner: package name → spec.
     catalog_picks: BTreeMap<String, BTreeMap<String, String>>,
@@ -566,7 +569,8 @@ impl<'a> ResolveDriver<'a> {
             trust_histories: FxHashMap::default(),
             trust_repicks: FxHashSet::default(),
             refused_below: BTreeMap::new(),
-            trust_unanswered: FxHashSet::default(),
+            undated_by_limit: BTreeSet::new(),
+            undated_by_trust: BTreeSet::new(),
             catalog_picks: BTreeMap::new(),
             deferred_transitives: Vec::new(),
             deferred_auto_peers: Vec::new(),
@@ -656,6 +660,11 @@ impl<'a> ResolveDriver<'a> {
         if let Some(existing) = self.existing.filter(|_| !self.abandoned.is_empty()) {
             warn_replaced_packages(&self.resolver.client, existing, &contextualized);
         }
+        warn_undated(
+            !self.undated_by_limit.is_empty(),
+            !self.undated_by_trust.is_empty(),
+            &(&self.undated_by_limit | &self.undated_by_trust),
+        );
         Ok(contextualized)
     }
 
@@ -1113,7 +1122,7 @@ impl<'a> ResolveDriver<'a> {
         range_str: &str,
         cutoff_for_pkg: Option<&str>,
         pick_lowest: bool,
-        locked_version: Option<&str>,
+        preferred: &[&str],
         sparse_seed: bool,
     ) -> bool {
         let range_is_dist_tag = range_resolves_via_dist_tag(packument, range_str);
@@ -1144,7 +1153,7 @@ impl<'a> ResolveDriver<'a> {
                 picked_version,
                 range_str,
                 pick_lowest,
-                locked_version,
+                preferred,
             )
         {
             return true;
@@ -1164,6 +1173,16 @@ impl<'a> ResolveDriver<'a> {
             // never surface a newer satisfying version, and the seed's
             // window covers the relevant neighbors. Always accept.
             Regime::HardFrozen => false,
+        }
+    }
+
+    /// What the age limit does with the versions of `package` that its metadata doesn't
+    /// date.
+    fn undated_versions(&self, package: &RegistryPackage) -> UndatedVersions {
+        match &self.resolver.minimum_release_age {
+            Some(age) if self.fetcher.is_primer_seeded(package) => age.undated_in_primer(),
+            Some(age) => age.undated(),
+            None => UndatedVersions::Refused,
         }
     }
 
@@ -1193,11 +1212,12 @@ impl<'a> ResolveDriver<'a> {
         let pick = pick_version(
             packument,
             range,
-            None,
+            &[],
             false,
             cutoff,
             None,
             age.is_none_or(|age| age.strict),
+            age.map_or_else(Default::default, MinimumReleaseAge::undated_in_primer),
             |version, parsed| age.is_some_and(|age| age.exempts(package.name(), version, parsed)),
         );
         let PickResult::Found(picked) = pick else {
@@ -1210,7 +1230,7 @@ impl<'a> ResolveDriver<'a> {
                 range,
                 cutoff,
                 false,
-                None,
+                &[],
                 sparse,
             )
     }
@@ -1465,7 +1485,7 @@ impl<'a> ResolveDriver<'a> {
         // filter on the single name+range match (a vulnerable match is
         // dropped, not skipped past), so look up the first in-range
         // candidate and apply `.filter(..)` to it.
-        let preferred;
+        let kept;
         let held = if self.is_unlocked(&task.importer, &task.name, &task.ancestors) {
             None
         } else {
@@ -1484,17 +1504,21 @@ impl<'a> ResolveDriver<'a> {
                 held => held,
             }
         };
-        let locked_version = match held {
-            Some(locked) => Some(locked.version.as_str()),
+        let mut preferred: Vec<&str> = match held {
+            Some(locked) => vec![&locked.version],
             None => {
-                preferred = self
-                    .resolver
-                    .preferred_version(&task)
-                    .or_else(|| self.settled_elsewhere(&task, self.resolver.cache.get(&package)?));
-                preferred.as_deref()
+                let mut versions = self.resolver.preferred_versions(&task);
+                if versions.is_empty()
+                    && let Some(offered) = self.resolver.cache.get(&package)
+                {
+                    versions.extend(self.settled_elsewhere(&task, offered));
+                }
+                kept = versions;
+                kept.iter().map(String::as_str).collect()
             }
-        }
-        .filter(|v| !is_vulnerable(task.registry_name(), v, &self.resolver.vulnerable_ranges));
+        };
+        preferred
+            .retain(|v| !is_vulnerable(task.registry_name(), v, &self.resolver.vulnerable_ranges));
 
         // Direct deps in time-based and lowest-direct modes pick the
         // lowest satisfying version; everything else picks highest.
@@ -1547,14 +1571,16 @@ impl<'a> ResolveDriver<'a> {
             let packument = self.resolver.cache.get(&package).ok_or_else(|| {
                 Error::Registry(registry_name.clone(), "packument not in cache".to_string())
             })?;
+            let undated = self.undated_versions(&package);
             let pick = pick_version(
                 packument,
                 &task.range,
-                locked_version,
+                &preferred,
                 pick_lowest,
                 cutoff_for_pkg,
                 exempt_cutoff,
                 strict,
+                undated,
                 is_age_exempt,
             );
             match pick {
@@ -1649,7 +1675,7 @@ impl<'a> ResolveDriver<'a> {
                             &task.range,
                             cutoff_for_pkg,
                             pick_lowest,
-                            locked_version,
+                            &preferred,
                             self.fetcher.primer_seed_is_sparse(&package),
                         ) =>
                 {
@@ -1746,9 +1772,13 @@ impl<'a> ResolveDriver<'a> {
                         // admitted these versions, so it carries its own code
                         // and message rather than an age gate the reader is
                         // told to widen.
-                        (Some(_), AgeGateCause::Undeterminable) => {
+                        (Some(age), AgeGateCause::Undeterminable) => {
                             return Err(Error::ReleaseAgeMissingTime(Box::new(
-                                error::build_release_age_missing_time(&task, packument),
+                                error::build_release_age_missing_time(
+                                    &task,
+                                    packument,
+                                    age.undated,
+                                ),
                             )));
                         }
                         (Some(mra), AgeGateCause::TooNew) => {
@@ -1818,6 +1848,7 @@ impl<'a> ResolveDriver<'a> {
         let packument = self.resolver.cache.get(&package).ok_or_else(|| {
             Error::Registry(registry_name.clone(), "packument not in cache".to_string())
         })?;
+        let undated = self.undated_versions(&package);
         let mut picked_ref = prefer_non_vulnerable_pick(
             task.registry_name(),
             packument,
@@ -1826,6 +1857,7 @@ impl<'a> ResolveDriver<'a> {
             pick_lowest,
             cutoff_for_pkg,
             exempt_cutoff,
+            undated,
             &self.resolver.vulnerable_ranges,
             is_age_exempt,
         );
@@ -1843,13 +1875,8 @@ impl<'a> ResolveDriver<'a> {
         let trust_check = self.resolver.dependency_policy.trust_check.as_ref();
         if let Some(check) = trust_check
             && check.is_unanswered(&registry_name, &picked_ref.version, packument)
-            && self.trust_unanswered.insert(registry_name.clone())
         {
-            tracing::warn!(
-                code = aube_codes::warnings::WARN_AUBE_RELEASE_AGE_MISSING_TIME,
-                "trustPolicy wasn't checked for {registry_name}, because the registry keeps no \
-                 publish times"
-            );
+            (self.undated_by_trust).insert(package.at(&picked_ref.version));
         }
         if let Some(check) = trust_check
             && let Err(err) = match self.trust_histories.get(&package) {
@@ -1897,7 +1924,7 @@ impl<'a> ResolveDriver<'a> {
                     pick_lowest,
                     cutoff_for_pkg,
                     exempt_cutoff,
-                    strict,
+                    undated,
                     check,
                     &self.resolver.vulnerable_ranges,
                     is_age_exempt,
@@ -1956,6 +1983,22 @@ impl<'a> ResolveDriver<'a> {
         // for the same reason.
         let mut picked_owned = picked_ref.clone();
         let picked_publish_time = packument.time.get(&picked_ref.version).cloned();
+        let times = PublishTimes::read(packument, undated);
+        if age.is_some()
+            && cutoff_for_pkg.is_some_and(|cutoff| times.pass_unknown(&picked_ref.version, cutoff))
+            && !is_age_exempt(&picked_ref.version, None)
+        {
+            (self.undated_by_limit).insert(package.at(&picked_ref.version));
+        }
+        // Loose-mode age-gate fallback surfacing. When `minimumReleaseAge` is
+        // set without strict mode, `pick_version` returns the lowest satisfying
+        // version even when it's younger than the cutoff. A `Found` pick that is
+        // too new for `age_gate_cutoff` — and which isn't age-exempt — is exactly
+        // that fallback (strict mode aborts before returning `Found`).
+        let is_young_fallback = self.age_gate_cutoff.is_some()
+            && times.verdict(&picked_ref.version, self.age_gate_cutoff.as_deref())
+                == AgeVerdict::TooNew
+            && !is_age_exempt(&picked_ref.version, None);
         // The peers as published, before the repairs and the hook below.
         let manifest_peers = aube_lockfile::ManifestPeers {
             peer_dependencies: picked_ref.peer_dependencies.clone(),
@@ -1986,15 +2029,13 @@ impl<'a> ResolveDriver<'a> {
             // notice names the release-age limit. Fire it only when
             // the tag genuinely fails the age cutoff, so a trust re-pick does
             // not get reported as an age-gate fallback.
-            && !crate::semver_util::version_clears_cutoff(
-                packument,
+            && !times.clear(
                 tagged,
                 if is_age_exempt(tagged, None) {
                     exempt_cutoff
                 } else {
                     cutoff_for_pkg
                 },
-                strict,
             )
         {
             aube_util::record_age_gate_downgrade(task.registry_name(), &picked_ref.version, tagged);
@@ -2103,20 +2144,10 @@ impl<'a> ResolveDriver<'a> {
             }
         }
 
-        // Loose-mode age-gate fallback surfacing. When `minimumReleaseAge` is
-        // set without strict mode, `pick_version` returns the lowest satisfying
-        // version even when it's younger than the cutoff. A `Found` pick whose
-        // publish time is past `age_gate_cutoff` — and which isn't age-exempt —
-        // is exactly that fallback (a within-cutoff pick would be `<=`; strict
-        // mode aborts before returning `Found`). Surface it so the embedder can
-        // auto-persist the package to `minimumReleaseAgeExclude`, matching
-        // pnpm's loose-mode behavior. The sink is inert unless the embedder
-        // armed it, so standalone aube is unaffected.
-        if let Some(cutoff) = self.age_gate_cutoff.as_deref()
-            && let Some(pub_time) = picked_publish_time.as_deref()
-            && pub_time > cutoff
-            && !is_age_exempt(&version, None)
-        {
+        // The embedder can persist the package to `minimumReleaseAgeExclude`,
+        // matching pnpm's loose-mode behavior. The sink is inert unless the
+        // embedder armed it, so standalone aube is unaffected.
+        if is_young_fallback {
             aube_util::record_age_gated_fallback_pick(task.registry_name(), &version);
         }
 
@@ -5038,12 +5069,13 @@ impl<'a> ResolveDriver<'a> {
             if self.resolver.highest_preferred_version
                 && self
                     .resolver
-                    .preferred_version(task)
+                    .preferred_versions(task)
+                    .first()
                     .is_some_and(|preferred| {
-                        preferred != settled
+                        *preferred != settled
                             && !is_vulnerable(
                                 registry_name,
-                                &preferred,
+                                preferred,
                                 &self.resolver.vulnerable_ranges,
                             )
                     })

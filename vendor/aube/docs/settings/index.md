@@ -474,9 +474,14 @@ Accept versions from a registry that keeps no publish times.
 - Workspace YAML keys: `minimumReleaseAgeIgnoreMissingTime`
 - Managed policy: `falseWins`
 
-Some registries don't say when a version was published. In a project on pnpm 11
-or later, the check of the lockfile against `minimumReleaseAge` and `trustPolicy`
-passes what comes from one, with a warning. Set to `false` to refuse it.
+Some registries don't say when a version was published, or not for every version.
+In a project on pnpm 11 or later, `minimumReleaseAge` and `trustPolicy` let a
+package from one pass with a warning, whether an install picks it or finds it in
+the lockfile. Set to `false` to refuse it.
+
+npm's `min-release-age` and `before` and the `minimumReleaseAge` in a
+`bunfig.toml` pass such a version too, unless this is `false`. Everywhere else a
+version without a publish time is never picked under a limit.
 
 ### `minimumReleaseAgeStrict` {#setting-minimumreleaseagestrict}
 

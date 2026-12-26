@@ -469,7 +469,7 @@ pub(crate) fn parse_member_lockfile_with_kind(
 
 /// Move the graph of the lockfile that the project at `dir` has of its own into the
 /// frame of the workspace at `root`, and return the project's key there.
-pub(super) fn into_workspace_frame(
+pub(crate) fn into_workspace_frame(
     graph: &mut aube_lockfile::LockfileGraph,
     root: &Path,
     dir: &Path,
@@ -1072,13 +1072,13 @@ pub fn import_destinations(root: &Path) -> miette::Result<Vec<PathBuf>> {
 }
 
 /// Write a graph read from another tool's lockfile at `root` as `kind`, to the
-/// `destinations` that [`import_destinations`] names. Returns how many it wrote.
+/// `destinations` that [`import_destinations`] names. Returns the ones it wrote to.
 pub fn write_imported_lockfile(
     root: &Path,
     graph: &aube_lockfile::LockfileGraph,
     destinations: &[PathBuf],
     kind: aube_lockfile::LockfileKind,
-) -> miette::Result<usize> {
+) -> miette::Result<Vec<PathBuf>> {
     let write = |dir: &Path, graph: &_, manifest: &_| {
         aube_lockfile::write_lockfile_as(dir, graph, manifest, kind)
             .map_err(miette::Report::new)
@@ -1094,7 +1094,7 @@ pub fn write_imported_lockfile(
         .collect::<miette::Result<Vec<_>>>()?;
     if let [(_, manifest)] = manifests.as_slice() {
         write(root, graph, manifest)?;
-        return Ok(1);
+        return Ok(destinations.to_vec());
     }
     // npm links every workspace project at the root, without a specifier when the
     // root doesn't depend on it, and records what a linked project depends on. Each
@@ -1111,11 +1111,11 @@ pub fn write_imported_lockfile(
     for pkg in graph.packages.values_mut().filter(|pkg| linked(pkg)) {
         pkg.dependencies.clear();
     }
-    let mut written = 0;
+    let mut written = Vec::new();
     for (dir, (importer, manifest)) in destinations.iter().zip(&manifests) {
         if let Some(graph) = project_lockfile_graph(root, &graph, importer, &manifests) {
             write(dir, &graph, manifest)?;
-            written += 1;
+            written.push(dir.clone());
         }
     }
     Ok(written)

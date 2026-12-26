@@ -1195,7 +1195,7 @@ fn run_import(typed: &str, args: &[String]) -> Result<i32> {
     super::apply_dir(globals.dir.as_deref())?;
     crate::cli::initialize_config_snapshot(false, false)?;
     super::engine_brand_preflight();
-    match import_to_pnpm_lock(verb.force) {
+    match import_to_pnpm_lock(verb.force, &globals.output) {
         Ok(summary) => {
             // import writes no progress UI; the only output is this summary,
             // suppressed under `--silent` to match `pnpm import --silent`.
@@ -1208,7 +1208,7 @@ fn run_import(typed: &str, args: &[String]) -> Result<i32> {
     }
 }
 
-fn import_to_pnpm_lock(force: bool) -> miette::Result<String> {
+fn import_to_pnpm_lock(force: bool, output: &super::output::OutputFlags) -> miette::Result<String> {
     let cwd = std::env::current_dir().into_diagnostic()?;
     let root = super::install_root(&cwd).ok_or_else(|| {
         miette!(
@@ -1276,13 +1276,26 @@ fn import_to_pnpm_lock(force: bool) -> miette::Result<String> {
 
     let write = aube::commands::install::write_imported_lockfile;
     let written = write(&root, &graph, &destinations, LockfileKind::Pnpm)?;
+    let replace = aube::commands::imported_versions::replace_refused_versions;
+    super::min_release_age::arm();
+    let refused = super::build_runtime()
+        .map_err(|e| miette!("{e:#}"))?
+        .block_on(replace(&root, &graph, &written))?;
     replaced.discard();
-    let projects = match written {
+    super::min_release_age::persist(&root, true, output);
+    let projects = match written.len() {
         1 => String::new(),
         n => format!(" in {n} projects"),
     };
+    let refused = match refused.is_empty() {
+        true => String::new(),
+        false => format!(
+            "\nReplaced because of minimumReleaseAge or trustPolicy: {}",
+            aube_resolver::listed(refused.into_iter(), ", ")
+        ),
+    };
     Ok(format!(
-        "Imported {} packages from {} to {}{projects}",
+        "Imported {} packages from {} to {}{projects}{refused}",
         graph.packages.len(),
         kind.filename(),
         shown(&targets[0]),

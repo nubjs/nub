@@ -1584,9 +1584,12 @@ pub(crate) fn scope_config_to_pin(root: &Path) -> Result<()> {
 
 /// [`apply_config_scope`] for the `pnpm-lock.yaml` that `nub import` writes. pnpm's is
 /// the config it goes with, unless the project is pinned to Nub: the lockfile being
-/// read still makes it a project of the package manager it leaves.
+/// read still makes it a project of the package manager it leaves. The defaults are
+/// those of an install, since an import picks versions too.
 pub(crate) fn scope_config_to_import(root: &Path) -> Result<()> {
     use nub_core::pm::resolve::{declared_pm_raw, declared_pm_version};
+    let defaults = setting_defaults_for(Some(root), "pnpm", VirtualStoreLocality::Default);
+    aube_settings::set_embedder_defaults(defaults);
     if declared_pm_raw(root).is_some_and(|(name, _)| name == "nub") {
         return scope_config_to_pin(root);
     }
@@ -1595,6 +1598,8 @@ pub(crate) fn scope_config_to_import(root: &Path) -> Result<()> {
     aube_util::update_engine_context(|c| {
         c.read_branded_pnpm_config = true;
         c.override_selections = selections.unwrap_or(&OverrideSelection::ALL);
+        // An npm project's `min-release-age` says nothing to pnpm.
+        c.npm_release_age = false;
     });
     apply_config_scope_as(config_scope::Role::Pnpm, root, ConfigScopeNoise::Silent)
 }

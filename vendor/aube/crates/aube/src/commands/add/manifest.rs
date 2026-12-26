@@ -744,12 +744,12 @@ pub(super) async fn update_manifest_for_add(
             // failure the same way. `spec.name` is the registry's name, an alias being in
             // `spec.alias`, so it is the one to exclude.
             PickResult::AgeGated(cause) => {
-                let limit = minimum_release_age.as_ref().map(|age| age.limit);
+                let age = minimum_release_age.clone().unwrap_or_default();
                 return Err(miette::Report::new(aube_resolver::Error::age_gated(
                     &spec.name,
                     &spec.range,
                     cause,
-                    limit.unwrap_or(aube_resolver::AgeLimit::Minutes(0)),
+                    &age,
                 )));
             }
             PickResult::NoMatch => {
@@ -1150,9 +1150,12 @@ async fn fetch_to_pick(
     // offline add falling back to a corgi-cached packument
     // resolves only what the document's `modified` timestamp
     // proves mature, and otherwise reports the age gate instead
-    // of silently installing. Intended: an offline fallback must
-    // not be a way around the gate. But it does mean this
-    // fallback can now fail where it previously succeeded.
+    // of silently installing. Where the project's package manager
+    // takes undated versions, the pick passes here and the resolve
+    // after it, which reads the full cache alone, refuses.
+    // Intended: an offline fallback must not be a way around the
+    // gate. But it does mean this fallback can now fail where it
+    // previously succeeded.
     match primary {
         Ok(packument) => Ok(packument),
         Err(primary_err) if client.network_mode() == aube_registry::NetworkMode::Offline => {
