@@ -304,9 +304,13 @@ impl Terminal {
     /// and a job that ran in the background all along does not show when that is.
     fn is_lent(&self) -> bool {
         let shell = self.shell.id() as libc::pid_t;
+        within(PATIENCE, || self.front() != shell)
+    }
+
+    /// The process group that gets the keys.
+    fn front(&self) -> libc::pid_t {
         // SAFETY: a plain call on a live fd.
-        let front = || unsafe { libc::tcgetpgrp(self.keyboard.as_raw_fd()) };
-        within(PATIENCE, || front() != shell)
+        unsafe { libc::tcgetpgrp(self.keyboard.as_raw_fd()) }
     }
 }
 
@@ -485,7 +489,7 @@ fn keys_work_after_one_program_has_left_another_running() {
     for reads in [false, true] {
         let first = if reads { "read line </dev/tty; " } else { "" };
         // The shell has `sleep` ignore Ctrl+C.
-        let script = format!("{first}sleep 60 & echo >../../ended-{reads}");
+        let script = format!("{first}sleep 60 & echo $$ >../../ended-{reads}");
         let manifest = format!(r#"{{"name":"left","scripts":{{"go":"{script}"}}}}"#);
         std::fs::write(dir.join("packages/left/package.json"), manifest).unwrap();
         let how = format!("the script read the terminal: {reads}");
@@ -496,7 +500,13 @@ fn keys_work_after_one_program_has_left_another_running() {
         if reads {
             terminal.press("\n");
         }
-        let ended = within(PATIENCE, || dir.join(format!("ended-{reads}")).exists());
+        // The script writes its own process group. A key typed before nub has the terminal
+        // back from it is lost, as in a shell.
+        let ended = within(PATIENCE, || {
+            let group = std::fs::read_to_string(dir.join(format!("ended-{reads}")));
+            let group = group.ok().and_then(|group| group.trim().parse().ok());
+            group.is_some_and(|group: libc::pid_t| terminal.front() != group)
+        });
         assert!(ended, "{how}: {}", terminal.screen());
 
         terminal.press("\x1a");
