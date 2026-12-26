@@ -46,6 +46,7 @@ mod loaders;
 mod metafile;
 mod native;
 mod native_layout;
+mod program_path;
 mod sea;
 mod unbundlable;
 mod version_info;
