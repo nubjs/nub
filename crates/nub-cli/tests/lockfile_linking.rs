@@ -8440,6 +8440,120 @@ fn a_member_that_is_a_peer_of_the_root_is_in_nubs_lockfile() {
     }
 }
 
+/// A folder of the workspace's root is the root's alone in pnpm from 11.18 on: another project
+/// gets the registry's package in that version. Later releases refuse a lockfile that takes
+/// the folder there, for an optional peer too. That one is linked without being recorded.
+#[test]
+fn a_pnpm_project_gets_the_registrys_copy_of_what_the_root_has_from_a_folder() {
+    let version = "module.exports = require('./package.json').version;";
+    let package = |spec, source| Package {
+        spec,
+        source,
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        package("dual@1.1.0", version),
+        package("dual@1.2.0", version),
+        package("soft@1.1.0", version),
+        Package {
+            peers: &["dual@^1.0.0"],
+            ..package("wants@1.0.0", "module.exports = require('dual');")
+        },
+        Package {
+            peers: &["soft@^1.0.0"],
+            meta_peers: &["soft"],
+            ..package("opt@1.0.0", "module.exports = require('soft');")
+        },
+        Package {
+            runs: true,
+            ..package("pnpm@11.29.1", "")
+        },
+    ]);
+    let root = json!({ "dependencies": { "dual": "file:./dual", "soft": "file:./soft" } });
+    let two = json!({ "dependencies": { "wants": "1.0.0", "opt": "1.0.0" } });
+    let workspace = |manager| {
+        let project = registry.workspace(manager, &root, &[("two", two.clone())]);
+        for name in ["dual", "soft"] {
+            let manifest = format!(r#"{{"name":"{name}","version":"1.1.0"}}"#);
+            std::fs::create_dir_all(project.dir.join(name)).unwrap();
+            project.write(&format!("{name}/package.json"), &manifest);
+            project.write(&format!("{name}/index.js"), "module.exports = 'folder';");
+        }
+        project
+    };
+    let loads = |project: &Project| ["wants", "opt"].map(|name| project.member("two").load(name));
+
+    for (manager, from_registry) in [
+        ("", false),
+        ("pnpm@10.34.10", false),
+        ("pnpm@11.17.0", false),
+        ("pnpm@11.18.0", true),
+        ("pnpm@12.30.1", true),
+    ] {
+        let project = workspace(manager);
+        let wants = if from_registry { "1.1.0" } else { "folder" };
+        project.nub_shared_store(&["install"]);
+        assert_eq!(loads(&project), [wants, "folder"], "{manager}");
+        project.nub(&["ci"]);
+        assert_eq!(loads(&project), [wants, "folder"], "{manager}");
+        if from_registry {
+            let lockfile = project.read("pnpm-lock.yaml");
+            assert!(
+                lockfile.contains("\n  wants@1.0.0(dual@1.1.0):\n"),
+                "{lockfile}"
+            );
+            assert!(lockfile.contains("\n  opt@1.0.0: {}\n"), "{lockfile}");
+        }
+    }
+
+    // A version that nobody published can't be installed, and there is a way out.
+    let project = workspace("pnpm@12.30.1");
+    project.write("dual/package.json", r#"{"name":"dual","version":"1.3.0"}"#);
+    let said = one_line(&project.nub_fails(&["install"]));
+    for part in [
+        "ERR_NUB_NO_MATCHING_VERSION",
+        "`dual` is a peer dependency of `wants@1.0.0`",
+        "`file:./dual`",
+        "Other projects get `dual@1.3.0` from the registry",
+        "`workspace:*`",
+    ] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+
+    // One that has the folder there keeps installing, until something is resolved again.
+    let project = workspace("pnpm@10.34.10");
+    project.nub(&["install"]);
+    let manifest = project.read("package.json");
+    project.write("package.json", &manifest.replace("10.34.10", "11.29.1"));
+    project.nub(&["ci"]);
+    assert_eq!(loads(&project), ["folder", "folder"]);
+    project.nub(&["install", "--no-frozen-lockfile"]);
+    assert_eq!(loads(&project), ["1.1.0", "folder"]);
+    let lockfile = project.read("pnpm-lock.yaml");
+    assert!(!lockfile.contains("@file:dual)"), "{lockfile}");
+
+    // A switch keeps what is installed, for a folder of the other project too, and asks
+    // for no version that nobody published.
+    let project = workspace("npm@11.21.3");
+    project.write("dual/package.json", r#"{"name":"dual","version":"1.3.0"}"#);
+    let user = json!({ "name": "user", "version": "1.0.0", "dependencies": { "wants": "1.0.0" } });
+    std::fs::create_dir_all(project.dir.join("user")).unwrap();
+    project.write("user/package.json", &user.to_string());
+    project.write("user/index.js", "module.exports = require('wants');");
+    let two = json!({ "name": "two", "version": "1.0.0", "dependencies": {
+        "wants": "1.0.0", "opt": "1.0.0", "user": "file:../../user",
+    } });
+    project.write("packages/two/package.json", &two.to_string());
+    let loads = || ["wants", "opt", "user"].map(|name| project.member("two").load(name));
+    project.nub(&["install"]);
+    assert_eq!(loads(), ["folder"; 3]);
+    project.nub(&["pm", "use", "pnpm@11.29.1"]);
+    let lockfile = project.read("pnpm-lock.yaml");
+    assert!(!lockfile.contains("@file:dual)"), "{lockfile}");
+    project.nub(&["ci"]);
+    assert_eq!(loads(), ["folder"; 3], "{lockfile}");
+}
+
 /// Nub 0.11.5 to 0.11.7 wrote such a member as a package without an address, and
 /// installed the registry's from that. The member is linked instead: by a frozen
 /// install, which leaves the lockfile, by a plain one, which corrects it, and by the

@@ -83,6 +83,7 @@ impl Resolver {
             recorded_settings: Default::default(),
             injected_projects: None,
             peer_hoisting: aube_util::engine_context().peer_hoisting,
+            root_path_peers: aube_util::engine_context().root_path_peers,
             resolve_peers_from_workspace_root: true,
             lockfile_per_project: false,
             registry_supports_time_field: false,
@@ -162,6 +163,7 @@ impl Resolver {
                 recorded_settings: Default::default(),
                 injected_projects: None,
                 peer_hoisting: aube_util::engine_context().peer_hoisting,
+                root_path_peers: aube_util::engine_context().root_path_peers,
                 resolve_peers_from_workspace_root: true,
                 lockfile_per_project: false,
                 registry_supports_time_field: false,
@@ -314,6 +316,13 @@ impl Resolver {
     /// context's, which an embedder mirroring another package manager sets.
     pub fn with_peer_hoisting(mut self, value: PeerHoisting) -> Self {
         self.peer_hoisting = value;
+        self
+    }
+
+    /// What a path that the workspace's root depends on is to the other projects.
+    /// Defaults to the engine context's.
+    pub fn with_root_path_peers(mut self, value: aube_util::RootPathPeers) -> Self {
+        self.root_path_peers = value;
         self
     }
 

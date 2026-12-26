@@ -85,6 +85,21 @@ pub enum Error {
         range: String,
         error: Box<Error>,
     },
+    /// The error for a peer that took the version of what the workspace's root has from
+    /// a path.
+    #[error("{1}")]
+    RootPathPeer(Box<RootPathPeerDetails>, Box<Error>),
+}
+
+/// Context attached to a [`Error::RootPathPeer`].
+#[derive(Debug)]
+pub struct RootPathPeerDetails {
+    pub name: String,
+    pub version: String,
+    /// The specifier in the root.
+    pub path: String,
+    /// The package whose peer it is.
+    pub parent: String,
 }
 
 /// Context attached to a `WorkspacePkgNotFound` error.
@@ -278,7 +293,9 @@ impl miette::Diagnostic for Error {
             Self::WorkspaceVersionMismatch(_) => ERR_AUBE_NO_MATCHING_VERSION,
             Self::InvalidPackageExtension(_) => ERR_AUBE_INVALID_PACKAGE_EXTENSION,
             Self::MissingNamedRegistry(_) => ERR_AUBE_MISSING_NAMED_REGISTRY,
-            Self::UnlinkedSibling { error, .. } => return error.code(),
+            Self::UnlinkedSibling { error, .. } | Self::RootPathPeer(_, error) => {
+                return error.code();
+            }
         }))
     }
 
@@ -319,8 +336,25 @@ impl miette::Diagnostic for Error {
                 }
                 Some(Box::new(help))
             }
+            Self::RootPathPeer(d, _) => Some(Box::new(format_root_path_peer_help(d))),
         }
     }
+}
+
+fn format_root_path_peer_help(d: &RootPathPeerDetails) -> String {
+    let RootPathPeerDetails {
+        name,
+        version,
+        path,
+        parent,
+    } = d;
+    format!(
+        "`{name}` is a peer dependency of `{parent}`. The workspace's root has it from `{path}`, \
+         and pnpm gives a path only to the project that declares it. Other projects get \
+         `{name}@{version}` from the registry. To use yours, declare `{name}` in the project \
+         that needs it too, or make it a package of the workspace and depend on it with \
+         `workspace:*` in the root."
+    )
 }
 
 fn format_workspace_pkg_not_found_help(d: &WorkspacePkgNotFoundDetails) -> String {

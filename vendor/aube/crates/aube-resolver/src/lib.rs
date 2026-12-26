@@ -37,8 +37,9 @@ pub use allowed_sources::{SourceNotAllowedDetails, refuse_locked_sources, refuse
 pub use asked::{AskedBy, unasked_dependency};
 pub use direct_dep_info::{AgeGatedUpdate, DirectDepInfo};
 pub use error::{
-    AgeGateDetails, CatalogDetails, Error, ExoticSubdepDetails, NoMatchDetails, UndatedDetails,
-    WorkspacePkgNotFoundDetails, WorkspaceVersionMismatchDetails,
+    AgeGateDetails, CatalogDetails, Error, ExoticSubdepDetails, NoMatchDetails,
+    RootPathPeerDetails, UndatedDetails, WorkspacePkgNotFoundDetails,
+    WorkspaceVersionMismatchDetails,
 };
 pub use git_workspace::{GitWorkspaceDetails, refuse_locked_git_workspace_names};
 pub use local_drift::{
@@ -123,9 +124,9 @@ use types::format_iso8601_utc;
 use aube_lockfile::DepType;
 use aube_registry::client::RegistryClient;
 use aube_registry::{NamedRegistry, Packument, RegistryPackage};
-use aube_util::PeerHoisting;
 use aube_util::named_registry::split_registry_version;
 use aube_util::overrides::{Blocks, OverrideMap};
+use aube_util::{PeerHoisting, RootPathPeers};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -338,6 +339,8 @@ pub struct Resolver {
     /// also goes back to its packument, since a lockfile records one like a
     /// declared `*` peer.
     peer_hoisting: PeerHoisting,
+    /// See [`PeerContextOptions::root_path_peers`].
+    root_path_peers: RootPathPeers,
     /// pnpm's `resolve-peers-from-workspace-root`. When true (pnpm's
     /// default), an importer's unresolved peer can be satisfied by a
     /// dependency declared in the root importer's `package.json`, even
@@ -581,3 +584,6 @@ mod remote_tarball_tests;
 
 #[cfg(test)]
 mod optional_peer_tests;
+
+#[cfg(test)]
+mod root_path_tests;

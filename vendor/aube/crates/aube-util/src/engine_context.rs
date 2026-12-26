@@ -247,6 +247,21 @@ impl PeerHoisting {
     }
 }
 
+/// What a project that misses a peer gets from a dependency that the workspace's root
+/// has from a path (`file:`, `link:`) that is no project of the workspace.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RootPathPeers {
+    /// The root's copy, like any other dependency of the root: pnpm up to 11.17, and
+    /// Nub's own projects.
+    #[default]
+    Copy,
+    /// The registry's package in the version of the root's copy, whatever the peer's
+    /// range. That of an archive counts only if it is in range: pnpm 11 from 11.18 on.
+    Version,
+    /// The same, but the version of an archive never counts: pnpm 12.
+    FolderVersion,
+}
+
 /// Which projects below a workspace root are the workspace's. One that isn't
 /// installs by itself, with a lockfile of its own (measured on pnpm 10.34 to 12.30,
 /// npm 10 and 11, Yarn 1.22 and Bun 1.5).
@@ -480,6 +495,9 @@ pub struct EngineContext {
     /// checked. A package finds whatever npm's tree has under the peer's name, in any
     /// version, which the isolated layout links (`aube_lockfile::npm::link_peers`).
     pub legacy_peer_deps: bool,
+    /// Whether a path that the workspace's root depends on counts for the other
+    /// projects. An embedder mirroring pnpm sets [`Self::pnpm_root_path_peers`].
+    pub root_path_peers: RootPathPeers,
 
     /// Whether a range takes a `latest` it admits although that release is
     /// deprecated and it admits another that isn't, as in pnpm before 11.28.0 and
@@ -990,6 +1008,7 @@ impl Default for EngineContext {
             npmrc_lossy_env: false,
             peer_hoisting: PeerHoisting::Pnpm11,
             legacy_peer_deps: false,
+            root_path_peers: RootPathPeers::Copy,
             takes_deprecated_latest: false,
             tag_stand_in: TagStandIn::Pnpm,
             records_ssh_git_remote: true,
@@ -1081,6 +1100,17 @@ impl EngineContext {
     /// as an optional peer, provided or not. pnpm 11.28 and 12.7 stopped that.
     pub fn optional_peer_replaces_dependency(&self) -> bool {
         !self.pnpm_has_change((28, 0), (7, 0))
+    }
+
+    /// How the project's pnpm takes a path of the workspace's root in another project.
+    pub fn pnpm_root_path_peers(&self) -> RootPathPeers {
+        if self.pnpm_reaches((12, 0, 0)) {
+            RootPathPeers::FolderVersion
+        } else if self.pnpm_reaches((11, 18, 0)) {
+            RootPathPeers::Version
+        } else {
+            RootPathPeers::Copy
+        }
     }
 
     /// Whether `--frozen-lockfile` takes an optional dependency that a `pnpm-lock.yaml`
@@ -1223,6 +1253,27 @@ mod tests {
             };
             let answer = context.optional_peer_replaces_dependency();
             assert_eq!(answer, replaces, "{declared:?}");
+        }
+    }
+
+    #[test]
+    fn a_path_of_the_root_counts_by_its_version_from_pnpm_11_18() {
+        use RootPathPeers::{Copy, FolderVersion, Version};
+        for (declared, rule) in [
+            (None, FolderVersion),
+            (Some("9.15.9"), Copy),
+            (Some("10.34.10"), Copy),
+            (Some("11.17.0"), Copy),
+            (Some("11.18.0"), Version),
+            (Some("^11.0.0"), Version),
+            (Some("12.0.0"), FolderVersion),
+            (Some(">=11.0.0"), FolderVersion),
+        ] {
+            let context = EngineContext {
+                declared_pnpm: declared.and_then(aube_semver::Range::parse),
+                ..EngineContext::default()
+            };
+            assert_eq!(context.pnpm_root_path_peers(), rule, "{declared:?}");
         }
     }
 

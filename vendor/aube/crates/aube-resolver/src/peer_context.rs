@@ -36,17 +36,20 @@ mod copies;
 mod database;
 mod name;
 mod own;
+mod root_path;
 
 pub(crate) use copies::ProjectCopies;
 
 use crate::satisfies_peer;
 use crate::{FxHashMap, FxHashSet, PackageExtension};
 use aube_lockfile::{DepType, DirectDep, LocalSource, LockedPackage, LockfileGraph, LockfileKind};
-use aube_util::PeerHoisting;
+use aube_util::{PeerHoisting, RootPathPeers};
 use bind::{Binding, Reached};
 pub use database::DatabasePeers;
 use own::OwnDependency;
 pub(crate) use own::{peers_in_scope, restore_own_peers, take_own_peers};
+use root_path::is_shared;
+pub(crate) use root_path::{OwnPath, names_a_path};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A peer dependency whose declared range doesn't match the version the
@@ -181,14 +184,11 @@ pub fn hoist_auto_installed_peers(
 ) -> (LockfileGraph, AutoInstalledPeers) {
     let hoisting = options.hoisting;
     let mut hoisted_names: AutoInstalledPeers = BTreeMap::new();
-    let root_deps: Vec<DirectDep> = graph
-        .importers
-        .get(".")
-        .filter(|_| options.resolve_from_workspace_root)
-        .cloned()
-        .unwrap_or_default();
+    let root_deps = options.offered_by_root(&graph);
     let importer_paths: Vec<String> = graph.importers.keys().cloned().collect();
-    let candidates = peer_candidates(graph.packages.values(), hoisting);
+    let packages = graph.packages.values();
+    let packages = packages.filter(|pkg| is_shared(options.root_path_peers, &graph, pkg));
+    let candidates = peer_candidates(packages, hoisting);
     for importer_path in importer_paths {
         let Some(direct_deps) = graph.importers.get(&importer_path) else {
             continue;
@@ -464,7 +464,9 @@ fn hoistable_peers(
         .packages
         .iter()
         .filter(|(key, _)| !left_out.contains(key.as_str()));
-    let providers = peer_candidates(kept.map(|(_, pkg)| pkg), options.hoisting);
+    let kept = kept.map(|(_, pkg)| pkg);
+    let kept = kept.filter(|pkg| is_shared(options.root_path_peers, graph, pkg));
+    let providers = peer_candidates(kept, options.hoisting);
     let direct_versions = |deps: &[DirectDep]| -> FxHashMap<String, String> {
         deps.iter()
             .filter_map(|d| {
@@ -478,11 +480,7 @@ fn hoistable_peers(
         .get(".")
         .map(|deps| direct_versions(deps))
         .unwrap_or_default();
-    let root_deps: &[DirectDep] = graph
-        .importers
-        .get(".")
-        .filter(|_| options.resolve_from_workspace_root)
-        .map_or(&[], Vec::as_slice);
+    let root_deps = options.offered_by_root(graph);
 
     let mut additions: BTreeMap<String, Vec<DirectDep>> = BTreeMap::new();
     for (importer_path, copies) in bound.reached() {
@@ -671,6 +669,8 @@ pub struct PeerContextOptions {
     pub peers_suffix_max_length: usize,
     /// Whose rules supply a peer with no provider on its package's path.
     pub hoisting: PeerHoisting,
+    /// What a path that the workspace's root depends on is to the other projects.
+    pub root_path_peers: RootPathPeers,
     /// Whether a required peer that nothing provides is installed (`auto-install-peers`).
     pub auto_install_peers: bool,
     /// Whether an optional peer replaces the package's own dependency of that name even
@@ -689,6 +689,7 @@ impl Default for PeerContextOptions {
             resolve_from_workspace_root: true,
             peers_suffix_max_length: 1000,
             hoisting: PeerHoisting::Pnpm11,
+            root_path_peers: RootPathPeers::Copy,
             auto_install_peers: true,
             optional_peer_replaces_dependency: false,
             parent_replaces_dependency: false,
@@ -702,6 +703,7 @@ impl PeerContextOptions {
             resolve_from_workspace_root: self.resolve_from_workspace_root,
             path_only: false,
             hoisting: self.hoisting,
+            root_path_peers: self.root_path_peers,
             auto_install_peers: self.auto_install_peers,
             parent_replaces_dependency: self.parent_replaces_dependency,
         }
@@ -773,6 +775,8 @@ pub(crate) fn apply_hoisted_peer_contexts(
 ///   suffixes as-is.
 /// * For the same reason no `packageExtensions` repair is made, so the
 ///   written lockfile holds only the repairs its source recorded.
+/// * Nothing is fetched. A peer that pnpm would take from the registry because only the
+///   root has it, from a path ([`RootPathPeers`]), is left out of the lockfile.
 pub fn peer_pass_for_import(
     mut graph: LockfileGraph,
     kind: LockfileKind,
@@ -782,10 +786,23 @@ pub fn peer_pass_for_import(
     if kind.records_peer_contexts() {
         return graph;
     }
+    // npm links every project at the root, and what a project depends on is recorded below
+    // its link too. There the root would provide the peers, for copies that nobody loads.
+    for pkg in graph.packages.values_mut() {
+        if let Some(LocalSource::Link(path)) = &pkg.local_source
+            && path
+                .to_str()
+                .is_some_and(|path| graph.importers.contains_key(path))
+        {
+            pkg.dependencies.clear();
+            pkg.optional_dependencies.clear();
+        }
+    }
     // No other format has npm's tree, so nothing is kept for it alone.
     graph.npm_tree.clear();
     let options = PeerContextOptions {
         parent_replaces_dependency: kind == LockfileKind::YarnBerry,
+        root_path_peers: aube_util::engine_context().root_path_peers,
         ..PeerContextOptions::default()
     };
     resolve_lockfile_peers(
@@ -827,6 +844,10 @@ pub fn resolve_lockfile_peers(
     extensions: &[PackageExtension],
     mut filter: impl FnMut(&mut LockfileGraph),
 ) -> LockfileGraph {
+    for pkg in graph.packages.values_mut() {
+        pkg.peer_dependencies = pkg.peer_dependencies_with_meta_defaults();
+    }
+    root_path::unlink_own_paths(options.root_path_peers, &mut graph);
     repair_lockfile_peers(&mut graph, extensions);
     let options = &PeerContextOptions {
         hoisting: PeerHoisting::Placed,

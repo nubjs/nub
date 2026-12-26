@@ -14,10 +14,11 @@
 //! can then hold copies that turn out equal, and [`Binding::distinct`] merges
 //! those, so a finer key costs time and never an extra copy.
 
+use super::root_path::{is_shared, own_paths};
 use super::{AutoInstalledPeers, canonical_tail, highest_version, peer_candidates};
 use crate::{FxHashMap, FxHashSet, satisfies_peer};
 use aube_lockfile::{LockedPackage, LockfileGraph};
-use aube_util::PeerHoisting;
+use aube_util::{PeerHoisting, RootPathPeers};
 use std::collections::BTreeSet;
 
 type PackageId = usize;
@@ -73,6 +74,8 @@ pub(super) struct Package<'g> {
     peers: Vec<DeclaredPeer<'g>>,
     /// Whether it can be reached from its own dependencies.
     on_cycle: bool,
+    /// Whether it can provide a peer in a project that doesn't have it.
+    pub is_shared: bool,
 }
 
 struct Importer<'g> {
@@ -184,6 +187,7 @@ pub(super) struct Rules {
     /// And what sits above a package outranks the package's own copy
     /// ([`Binding::provider`]).
     pub hoisting: PeerHoisting,
+    pub root_path_peers: RootPathPeers,
     pub auto_install_peers: bool,
     pub parent_replaces_dependency: bool,
 }
@@ -198,6 +202,8 @@ pub(super) struct Binding<'g> {
     /// The graph's, then one of its own for each package [`Self::place_alone`] placed.
     importers: Vec<Importer<'g>>,
     root: Option<ImporterId>,
+    /// The peers that the root has from a path of its own.
+    root_paths: FxHashSet<Peer>,
     hoisting: PeerHoisting,
     places: Vec<Place>,
     copies: Vec<PackageCopy>,
@@ -238,7 +244,9 @@ impl<'g> Binding<'g> {
             depended_on,
         };
         let providers = graph.packages.values();
-        let providers = providers.filter(|pkg| peers.contains_key(pkg.name.as_str()));
+        let providers = providers
+            .filter(|pkg| peers.contains_key(pkg.name.as_str()))
+            .filter(|pkg| is_shared(rules.root_path_peers, graph, pkg));
         let versions = peer_candidates(providers, rules.hoisting);
 
         let mut packages: Vec<Package<'g>> = Vec::with_capacity(ids.len());
@@ -305,6 +313,7 @@ impl<'g> Binding<'g> {
                 dependencies,
                 peers: declared,
                 on_cycle: false,
+                is_shared: is_shared(rules.root_path_peers, graph, locked),
             });
         }
         let edges: Vec<Vec<usize>> = packages
@@ -350,6 +359,10 @@ impl<'g> Binding<'g> {
             .iter()
             .position(|path| *path == ".")
             .filter(|_| rules.resolve_from_workspace_root);
+        let root_paths = own_paths(rules.root_path_peers, graph);
+        let root_paths = root_paths
+            .filter_map(|name| peers.get(name).copied())
+            .collect();
 
         let words = peer_names.len().div_ceil(64);
         let escaping = escaping_peers(&packages, words, rules.hoisting.is_pnpm());
@@ -361,6 +374,7 @@ impl<'g> Binding<'g> {
             importer_paths,
             importers,
             root,
+            root_paths,
             hoisting: rules.hoisting,
             places,
             copies: Vec::new(),
@@ -617,6 +631,8 @@ impl<'g> Binding<'g> {
     ///    (`hoist_missing_peers`), which weighs every package missing it at once;
     /// 6. the workspace root's, out of range.
     ///
+    /// What the root has from a path may be its own alone ([`RootPathPeers`]).
+    ///
     /// npm and Bun place a package's own copy because the one above doesn't fit, so
     /// under their rules only one in range comes first.
     ///
@@ -632,6 +648,7 @@ impl<'g> Binding<'g> {
         }
         let root = self
             .root
+            .filter(|_| !self.root_paths.contains(&declared.peer))
             .and_then(|root| self.importer_place(root, declared.peer));
         let elsewhere = declared
             .fallback

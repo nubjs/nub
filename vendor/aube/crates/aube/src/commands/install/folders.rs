@@ -117,6 +117,8 @@ pub(super) async fn resolve_folders_and_peers(
 
     let catalogs = crate::commands::discover_catalogs(project_dir)?;
     let resolved = crate::commands::build_resolver(project_dir, manifest, catalogs, None, target)?
+        // The pass that binds the peers afterwards leaves out what `target` doesn't allow.
+        .with_root_path_peers(aube_util::RootPathPeers::Copy)
         .with_workspace_member_importers(members)
         .resolve_workspace(&projects, Some(&*graph), &versions)
         .await;

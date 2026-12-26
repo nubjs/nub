@@ -572,6 +572,7 @@ pub(super) fn resolve_database_peers<'a>(
     (linker == aube_linker::NodeLinker::Isolated).then(|| aube_resolver::DatabasePeers {
         extensions: &policy.package_extensions,
         resolve_from_workspace_root: resolve_peers_from_workspace_root(ctx),
+        root_path_peers: aube_util::engine_context().root_path_peers,
         lockfile_per_project: resolve_lockfile_per_project(ctx),
     })
 }
