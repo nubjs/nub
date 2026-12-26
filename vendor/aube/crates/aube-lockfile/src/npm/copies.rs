@@ -17,12 +17,15 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// A copy in npm's tree, with what its record in [`LockfileGraph::packages`] doesn't say.
 /// The keys are `name@version`: it is about packages from a registry alone.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct NpmCopy {
     pub package: String,
     /// The version it finds, by name, of each peer and of a dependency for which the record
     /// has another one.
     pub finds: BTreeMap<String, String>,
+    /// The dependencies that it finds nothing for, although the record has a version. A
+    /// resolved graph has none, so a lockfile with one differs from it and is written anew.
+    pub lacks: BTreeSet<String>,
 }
 
 /// Whether a package has what is asked for at each install path where it finds that. By the
@@ -46,6 +49,14 @@ impl<'g> NpmTree<'g> {
     /// What the package or project at `at` finds as `name`.
     pub fn finds(&self, at: &str, name: &str) -> Option<NpmPackage<'g>> {
         self.finds_among(at, name, |_| true)
+    }
+
+    /// Whether the package or project at `at` finds anything as `name`, a directory included.
+    pub fn has(&self, at: &str, name: &str) -> bool {
+        find_nested(at, name, |place| {
+            self.0.contains_key(place.as_str()).then_some(())
+        })
+        .is_some()
     }
 
     /// What would be found in place of the package at `place` without it.
@@ -163,9 +174,10 @@ impl LockfileGraph {
         self.retain_reached();
     }
 
-    /// The copies that find something the graph's edges don't tell, by install path. They
-    /// follow from npm's tree, and are left to be asked for because an install that changes
-    /// nothing doesn't need them. A resolved graph has no tree, only what it took over.
+    /// The copies that find something the graph's edges don't tell, or lack something that
+    /// these have, by install path. They follow from npm's tree, and are left to be asked for
+    /// because an install that changes nothing doesn't need them. A resolved graph has no
+    /// tree, only what it took over.
     pub fn npm_copies(&self) -> Cow<'_, BTreeMap<String, NpmCopy>> {
         if self.npm_tree.is_empty() {
             return Cow::Borrowed(&self.kept_npm_copies);
@@ -181,19 +193,30 @@ impl LockfileGraph {
         };
         let copy = |at: &String| {
             let (key, record) = package_at(at)?;
-            let find = |(name, tail): (&String, &String)| {
-                let found = resolve_nested(at, name, &self.npm_tree)?;
-                // Less a link, and what a package ships.
-                let (found, _) = package_at(&found)?;
+            let mut copy = NpmCopy::default();
+            for (name, tail) in &record.dependencies {
                 let is_peer = !record.declared_dependencies.contains_key(name);
+                let Some(found) = resolve_nested(at, name, &self.npm_tree) else {
+                    if !is_peer && !record.lists_as_bundled(name) {
+                        copy.lacks.insert(name.clone());
+                    }
+                    continue;
+                };
+                // Less a link, and what a package ships.
+                let Some((found, _)) = package_at(&found) else {
+                    continue;
+                };
                 let is_recorded =
                     |key: String| canonical_key_from_dep_path(&key).as_str() == found.as_str();
-                let is_told = !is_peer && self.edge_target(name, tail).is_some_and(is_recorded);
-                (!is_told).then(|| (name.clone(), found.clone()))
-            };
-            let finds: BTreeMap<_, _> = record.dependencies.iter().filter_map(find).collect();
-            let package = key.clone();
-            (!finds.is_empty()).then(|| (at.clone(), NpmCopy { package, finds }))
+                if is_peer || !self.edge_target(name, tail).is_some_and(is_recorded) {
+                    copy.finds.insert(name.clone(), found.clone());
+                }
+            }
+            if copy.finds.is_empty() && copy.lacks.is_empty() {
+                return None;
+            }
+            copy.package.clone_from(key);
+            Some((at.clone(), copy))
         };
         Cow::Owned(self.npm_tree.keys().filter_map(copy).collect())
     }
@@ -222,7 +245,7 @@ impl LockfileGraph {
                 let copy = copies.to_mut().entry(at.to_string());
                 let copy = copy.or_insert_with(|| NpmCopy {
                     package: package.to_string(),
-                    finds: BTreeMap::new(),
+                    ..Default::default()
                 });
                 copy.finds.insert(name.to_string(), found.to_string());
             }
@@ -267,9 +290,12 @@ impl LockfileGraph {
                         && self.bring_back(existing, found, &moves)
                 });
                 if !finds.is_empty() {
-                    let package = copy.package.clone();
-                    self.kept_npm_copies
-                        .insert(at.clone(), NpmCopy { package, finds });
+                    let copy = NpmCopy {
+                        package: copy.package.clone(),
+                        finds,
+                        ..Default::default()
+                    };
+                    self.kept_npm_copies.insert(at.clone(), copy);
                 }
             }
         }
@@ -311,16 +337,39 @@ impl LockfileGraph {
         true
     }
 
-    /// Add to `reached` what the copies of its packages find, and all below that.
-    pub(crate) fn reach_npm_copies(&self, reached: &mut HashSet<String>) {
-        if self.kept_npm_copies.is_empty() {
-            return;
+    /// What the copies of each package find that its record doesn't have ([`NpmCopy::finds`]),
+    /// with the name it goes by. By keys of [`LockfileGraph::packages`].
+    pub fn found_by_npm_copies(&self) -> BTreeMap<&str, Vec<(String, &str)>> {
+        let by_key = self.dep_paths_by_key();
+        let mut found: BTreeMap<&str, Vec<(String, &str)>> = BTreeMap::new();
+        for copy in self.npm_copies().values() {
+            for package in by_key.get(&copy.package).into_iter().flatten() {
+                let finds = copy.finds.iter().flat_map(|(name, key)| {
+                    let children = by_key.get(key).into_iter().flatten();
+                    children.map(|child| (name.clone(), *child))
+                });
+                found.entry(package).or_default().extend(finds);
+            }
         }
+        found
+    }
+
+    /// The keys of [`LockfileGraph::packages`] by `name@version`.
+    fn dep_paths_by_key(&self) -> BTreeMap<String, Vec<&str>> {
         let mut by_key: BTreeMap<String, Vec<&str>> = BTreeMap::new();
         for dep_path in self.packages.keys() {
             let key = canonical_key_from_dep_path(dep_path);
             by_key.entry(key).or_default().push(dep_path);
         }
+        by_key
+    }
+
+    /// Add to `reached` what the copies of its packages find, and all below that.
+    pub(crate) fn reach_npm_copies(&self, reached: &mut HashSet<String>) {
+        if self.kept_npm_copies.is_empty() {
+            return;
+        }
+        let by_key = self.dep_paths_by_key();
         loop {
             let is_reached = |key: &String| {
                 let copies = by_key.get(key).into_iter().flatten();
@@ -375,6 +424,7 @@ mod tests {
         let copy = NpmCopy {
             package: "w@1.0.0".to_string(),
             finds: [("u".to_string(), "u@1.1.0".to_string())].into(),
+            ..Default::default()
         };
         let at = "node_modules/n/node_modules/w".to_string();
         existing.kept_npm_copies.insert(at, copy);

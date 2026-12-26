@@ -565,7 +565,11 @@ async fn fetch_one_packument(inputs: FetchInputs) -> Result<FetchResult, Error> 
                 tracing::debug!("{name}: registry unreachable; read the other tier's for {need:?}");
                 return Ok((package, packument, FetchSource::Disk, None));
             }
-            return Err(Error::Registry(name.to_string(), e.to_string()));
+            let (name, why) = (name.to_string(), e.to_string());
+            return Err(match e {
+                aube_registry::Error::NotFound(_) => Error::Unpublished(name, why),
+                _ => Error::Registry(name, why),
+            });
         }
     };
     aube_util::diag::instant_lazy(
@@ -705,26 +709,19 @@ async fn fetch_exact_optional_packument(
             permit.record_cancelled();
             let fallback_inputs = inputs.clone();
             let fallback = fetch_one_packument(inputs).await?;
-            if fallback.1.versions.contains_key(&version) {
-                Ok(fallback)
-            } else if matches!(fallback.2, FetchSource::Disk | FetchSource::Primer { .. }) {
+            let is_old = matches!(fallback.2, FetchSource::Disk | FetchSource::Primer { .. });
+            let full = if is_old && !fallback.1.versions.contains_key(&version) {
                 let mut refresh_inputs = fallback_inputs;
                 refresh_inputs.force_refresh = true;
-                let refreshed = fetch_one_packument(refresh_inputs).await?;
-                if refreshed.1.versions.contains_key(&version) {
-                    Ok(refreshed)
-                } else {
-                    Err(Error::Registry(
-                        package.name().to_string(),
-                        format!("version {version} is missing from the full packument"),
-                    ))
-                }
+                fetch_one_packument(refresh_inputs).await?
             } else {
-                Err(Error::Registry(
-                    package.name().to_string(),
-                    format!("version {version} is missing from the full packument"),
-                ))
+                fallback
+            };
+            if full.1.versions.contains_key(&version) {
+                return Ok(full);
             }
+            let missing = crate::error::no_match_for(&version, &full.1);
+            Err(Error::NoMatch(Box::new(missing)))
         }
     }
 }
@@ -930,13 +927,14 @@ mod tests {
             FetchScheduler::new(&resolver, AdaptiveLimit::new(1, 1, 1), PackumentNeed::Time);
 
         scheduler.ensure_exact_optional_fetch(&RegistryPackage::configured("shared"), "2.0.0");
-        let Some(Ok((FetchKey::Exact(_, version), Err(Error::Registry(_, message))))) =
+        let Some(Ok((FetchKey::Exact(_, version), Err(Error::NoMatch(missing))))) =
             scheduler.join_next().await
         else {
-            panic!("missing exact version did not return a terminal registry error");
+            panic!("missing exact version did not return a terminal error");
         };
         assert_eq!(version, "2.0.0");
-        assert!(message.contains("version 2.0.0 is missing"));
+        assert_eq!((&*missing.name, &*missing.range), ("shared", "2.0.0"));
+        assert_eq!(missing.available, ["1.0.0"]);
         assert_eq!(requests.load(Ordering::Relaxed), 2);
         server.abort();
     }

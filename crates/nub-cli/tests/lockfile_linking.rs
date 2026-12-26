@@ -126,6 +126,8 @@ struct Registry {
     integrity: HashMap<&'static str, String>,
     /// The path of every request.
     asked: Arc<Mutex<Vec<String>>>,
+    /// See [`Registry::answer`].
+    broken: Arc<Mutex<Vec<(&'static str, u16)>>>,
     stop: Arc<AtomicBool>,
     server: Option<thread::JoinHandle<()>>,
 }
@@ -307,14 +309,16 @@ impl Registry {
         let server_stop = stop.clone();
         let responses = Arc::new(responses);
         let asked = Arc::new(Mutex::new(Vec::new()));
-        let server_asked = asked.clone();
+        let broken = Arc::default();
+        let (server_asked, server_broken) = (asked.clone(), Arc::clone(&broken));
         let server = thread::spawn(move || {
             while !server_stop.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, _)) => {
                         let (responses, asked) = (responses.clone(), server_asked.clone());
+                        let broken = Arc::clone(&server_broken);
                         thread::spawn(move || {
-                            let _ = serve_one(stream, &responses, &asked);
+                            let _ = serve_one(stream, &responses, &asked, &broken);
                         });
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -330,9 +334,17 @@ impl Registry {
             packages: packages.to_vec(),
             integrity: integrities,
             asked,
+            broken,
             stop,
             server: Some(server),
         }
+    }
+
+    /// From now on it answers requests for `these` with an error of this `status`, and all
+    /// others as it should. A name stands for the package's metadata, a `name@version` for the
+    /// archive. With 200 it sends another archive.
+    fn answer(&self, status: u16, these: &[&'static str]) {
+        *self.broken.lock().unwrap() = these.iter().map(|it| (*it, status)).collect();
     }
 
     /// A lockfile of every package whose spec is in `specs`, as its package
@@ -571,6 +583,7 @@ fn serve_one(
     mut stream: TcpStream,
     responses: &HashMap<String, Vec<u8>>,
     asked: &Mutex<Vec<String>>,
+    broken: &Mutex<Vec<(&'static str, u16)>>,
 ) -> std::io::Result<()> {
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
@@ -594,13 +607,24 @@ fn serve_one(
         .replace("%2f", "/")
         .replace("%2F", "/");
     asked.lock().unwrap().push(path.clone());
-    let (status, body) = match responses.get(&path) {
-        Some(all) if path == ADVISORIES => ("200 OK", advisories_for(all, posted.unwrap_or(&[]))),
-        Some(body) => ("200 OK", body.clone()),
-        None => ("404 Not Found", b"not found".to_vec()),
+    let is_of = |what: &str| match what.rfind('@').filter(|at| *at > 0) {
+        Some(at) => path == format!("/{}", archive_path(&what[..at], &what[at + 1..])),
+        None => {
+            let rest = path.strip_prefix(&format!("/{what}"));
+            rest.is_some_and(|it| it.is_empty() || it.starts_with('/') && !it.starts_with("/-/"))
+        }
+    };
+    let broken = broken.lock().unwrap().clone();
+    let broken = broken.iter().find(|(what, _)| is_of(what));
+    let (status, body) = match (broken, responses.get(&path)) {
+        (Some((_, 200)), _) => (200, another_archive(&path)),
+        (Some((_, status)), _) => (*status, b"broken".to_vec()),
+        (_, Some(all)) if path == ADVISORIES => (200, advisories_for(all, posted.unwrap_or(&[]))),
+        (_, Some(body)) => (200, body.clone()),
+        _ => (404, b"not found".to_vec()),
     };
     let headers = format!(
-        "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        "HTTP/1.1 {status} Status\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(headers.as_bytes())?;
@@ -609,6 +633,19 @@ fn serve_one(
     stream.shutdown(Shutdown::Write)?;
     while stream.read(&mut buf)? > 0 {}
     Ok(())
+}
+
+/// An archive that is none of the registry's, though it says that it's the one at `path`.
+fn another_archive(path: &str) -> Vec<u8> {
+    let dir = tmpdir();
+    let (name, file) = path[1..].split_once("/-/").unwrap();
+    let (_, version) = file.trim_end_matches(".tgz").rsplit_once('-').unwrap();
+    let manifest = json!({ "name": name, "version": version });
+    std::fs::write(dir.join("package.json"), manifest.to_string()).unwrap();
+    std::fs::write(dir.join("index.js"), "module.exports = 'another';").unwrap();
+    let archive = pack(&dir);
+    std::fs::remove_dir_all(dir).unwrap();
+    archive
 }
 
 /// An error as one line, whatever width it was wrapped to.
@@ -29319,4 +29356,697 @@ fn npm_12_has_the_last_word_on_a_locked_git_dependency() {
             "{setting:?}: {stderr}"
         );
     }
+}
+
+/// `tool` runs `here`, its binary for this platform. `elsewhere` is the one for another.
+fn registry_of_a_tool() -> Registry {
+    let package = |spec, dependencies| Package {
+        spec,
+        dependencies,
+        ..Default::default()
+    };
+    let tool = |spec, optional| Package {
+        optional,
+        source: "try { module.exports = require('here') } catch { module.exports = 'no binary' }",
+        ..package(spec, &[])
+    };
+    let loads = |spec, dependencies| Package {
+        source: "module.exports = require('tool');",
+        ..package(spec, dependencies)
+    };
+    Registry::start(&[
+        package("plain@1.0.0", &[]),
+        package("gone@1.0.0", &[]),
+        tool("tool@1.0.0", &["elsewhere@1.0.0", "here@1.0.0"]),
+        tool("tool@2.0.0", &[]),
+        loads("a@1.0.0", &["tool@1.0.0"]),
+        loads("b@1.0.0", &["tool@1.0.0"]),
+        Package {
+            source: "module.exports = 'binary';",
+            ..package("here@1.0.0", &[])
+        },
+        Package {
+            os: &["aix"],
+            manifest: r#"{ "os": ["aix"] }"#,
+            ..package("elsewhere@1.0.0", &[])
+        },
+        tool("lost@1.0.0", &["here@^9.0.0", "nowhere@1.0.0"]),
+        tool("young@1.0.0", &["unborn@1.0.0"]),
+        tool("ranged@1.0.0", &["plain@^1.0.0"]),
+        tool("stuck@1.0.0", &["half@1.0.0"]),
+        package("half@1.0.0", &["nothing@1.0.0"]),
+        tool("stuck@2.0.0", &["half@2.0.0"]),
+        package("half@2.0.0", &["here@^9.0.0"]),
+        Package {
+            optional: &["half@3.0.0"],
+            source: "try { module.exports = require('half') } \
+                     catch { module.exports = 'no binary' }",
+            ..package("stuck@3.0.0", &[])
+        },
+        Package {
+            source: "module.exports = require('here');",
+            ..package("half@3.0.0", &["here@1.0.0"])
+        },
+        Package {
+            runs: true,
+            ..tool("runner@1.0.0", &["here@1.0.0"])
+        },
+        Package {
+            published: "2999-01-01T00:00:00.000Z",
+            ..package("unborn@1.0.0", &[])
+        },
+    ])
+}
+
+/// npm writes such a lockfile where `node_modules` has only what fits one platform
+/// (npm/cli#4828). It repairs one since 11.6.2, but not below a workspace package.
+#[test]
+fn an_install_adds_the_optional_packages_that_npms_lockfile_lacks() {
+    let registry = registry_of_a_tool();
+    let on = |specs: &[&'static str]| json!({ "dependencies": ranges(specs) });
+    let apart = "a@1.0.0 a/tool@1.0.0 optional:a/tool/here@1.0.0 \
+                 optional:a/tool/elsewhere@1.0.0 b@1.0.0 b/tool@1.0.0 tool@2.0.0";
+    let both = ["elsewhere", "here"];
+    for (root, one, places, name, added) in [
+        (
+            on(&["tool@1.0.0"]),
+            json!({}),
+            "tool@1.0.0",
+            "tool",
+            &both[..],
+        ),
+        (
+            on(&["tool@1.0.0"]),
+            json!({}),
+            "tool@1.0.0 optional:here@1.0.0",
+            "tool",
+            &["elsewhere"],
+        ),
+        (json!({}), on(&["tool@1.0.0"]), "tool@1.0.0", "one", &both),
+        (
+            on(&["a@1.0.0", "b@1.0.0", "tool@2.0.0"]),
+            json!({}),
+            apart,
+            "b",
+            &both,
+        ),
+    ] {
+        let mut root = root;
+        root["dependencies"]["gone"] = "1.0.0".into();
+        let places = format!("{places} gone@1.0.0");
+        // A removal goes a shorter way without a workspace.
+        let is_workspace = one != json!({});
+        let members = is_workspace.then_some(("one", one));
+        for command in [
+            &["install"][..],
+            &["add", "-W", "plain@1.0.0"],
+            &["remove", "gone"],
+            &["update"],
+            &["dedupe"],
+        ] {
+            let project = registry.npm_project(&root, members.as_slice(), &places);
+            project.write("packages/one/index.js", "module.exports = require('tool');");
+            let packages = || -> Map<String, Value> {
+                let lock: Value = serde_json::from_str(&project.read("package-lock.json")).unwrap();
+                lock["packages"].as_object().unwrap().clone()
+            };
+            let before = packages();
+            project.nub_outside_ci(command);
+            let mut after = packages();
+            let kept = after
+                .clone()
+                .into_iter()
+                .filter(|(at, _)| before.contains_key(at));
+            let kept: Map<_, _> = kept.collect();
+            for (at, entry) in &before {
+                // npm drops a copy when it puts the same version further up.
+                let is_deduped = at.contains("/a/") && both.contains(&split_name(at));
+                let is_removed = at == "node_modules/gone" && command[0] == "remove";
+                let entry = (!is_deduped && !is_removed).then_some(entry);
+                assert!(
+                    at.is_empty() || kept.get(at) == entry,
+                    "{at}, {command:?} of {places}"
+                );
+            }
+            after.retain(|at, _| !before.contains_key(at) && at != "node_modules/plain");
+            let mut names: Vec<_> = after.keys().map(|at| split_name(at)).collect();
+            names.sort();
+            assert_eq!(names, added, "{command:?} of {places}");
+            assert_eq!(project.load(name), "binary", "{command:?} of {places}");
+
+            let lock = project.read("package-lock.json");
+            let said = project.nub_outside_ci(&["install", "--no-frozen-lockfile"]);
+            assert_eq!(project.read("package-lock.json"), lock, "{places}: {said}");
+            project.nub(&["ci"]);
+        }
+    }
+}
+
+/// Only the registry knows what the lockfile lacks, and the install itself needs no answer.
+#[test]
+fn an_install_goes_without_optional_packages_where_the_registry_does_not_answer() {
+    let registry = registry_of_a_tool();
+    let project = |spec| {
+        let root = json!({ "dependencies": ranges(&[spec]) });
+        registry.npm_project(&root, &[], spec)
+    };
+    let takes = |project: &Project, args: &[&str]| {
+        let out = project.command(args).env("CI", "true").output().unwrap();
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{args:?}: {said}");
+        assert!(!said.contains("has no entr"), "{args:?}: {said}");
+    };
+    // What the lockfile lacks needs a package that nobody has.
+    let stuck = project("stuck@1.0.0");
+    takes(&stuck, &["ci"]);
+    stuck.nub_outside_ci(&["install"]);
+
+    // The answer for a range is cached, unlike that for a version.
+    let offline = project("ranged@1.0.0");
+    let lock = offline.read("package-lock.json");
+    offline.nub(&["install", "--no-frozen-lockfile"]);
+    offline.write("package-lock.json", &lock);
+    std::fs::remove_dir_all(offline.dir.join("node_modules")).unwrap();
+    takes(&offline, &["install", "--frozen-lockfile", "--offline"]);
+
+    // The next install asks again, though nothing in the project has changed.
+    let later = project("tool@1.0.0");
+    let has_binary = || {
+        later
+            .read("package-lock.json")
+            .contains("node_modules/here\"")
+    };
+    registry.answer(500, &["here", "elsewhere"]);
+    let said = later.nub_outside_ci(&["install"]);
+    assert!(!has_binary());
+    assert!(!said.contains("left out"), "it lacked them before: {said}");
+    registry.answer(200, &[]);
+    later.nub_outside_ci(&["install"]);
+    assert!(has_binary());
+
+    let cut_off = project("tool@1.0.0");
+    takes(&cut_off, &["ci", "--no-optional"]);
+    drop(registry);
+    // As most projects have it, a request that fails is sent again.
+    let npmrc = cut_off.read(".npmrc").replace("fetch-retries=0\n", "");
+    cut_off.write(".npmrc", &npmrc);
+    takes(&cut_off, &["ci"]);
+    let said = cut_off.nub_outside_ci(&["install"]);
+    assert!(!said.contains("retrying"), "{said}");
+}
+
+#[test]
+fn a_converted_lockfile_has_the_optional_packages_that_npms_lacks() {
+    let registry = registry_of_a_tool();
+    for (command, lockfile) in [
+        (&["pm", "use", "nub"][..], "nub.lock"),
+        (&["import"], "pnpm-lock.yaml"),
+    ] {
+        for (spec, added) in [
+            ("tool@1.0.0", &["here", "elsewhere"][..]),
+            ("lost@1.0.0", &[]),
+            ("young@1.0.0", &[]),
+        ] {
+            let root = json!({ "dependencies": ranges(&[spec]) });
+            let project = registry.npm_project(&root, &[], spec);
+            let age = "minimumReleaseAge=1440\nminimumReleaseAgeStrict=true\n";
+            project.write(".npmrc", &(project.read(".npmrc") + age));
+            project.nub(command);
+            let lock = project.read(lockfile);
+            for name in ["here", "elsewhere", "nowhere", "unborn"] {
+                let is_there = lock.contains(&format!("{name}@1.0.0"));
+                assert_eq!(is_there, added.contains(&name), "{command:?}: {lock}");
+            }
+            if lockfile == "nub.lock" {
+                project.nub(&["install", "--frozen-lockfile"]);
+            }
+        }
+    }
+}
+
+/// The name of the package at `at` in npm's lockfile.
+fn split_name(at: &str) -> &str {
+    at.rsplit("node_modules/").next().unwrap()
+}
+
+/// `npm ci` does since 11.6.2, except below a workspace package. An older npm goes without the
+/// package and says nothing, so Nub says it there.
+#[test]
+fn a_frozen_install_refuses_a_lockfile_that_lacks_an_optional_package_as_npm_does() {
+    let registry = registry_of_a_tool();
+    let tool = json!({ "dependencies": { "tool": "1.0.0" } });
+    let none = json!({});
+    for (npm, root, one, refuses) in [
+        ("npm@11.21.3", &tool, &none, true),
+        ("npm@11.6.2", &tool, &none, true),
+        ("npm@11.6.1", &tool, &none, false),
+        ("", &tool, &none, false),
+        ("npm@11.21.3", &none, &tool, false),
+    ] {
+        let project = registry.npm_project(root, &[("one", one.clone())], "tool@1.0.0");
+        let manifest = project.read("package.json").replace("npm@11.21.3", npm);
+        let manifest = manifest.replace(r#""packageManager":"","#, "");
+        project.write("package.json", &manifest);
+        let run = |args: &[&str]| {
+            let out = project.command(args).env("CI", "true").output().unwrap();
+            let said = String::from_utf8_lossy(&out.stderr).replace('│', " ");
+            let words: Vec<&str> = said.split_whitespace().collect();
+            (out.status.code(), words.join(" "))
+        };
+        let lacks = "package-lock.json has no entries for 2 optional packages, such as \
+                     here@1.0.0, a dependency of tool@1.0.0";
+        for frozen in [
+            &["ci"][..],
+            &["install", "--frozen-lockfile", "--lockfile-only"],
+        ] {
+            let (code, said) = run(frozen);
+            assert_eq!(code, Some(if refuses { 16 } else { 0 }), "{npm}: {said}");
+            for part in [lacks, "`nub install` and commit the lockfile"] {
+                assert!(said.contains(part), "{npm}, {frozen:?}: {said}");
+            }
+        }
+        let (code, said) = run(&["ci", "--no-optional"]);
+        assert_eq!(code, Some(0), "{npm}: {said}");
+        assert!(!said.contains("optional packages"), "{npm}: {said}");
+        if !refuses {
+            project.nub_outside_ci(&["install", "--frozen-lockfile"]);
+            project.nub_outside_ci(&["install"]);
+            let lock = project.read("package-lock.json");
+            assert!(lock.contains("here-1.0.0.tgz"), "{npm}: {lock}");
+        }
+    }
+}
+
+/// npm leaves out what it can't get, and `npm ci` has refused its own lockfile for that since
+/// 11.6.2. A registry can also come to lack a package for a platform.
+#[test]
+fn an_optional_package_that_cannot_be_had_is_not_missing_from_the_lockfile() {
+    let registry = registry_of_a_tool();
+    for (specs, places, overrides) in [
+        (&["lost@1.0.0"][..], "lost@1.0.0", json!({})),
+        (&["young@1.0.0"], "young@1.0.0", json!({})),
+        (
+            &["tool@1.0.0"],
+            "tool@1.0.0 optional:elsewhere@1.0.0",
+            json!({ "here": "9.9.9" }),
+        ),
+    ] {
+        let root = json!({ "dependencies": ranges(specs), "overrides": overrides });
+        let project = registry.npm_project(&root, &[], places);
+        let npmrc = project.read(".npmrc") + "minimumReleaseAge=1440\n";
+        project.write(".npmrc", &npmrc);
+        let lock = project.read("package-lock.json");
+        let out = project.command(&["ci"]).env("CI", "true").output().unwrap();
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{places}: {said}");
+        for warning in ["has no entr", "skipping", "left out"] {
+            assert!(!said.contains(warning), "{places}: {said}");
+        }
+        project.nub_outside_ci(&["install", "--no-frozen-lockfile"]);
+        let packages = |lock: &str| -> Value {
+            let lock: Value = serde_json::from_str(lock).unwrap();
+            lock["packages"].clone()
+        };
+        let after = project.read("package-lock.json");
+        assert_eq!(packages(&after), packages(&lock), "{places}");
+    }
+}
+
+/// A workspace whose requests aren't sent again. pnpm 11 and later don't read that in `.npmrc`.
+fn without_retries(registry: &Registry, manager: &str, root: &Value) -> Project {
+    let project = registry.workspace(manager, root, &[]);
+    if manager.starts_with("pnpm") {
+        let settings = project.read("pnpm-workspace.yaml") + "fetchRetries: 0\n";
+        project.write("pnpm-workspace.yaml", &settings);
+    }
+    project
+}
+
+/// The lockfile lacks the package then, and only npm's shows it for one that a package wants.
+#[test]
+fn an_install_names_the_optional_packages_that_it_could_not_fetch() {
+    let binaries = json!({ "here": "1.0.0", "elsewhere": "1.0.0" });
+    for (manager, lockfile, own, of_package) in [
+        ("npm@11.21.3", "package-lock.json", true, true),
+        ("pnpm@12.29.0", "pnpm-lock.yaml", true, false),
+        ("bun@1.5.0", "bun.lock", false, false),
+        ("", "nub.lock", true, false),
+    ] {
+        for (root, of, is_added) in [
+            (json!({ "optionalDependencies": binaries }), "", own),
+            (
+                json!({ "dependencies": { "tool": "1.0.0" } }),
+                " of tool@1.0.0",
+                of_package,
+            ),
+        ] {
+            // The second resolves and then runs an install, which doesn't warn again.
+            for command in [&["install"][..], &["add", "-W", "plain@1.0.0"]] {
+                let at = format!("{manager}{of}, {command:?}");
+                let registry = registry_of_a_tool();
+                let project = without_retries(&registry, manager, &root);
+                registry.answer(500, &["here", "elsewhere"]);
+                let said = one_line(&project.nub_outside_ci(command));
+                let what = format!(
+                    "2 optional dependencies{of}, such as elsewhere@1.0.0, were left out \
+                     because they could not be fetched: "
+                );
+                let then = match is_added {
+                    true => "`nub install` adds them once the registry answers",
+                    false => "`nub install` won't add them to this lockfile.",
+                };
+                assert_eq!(said.matches(&what).count(), 1, "{at}: {said}");
+                assert!(said.contains(then), "{at}: {said}");
+
+                registry.answer(200, &[]);
+                project.nub_outside_ci(&["install"]);
+                let lock = project.read(lockfile);
+                let has = ["here@1.0.0", "node_modules/here\""].map(|it| lock.contains(it));
+                assert_eq!(has.contains(&true), is_added, "{at}: {lock}");
+            }
+        }
+    }
+
+    // One that the registry doesn't have is no gap.
+    let registry = registry_of_a_tool();
+    let root = json!({ "dependencies": { "lost": "1.0.0" } });
+    let project = registry.workspace("npm@11.21.3", &root, &[]);
+    let said = project.nub_outside_ci(&["install"]);
+    assert!(!said.contains("could not be fetched"), "{said}");
+}
+
+/// pnpm keeps such a package in the lockfile, and since 12.30 a new lockfile has to have what
+/// a project declares. A private registry answers 404 to whoever isn't logged in.
+#[test]
+fn an_optional_package_that_cannot_be_fetched_stops_the_commands_that_it_stops_in_pnpm() {
+    let own = json!({ "optionalDependencies": { "here": "1.0.0" } });
+    let mut both = own.clone();
+    both["dependencies"] = json!({ "tool": "1.0.0" });
+    for (manager, lockfile, stops_new, stops_locked) in [
+        ("npm@11.21.3", "package-lock.json", false, false),
+        ("pnpm@11.10.0", "pnpm-lock.yaml", false, false),
+        ("pnpm@12.30.1", "pnpm-lock.yaml", true, true),
+        ("bun@1.5.0", "bun.lock", false, false),
+        ("", "nub.lock", false, true),
+    ] {
+        let registry = registry_of_a_tool();
+        let fails = |project: &Project, command: &str, status, is_named: bool| {
+            let at = format!("{manager}, {command} with {status}");
+            registry.answer(status, &["here"]);
+            let out = project.command(&[command]).env("CI", "false").output();
+            let out = out.unwrap();
+            registry.answer(200, &[]);
+            let said = one_line(&String::from_utf8_lossy(&out.stderr));
+            if out.status.success() {
+                // An update or a dedupe resolves, and so does the install that follows it.
+                let own = "here@1.0.0, an optional dependency, was left out";
+                let count = said.matches(own).count();
+                assert_eq!(count, usize::from(is_named), "{at}: {said}");
+            } else {
+                for part in ["ERR_NUB_REGISTRY_ERROR", "`here@1.0.0` is optional, but"] {
+                    assert!(said.contains(part), "{at}: {said}");
+                }
+            }
+            !out.status.success()
+        };
+        for status in [500, 404] {
+            let new = without_retries(&registry, manager, &own);
+            // Nobody misses what the registry never had.
+            let is_unanswered = status == 500;
+            let stops = fails(&new, "install", status, is_unanswered);
+            assert_eq!(stops, stops_new && is_unanswered, "{manager}, {status}");
+
+            for command in ["update", "dedupe"] {
+                let locked = without_retries(&registry, manager, &both);
+                locked.nub_outside_ci(&["install"]);
+                let lock = locked.read(lockfile);
+                std::fs::remove_dir_all(locked.home.join(".cache")).unwrap();
+                let at = format!("{manager}, {command} with {status}");
+                let stops = fails(&locked, command, status, true);
+                assert_eq!(stops, stops_locked, "{at}");
+                assert_eq!(locked.read(lockfile) == lock, stops_locked, "{at}");
+            }
+        }
+    }
+}
+
+/// The lockfile records that, so a frozen install takes it. npm's can't, and `npm ci` refuses it.
+#[test]
+fn an_optional_dependency_on_a_version_that_does_not_exist_is_left_out_with_a_warning() {
+    let names = |version: &str| {
+        let left_out = "skipping optional dep here: no version matches";
+        format!("{left_out} `{version}`")
+    };
+    for (manager, lockfile, stops_locked) in [
+        ("npm@11.21.3", "package-lock.json", false),
+        ("pnpm@11.10.0", "pnpm-lock.yaml", false),
+        ("pnpm@12.29.0", "pnpm-lock.yaml", true),
+        ("bun@1.5.0", "bun.lock", false),
+        ("", "nub.lock", true),
+    ] {
+        let registry = registry_of_a_tool();
+        let root = json!({
+            "dependencies": { "lost": "1.0.0" },
+            "optionalDependencies": { "here": "9.0.0" },
+        });
+        let project = without_retries(&registry, manager, &root);
+        let said = one_line(&project.nub_outside_ci(&["install"]));
+        for version in ["9.0.0", "^9.0.0"] {
+            let count = said.matches(&names(version)).count();
+            assert_eq!(count, 1, "{manager}, {version}: {said}");
+        }
+        assert!(!said.contains("nowhere"), "{manager}: {said}");
+        let ci = project.run(&["ci"]);
+        assert_eq!(ci.status.success(), manager != "npm@11.21.3", "{manager}");
+
+        // As if the registry had lost the version since.
+        let root = json!({ "optionalDependencies": { "here": "1.0.0" } });
+        let project = without_retries(&registry, manager, &root);
+        project.nub_outside_ci(&["install"]);
+        for file in ["package.json", lockfile] {
+            project.write(file, &project.read(file).replace("1.0.0", "9.0.0"));
+        }
+        let lock = project.read(lockfile);
+        let out = project.command(&["update"]).env("CI", "false").output();
+        let out = out.unwrap();
+        let said = one_line(&String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.status.success(), !stops_locked, "{manager}: {said}");
+        let part = match stops_locked {
+            true => "`here@9.0.0` is optional, but the lockfile has it",
+            false => &names("9.0.0"),
+        };
+        assert_eq!(said.matches(part).count(), 1, "{manager}: {said}");
+        let is_kept = project.read(lockfile) == lock;
+        assert_eq!(is_kept, stops_locked, "{manager}: {said}");
+    }
+}
+
+/// npm does that, and pnpm since 12.9. Since 12.30 it stops at what a project declares.
+#[test]
+fn an_optional_package_is_left_out_with_what_it_requires_and_cannot_get() {
+    for (manager, stops, stops_at_own) in [
+        ("npm@11.21.3", false, false),
+        ("pnpm@12.8.2", true, true),
+        ("pnpm@12.9.1", false, false),
+        ("pnpm@12.30.1", false, true),
+        ("bun@1.5.0", true, true),
+        ("", false, false),
+    ] {
+        let registry = registry_of_a_tool();
+        for (version, code, left_out, because) in [
+            (
+                "1.0.0",
+                "ERR_NUB_REGISTRY_ERROR",
+                "half@1.0.0, an optional dependency{of}, was left out",
+                "because nothing@1.0.0, which it requires, could not be fetched",
+            ),
+            (
+                "2.0.0",
+                "ERR_NUB_NO_MATCHING_VERSION",
+                "skipping optional dep half@2.0.0:",
+                "it requires here@^9.0.0, and no version matches that",
+            ),
+        ] {
+            let at = format!("{manager}, {version}");
+            let project = |section: &str, name: &str| {
+                let root = json!({ (section): { (name): version } });
+                without_retries(&registry, manager, &root)
+            };
+            for (section, name, of, stops) in [
+                (
+                    "dependencies",
+                    "stuck",
+                    format!(" of stuck@{version}"),
+                    stops,
+                ),
+                ("optionalDependencies", "half", String::new(), stops_at_own),
+                ("dependencies", "half", String::new(), true),
+            ] {
+                let project = project(section, name);
+                let out = project.command(&["install"]).env("CI", "false").output();
+                let out = out.unwrap();
+                let said = one_line(&String::from_utf8_lossy(&out.stderr));
+                let at = format!("{at}, {section} on {name}");
+                assert_eq!(out.status.success(), !stops, "{at}: {said}");
+                if stops {
+                    assert!(said.contains(code), "{at}: {said}");
+                    continue;
+                }
+                let warning = format!("{} {because}", left_out.replace("{of}", &of));
+                assert_eq!(said.matches(&warning).count(), 1, "{at}: {said}");
+                if name == "stuck" {
+                    project.nub(&["ci"]);
+                    assert_eq!(project.load("stuck"), "no binary", "{at}");
+                } else if version == "2.0.0" && !manager.starts_with("npm") {
+                    // The lockfile records that no version matched.
+                    project.nub(&["ci"]);
+                }
+            }
+        }
+        if stops {
+            continue;
+        }
+
+        let is_npm = manager.starts_with("npm");
+        let root = json!({ "dependencies": { "stuck": "3.0.0" } });
+        let locked = without_retries(&registry, manager, &root);
+        locked.nub_outside_ci(&["install"]);
+        std::fs::remove_dir_all(locked.home.join(".cache")).unwrap();
+        registry.answer(500, &["here"]);
+        let update = locked.command(&["update"]).env("CI", "false").output();
+        let update = update.unwrap();
+        let said = String::from_utf8_lossy(&update.stderr);
+        // pnpm and Nub keep what the lockfile has.
+        assert_eq!(update.status.success(), is_npm, "{manager}: {said}");
+
+        let new = without_retries(&registry, manager, &root);
+        new.nub_outside_ci(&["install"]);
+        assert_eq!(new.load("stuck"), "no binary", "{manager}");
+        registry.answer(200, &[]);
+        new.nub_outside_ci(&["install"]);
+        // Only npm's lockfile shows that `half` is missing.
+        let then = if is_npm { "binary" } else { "no binary" };
+        assert_eq!(new.load("stuck"), then, "{manager}");
+    }
+}
+
+/// The lockfile keeps the package, so the next install adds it. Bun stops if a package requires
+/// it, and pnpm before 12 in an install that resolves.
+#[test]
+fn an_install_goes_without_an_optional_package_whose_archive_cannot_be_fetched() {
+    let own = json!({ "optionalDependencies": { "here": "1.0.0" } });
+    let of_tool = json!({ "dependencies": { "tool": "1.0.0" } });
+    let required = json!({ "dependencies": { "stuck": "3.0.0" } });
+    for (manager, root, is_frozen, status, stops) in [
+        ("npm@11.21.3", &own, false, 500, false),
+        ("npm@11.21.3", &of_tool, false, 404, false),
+        ("npm@11.21.3", &required, true, 500, false),
+        ("pnpm@11.29.1", &of_tool, false, 404, true),
+        ("pnpm@11.29.1", &of_tool, true, 404, false),
+        ("pnpm@12.30.1", &own, false, 404, false),
+        ("pnpm@12.30.1", &required, false, 500, false),
+        ("bun@1.5.0", &of_tool, false, 500, false),
+        ("bun@1.5.0", &required, true, 404, true),
+        ("", &of_tool, false, 500, false),
+        ("", &required, false, 404, false),
+        ("", &own, true, 404, false),
+    ] {
+        let at = format!("{manager}, {root}, frozen: {is_frozen}, {status}");
+        let (of, what, name) = match () {
+            _ if root == &own => ("", "here@1.0.0", "here"),
+            _ if root == &of_tool => (" of tool@1.0.0", "here@1.0.0", "tool"),
+            _ => (" of stuck@3.0.0", "half@3.0.0", "stuck"),
+        };
+        let because = match name {
+            "stuck" => "here@1.0.0, which it requires,",
+            _ => "it",
+        };
+        let registry = registry_of_a_tool();
+        let project = without_retries(&registry, manager, root);
+        let command = match is_frozen {
+            true => ["install", "--frozen-lockfile"],
+            false => ["install", "--no-frozen-lockfile"],
+        };
+        if is_frozen {
+            project.nub_outside_ci(&["install"]);
+            std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
+            std::fs::remove_dir_all(&project.home).unwrap();
+        }
+        let run = |status, these: &[&'static str]| {
+            registry.answer(status, these);
+            registry.asked.lock().unwrap().clear();
+            let out = project.command(&command).env("CI", "false").output();
+            registry.answer(200, &[]);
+            let out = out.unwrap();
+            let said = one_line(&String::from_utf8_lossy(&out.stderr));
+            (out.status.success(), said)
+        };
+        // Another archive than the one that was published is no missing one.
+        let (passes, said) = run(200, &["here@1.0.0"]);
+        assert!(!passes, "{at}: {said}");
+        assert!(
+            said.contains("integrity verification failed"),
+            "{at}: {said}"
+        );
+
+        // With npm's lockfile a frozen install asks for the metadata too, if that isn't cached.
+        std::fs::remove_dir_all(&project.home).unwrap();
+        let these = ["here@1.0.0", "here"];
+        let (passes, said) = run(status, &these[..if is_frozen { 2 } else { 1 }]);
+        assert_eq!(passes, !stops, "{at}: {said}");
+        if stops {
+            assert!(said.contains("here@1.0.0"), "{at}: {said}");
+            continue;
+        }
+        let warning = format!(
+            "{what}, an optional dependency{of}, was left out because {because} could not be \
+             fetched: "
+        );
+        assert_eq!(said.matches(&warning).count(), 1, "{at}: {said}");
+        assert!(said.contains("`nub install` adds it once"), "{at}: {said}");
+        let archive = format!("/{}", archive_path("here", "1.0.0"));
+        let asked = registry.asked.lock().unwrap().clone();
+        let asked = asked.iter().filter(|it| **it == archive).count();
+        assert!(asked <= 1, "{at}: the archive is asked for {asked} times");
+        match name {
+            "here" => assert!(!project.dir.join("node_modules/here").exists(), "{at}"),
+            _ => assert_eq!(project.load(name), "no binary", "{at}"),
+        }
+
+        project.nub_outside_ci(&["install"]);
+        assert_eq!(project.load(name), "binary", "{at}");
+    }
+}
+
+#[test]
+fn an_archive_that_an_install_needs_stops_it() {
+    let registry = registry_of_a_tool();
+    registry.answer(404, &["here@1.0.0"]);
+    // `tool` could go without it, but the project can't.
+    let root = json!({ "dependencies": { "tool": "1.0.0", "here": "1.0.0" } });
+    let project = without_retries(&registry, "npm@11.21.3", &root);
+    let said = project.nub_fails(&["install"]);
+    assert!(said.contains("here@1.0.0"), "{said}");
+}
+
+#[test]
+fn a_flat_tree_and_a_run_of_a_package_go_without_an_archive_too() {
+    let registry = registry_of_a_tool();
+    registry.answer(500, &["here@1.0.0"]);
+    let root = json!({ "dependencies": { "tool": "1.0.0" } });
+    let flat = without_retries(&registry, "npm@11.21.3", &root);
+    flat.write(".npmrc", &(flat.read(".npmrc") + "node-linker=hoisted\n"));
+    flat.nub_outside_ci(&["install"]);
+    assert_eq!(flat.load("tool"), "no binary");
+
+    // Its project is gone afterwards, so no install adds the package to that.
+    let run = registry.project().run(&["dlx", "runner@1.0.0"]);
+    let said = one_line(&String::from_utf8_lossy(&run.stderr));
+    assert!(run.status.success(), "{said}");
+    let then = "Run the command again once the registry answers";
+    assert!(said.contains(then), "{said}");
+
+    registry.answer(200, &[]);
+    flat.nub_outside_ci(&["install"]);
+    assert_eq!(flat.load("tool"), "binary");
 }

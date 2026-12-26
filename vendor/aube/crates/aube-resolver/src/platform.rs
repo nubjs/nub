@@ -23,7 +23,9 @@
 
 use crate::FxHashSet;
 use crate::allowed_sources::{SourceNotAllowedDetails, is_direct};
-use aube_lockfile::{DepType, LockedPackage, LockfileGraph, RequiredElsewhere, resolve_dep_edge};
+use aube_lockfile::{
+    DepType, DirectDep, LockedPackage, LockfileGraph, RequiredElsewhere, resolve_dep_edge,
+};
 use aube_util::AllowedSources;
 use aube_util::name_match::NamePatternSet;
 use std::collections::{BTreeMap, BTreeSet};
@@ -386,29 +388,125 @@ fn refused_packages(graph: &LockfileGraph, allowed: &AllowedSources) -> FxHashSe
         });
         refused.is_some()
     };
-    let mut refused = FxHashSet::default();
-    let mut found: Vec<String> = graph
-        .packages
-        .iter()
-        .filter(|(key, pkg)| is_refused(key, pkg))
-        .map(|(key, _)| key.clone())
-        .collect();
+    let found = graph.packages.iter();
+    let found = found.filter(|(key, package)| is_refused(key, package));
+    let found = found.map(|(key, _)| key.clone()).collect();
+    with_what_needs(graph, found).into_keys().collect()
+}
+
+/// `missing` and every package that needs one of them, each with the one it needs.
+fn with_what_needs(graph: &LockfileGraph, missing: Vec<String>) -> BTreeMap<String, String> {
+    let packages = &graph.packages;
+    let mut found = missing;
+    let mut needed: BTreeMap<String, String> = BTreeMap::new();
+    needed.extend(found.iter().map(|key| (key.clone(), key.clone())));
     while !found.is_empty() {
-        refused.extend(found);
-        let needs_one = |pkg: &LockedPackage| {
-            edges(pkg).any(|(name, tail, optional)| {
-                let child = resolve_dep_edge(name, tail, |k| graph.packages.contains_key(k));
-                !optional && child.is_some_and(|child| refused.contains(&child))
-            })
-        };
-        found = graph
-            .packages
+        let mut above = BTreeMap::new();
+        for (key, package) in packages
             .iter()
-            .filter(|(key, pkg)| !refused.contains(*key) && needs_one(pkg))
-            .map(|(key, _)| key.clone())
-            .collect();
+            .filter(|(key, _)| !needed.contains_key(*key))
+        {
+            let mut required = edges(package).filter(|(_, _, optional)| !optional);
+            let cause = required.find_map(|(name, tail, _)| {
+                needed.get(&resolve_dep_edge(name, tail, |k| packages.contains_key(k))?)
+            });
+            above.extend(cause.map(|cause| (key.clone(), cause.clone())));
+        }
+        found = above.keys().cloned().collect();
+        needed.extend(above);
     }
-    refused
+    needed
+}
+
+/// Who declares a dependency.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeclaredBy {
+    /// A project, by its path in the workspace.
+    Project(String),
+    /// A package, by its key.
+    Package(String),
+}
+
+/// An optional dependency that [`leave_out_what_needs`] took out of a graph.
+#[derive(Debug)]
+pub struct LeftOut {
+    pub by: DeclaredBy,
+    pub name: String,
+    /// What a project asks for.
+    pub specifier: Option<String>,
+    /// The package, as `name@version`.
+    pub package: String,
+    /// The key of the missing one that it needs or is.
+    pub missing: String,
+}
+
+/// Leaves out each optional dependency that needs one of `missing`, given by their keys, and
+/// what came only with it, as npm and pnpm 12.9 and later do.
+///
+/// Gives back the missing one for which the graph can't be installed: a project needs it
+/// without an optional dependency in between, or a project or a local package declares that
+/// one and `stops_at_own` says that this stops the install.
+pub fn leave_out_what_needs(
+    graph: &mut LockfileGraph,
+    missing: Vec<String>,
+    stops_at_own: impl Fn(&str) -> bool,
+) -> Result<Vec<LeftOut>, String> {
+    graph.retain_reached();
+    let needed = with_what_needs(graph, missing);
+    let packages = &graph.packages;
+    let mut left_out = Vec::new();
+    for (importer, deps) in &mut graph.importers {
+        for dep in deps.extract_if(.., |dep| needed.contains_key(&dep.dep_path)) {
+            let missing = &needed[&dep.dep_path];
+            if dep.dep_type != DepType::Optional || stops_at_own(missing) {
+                return Err(missing.clone());
+            }
+            left_out.push(LeftOut {
+                by: DeclaredBy::Project(importer.clone()),
+                name: dep.name,
+                specifier: dep.specifier,
+                package: packages[&dep.dep_path].spec_key(),
+                missing: missing.clone(),
+            });
+        }
+    }
+    for (key, package) in packages
+        .iter()
+        .filter(|(key, _)| !needed.contains_key(*key))
+    {
+        for (name, tail, _) in edges(package) {
+            let child = resolve_dep_edge(name, tail, |k| packages.contains_key(k));
+            let Some((child, missing)) = child.and_then(|child| needed.get_key_value(&child))
+            else {
+                continue;
+            };
+            if crate::trust::is_local(package) && stops_at_own(missing) {
+                return Err(missing.clone());
+            }
+            left_out.push(LeftOut {
+                by: DeclaredBy::Package(key.clone()),
+                name: name.clone(),
+                specifier: None,
+                package: packages[child].spec_key(),
+                missing: missing.clone(),
+            });
+        }
+    }
+    for LeftOut { by, name, .. } in &left_out {
+        if let DeclaredBy::Package(key) = by
+            && let Some(package) = graph.packages.get_mut(key)
+        {
+            package.optional_dependencies.remove(name);
+            package.dependencies.remove(name);
+        }
+    }
+    graph.retain_reached();
+    // Some were declared only by what came with another one.
+    left_out.retain(|it| match &it.by {
+        DeclaredBy::Project(_) => true,
+        DeclaredBy::Package(key) => graph.packages.contains_key(key),
+    });
+    Ok(left_out)
 }
 
 /// Every package reached from an importer over the edges that `filter` follows.
@@ -479,9 +577,20 @@ pub fn mark_optional_packages(graph: &mut aube_lockfile::LockfileGraph) {
 pub fn optional_only_packages(
     graph: &aube_lockfile::LockfileGraph,
 ) -> aube_util::collections::FxSet<String> {
+    let required = required_packages(&graph.importers, &graph.packages);
+    let packages = graph.packages.keys();
+    let optional = packages.filter(|dep_path| !required.contains(*dep_path));
+    optional.cloned().collect()
+}
+
+/// The dep_paths of all that a project requires, itself or through packages it requires.
+pub(crate) fn required_packages(
+    importers: &BTreeMap<String, Vec<DirectDep>>,
+    packages: &BTreeMap<String, LockedPackage>,
+) -> FxHashSet<String> {
     let mut required: FxHashSet<String> = FxHashSet::default();
     let mut stack: Vec<String> = Vec::new();
-    for deps in graph.importers.values() {
+    for deps in importers.values() {
         for dep in deps {
             if dep.dep_type != DepType::Optional {
                 stack.push(dep.dep_path.clone());
@@ -492,7 +601,7 @@ pub fn optional_only_packages(
         if !required.insert(dep_path.clone()) {
             continue;
         }
-        let Some(pkg) = graph.packages.get(&dep_path) else {
+        let Some(pkg) = packages.get(&dep_path) else {
             continue;
         };
         for (name, tail) in &pkg.dependencies {
@@ -506,18 +615,13 @@ pub fn optional_only_packages(
             // git/remote-tarball `name@url+<hash>` form) so a required
             // git/tarball dep isn't mis-marked optional-only.
             if let Some(child) =
-                aube_lockfile::resolve_dep_edge(name, tail, |k| graph.packages.contains_key(k))
+                aube_lockfile::resolve_dep_edge(name, tail, |k| packages.contains_key(k))
             {
                 stack.push(child);
             }
         }
     }
-    graph
-        .packages
-        .keys()
-        .filter(|dep_path| !required.contains(*dep_path))
-        .cloned()
-        .collect()
+    required
 }
 
 /// Populate each package's `transitive_peer_dependencies` as pnpm does: the
@@ -830,6 +934,50 @@ mod tests {
                 ..Default::default()
             },
         )
+    }
+
+    #[test]
+    fn what_needs_a_missing_package_is_left_out_up_to_an_optional_dependency() {
+        let graph = || {
+            let mut graph = LockfileGraph::default();
+            let roots = vec![
+                dep("app", DepType::Production),
+                dep("tool", DepType::Optional),
+            ];
+            graph.importers.insert(".".to_string(), roots);
+            // `tool` requires `lib`, which requires `gone`. `app` can go without `lib`.
+            // `helper` comes only with `lib`, and could go without `gone`.
+            graph.packages.extend([
+                pkg("app", &["kept"], &["lib"]),
+                pkg("kept", &[], &[]),
+                pkg("tool", &["lib"], &[]),
+                pkg("lib", &["gone", "helper"], &[]),
+                pkg("helper", &[], &["gone"]),
+                pkg("gone", &[], &[]),
+            ]);
+            graph
+        };
+        let gone = || vec!["gone@1.0.0".to_string()];
+
+        let mut left = graph();
+        let left_out = leave_out_what_needs(&mut left, gone(), |_| false).unwrap();
+        let left_out = left_out.into_iter().map(|it| (it.by, it.package));
+        assert_eq!(
+            left_out.collect::<Vec<_>>(),
+            [
+                (DeclaredBy::Project(".".into()), "tool@1.0.0".into()),
+                (DeclaredBy::Package("app@1.0.0".into()), "lib@1.0.0".into()),
+            ]
+        );
+        let kept: Vec<_> = left.packages.keys().collect();
+        assert_eq!(kept, ["app@1.0.0", "kept@1.0.0"]);
+
+        let stops = leave_out_what_needs(&mut graph(), gone(), |_| true);
+        assert_eq!(stops.unwrap_err(), "gone@1.0.0");
+        let mut required = graph();
+        required.importers.get_mut(".").unwrap()[1].dep_type = DepType::Production;
+        let stops = leave_out_what_needs(&mut required, gone(), |_| false);
+        assert_eq!(stops.unwrap_err(), "gone@1.0.0");
     }
 
     #[test]

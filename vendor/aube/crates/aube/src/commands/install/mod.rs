@@ -4,7 +4,7 @@ use super::{make_client, specifier};
 use crate::diagnostic::IntoDiagnostic;
 use crate::progress::InstallProgress;
 use miette::{Context, miette};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Write;
 
 mod advisory;
@@ -41,6 +41,7 @@ mod side_effects_cache;
 mod startup;
 mod summary;
 mod sweep;
+mod unfetched;
 mod unreviewed_builds;
 mod workspace;
 
@@ -179,6 +180,7 @@ use startup::{
     warn_accepted_noop_install_settings,
 };
 use summary::print_already_up_to_date;
+use unfetched::UnfetchedArchives;
 use workspace::{
     discover_workspace_plan, filter_graph_to_importers, fold_member_lockfiles,
     per_project_write_selection, project_hook_importers,
@@ -1414,6 +1416,30 @@ async fn run_inner(
         &settings::recorded_settings(&settings_ctx),
     );
 
+    let resolver_for = |kind| {
+        let client = make_client(&cwd).with_network_mode(opts.network_mode);
+        let client = client.without_retries();
+        let inputs = ResolverConfigInputs {
+            settings_ctx: &settings_ctx,
+            workspace_config: &ws_config_shared,
+            workspace_catalogs: &workspace_catalogs,
+            minimum_release_age_override: opts.minimum_release_age_override,
+            target_lockfile_kind: Some(kind),
+            dependency_policy: dependency_policy.clone(),
+            cache_full_packuments: true,
+        };
+        let resolver = aube_resolver::Resolver::new(std::sync::Arc::new(client));
+        configure_resolver(resolver, &cwd, &manifest, inputs, None)
+    };
+    let missing_optionals = resolve::MissingOptionals {
+        manifests: &manifests,
+        members: &members,
+        network_mode: opts.network_mode,
+        resolver_for: &resolver_for,
+        is_unanswered: Default::default(),
+    };
+    let needs_optionals = !opts.dep_selection.skip_optional();
+
     // `--lockfile-only` short-circuit. Resolves (or reuses a fresh
     // lockfile), writes the new lockfile, and exits before any tarball
     // fetch / link / lifecycle work. `enableModulesDir=false` follows the
@@ -1472,12 +1498,16 @@ async fn run_inner(
                     aube_manifest::PackageJson::from_path(path).ok()
                 },
                 recorded_settings: &settings::recorded_settings(&settings_ctx),
+                missing_optionals: &missing_optionals,
             })
             .await?
             {
                 Ok(selected) => {
                     super::refuse_misplaced_packages(&cwd, &selected.graph, opts.network_mode)
                         .await?;
+                    if needs_optionals {
+                        missing_optionals.check_frozen(&selected).await?;
+                    }
                     vetted = Some((selected.graph, selected.kind));
                 }
                 Err(aube_lockfile::Error::NotFound(_)) if !opts.strict_no_lockfile => {}
@@ -1532,6 +1562,7 @@ async fn run_inner(
             network_mode: opts.network_mode,
             minimum_release_age_override: opts.minimum_release_age_override,
             members: &members,
+            missing_optionals: &missing_optionals,
             write_lockfile: !opts.dry_run,
             prog_ref,
         })
@@ -1783,6 +1814,7 @@ async fn run_inner(
         strict_no_lockfile: opts.strict_no_lockfile,
         read_manifest: &read_for_drift,
         recorded_settings: &settings::recorded_settings(&settings_ctx),
+        missing_optionals: &missing_optionals,
     })
     .await?;
     read_package.finish().await;
@@ -1792,9 +1824,12 @@ async fn run_inner(
         edited = selected.edited.take();
     }
     if mode == FrozenMode::Frozen
-        && let Ok(selected) = &lockfile_result
+        && let Ok(selected) = &mut lockfile_result
     {
         super::refuse_misplaced_packages(&cwd, &selected.graph, opts.network_mode).await?;
+        if needs_optionals {
+            selected.behind |= missing_optionals.check_frozen(selected).await?;
+        }
     }
     let selected = lockfile_result.as_ref().ok();
     if let Some(selected) = selected {
@@ -1814,7 +1849,9 @@ async fn run_inner(
         let replaced = resolve::replaced_members(&cwd, graph, *kind, declared_manifests)?;
         warn_replaced_members(*kind, &replaced);
     }
-    let lockfile_behind = selected.is_some_and(|selected| selected.behind || peers_switched);
+    let is_unanswered = missing_optionals.is_unanswered.into_inner();
+    let mut lockfile_behind =
+        selected.is_some_and(|selected| selected.behind || peers_switched || is_unanswered);
 
     // Deprecation messages from freshly-resolved packages. Only the
     // no-lockfile branch below populates this; the lockfile-reuse branch
@@ -1829,8 +1866,7 @@ async fn run_inner(
     // populated by the resolve-from-packuments branch — the frozen
     // lockfile reuse path has no cache to read from, so badges silently
     // degrade to empty rather than triggering extra network.
-    let mut direct_dep_info: std::collections::HashMap<String, aube_resolver::DirectDepInfo> =
-        std::collections::HashMap::new();
+    let mut direct_dep_info: HashMap<String, aube_resolver::DirectDepInfo> = HashMap::new();
 
     // What the prewarm put into the store, for a check in debug builds.
     let mut prewarmed_graph: Option<std::sync::Arc<aube_lockfile::LockfileGraph>>;
@@ -1920,10 +1956,13 @@ async fn run_inner(
         )?;
         Ok(None)
     };
-    // An offline install that skipped an optional package for being
-    // unavailable must not leave state that lets the next (online) install
-    // report "already up to date" without it.
-    let mut offline_skipped_optional = false;
+    // An install that skipped an optional package for being unavailable must
+    // not leave state that lets the next one report "already up to date"
+    // without it.
+    let mut lacks_optional = false;
+    let mut unfetched = UnfetchedArchives::default();
+    // `dlx` deletes its project, with the lockfile.
+    let keeps_lockfile = lockfile_enabled && opts.register_in_store;
     let mut optional_engines = BTreeMap::new();
     let advisory_vetting_owed = crate::state::read_state_advisory_vetting_owed(&cwd);
     let locked = match &lockfile_result {
@@ -2004,7 +2043,7 @@ async fn run_inner(
                 )
                 .await;
                 if opts.network_mode == aube_registry::NetworkMode::Offline {
-                    offline_skipped_optional = resolve::drop_unavailable_optionals(
+                    lacks_optional = resolve::drop_unavailable_optionals(
                         &mut graph,
                         &store,
                         &cwd,
@@ -2086,6 +2125,7 @@ async fn run_inner(
                     inherited_build_policy_for_git_prepare.clone(),
                     resolve_git_shallow_hosts(&settings_ctx),
                     aube_settings::resolved::deploy_all_files(&settings_ctx),
+                    &mut unfetched,
                 )
                 .await?;
                 prefetched += fetched;
@@ -2306,6 +2346,7 @@ async fn run_inner(
                 Default::default()
             };
 
+            unfetched = UnfetchedArchives::of(lock_install_graph.clone(), kind, false);
             let fetch_result = fetch_packages_with_root(
                 &lock_install_graph.packages,
                 &store,
@@ -2349,6 +2390,7 @@ async fn run_inner(
                 inherited_build_policy_for_git_prepare.clone(),
                 resolve_git_shallow_hosts(&settings_ctx),
                 aube_settings::resolved::deploy_all_files(&settings_ctx),
+                &mut unfetched,
             )
             .await;
             // Don't abort the materializer on fetch err: the failing
@@ -2510,6 +2552,9 @@ async fn run_inner(
                 },
                 read_package_hook,
             )?
+            .with_unfetched_optionals(aube_resolver::UnfetchedOptionals::Reported(
+                keeps_lockfile.then_some(write_kind),
+            ))
             .with_locked_reads(resolve_start.reads)
             .with_peers_unlocked(peers_unlocked)
             .with_picks(opts.picks.clone())
@@ -2574,8 +2619,9 @@ async fn run_inner(
             // Each imported (dep_path, index) feeds the GVS-prewarm
             // materializer running concurrently with the rest of fetch. It
             // needs the whole graph, so what is found before that waits here.
+            // So does what the install can go without.
             let (materializer_starts, materializer) =
-                tokio::sync::oneshot::channel::<MaterializeSender>();
+                tokio::sync::oneshot::channel::<(MaterializeSender, UnfetchedArchives)>();
             // Clone the shared deprecations accumulator into the
             // spawned task. The install command reads it back after
             // `filter_graph` prunes the post-resolve graph.
@@ -2626,6 +2672,7 @@ async fn run_inner(
                 let mut handles: tokio::task::JoinSet<
                     miette::Result<(String, aube_store::PackageIndex, Option<String>)>,
                 > = tokio::task::JoinSet::new();
+                let mut fetching: HashMap<tokio::task::Id, String> = HashMap::new();
                 let mut indices: BTreeMap<String, aube_store::PackageIndex> = BTreeMap::new();
                 let mut computed_integrities: BTreeMap<String, String> = BTreeMap::new();
                 let mut cached_count = 0usize;
@@ -2832,7 +2879,8 @@ async fn run_inner(
                     } else {
                         lifecycle::IntegritySource::Registry
                     };
-                    handles.spawn(crate::dep_chain::scope_current(async move {
+                    let key = pkg.dep_path.clone();
+                    let task = handles.spawn(crate::dep_chain::scope_current(async move {
                         let _row = row;
                         let _diag_tar = aube_util::diag::Span::new(aube_util::diag::Category::Fetch, "tarball")
                             .with_meta_fn(|| format!(r#"{{"name":{},"version":{}}}"#,
@@ -3007,10 +3055,11 @@ async fn run_inner(
 
                         Ok::<_, miette::Report>((dep_path, index, computed_integrity))
                     }));
+                    fetching.insert(task.id(), key);
                 }
 
                 let exited = || miette!("materializer task exited before fetch finished");
-                let materialize_tx = materializer.await.map_err(|_| exited())?;
+                let (materialize_tx, mut unfetched) = materializer.await.map_err(|_| exited())?;
                 for (dep_path, index) in &indices {
                     let sent = materialize_tx.send((dep_path.clone(), index.clone()));
                     sent.await.map_err(|_| exited())?;
@@ -3018,9 +3067,17 @@ async fn run_inner(
 
                 // Collect all fetch results via JoinSet. Drop on
                 // error aborts outstanding siblings.
-                let fetch_count = handles.len();
-                while let Some(joined) = handles.join_next().await {
-                    let (dep_path, index, computed_integrity) = joined.into_diagnostic()??;
+                let mut fetch_count = handles.len();
+                while let Some(joined) = handles.join_next_with_id().await {
+                    let (task, result) = joined.into_diagnostic()?;
+                    let (dep_path, index, computed_integrity) = match result {
+                        Ok(fetched) => fetched,
+                        Err(error) => {
+                            unfetched.go_without(&fetching[&task], error)?;
+                            fetch_count -= 1;
+                            continue;
+                        }
+                    };
                     let sent = materialize_tx.send((dep_path.clone(), index.clone()));
                     sent.await.map_err(|_| exited())?;
                     if let Some(integrity) = computed_integrity {
@@ -3036,7 +3093,13 @@ async fn run_inner(
                 if let Some(state) = persistent_for_save.as_ref() {
                     semaphore_for_persist.persist(state, "tarball:default");
                 }
-                Ok::<_, miette::Report>((indices, cached_count, fetch_count, computed_integrities))
+                Ok::<_, miette::Report>((
+                    indices,
+                    cached_count,
+                    fetch_count,
+                    computed_integrities,
+                    unfetched,
+                ))
             });
             let fetch = crate::runtime::scope_current(fetch);
             let fetch = aube_scripts::scope_current(fetch);
@@ -3066,6 +3129,7 @@ async fn run_inner(
             let mut graph = resolve_result.unwrap();
             let npm_tree_is_one_file =
                 write_kind.is_npm() && (shared_workspace_lockfile || !has_workspace);
+            lockfile_behind |= graph.is_unfinished;
             crate::commands::member_links::assert_members_linked(
                 &cwd,
                 write_kind,
@@ -3287,7 +3351,8 @@ async fn run_inner(
             let (materialize_tx, materialize_handle) =
                 spawn_gvs_prewarm(skip_prewarm, locked_gate.cleared(), materialize_inputs);
             // Not received if the fetch has failed, which its handle says below.
-            let _ = materializer_starts.send(materialize_tx);
+            let lacking = UnfetchedArchives::of(materialize_graph_arc.clone(), write_kind, true);
+            let _ = materializer_starts.send((materialize_tx, lacking));
 
             // On fetch err, await the materializer (don't abort): the
             // failing fetch task drops its `tx`, so the materializer's
@@ -3323,7 +3388,9 @@ async fn run_inner(
             };
             locked_gate.pass(Some(&graph)).await?;
             control::check_cancelled()?;
-            let (canonical_indices, mut cached, mut fetched, computed_integrities) = fetch_result;
+            let (canonical_indices, mut cached, mut fetched, computed_integrities, lacking) =
+                fetch_result;
+            unfetched = lacking;
             tracing::debug!(
                 "phase:fetch {:.1?} ({fetched} packages, {cached} cached){}",
                 fetch_phase_start.elapsed(),
@@ -3524,6 +3591,7 @@ async fn run_inner(
                 // (reused > resolved → WARN_AUBE_PROGRESS_OVERFLOW).
                 .filter(|(dep_path, pkg)| {
                     !indices.contains_key(*dep_path)
+                        && !unfetched.contains(dep_path)
                         && !skipped_by_selection(dep_path, pkg)
                         && (pkg.local_source.as_ref().is_none_or(|source| {
                             fetch_defer_scripts && runs_scripts_when_fetched(source)
@@ -3579,6 +3647,7 @@ async fn run_inner(
                         inherited_build_policy_for_git_prepare.clone(),
                         resolve_git_shallow_hosts(&settings_ctx),
                         aube_settings::resolved::deploy_all_files(&settings_ctx),
+                        &mut unfetched,
                     )
                     .await?;
                 if !catchup_integrities.is_empty() {
@@ -3684,8 +3753,17 @@ async fn run_inner(
     //     only reachable through them. The filtered graph is what gets passed
     //     to the linker, so node_modules won't contain the excluded deps.
     //     The lockfile on disk is untouched.
-    let graph_for_link =
+    let mut graph_for_link =
         filter_graph_for_install(&cwd, &workspace_packages, &graph, &opts, &link_scope, true);
+    let later = match keeps_lockfile {
+        true => aube_resolver::AddedLater::ByInstall,
+        false => aube_resolver::AddedLater::ByCommand,
+    };
+    if unfetched.leave_out(&mut graph_for_link, later)? {
+        lacks_optional = true;
+        prewarmed_graph = None;
+        prewarm_graph_hashes = None;
+    }
     // npm's peers can give one version several entries, where the resolve had one.
     let package_indices = match link_scope.legacy_peers {
         Some(_) => remap_indices_to_contextualized(package_indices, &graph_for_link),
@@ -3923,7 +4001,7 @@ async fn run_inner(
     .await;
     // Finalize writes state before it can still fail on build policy, so
     // drop it on either outcome. What it linked is still what is installed.
-    if offline_skipped_optional {
+    if lacks_optional {
         let _ = crate::state::invalidate_state(&cwd);
     }
     finalized

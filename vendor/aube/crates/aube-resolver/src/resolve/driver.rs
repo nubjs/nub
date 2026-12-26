@@ -47,17 +47,19 @@ use crate::locked_versions::warn_undated;
 use crate::manifest_rewrite::rewrite_dependency;
 use crate::named_registry::{abandoned_packages, is_from, misplaced_packages};
 use crate::peer_context::{OwnPath, PickedPeers, ProjectCopies, names_a_path, peers_in_scope};
+use crate::platform::{DeclaredBy, LeftOut, leave_out_what_needs, required_packages};
 use crate::semver_util::{
     AgeGateCause, AgeVerdict, PickResult, PublishTimes, Regime, classify_regime,
     highest_stable_version, is_newer, is_semver_range, normalize_range, peer_version_range,
     pick_version, range_resolves_via_dist_tag, sparse_pick_needs_refetch, version_satisfies,
 };
+use crate::unfetched::{AddedLater, Gap, Unfetched};
 use crate::workspace_spec::range_binds_member;
 use crate::{
     Error, ExoticSubdepDetails, FxHashMap, FxHashSet, LockedReads, MinimumReleaseAge, Pick,
     ResolutionMode, ResolveTask, ResolvedPackage, Resolver, RootPathPeerDetails, UndatedVersions,
-    WorkspacePkgNotFoundDetails, WorkspaceVersionMismatchDetails, error, is_deprecation_allowed,
-    is_supported, override_rule,
+    UnfetchedOptionals, WorkspacePkgNotFoundDetails, WorkspaceVersionMismatchDetails, error,
+    is_deprecation_allowed, is_supported, override_rule,
 };
 use aube_lockfile::pnpm::linked_dir;
 use aube_lockfile::{
@@ -170,6 +172,14 @@ impl Sibling {
             importer: member.importer.clone(),
         }
     }
+}
+
+/// Why a package can't be installed, although it exists: what it requires can't be had.
+enum Missing {
+    /// The trust policy refuses every version.
+    Refused(crate::trust::TrustDowngradeDetails),
+    /// The registry doesn't give `wanted`, a `name@range`.
+    Unfetched { wanted: String, error: Error },
 }
 
 pub(crate) struct ResolveDriver<'a> {
@@ -302,9 +312,10 @@ pub(crate) struct ResolveDriver<'a> {
     /// printed once per outcome rather than once per parent that depends on
     /// the package.
     trust_repicks: FxHashSet<String>,
-    /// Packages that require a version the trust policy refuses, by dep path. Which of them an
-    /// optional dependency brings is known only once everything is resolved.
-    refused_below: BTreeMap<String, crate::trust::TrustDowngradeDetails>,
+    /// Packages that require what can't be had, by dep path. Which of them an optional
+    /// dependency brings is known only once everything is resolved.
+    missing_below: BTreeMap<String, Missing>,
+    unfetched: BTreeMap<Gap, BTreeMap<String, Unfetched>>,
     /// The picks that passed the age limit and the trust check only because their
     /// registry keeps no publish times.
     undated_by_limit: BTreeSet<String>,
@@ -662,7 +673,8 @@ impl<'a> ResolveDriver<'a> {
             manifests: FxHashMap::default(),
             trust_histories: FxHashMap::default(),
             trust_repicks: FxHashSet::default(),
-            refused_below: BTreeMap::new(),
+            missing_below: BTreeMap::new(),
+            unfetched: Default::default(),
             undated_by_limit: BTreeSet::new(),
             undated_by_trust: BTreeSet::new(),
             catalog_picks: BTreeMap::new(),
@@ -697,18 +709,8 @@ impl<'a> ResolveDriver<'a> {
         self.seed_initial_prefetches();
         self.bfs_loop().await?;
         self.fetcher.drain().await;
-        if !self.refused_below.is_empty() {
-            let mut graph = LockfileGraph {
-                importers: self.importers,
-                packages: self.resolved,
-                skipped_optional_dependencies: self.skipped_optional_dependencies,
-                ..Default::default()
-            };
-            crate::trust::leave_out_what_needs_refused(&mut graph, self.refused_below)
-                .map_err(|cause| Error::TrustDowngrade(Box::new(cause)))?;
-            self.importers = graph.importers;
-            self.resolved = graph.packages;
-            self.skipped_optional_dependencies = graph.skipped_optional_dependencies;
+        if !self.missing_below.is_empty() {
+            self.leave_out_what_needs_missing()?;
         }
 
         let resolve_elapsed = resolve_start.elapsed();
@@ -763,7 +765,7 @@ impl<'a> ResolveDriver<'a> {
                 let (projects, blocks) = (&self.importer_idents, &self.importer_blocks);
                 overrides.places(existing, projects, blocks).judged_finds()
             });
-        let contextualized = self.resolver.finalize_resolved_graph(
+        let mut contextualized = self.resolver.finalize_resolved_graph(
             self.importers,
             self.resolved,
             &self.resolved_versions,
@@ -782,6 +784,11 @@ impl<'a> ResolveDriver<'a> {
         }
         if let Some(existing) = self.existing.filter(|_| !self.abandoned.is_empty()) {
             warn_replaced_packages(&self.resolver.client, existing, &contextualized);
+        }
+        let unfetched_optionals = self.resolver.unfetched_optionals;
+        contextualized.is_unfinished = unfetched_optionals.adds_later(&self.unfetched);
+        if let UnfetchedOptionals::Reported(kind) = unfetched_optionals {
+            crate::unfetched::warn(&self.unfetched, |gap| AddedLater::to(kind, gap));
         }
         warn_undated(
             !self.undated_by_limit.is_empty(),
@@ -898,6 +905,82 @@ impl<'a> ResolveDriver<'a> {
         Some(entry.map_or_else(|| spec.to_string(), |(_, range)| range))
     }
 
+    /// Leaves out the optional dependencies that need a package in `missing_below`.
+    fn leave_out_what_needs_missing(&mut self) -> Result<(), Error> {
+        let mut graph = LockfileGraph {
+            importers: std::mem::take(&mut self.importers),
+            packages: std::mem::take(&mut self.resolved),
+            ..Default::default()
+        };
+        let mut missing_below = std::mem::take(&mut self.missing_below);
+        let unfetched_optionals = self.resolver.unfetched_optionals;
+        let above = missing_below.keys().cloned().collect();
+        let stops_at_own = |key: &str| match &missing_below[key] {
+            Missing::Refused(_) => !aube_util::engine_context().lacks_refused_optional(true),
+            Missing::Unfetched { .. } => unfetched_optionals.stops(true, false),
+        };
+        let left_out = match leave_out_what_needs(&mut graph, above, stops_at_own) {
+            Ok(left_out) => left_out,
+            Err(key) => {
+                return Err(
+                    match missing_below.remove(&key).expect("it was asked for") {
+                        Missing::Refused(downgrade) => Error::TrustDowngrade(Box::new(downgrade)),
+                        Missing::Unfetched { error, .. } => error,
+                    },
+                );
+            }
+        };
+        self.importers = graph.importers;
+        self.resolved = graph.packages;
+        let mut named = BTreeSet::new();
+        for LeftOut {
+            by,
+            name,
+            specifier,
+            package,
+            missing,
+        } in left_out
+        {
+            let is_new = named.insert(package.clone());
+            match &missing_below[&missing] {
+                Missing::Refused(downgrade) if is_new => downgrade.warn_left_out_above(&package),
+                Missing::Refused(_) => {}
+                Missing::Unfetched {
+                    wanted,
+                    error: Error::NoMatch(_),
+                } => {
+                    if is_new && unfetched_optionals != UnfetchedOptionals::Ignored {
+                        tracing::warn!(
+                            code = aube_codes::warnings::WARN_AUBE_SKIPPED_OPTIONAL_NO_MATCHING_VERSION,
+                            "skipping optional dep {package}: it requires {wanted}, and no version \
+                             matches that",
+                        );
+                    }
+                }
+                // The lockfile doesn't say that it goes without the package, so that a later
+                // install adds it.
+                Missing::Unfetched { wanted, error } => {
+                    let gap = Gap::of(&by, &self.resolved, Some(wanted.clone()));
+                    if let DeclaredBy::Package(key) = by
+                        && let Some(package) = self.resolved.get_mut(&key)
+                    {
+                        package.unfetched_optional.insert(name);
+                    }
+                    let missing = self.unfetched.entry(gap).or_default();
+                    missing.insert(package, Unfetched::of(error));
+                    continue;
+                }
+            }
+            if let DeclaredBy::Project(importer) = by
+                && let Some(specifier) = specifier
+            {
+                let skipped = &mut self.skipped_optional_dependencies;
+                skipped.entry(importer).or_default().insert(name, specifier);
+            }
+        }
+        Ok(())
+    }
+
     /// End the task of an optional dependency that this resolve leaves out. The lockfile
     /// says so if a project declares it.
     fn leave_out(&mut self, task: &ResolveTask) {
@@ -952,6 +1035,17 @@ impl<'a> ResolveDriver<'a> {
         }
     }
 
+    /// Have what an optional dependency of a package needs on its way.
+    fn fetch_optional_ahead(&mut self, name: &str, range: &str) {
+        if self.packument_need.needs_time() && node_semver::Version::parse(range).is_ok() {
+            self.ensure_exact_optional_fetch(&self.plain_package(name), range);
+        } else if !self.may_be_reused(name)
+            && self.resolver.is_prefetchable(name, range, self.members)
+        {
+            self.ensure_fetch(&self.plain_package(name), range);
+        }
+    }
+
     /// Have the manifest of `package` at `version` on its way, unless it is known, it
     /// cannot be had, or the disk cache comes first. Returns whether to wait for it.
     fn ensure_manifest_fetch(&mut self, package: &RegistryPackage, version: &str) -> bool {
@@ -999,15 +1093,85 @@ impl<'a> ResolveDriver<'a> {
         );
     }
 
-    fn skip_unfetched_optional(&mut self, task: &ResolveTask) {
-        tracing::debug!(
-            "skipping optional dep {}@{}: registry fetch failed",
-            task.name,
-            task.range,
-        );
+    /// Goes on without `task`, a dependency that can't be had because of `error`, or stops with
+    /// that where the project's package manager does. What requires the dependency is left out
+    /// as well then, up to an optional one.
+    fn go_without(&mut self, task: &ResolveTask, error: Error) -> Result<(), Error> {
+        let ResolveTask { name, range, .. } = task;
+        let wanted = format!("{name}@{range}");
+        if task.dep_type != DepType::Optional {
+            let Some(parent) = task.parent.as_ref().filter(|it| self.may_lack(task, it)) else {
+                return Err(error);
+            };
+            let missing = Missing::Unfetched { wanted, error };
+            self.missing_below.insert(parent.clone(), missing);
+            return Ok(());
+        }
+        tracing::debug!("skipping optional dep {wanted}: {error}");
+        let is_locked = self.is_locked(task);
+        let parent = task.parent.as_ref();
+        let parent = parent.and_then(|key| self.resolved.get_mut(key));
+        let is_own = parent.as_deref().is_none_or(crate::trust::is_local);
+        let unfetched_optionals = self.resolver.unfetched_optionals;
+        let is_unanswered = matches!(error, Error::Registry(..));
+        if unfetched_optionals.stops(is_own && is_unanswered, is_locked) {
+            return Err(Error::UnfetchedOptional {
+                wanted,
+                is_locked,
+                error: Box::new(error),
+            });
+        }
+        match &error {
+            // The registry has other versions. What nobody ever had, nobody misses.
+            Error::NoMatch(_) => {
+                if unfetched_optionals != UnfetchedOptionals::Ignored {
+                    tracing::warn!(
+                        code = aube_codes::warnings::WARN_AUBE_SKIPPED_OPTIONAL_NO_MATCHING_VERSION,
+                        "skipping optional dep {name}: no version matches `{range}`",
+                    );
+                }
+                self.leave_out(task);
+                return Ok(());
+            }
+            _ if is_unanswered || is_locked => {
+                let package = parent.map(|parent| {
+                    parent.unfetched_optional.insert(name.clone());
+                    parent.spec_key()
+                });
+                let requires = None;
+                let missing = self.unfetched.entry(Gap { package, requires }).or_default();
+                missing.insert(wanted, Unfetched::of(&error));
+            }
+            _ => {}
+        }
         if task.is_root {
             self.note_root_done();
         }
+        Ok(())
+    }
+
+    /// Whether the project's package manager could install without `task`, which `parent`
+    /// requires: an optional dependency may be all that brings `parent`. The error of what a
+    /// project requires isn't kept back until everything is resolved.
+    fn may_lack(&self, task: &ResolveTask, parent: &String) -> bool {
+        let unfetched_optionals = self.resolver.unfetched_optionals;
+        unfetched_optionals.lacks_what_needs_missing()
+            && !task.auto_peer
+            && !required_packages(&self.importers, &self.resolved).contains(parent)
+            && !unfetched_optionals.stops(false, self.is_locked(task))
+    }
+
+    /// Whether the lockfile has a version that `task` takes, which other machines install. A
+    /// dedupe resolves without it, but replaces it all the same.
+    fn is_locked(&self, task: &ResolveTask) -> bool {
+        let has = |lockfile: &LockedIndex<'_>| {
+            let is_wanted = |locked: &LockedPackage| self.is_wanted(task, locked);
+            lockfile
+                .find_highest_of_package(task.registry_name(), &task.range, is_wanted)
+                .is_some()
+        };
+        let replaced = self.resolver.recorded_lockfile.as_deref();
+        has(&self.locked_index) || replaced.is_some_and(|it| has(&LockedIndex::new(Some(it))))
     }
 
     /// Outer BFS loop. Pops tasks until the queue drains, with a
@@ -1155,8 +1319,16 @@ impl<'a> ResolveDriver<'a> {
             // One of `queue_locked_peers`.
             let is_locked_peer =
                 !task.is_root && task.parent.is_none() && task.dep_type == DepType::Optional;
+            let fills_gap = self.fills_gap(&task);
             let done = match self.process_task(task).await {
                 Err(error) if is_locked_peer && error.is_refusal() => Ok(()),
+                Err(error) if fills_gap && error.is_refusal() => {
+                    tracing::warn!(
+                        code = aube_codes::warnings::WARN_AUBE_OPTIONAL_NOT_IN_LOCKFILE,
+                        "the lockfile lacks an optional package that is not added now: {error}"
+                    );
+                    Ok(())
+                }
                 done => done,
             };
             done.map_err(|error| match (root_path, self.unlinked_sibling.take()) {
@@ -1206,7 +1378,7 @@ impl<'a> ResolveDriver<'a> {
                 // Store failed fetches in the side table instead
                 // of propagating immediately. pnpm parity.
                 match &e {
-                    crate::Error::Registry(_, _) => {}
+                    Error::Registry(..) | Error::Unpublished(..) | Error::NoMatch(..) => {}
                     _ => return Err(e),
                 }
                 self.failed_fetches.insert(key, e);
@@ -1460,7 +1632,7 @@ impl<'a> ResolveDriver<'a> {
             let client = &self.resolver.client;
             client
                 .package(&task.name, Some(alias))
-                .map_err(Error::MissingNamedRegistry)?;
+                .map_err(|error| Error::MissingNamedRegistry(error.into()))?;
         }
 
         // The lockfile records the specifier the task was made from, so narrowing
@@ -1652,12 +1824,8 @@ impl<'a> ResolveDriver<'a> {
         // For optional deps the error stays in `failed_fetches` so
         // sibling tasks that share the same transitive optional dep
         // don't re-fetch and re-fail for each importer.
-        if task.dep_type == DepType::Optional && self.failed_fetches.contains_key(&fetch_key) {
-            self.skip_unfetched_optional(&task);
-            return Ok(());
-        }
-        if let Some(e) = self.failed_fetches.remove(&fetch_key) {
-            return Err(e);
+        if let Some(error) = self.failed_fetches.get(&fetch_key) {
+            return self.go_without(&task, error.clone());
         }
 
         // TimeBased wave-0 gate. Transitives that reach
@@ -1950,35 +2118,19 @@ impl<'a> ResolveDriver<'a> {
                 PickResult::NoMatch if chosen.is_some() => chosen = None,
                 // Whether the version exists is unknown, as when the first fetch fails.
                 PickResult::NoMatch if self.failed_refetches.contains_key(&package) => {
-                    if task.dep_type == DepType::Optional {
-                        self.skip_unfetched_optional(&task);
-                        return Ok(());
-                    }
-                    let error = self.failed_refetches.remove(&package);
-                    return Err(error.expect("checked by the guard"));
+                    let error = self.failed_refetches[&package].clone();
+                    return self.go_without(&task, error);
                 }
                 // An optional dep whose range matches nothing is skipped
-                // rather than fatal, matching the fetch-failure and
-                // platform-mismatch paths. A registry carrying only some
+                // rather than fatal. A registry carrying only some
                 // of a package's platform bindings would otherwise fail
                 // the whole install over a dep the platform filter below
                 // is about to drop anyway. The age-gate arm above stays
                 // fatal on purpose — that's a supply-chain signal the
                 // user opted into, not a package the registry lacks.
-                PickResult::NoMatch if task.dep_type == DepType::Optional => {
-                    tracing::warn!(
-                        code = aube_codes::warnings::WARN_AUBE_SKIPPED_OPTIONAL_NO_MATCHING_VERSION,
-                        "skipping optional dep {}: no version matches `{}`",
-                        task.name,
-                        task.range,
-                    );
-                    self.leave_out(&task);
-                    return Ok(());
-                }
                 PickResult::NoMatch => {
-                    return Err(Error::NoMatch(Box::new(error::build_no_match(
-                        &task, packument,
-                    ))));
+                    let details = error::build_no_match(&task, packument);
+                    return self.go_without(&task, Error::NoMatch(Box::new(details)));
                 }
             }
         };
@@ -2090,7 +2242,8 @@ impl<'a> ResolveDriver<'a> {
                     if task.dep_type != DepType::Optional
                         && let Some(parent) = &task.parent
                     {
-                        self.refused_below.insert(parent.clone(), downgrade);
+                        let missing = Missing::Refused(downgrade);
+                        self.missing_below.insert(parent.clone(), missing);
                         return Ok(());
                     }
                     if self.trust_repicks.insert(format!(
@@ -2590,17 +2743,7 @@ impl<'a> ResolveDriver<'a> {
                 );
                 continue;
             }
-            if self.packument_need.needs_time() && node_semver::Version::parse(dep_range).is_ok() {
-                self.ensure_exact_optional_fetch(&self.plain_package(dep_name), dep_range);
-            } else if !self.may_be_reused(dep_name)
-                && self.resolver.is_prefetchable(
-                    dep_name.as_str(),
-                    dep_range.as_str(),
-                    self.members,
-                )
-            {
-                self.ensure_fetch(&self.plain_package(dep_name), dep_range);
-            }
+            self.fetch_optional_ahead(dep_name, dep_range);
             self.queue.push_back(ResolveTask::transitive(
                 dep_name.clone(),
                 dep_range.clone(),
@@ -4316,6 +4459,7 @@ impl<'a> ResolveDriver<'a> {
                 declared_dependencies: locked_pkg.declared_dependencies.clone(),
                 declared_dependencies_known: locked_pkg.declared_dependencies_known,
                 declared_optional: locked_pkg.declared_optional.clone(),
+                unfetched_optional: Default::default(),
                 license: locked_pkg.license.clone(),
                 funding: locked_pkg.funding.clone(),
                 npm_only: locked_pkg.npm_only.clone(),
@@ -4422,11 +4566,16 @@ impl<'a> ResolveDriver<'a> {
                 if undeclared.contains(dep_name) {
                     continue;
                 }
-                let dep_type = if locked_pkg.optional_dependencies.contains_key(dep_name) {
-                    DepType::Optional
-                } else {
-                    DepType::Production
-                };
+                let is_missing = !locked_pkg.dependencies.contains_key(dep_name);
+                if is_missing {
+                    self.fetch_optional_ahead(dep_name, &reused.range);
+                }
+                let dep_type =
+                    if is_missing || locked_pkg.optional_dependencies.contains_key(dep_name) {
+                        DepType::Optional
+                    } else {
+                        DepType::Production
+                    };
                 let override_decided = reused.decided.is_some();
                 let mut edge = ResolveTask::transitive(
                     dep_name.clone(),
@@ -4529,7 +4678,7 @@ impl<'a> ResolveDriver<'a> {
     fn reach(&mut self, task: &mut ResolveTask, dep_path: &str) {
         if self.newly_reached(task, dep_path) {
             self.visited.remove(dep_path);
-            self.refused_below.remove(dep_path);
+            self.missing_below.remove(dep_path);
             let elsewhere = |edge: &ResolveTask| edge.parent.as_deref() != Some(dep_path);
             self.queue.retain(elsewhere);
             self.deferred_transitives.retain(elsewhere);
@@ -4888,6 +5037,18 @@ impl<'a> ResolveDriver<'a> {
         if restores_a_dependency || moves_a_peer || self.leads_to_abandoned(locked_pkg) {
             return None;
         }
+        let is_npm = self.resolver.peer_hoisting == PeerHoisting::Npm;
+        let missing = locked_pkg.declared_optional.iter().filter(|name| {
+            is_npm
+                && !locked_pkg.in_bundle
+                && lacks_optional(locked_pkg, name)
+                && !locked_pkg.lists_as_bundled(name)
+                && !(self.resolver.ignored_optional_dependencies).matches_name(name)
+        });
+        let missing = missing.filter_map(|name| {
+            let range = locked_pkg.declared_dependencies.get(name)?;
+            Some(Some((name, ReusedEdge::declared(range))))
+        });
         locked_pkg
             .dependencies
             .iter()
@@ -4927,7 +5088,19 @@ impl<'a> ResolveDriver<'a> {
                 };
                 Some((name, ReusedEdge { peer, ..edge? }))
             })
+            .chain(missing)
             .collect()
+    }
+
+    /// Whether `task` looks for what npm's lockfile lacks ([`crate::missing_optionals`]). The
+    /// install works without it as before, so one that is refused stays out of the lockfile.
+    fn fills_gap(&self, task: &ResolveTask) -> bool {
+        if task.dep_type != DepType::Optional || self.resolver.peer_hoisting != PeerHoisting::Npm {
+            return false;
+        }
+        let parent = task.parent.as_ref();
+        let locked = parent.and_then(|parent| self.existing?.packages.get(parent));
+        locked.is_some_and(|locked| lacks_optional(locked, &task.name))
     }
 
     /// Whether `locked_pkg` is bound to a package that this resolve takes from
@@ -5320,14 +5493,9 @@ impl<'a> ResolveDriver<'a> {
         let may_lack = if task.dep_type == DepType::Optional {
             pnpm.lacks_refused_optional(parent.is_none_or(crate::trust::is_local))
         } else {
-            parent.is_some() && pnpm.lacks_what_needs_refused()
+            parent.is_some() && pnpm.lacks_what_needs_missing()
         };
-        let locked = || {
-            let is_wanted = |locked: &LockedPackage| self.is_wanted(task, locked);
-            self.locked_index
-                .find_highest_of_package(task.registry_name(), &task.range, is_wanted)
-        };
-        rules == crate::TrustRules::Pnpm11 && may_lack && !task.auto_peer && locked().is_none()
+        rules == crate::TrustRules::Pnpm11 && may_lack && !task.auto_peer && !self.is_locked(task)
     }
 
     /// The highest locked version of a peer in the range its package declares.
@@ -6157,6 +6325,11 @@ fn workspace_version_mismatch(
 fn linked_path(range: &str) -> Option<&str> {
     let mut protocols = ["link:", "portal:"].iter();
     protocols.find_map(|protocol| range.strip_prefix(protocol))
+}
+
+/// Whether a package from npm's lockfile has no edge to its optional dependency `name`.
+fn lacks_optional(locked: &LockedPackage, name: &String) -> bool {
+    locked.declared_optional.contains(name) && !locked.dependencies.contains_key(name)
 }
 
 fn peer_is_optional(pkg: &LockedPackage, peer: &str) -> bool {

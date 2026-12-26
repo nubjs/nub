@@ -1049,7 +1049,7 @@ async fn install(
 fn lockfile_gives_versions(resolver: Resolver, locked: &LockfileGraph) -> Resolver {
     resolver
         .with_preferred_versions(locked)
-        .with_recorded_peers(Arc::new(locked.clone()))
+        .with_recorded_lockfile(Arc::new(locked.clone()))
 }
 
 async fn dedupe(
@@ -1551,7 +1551,7 @@ async fn a_required_peer_goes_on_with_what_it_had_where_pnpm_does() {
                     let installed = resolve(resolver(false), &after, Some(&locked)).await;
                     let deduped = resolver(true)
                         .with_preferred_versions(&locked)
-                        .with_recorded_peers(Arc::new(locked.clone()));
+                        .with_recorded_lockfile(Arc::new(locked.clone()));
                     let deduped = resolve(deduped, &after, None).await;
                     let [installed, deduped] =
                         [installed, deduped].map(|graph| minor_at(&graph, "a", way));

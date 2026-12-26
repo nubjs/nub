@@ -130,6 +130,85 @@ A package manager can leave a declared dependency out of its lockfile, and its o
 - `trustPolicy: no-downgrade` can refuse every version of an optional dependency, or of something it requires. pnpm 10 and 11 stop. pnpm 12 leaves the optional dependency out, and does the same since 12.9.0 when only something it requires is refused. Its frozen install accepts the result, but up to 12.5 not if the project itself declares the optional one. Since 12.30.0 it stops when the project itself or a local folder declares the optional one. Every release of pnpm 12 stops when the lockfile already has a version of that package, from that registry, that fits.
 - A patch that matches no installed package is left out of `bun.lock` with a warning. pnpm fails the install instead.
 
+### npm's packages for other platforms
+
+npm can write a lockfile that lacks the optional packages for other platforms, if `node_modules` has those for one platform only ([npm/cli#4828](https://github.com/npm/cli/issues/4828)). A tool then goes without its binary on the others.
+
+Measured with 46 releases of npm, from 7.0 to 12.2, on such a lockfile:
+
+| npm | `npm ci` | `npm install` |
+| --- | --- | --- |
+| to 11.6.1 | installs without the package and says nothing | the same, and leaves the lockfile as it is |
+| from 11.6.2 | refuses: `Missing: here@1.0.0 from lock file` | adds the package |
+
+- npm looks only at what the root leads to, without going through a link. No release adds or refuses anything below a workspace package.
+- npm also leaves out what the registry doesn't have, and what an override gives a version that doesn't exist. From 11.6.2 on, `npm ci` refuses the lockfile that `npm install` has just written for such a project. `--omit=optional` doesn't change that.
+
+The lockfile doesn't tell a package that npm forgot from one that it couldn't get. Only the registry does. So Nub asks it, and only where something is missing ([[vendor/aube/crates/aube-resolver/src/asked.rs#missing_optionals]]):
+
+- Every install asks by resolving in memory ([[vendor/aube/crates/aube/src/commands/install/resolve.rs#MissingOptionals]]). It asks once and waits ten seconds at most. Without an answer, or with `--offline`, it takes the lockfile as it is, and the next install asks again.
+- An install that may write the lockfile then adds what the registry has, below a workspace package too. A version that the release age or the trust policy refuses stays out, with a warning.
+- A frozen install refuses the lockfile where npm does and the project declares npm 11.6.2 or later. Otherwise it warns. With `--no-optional` it doesn't look.
+- `nub pm use` and `nub import` add the packages to the lockfile they write, because no other format shows that one is missing.
+- What can't be had isn't missing, so Nub takes a lockfile there that `npm ci` refuses.
+
+Of 468 real lockfiles, 8 lack such a package below the root, and 5 more only below a workspace package. None of the 8 projects declares an npm version. `npm ci` 11.21.3 refuses these 8, and takes each once an install of Nub has added the packages.
+
+The question took 0.05 to 0.5 seconds in these 13 projects, most of it spent waiting for the registry. The other 455 pay nothing.
+
+### Optional packages that could not be fetched
+
+A registry can be out of reach, answer with an error, or lack a package when a package manager asks for an optional dependency. Most go on without it, and the lockfile they write lacks the package.
+
+Measured with an install that has no lockfile. The request failed with 403, 404, 500, or a closed connection, or the registry had no version that fits. All five gave the same result:
+
+| Package manager | The project declares it | A package declares it | An optional package requires it |
+| --- | --- | --- | --- |
+| npm 11.21 and 12.2 | leaves it out | leaves it out | leaves the optional package out |
+| pnpm 10.34, 11.10 to 11.29, and 12.0 to 12.8 | leaves it out | leaves it out | stops |
+| pnpm 12.9 to 12.29 | leaves it out | leaves it out | leaves the optional package out |
+| pnpm 12.30 | stops | leaves it out | leaves the optional package out |
+| Bun 1.3 and 1.5 | leaves it out | leaves it out | stops |
+| Yarn 1.22 and 4.19 | stops | stops | stops |
+
+- npm says nothing. pnpm 10 and 11 mention what the project declares. Bun warns about each one.
+- If the lockfile has a version that fits, `update` and `dedupe` stop in pnpm from 11.11 on, also for a 404 and for a version that is gone. An update with npm drops the package from the lockfile, and one with Bun does if the project declares it. `npm dedupe` keeps it. pnpm 10 drops one that a package declares.
+- npm's lockfile lists what each package declares, so `npm ci` from 11.6.2 on refuses the result and `npm install` adds the package. The other formats only show that a dependency of the project is missing.
+
+Nub stops where the project's pnpm does. Elsewhere it leaves the package out and warns, with its name and how to get it back ([[vendor/aube/crates/aube-resolver/src/unfetched.rs#UnfetchedOptionals]]):
+
+- In npm's lockfile it lists the dependency as npm does, so the next `nub install` adds the package.
+- In the other formats the next `nub install` adds what the project declares, except in Bun's, and nothing that a package declares. The warning then says to restore the lockfile and run the command again.
+- A project of Nub's own stops if the lockfile has a version that fits, and warns otherwise.
+- A 404 counts as a failed request if the lockfile has a version that fits. A private registry gives that answer to whoever isn't logged in. Without a version in the lockfile Nub says nothing, since that is what a package looks like that never existed.
+- An optional dependency on a version that doesn't exist is left out with a warning. The lockfile records that where its format can, so a frozen install takes it.
+- An optional package that requires what can't be had is left out as a whole in npm projects, in Nub's own, and from pnpm 12.9 on. Bun and older releases of pnpm stop. The trust policy uses the same code ([[vendor/aube/crates/aube-resolver/src/platform.rs#leave_out_what_needs]]).
+
+### Archives that could not be fetched
+
+The registry can also have the metadata of an optional package and fail to deliver its archive. Every package manager but Yarn goes on without it in a frozen install, and keeps the package in the lockfile.
+
+Measured with an archive that fails with 404, 500, or a closed connection, and with one whose content doesn't match the checksum:
+
+| Package manager | No lockfile, or `add` | Frozen, or a lockfile that fits | Content doesn't match |
+| --- | --- | --- | --- |
+| npm 11.21 and 12.2 | leaves it out | leaves it out | leaves it out |
+| pnpm 10.34, and 11.10 to 11.29 | stops | leaves it out | the same as the others |
+| pnpm 12.0 to 12.30 | leaves it out | leaves it out | leaves it out |
+| Bun 1.3 and 1.5 | leaves it out | leaves it out | stops |
+| Yarn 1.22 | stops | stops | stops |
+
+- If an optional package requires the missing one, npm leaves the optional package out too. pnpm installs it without what it requires, so it can't be loaded. Bun stops.
+- With `--offline`, an archive that isn't in the store is treated the same way by npm and pnpm.
+- Once the registry has the archive, the next plain install of npm, Bun, and pnpm 10 adds the package. pnpm 11 and 12 report that everything is up to date.
+
+Nub goes on where the project's package manager does, with a warning ([[vendor/aube/crates/aube/src/commands/install/unfetched.rs#UnfetchedArchives]]). A project of Nub's own is treated as one of pnpm 12.
+
+- Content that doesn't match the checksum stops every install, also for an optional package.
+- A package that requires the missing one is left out as npm does it, in every project.
+- The next `nub install` fetches the archive again.
+- A new lockfile needs a checksum for each package. If the registry's metadata has none, it comes from the archive, and an install that can't fetch that stops.
+
 ## What a switch to another package manager changes
 
 The formats don't record the same of a project's dependencies. So a lockfile converted word for word can be refused by a frozen install of the next package manager, although every version in it fits.
@@ -451,6 +530,7 @@ Revision history.
 - 2026-12-24 — Added which changes to a workspace's projects are refused, and which wrong copies `npm ci` accepts.
 - 2026-12-24 — Added when a resolve keeps a git or archive dependency of a locked package.
 - 2026-12-24 — Added the document that pins pnpm.
+- 2026-12-25 — Added what happens to an optional package whose version, archive, or required dependency can't be had.
 - 2026-12-23 — Added what becomes of a listed package that the tarball lacks, also outside npm's format.
 - 2026-12-23 — Corrected the order: the compatibility database comes before the project's own extensions in pnpm and Yarn. Added how `yarn.lock` is read with both.
 - 2026-12-24 — Added what each package manager does when a project that the lockfile links has changed.
@@ -474,6 +554,8 @@ Revision history.
 - 2026-12-25 — Added what pnpm does with an optional dependency that its trust policy refuses.
 - 2026-12-25 — Added the hash beside a Git package.
 - 2026-12-25 — Added the `file:` folders that npm copies under `install-links`.
+- 2026-12-25 — Added the optional packages for other platforms that npm leaves out of its lockfile.
+- 2026-12-25 — Added what becomes of an optional dependency whose request fails.
 - 2026-12-25 — Added what a switch does with a patch that matches no locked package.
 - 2026-12-25 — Added how a path in an npm project's override is compared.
 - 2026-12-25 — Added the entries for `resolutions` in Yarn 1's lockfile, measured on Yarn 1.22.

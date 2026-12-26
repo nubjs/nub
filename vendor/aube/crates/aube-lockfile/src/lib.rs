@@ -155,6 +155,9 @@ pub struct LockfileGraph {
     /// (which is *not* drift). Without it, every `--frozen-lockfile`
     /// install on a platform that skipped a fixture would hard-fail.
     pub skipped_optional_dependencies: BTreeMap<String, BTreeMap<String, String>>,
+    /// Whether this resolve went without an optional dependency that the next install adds,
+    /// because the request for it failed. No lockfile records it.
+    pub is_unfinished: bool,
     /// What npm's lockfile copies from the `package.json` of each importer, and of a
     /// member it lists without a link to it, by the project's path: its name, version,
     /// license, commands, and every declaration it makes. `importers` keeps one row per
@@ -1065,6 +1068,9 @@ pub struct LockedPackage {
     /// dependency came from; npm needs it too for one no edge reaches, a
     /// bundled one.
     pub declared_optional: BTreeSet<String>,
+    /// The names in [`Self::declared_optional`] that this resolve went without because their
+    /// request failed. npm lists them, so that a later install sees what is missing.
+    pub unfetched_optional: BTreeSet<String>,
     /// Package's `license` as npm's lockfile records it (an old
     /// `{type, url}` object becomes its `type`; a list of licenses is kept
     /// whole), with [`aube_manifest::License::summary`] for reports. pnpm /
@@ -1575,6 +1581,7 @@ mod locked_package_tests {
             declared_dependencies: BTreeMap::new(),
             declared_dependencies_known: false,
             declared_optional: BTreeSet::new(),
+            unfetched_optional: BTreeSet::new(),
             license: Default::default(),
             npm_only: Default::default(),
             funding: Default::default(),
@@ -2603,6 +2610,7 @@ impl LockfileGraph {
             // per-package publish timestamps carry through unchanged.
             times: self.times.clone(),
             skipped_optional_dependencies: self.skipped_optional_dependencies.clone(),
+            is_unfinished: self.is_unfinished,
             recorded_projects: self.recorded_projects.clone(),
             npm_tree: self.npm_tree.clone(),
             npm_header: self.npm_header.clone(),
@@ -2705,6 +2713,7 @@ impl LockfileGraph {
             ignored_optional_dependencies: self.ignored_optional_dependencies.clone(),
             times: self.times.clone(),
             skipped_optional_dependencies,
+            is_unfinished: self.is_unfinished,
             // The deployed project's manifest is rewritten, and its rows are
             // filtered, so what is recorded of the source importer describes neither.
             recorded_projects: BTreeMap::new(),

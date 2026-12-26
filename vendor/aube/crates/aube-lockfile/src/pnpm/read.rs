@@ -1514,6 +1514,7 @@ pub(crate) fn parse_str(
         packages,
         registries_in_keys,
         unlinked_members: BTreeSet::new(),
+        is_unfinished: false,
         nested_peers: BTreeSet::new(),
         settings,
         overrides: raw.overrides.unwrap_or_default(),

@@ -13,6 +13,7 @@ use super::settings::{
     resolve_strict_store_integrity, resolve_strict_store_pkg_content_check,
     resolve_verify_store_integrity,
 };
+use super::unfetched::{FetchFailure, UnfetchedArchives};
 use crate::commands::{
     LifecycleScripts, pack, packument_cache_dir, resolve_virtual_store_dir,
     resolve_virtual_store_dir_max_length,
@@ -22,6 +23,7 @@ use crate::progress::InstallProgress;
 use aube_lockfile::dep_path_filename::dep_path_to_filename;
 use aube_lockfile::registry_in_key;
 use aube_registry::RegistryPackage;
+use aube_resolver::Unfetched;
 use miette::{Context, miette};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap};
@@ -31,12 +33,13 @@ use std::collections::{BTreeMap, HashMap};
 /// where the remedy is environmental and "check auth" would mislead an agent.
 pub(crate) fn fetch_failure(e: &aube_registry::Error, message: String) -> miette::Report {
     let report = coded(e, message);
-    match e {
-        aube_registry::Error::NetworkDenied(_) => report
-            .with_help(aube_util::agent_sandbox::network_denied_help())
-            .into(),
-        _ => report.into(),
-    }
+    let report = match e {
+        aube_registry::Error::NetworkDenied(_) => {
+            report.with_help(aube_util::agent_sandbox::network_denied_help())
+        }
+        _ => report,
+    };
+    FetchFailure::report(report, e.into())
 }
 
 /// `message` with the code of `error`, which decides the exit status.
@@ -868,6 +871,7 @@ pub(in crate::commands) async fn fetch_packages(
         None,
         git_shallow_hosts,
         deploy_all_files,
+        &mut UnfetchedArchives::default(),
     )
     .await?;
     Ok((indices, cached, fetched))
@@ -931,6 +935,7 @@ pub(super) async fn fetch_packages_with_root<F>(
     inherited_build_policy: Option<std::sync::Arc<aube_scripts::BuildPolicy>>,
     git_shallow_hosts: Vec<String>,
     deploy_all_files: bool,
+    unfetched: &mut UnfetchedArchives,
 ) -> miette::Result<(
     BTreeMap<String, aube_store::PackageIndex>,
     usize,
@@ -1229,7 +1234,7 @@ where
     if aube_util::env::embedder_env("DISABLE_CRITICAL_PATH").is_none() {
         to_fetch.sort_by_key(|(_, _, registry_name, ..)| !is_likely_native_build(registry_name));
     }
-    let fetch_count = to_fetch.len();
+    let mut fetch_count = to_fetch.len();
 
     let mut lockfile_persist_handle: Option<(
         std::sync::Arc<aube_util::adaptive::PersistentState>,
@@ -1285,6 +1290,7 @@ where
         let mut handles: tokio::task::JoinSet<
             miette::Result<(String, aube_store::PackageIndex, Option<String>)>,
         > = tokio::task::JoinSet::new();
+        let mut fetching: HashMap<tokio::task::Id, String> = HashMap::new();
 
         for (
             dep_path,
@@ -1302,8 +1308,9 @@ where
             let packument_cache_dir = packument_cache_dir.clone();
             let row = progress.map(|p| p.start_fetch(&display_name, &version));
             let bytes_progress = progress.cloned();
+            let key = dep_path.clone();
 
-            handles.spawn(crate::dep_chain::scope_current(async move {
+            let task = handles.spawn(crate::dep_chain::scope_current(async move {
                 let _row = row;
                 let task_start = std::time::Instant::now();
                 let permit = sem.acquire().await;
@@ -1541,10 +1548,19 @@ where
 
                 Ok::<_, miette::Report>((dep_path, index, computed_integrity))
             }));
+            fetching.insert(task.id(), key);
         }
 
-        while let Some(joined) = handles.join_next().await {
-            let (dep_path, index, computed_integrity) = joined.into_diagnostic()??;
+        while let Some(joined) = handles.join_next_with_id().await {
+            let (task, result) = joined.into_diagnostic()?;
+            let (dep_path, index, computed_integrity) = match result {
+                Ok(fetched) => fetched,
+                Err(error) => {
+                    unfetched.go_without(&fetching[&task], error)?;
+                    fetch_count -= 1;
+                    continue;
+                }
+            };
             if let Some(tx) = materialize_tx.as_ref() {
                 // Time channel send so back-pressure events show up in
                 // the trace. The materialize channel is bounded; if the
@@ -1663,26 +1679,31 @@ async fn verify_lockfile_tarball_url(
     packument_cache_dir: &std::path::Path,
 ) -> miette::Result<()> {
     let registry_name = package.name();
+    let unverified = |message: String, unfetched| {
+        let code = aube_codes::errors::ERR_AUBE_TARBALL_URL_MISMATCH;
+        FetchFailure::report(
+            miette::MietteDiagnostic::new(message).with_code(code),
+            unfetched,
+        )
+    };
     let packument = client
         .fetch_packument_cached(package, packument_cache_dir)
         .await
         .map_err(|e| {
-            miette!(
-                code = aube_codes::errors::ERR_AUBE_TARBALL_URL_MISMATCH,
-                "{}@{}: failed to fetch registry metadata to verify lockfile tarball URL: {}",
-                registry_name,
-                version,
-                e
-            )
+            let message = format!(
+                "{registry_name}@{version}: failed to fetch registry metadata to verify lockfile \
+                 tarball URL: {e}"
+            );
+            unverified(message, (&e).into())
         })?;
     let Some(meta) = packument.versions.get(version) else {
-        return Err(miette!(
-            code = aube_codes::errors::ERR_AUBE_TARBALL_URL_MISMATCH,
-            "{}@{}: registry metadata did not include this version while lockfile pinned {}",
-            registry_name,
-            version,
+        let message = format!(
+            "{registry_name}@{version}: registry metadata did not include this version while \
+             lockfile pinned {}",
             aube_util::url::redact_url(lockfile_url)
-        ));
+        );
+        let why = format!("the registry has no version {version} of it any more");
+        return Err(unverified(message, Unfetched::unpublished(why)));
     };
     let Some(expected_url) = meta.dist.as_ref().map(|dist| dist.tarball.as_str()) else {
         return Err(miette!(

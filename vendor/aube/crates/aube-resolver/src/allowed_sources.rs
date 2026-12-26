@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 /// Context attached to a `SourceNotAllowed` error.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct SourceNotAllowedDetails {
     /// Empty where `add` is given a source alone.
     pub name: String,

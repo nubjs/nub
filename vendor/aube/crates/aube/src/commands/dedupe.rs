@@ -121,7 +121,8 @@ pub async fn run(args: DedupeArgs) -> miette::Result<()> {
         if let Some((locked, kind)) = &existing {
             resolver = resolver
                 .with_preferred_versions(locked)
-                .with_highest_preferred_version(kind.dedupes_to_highest_version());
+                .with_highest_preferred_version(kind.dedupes_to_highest_version())
+                .with_recorded_lockfile(locked.clone());
             // pnpm's dedupe resolves git dependencies again. npm's leaves them alone,
             // and Bun has none.
             if matches!(
@@ -135,9 +136,7 @@ pub async fn run(args: DedupeArgs) -> miette::Result<()> {
             }
             if matches!(kind, LockfileKind::Pnpm | LockfileKind::Aube) {
                 let weights = aube_util::engine_context().version_weights(true);
-                resolver = resolver
-                    .with_version_weights(Some(weights))
-                    .with_recorded_peers(locked.clone());
+                resolver = resolver.with_version_weights(Some(weights));
             } else if !kind.dedupes_to_highest_version() {
                 resolver = resolver.with_manifest_preferences(projects.iter().map(|(_, m)| m));
             }

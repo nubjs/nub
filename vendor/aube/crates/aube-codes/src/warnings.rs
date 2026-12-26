@@ -109,6 +109,7 @@ pub const WARN_AUBE_INVALID_CLIENT_CERT: &str = "WARN_AUBE_INVALID_CLIENT_CERT";
 pub const WARN_AUBE_UNSUPPORTED_PLATFORM_INSTALL: &str = "WARN_AUBE_UNSUPPORTED_PLATFORM_INSTALL";
 #[rustfmt::skip] pub const WARN_AUBE_SKIPPED_OPTIONAL_NO_MATCHING_VERSION: &str = "WARN_AUBE_SKIPPED_OPTIONAL_NO_MATCHING_VERSION";
 #[rustfmt::skip] pub const WARN_AUBE_SKIPPED_OPTIONAL_OFFLINE: &str = "WARN_AUBE_SKIPPED_OPTIONAL_OFFLINE";
+pub const WARN_AUBE_OPTIONAL_NOT_FETCHED: &str = "WARN_AUBE_OPTIONAL_NOT_FETCHED";
 pub const WARN_AUBE_EXOTIC_SUBDEP_SKIPPED: &str = "WARN_AUBE_EXOTIC_SUBDEP_SKIPPED";
 #[rustfmt::skip] pub const WARN_AUBE_TRUST_DOWNGRADE_SKIPPED: &str = "WARN_AUBE_TRUST_DOWNGRADE_SKIPPED";
 
@@ -118,6 +119,7 @@ pub const WARN_AUBE_LOCKFILE_MERGE_CLEANUP_FAILED: &str = "WARN_AUBE_LOCKFILE_ME
 pub const WARN_AUBE_LOCKFILE_CONFLICT_MARKERS: &str = "WARN_AUBE_LOCKFILE_CONFLICT_MARKERS";
 pub const WARN_AUBE_LOCKFILE_IGNORED: &str = "WARN_AUBE_LOCKFILE_IGNORED";
 pub const WARN_AUBE_PROJECT_NOT_IN_LOCKFILE: &str = "WARN_AUBE_PROJECT_NOT_IN_LOCKFILE";
+pub const WARN_AUBE_OPTIONAL_NOT_IN_LOCKFILE: &str = "WARN_AUBE_OPTIONAL_NOT_IN_LOCKFILE";
 pub const WARN_AUBE_YARN_BERRY_UNSUPPORTED: &str = "WARN_AUBE_YARN_BERRY_UNSUPPORTED";
 #[rustfmt::skip] pub const WARN_AUBE_LOCKFILE_CONVERSION_INCOMPLETE: &str = "WARN_AUBE_LOCKFILE_CONVERSION_INCOMPLETE";
 pub const WARN_AUBE_GIT_COMMIT_GONE: &str = "WARN_AUBE_GIT_COMMIT_GONE";
@@ -650,13 +652,19 @@ pub const ALL: &[CodeMeta] = &[
     CodeMeta {
         name: WARN_AUBE_SKIPPED_OPTIONAL_NO_MATCHING_VERSION,
         category: category::RESOLVER,
-        description: "No version of an optional dep matched its range, so the dep was skipped instead of failing the install.",
+        description: "No version of an optional dep matched its range, or none of something that it requires, so the dep was skipped instead of failing the install.",
         exit_code: None,
     },
     CodeMeta {
         name: WARN_AUBE_SKIPPED_OPTIONAL_OFFLINE,
         category: category::RESOLVER,
         description: "An offline install skipped an optional dep from a yarn v1 lockfile whose files are not in the store, instead of failing the install.",
+        exit_code: None,
+    },
+    CodeMeta {
+        name: WARN_AUBE_OPTIONAL_NOT_FETCHED,
+        category: category::RESOLVER,
+        description: "The registry could not be reached, or it answered with an error, when aube asked for an optional dependency or for something that it requires, so the install went without it. An archive that can't be fetched has the same result, and the lockfile keeps such a package. An optional dependency that the registry doesn't have is left out without this warning if the lockfile has no version of it. The install stops instead where the project's package manager does. That is the case if `pnpm-lock.yaml` or aube's lockfile already has a version, except in projects of a pnpm before 11.11, and if a project declares it and uses pnpm 12.30 or later.",
         exit_code: None,
     },
     CodeMeta {
@@ -700,6 +708,12 @@ pub const ALL: &[CodeMeta] = &[
         name: WARN_AUBE_PROJECT_NOT_IN_LOCKFILE,
         category: category::LOCKFILE,
         description: "Bun before 1.4.4 left a workspace project out of `bun.lock`, because the root project has a registry package of the same name. As in Bun, a frozen install takes the lockfile and installs nothing for that project.",
+        exit_code: None,
+    },
+    CodeMeta {
+        name: WARN_AUBE_OPTIONAL_NOT_IN_LOCKFILE,
+        category: category::LOCKFILE,
+        description: "npm's lockfile has no entry for an optional dependency of a package, such as the binary of a tool for another platform, although the registry has it. npm can write such a lockfile where `node_modules` has the packages for one platform only. A frozen install goes without the package, as npm before 11.6.2 does. An install without `--frozen-lockfile` adds it.",
         exit_code: None,
     },
     CodeMeta {

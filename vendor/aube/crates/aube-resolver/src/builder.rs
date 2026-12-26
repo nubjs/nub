@@ -1,7 +1,7 @@
 use crate::{
     DependencyPolicy, InjectedProjects, LinkedManifestReader, LockedReads, MinimumReleaseAge,
     Picks, ReadPackageHook, ResolutionMode, ResolvedPackage, Resolver, SupportedArchitectures,
-    Unlocked, locked_commits, override_rule,
+    UnfetchedOptionals, Unlocked, locked_commits, override_rule,
 };
 use crate::{FxHashMap, FxHashSet};
 use aube_registry::client::RegistryClient;
@@ -86,6 +86,7 @@ impl Resolver {
             root_path_peers: aube_util::engine_context().root_path_peers,
             resolve_peers_from_workspace_root: true,
             lockfile_per_project: false,
+            unfetched_optionals: Default::default(),
             registry_supports_time_field: false,
             full_metadata: false,
             force_metadata_primer: false,
@@ -166,6 +167,7 @@ impl Resolver {
                 root_path_peers: aube_util::engine_context().root_path_peers,
                 resolve_peers_from_workspace_root: true,
                 lockfile_per_project: false,
+                unfetched_optionals: Default::default(),
                 registry_supports_time_field: false,
                 full_metadata: false,
                 force_metadata_primer: false,
@@ -339,6 +341,11 @@ impl Resolver {
     /// Whether each project has a lockfile of its own.
     pub fn with_lockfile_per_project(mut self, value: bool) -> Self {
         self.lockfile_per_project = value;
+        self
+    }
+
+    pub fn with_unfetched_optionals(mut self, value: UnfetchedOptionals) -> Self {
+        self.unfetched_optionals = value;
         self
     }
 
@@ -525,10 +532,11 @@ impl Resolver {
         self
     }
 
-    /// Leave optional peers at the versions that `lockfile` has for them, where the weights of
-    /// [`Self::with_version_weights`] do so, in a resolve that reuses nothing else of it. One
-    /// with an existing lockfile does so anyway.
-    pub fn with_recorded_peers(mut self, lockfile: Arc<aube_lockfile::LockfileGraph>) -> Self {
+    /// For a resolve that replaces `lockfile` without reusing its entries. If an optional
+    /// package of it can't be had, the resolve stops or says so. Optional peers stay at the
+    /// versions they have there, where the weights of [`Self::with_version_weights`] do so. A
+    /// resolve with an existing lockfile does both anyway.
+    pub fn with_recorded_lockfile(mut self, lockfile: Arc<aube_lockfile::LockfileGraph>) -> Self {
         self.recorded_lockfile = Some(lockfile);
         self
     }
