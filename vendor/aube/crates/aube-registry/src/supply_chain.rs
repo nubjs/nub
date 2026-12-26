@@ -19,7 +19,7 @@
 //! with packument fetch retries.
 
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
 /// HTTP timeout applied to every supply-chain probe. Keep tight: these
@@ -37,9 +37,12 @@ const OSV_VULN_BASE: &str = "https://api.osv.dev/v1/vulns";
 /// Max queries per OSV `/querybatch` request. OSV's documented
 /// limit is 1000; staying well under that lets transitive-graph
 /// checks (hundreds to low thousands of distinct names on a
-/// large monorepo) chunk without truncating. Sequential chunks
-/// share one client so the connection pool stays warm.
+/// large monorepo) chunk without truncating.
 const OSV_BATCH_LIMIT: usize = 500;
+
+/// Batches on their way at once. OSV sets no limit, and its own Go client sends up to ten of
+/// twice the size (`MaxConcurrentBatchRequests`).
+const OSV_BATCHES_AT_ONCE: usize = 8;
 
 /// Public host for npm's downloads API. The `point/last-week/{pkg}`
 /// route returns one integer per request — cheap and rate-limit
@@ -194,14 +197,11 @@ pub async fn fetch_malicious_advisories(
     client: &reqwest::Client,
     names: &[String],
 ) -> Result<Vec<MaliciousAdvisory>, SupplyChainError> {
-    if names.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut hits = Vec::new();
-    for chunk in names.chunks(OSV_BATCH_LIMIT) {
-        hits.extend(fetch_malicious_advisories_chunk(client, chunk).await?);
-    }
-    Ok(hits)
+    fetch_batches(names, |names| {
+        let client = client.clone();
+        async move { fetch_malicious_advisories_chunk(&client, &names).await }
+    })
+    .await
 }
 
 /// Version-aware sibling of [`fetch_malicious_advisories`] for the
@@ -220,14 +220,41 @@ pub async fn fetch_malicious_advisories_versioned(
     client: &reqwest::Client,
     pairs: &[(String, String)],
 ) -> Result<Vec<MaliciousAdvisory>, SupplyChainError> {
-    if pairs.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut hits = Vec::new();
-    for chunk in pairs.chunks(OSV_BATCH_LIMIT) {
-        hits.extend(fetch_malicious_advisories_versioned_chunk(client, chunk).await?);
-    }
+    let hits = fetch_batches(pairs, |pairs| {
+        let client = client.clone();
+        async move { fetch_malicious_advisories_versioned_chunk(&client, &pairs).await }
+    })
+    .await?;
     filter_malicious_versioned_hits(client, hits).await
+}
+
+/// Ask for the batches of `queries` side by side: a large project has half a dozen, and an answer
+/// can take a second. The hits keep the order of `queries`, and a batch without an answer fails
+/// the whole probe.
+async fn fetch_batches<Q, F>(
+    queries: &[Q],
+    fetch: impl Fn(Vec<Q>) -> F,
+) -> Result<Vec<MaliciousAdvisory>, SupplyChainError>
+where
+    Q: Clone,
+    F: Future<Output = Result<Vec<MaliciousAdvisory>, SupplyChainError>> + Send + 'static,
+{
+    let mut batches = queries.chunks(OSV_BATCH_LIMIT).enumerate();
+    let mut requests = tokio::task::JoinSet::new();
+    let mut hits = BTreeMap::new();
+    loop {
+        while requests.len() < OSV_BATCHES_AT_ONCE
+            && let Some((at, batch)) = batches.next()
+        {
+            let of_batch = fetch(batch.to_vec());
+            requests.spawn(async move { (at, of_batch.await) });
+        }
+        let Some(answered) = requests.join_next().await else {
+            return Ok(hits.into_values().flatten().collect());
+        };
+        let (at, of_batch) = answered.expect("no request is cancelled");
+        hits.insert(at, of_batch?);
+    }
 }
 
 async fn fetch_malicious_advisories_chunk(
@@ -524,6 +551,39 @@ mod tests {
         assert_eq!(hits[0].package, "ansi-regex");
         assert_eq!(hits[0].version.as_deref(), Some("6.2.1"));
         assert_eq!(hits[0].advisory_id, "MAL-2025-46966");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn eight_batches_are_asked_for_at_once() {
+        let queries: Vec<_> = (0..=OSV_BATCH_LIMIT * OSV_BATCHES_AT_ONCE).collect();
+        let hit = |query: &usize| MaliciousAdvisory {
+            package: query.to_string(),
+            advisory_id: "MAL-2026-3652".to_string(),
+            version: None,
+        };
+
+        // The first of nine batches is answered after the seven beside it.
+        let start = tokio::time::Instant::now();
+        let hits = fetch_batches(&queries, |batch| async move {
+            let takes = if batch[0] == 0 { 1500 } else { 1000 };
+            tokio::time::sleep(Duration::from_millis(takes)).await;
+            Ok(batch.iter().map(hit).collect())
+        });
+        let hits = hits.await.unwrap();
+        let took = start.elapsed().as_millis();
+        assert!((2000..2100).contains(&took), "took {took} ms");
+        assert_eq!(hits, queries.iter().map(hit).collect::<Vec<_>>());
+
+        let last_fails = fetch_batches(&queries, |batch| async move {
+            match batch.len() {
+                1 => Err(SupplyChainError::TruncatedOsvResponse {
+                    expected: 1,
+                    got: 0,
+                }),
+                _ => Ok(Vec::new()),
+            }
+        });
+        assert!(last_fails.await.is_err());
     }
 
     #[test]
