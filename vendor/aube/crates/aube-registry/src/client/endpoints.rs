@@ -3,8 +3,8 @@ use super::cache::packument_full_cache_path;
 use super::retry_policy::{RetryCause, RetryPolicy};
 use super::{
     AUDIT_BODY_CAP, PACKUMENT_FULL_ACCEPT, RegistryClient, check_dist_tag_status,
-    dist_tag_root_url, dist_tag_url, forbidden_with_body, map_dist_tag_error, parse_full_response,
-    parse_full_response_seed,
+    dist_tag_root_url, dist_tag_url, forbidden_with_body, map_dist_tag_error, parse_exact_version,
+    parse_full_response,
 };
 use crate::{Error, NetworkMode, RegistryPackage};
 use serde::Deserialize;
@@ -220,7 +220,7 @@ impl RegistryClient {
             self.fetch_policy.packument_max_bytes,
             "packument-trust-history",
         )?;
-        parse_full_response_seed(resp, crate::ExactVersionPackumentSeed { version }).await
+        parse_exact_version(resp, version).await
     }
 
     /// Fetch the *full* (non-corgi) packument as raw JSON, bypassing the
