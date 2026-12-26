@@ -3247,8 +3247,6 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
         }
         _ => false,
     };
-    let takes_deprecated_latest =
-        bun_predates_1_4_4 || pnpm_10_or_older || pnpm_predates((11, 28, 0));
     // Nub limits the age by default, so by pnpm's rule a project that set nothing
     // would get a prerelease of a major that came out today.
     let tag_stand_in = match &surface {
@@ -3371,12 +3369,12 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
         c.peer_hoisting = peer_hoisting;
         c.weighs_versions = matches!(&surface, ConfigSurface::PnpmOrFresh);
         c.checkout_settings = checkout_settings;
-        c.takes_deprecated_latest = takes_deprecated_latest;
         c.tag_stand_in = tag_stand_in;
         c.records_ssh_git_remote = !pnpm_12_or_newer;
         c.pins_github_tag_ids =
             matches!(&surface, ConfigSurface::NonPnpmCompat { role: "bun", .. });
         c.declared_pnpm = declared_pnpm;
+        c.takes_deprecated_latest = bun_predates_1_4_4 || !c.pnpm_passes_deprecated();
         c.ignored_pnpmfile_keeps_checksum = !pnpm_10_or_older;
         c.patches_record_path = !pnpm_v11_incumbent;
         c.global_pnpmfile_duplicate_hashed = !pnpm_10_or_older;

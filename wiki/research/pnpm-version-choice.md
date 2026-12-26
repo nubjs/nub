@@ -6,7 +6,7 @@ Measured with small fixtures on pnpm 9.15, 10.34, and more than twenty releases 
 
 ## The reasons
 
-pnpm adds up a weight for each version. The heaviest one that the range admits wins, and among equals the one tagged `latest`, then the highest.
+pnpm adds up a weight for each version. The heaviest one that the range admits wins. Among equals it is the one tagged `latest`, then the highest. From 11.28.0 and 12.6.0 on, a deprecated one comes after the others, also if it is tagged `latest`.
 
 | Reason | 9 and 10 | 11.0 to 11.28.6, 12.0 to 12.14 | From 11.28.7 and 12.15 |
 | --- | --- | --- | --- |
@@ -118,6 +118,22 @@ An override stands for the range of each dependency it applies to. The lockfile'
 
 pnpm 12 takes no subtree whole after such a change of a hook or an extension, nor after an override goes, nor when a catalog moves to a version that other packages have too. Each locked dependency then goes up to the project's own version, even if that didn't change.
 
+### The version that a catalog's entry has
+
+The lockfile records which version an entry of a catalog stands for. A project that starts to use the entry takes that one in most releases, even if the lockfile has a higher one in range.
+
+| Releases | An install | `pnpm dedupe` |
+| --- | --- | --- |
+| Up to 10.13 | A project that starts to use the entry takes the recorded version | Goes by the record too |
+| 10.14 to 11.17 | The same | Weighs the entry like any range |
+| 11.18 to 11.21 | The same | Goes by the record |
+| 11.22 and later 11 | The same, and so does a project that the lockfile has at another version | Goes by the record |
+| 12.0 to 12.28 | Weighs the entry like any range | Weighs the entry like any range |
+| From 12.29 on | Every project that uses the entry takes the recorded version | Weighs the entry like any range |
+
+- The record counts while the entry's range is the same as before. From 12.29 on, it also counts under another range that still admits the version. An update passes over it.
+- Under an entry that is an alias, pnpm 11 leaves a project where it is, and pnpm 12 weighs the entry.
+
 ## Optional peers that only the lockfile has
 
 An optional peer that nothing on its path provides takes a version from elsewhere in the tree. Whether a version that only the lockfile still has counts there depends on the release.
@@ -128,7 +144,9 @@ An optional peer that nothing on its path provides takes a version from elsewher
 | 11.28.7 and later 11, 12.9 to 12.24 | Counts if no version of the tree is in range |
 | 11.0 to 11.5.0, from 12.25 on | Doesn't count |
 
-So after `x` leaves a project, a package with the optional peer `x` keeps it in the lockfile under most releases, and drops it under the last group. With `auto-install-peers` off, every release drops it but the first ones of pnpm 12.
+So after `x` leaves a project, a package with the optional peer `x` keeps it in the lockfile under most releases, and drops it under the last group.
+
+With `auto-install-peers` off, pnpm 9 to 11 drop it. pnpm 12 goes by the table there as well, and up to 12.20 also for a required peer.
 
 Where the recorded version is still in the tree and a package brings a higher one, the peer stays from 11.5.2 on. A `pnpm dedupe` moves it up in every pnpm 11, and leaves it in 12. Older releases move it in an install, too. The next two sections have the reasons.
 
@@ -210,7 +228,7 @@ The peers of a package that is only there as an optional peer are settled after 
 [[vendor/aube/crates/aube-util/src/version_weights.rs#VersionWeights]] is this page as data, by the release that the project declares, or the newest one without a declaration. An install uses it in pnpm projects, `nub dedupe` for `nub.lock` too.
 
 - The resolver asks for each range before it looks for a version that is already settled. It remembers the first package that led to each one, and what the lockfile has in that place.
-- What the resolve and the lockfile have at hand mostly settles it. Metadata is read only if a manifest's range could prefer a version that nothing has yet, so adding a package whose dependencies are all locked asks the registry for that package alone.
+- What the resolve and the lockfile have at hand mostly settles it. Metadata is read only if a manifest's range could prefer a version that nothing has yet, or if two versions at hand weigh the same, so adding a package whose dependencies are all locked asks the registry for that package alone.
 - The bundled primer ([[metadata-primer]]) and cached metadata can lack a version. They only confirm the one that is ahead, and the registry decides everything else.
 - pnpm reads the manifest of every locked package that it reaches by a new way. Nub does so only if some reason speaks for another version than the locked one, since that one is sure to win otherwise.
 - A resolve has one copy of each package for the whole workspace until its peers are bound. `RecordedPeers` therefore reads from the lockfile what each project had, and `LockedPlaces` which packages pnpm 12 takes whole.
@@ -221,6 +239,7 @@ The peers of a package that is only there as an optional peer are settled after 
 - Where the ranges have nothing in common, or no version that is published, Nub goes by the packages that need the peer in every release. pnpm 10 and 11 stop with an error in the second case.
 - In a pnpm project, `LockfileGraph::edited` proposes the lockfile with the change written into it, and an install goes on with it if it passes the check of a frozen install. A change that it doesn't know, such as a setting, leads to a resolve.
 - After a change of the extensions or hooks, the resolver reads each manifest again at the locked version.
+- A project of Nub's own takes the recorded version of a catalog's entry when it starts to use it. Without a change in a manifest, Nub leaves a project that has another one, where pnpm 11.22 and later resolve again.
 - A chosen version stands in for the range until the release age limit or the trust policy refuses it. The range then takes another version, as in `pnpm dedupe`, which doesn't weigh a version that is too new.
 - Projects of other package managers, and Nub's own, share a version of the tree instead.
 
@@ -229,3 +248,6 @@ The peers of a package that is only there as an optional peer are settled after 
 Revision history.
 
 - 2026-12-23 — Initial publication.
+- 2026-12-25 — Added which of two versions with the same weight comes first in each release.
+- 2026-12-25 — Corrected what pnpm 12 does without `auto-install-peers`, where all releases but the first ones were said to drop the peer.
+- 2026-12-25 — Added what the recorded version of a catalog's entry counts for.

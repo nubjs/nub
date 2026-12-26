@@ -552,8 +552,8 @@ pub struct EngineContext {
     pub weighs_versions: bool,
 
     /// Whether a range takes a `latest` it admits although that release is
-    /// deprecated and it admits another that isn't, as in pnpm before 11.28.0 and
-    /// Bun before 1.4.4. npm and later releases of both pass such a `latest` over.
+    /// deprecated and it admits another that isn't, as in Bun before 1.4.4 and in the
+    /// releases of pnpm without [`Self::pnpm_passes_deprecated`]. npm passes it over.
     pub takes_deprecated_latest: bool,
 
     /// What a dist-tag stands for while the version it names is too new.
@@ -1251,6 +1251,12 @@ impl EngineContext {
     pub fn pnpm_has_change(&self, in_11: (u64, u64), in_12: (u64, u64)) -> bool {
         let reaches = |major, (minor, patch)| self.pnpm_reaches((major, minor, patch));
         reaches(11, in_11) && (!reaches(12, (0, 0)) || reaches(12, in_12))
+    }
+
+    /// Whether the project's pnpm takes a deprecated version, `latest` included, only where
+    /// a range admits no other.
+    pub fn pnpm_passes_deprecated(&self) -> bool {
+        self.pnpm_has_change((28, 0), (6, 0))
     }
 
     /// How the project's package manager reads the keys of its overrides.

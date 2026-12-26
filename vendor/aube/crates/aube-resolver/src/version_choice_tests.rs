@@ -1154,6 +1154,49 @@ async fn a_range_takes_the_version_that_the_projects_pnpm_gives_it() {
     }
 }
 
+/// Two versions that the lockfile has weigh the same. The one tagged `latest` comes first, then
+/// one that isn't deprecated, for which the older releases don't look, then the highest.
+#[tokio::test]
+async fn among_versions_of_the_same_weight_the_tag_and_the_deprecated_ones_count() {
+    let highest = "1 1 1 1 1 1 1 1";
+    let lowest = "0 0 0 0 0 0 0 0";
+    for (latest, deprecated, expected) in [
+        ("1.2.0", None, highest),
+        ("1.0.0", None, lowest),
+        ("1.2.0", Some("1.1.0"), "1 1 1 0 0 1 0 0"),
+        ("1.0.0", Some("1.0.0"), "0 0 0 1 1 0 1 1"),
+    ] {
+        let registry = || {
+            let mut packuments = registry();
+            let util = packuments.iter_mut().find(|(name, _)| name == "util");
+            let util = &mut util.unwrap().1;
+            util.dist_tags.insert("latest".into(), latest.into());
+            if let Some(meta) = deprecated.and_then(|it| util.versions.get_mut(it)) {
+                meta.deprecated = Some("use another".into());
+            }
+            packuments
+        };
+        let pins = vec![("pins-0", "1.0.0"), ("pins-1", "1.0.0")];
+        let before = [("a", pins.clone())];
+        let after = [("a", [pins, vec![WANTS]].concat())];
+        let (mut installed, mut deduped) = (Vec::new(), Vec::new());
+        for pnpm in RELEASES {
+            let locked = resolve(resolver_of(pnpm, false, registry()), &before, None).await;
+            let install = resolver_of(pnpm, false, registry());
+            installed.push(taken(&resolve(install, &after, Some(&locked)).await));
+            let dedupe = lockfile_gives_versions(resolver_of(pnpm, true, registry()), &locked);
+            deduped.push(taken(&resolve(dedupe, &after, None).await));
+        }
+        for got in [installed, deduped] {
+            assert_eq!(
+                got.join(" "),
+                expected,
+                "{latest}, {deprecated:?}, {RELEASES:?}"
+            );
+        }
+    }
+}
+
 /// A version that the lockfile holds is only the first choice of a dedupe, and of an install
 /// that reads the manifests again. The limit for new versions and the trust policy hold for
 /// it, and where they refuse it, the range takes another one. So it does for one that is
@@ -1579,6 +1622,75 @@ async fn an_optional_peer_takes_what_only_the_lockfile_has_where_pnpm_does() {
             });
         }
         assert_eq!(got.join(" "), *expected, "{name}, for {PEER_RELEASES:?}");
+    }
+}
+
+/// Without `auto-install-peers`, only pnpm 12 looks at the lockfile for a missing peer, and
+/// from 12.21 on not for a required one.
+#[tokio::test]
+async fn a_peer_that_is_not_installed_takes_what_only_the_lockfile_has_where_pnpm_does() {
+    const RELEASES: [&str; 6] = [
+        "10.34.10", "11.29.1", "12.0.0", "12.20.0", "12.21.0", "12.30.1",
+    ];
+    for (package, expected) in [("hosts", "- - 0 0 0 -"), ("needs", "- - 0 0 - -")] {
+        let mut got = Vec::new();
+        for pnpm in RELEASES {
+            let resolver = |dedupe, installs| {
+                resolver_of(pnpm, dedupe, registry()).with_auto_install_peers(installs)
+            };
+            let before = [(".", vec![(package, "1.0.0"), ("util", "1.0.0")])];
+            let locked = resolve(resolver(false, false), &before, None).await;
+            let after = [(".", vec![(package, "1.0.0")])];
+            let resolver = lockfile_gives_versions(resolver(true, false), &locked);
+            let deduped = resolve(resolver, &after, None).await;
+            let bound = utils(&deduped).remove(package);
+            got.push(bound.map_or("-".to_string(), |it| {
+                it.split('.').nth(1).unwrap().to_string()
+            }));
+        }
+        assert_eq!(got.join(" "), expected, "{package}, for {RELEASES:?}");
+    }
+}
+
+/// With a lockfile for each project, such a peer stays as it does in a shared one, and only
+/// in the project whose lockfile has it.
+#[tokio::test]
+async fn a_peer_that_only_a_projects_own_lockfile_has_stays_in_that_project() {
+    let hosts = ("hosts", "1.0.0");
+    for pnpm in RELEASES {
+        let kept = async |per_project: bool, dedupes: bool| {
+            let resolver = |dedupe| {
+                resolver_of(pnpm, dedupe, registry()).with_lockfile_per_project(per_project)
+            };
+            // A shared lockfile gives the version to both of them.
+            let projects = |own: Pins| {
+                let mut projects = vec![("a", [&[hosts], own].concat())];
+                projects.extend(per_project.then(|| ("b", vec![hosts])));
+                projects
+            };
+            let before = projects(&[("util", "1.0.0")]);
+            let locked = resolve(resolver(false), &before, None).await;
+            let graph = if dedupes {
+                let resolver = lockfile_gives_versions(resolver(true), &locked);
+                resolve(resolver, &projects(&[]), None).await
+            } else {
+                resolve(resolver(false), &projects(&[]), Some(&locked)).await
+            };
+            // The root is there too, without dependencies.
+            let mut deps = graph.importers.iter().filter_map(|(importer, deps)| {
+                let hosts = &graph.packages[&deps.first()?.dep_path];
+                Some((importer.clone(), hosts.dependencies.contains_key("util")))
+            });
+            (deps.next().unwrap().1, deps.next())
+        };
+        for dedupes in [false, true] {
+            let (stays, _) = kept(false, dedupes).await;
+            let drops = ["11.0.0", "12.30.1"].contains(&pnpm);
+            assert_eq!(stays, !drops, "{pnpm}, dedupe: {dedupes}");
+            let own = kept(true, dedupes).await;
+            let expected = (stays, Some(("b".to_string(), false)));
+            assert_eq!(own, expected, "{pnpm}, dedupe: {dedupes}");
+        }
     }
 }
 
@@ -2092,6 +2204,154 @@ async fn a_changed_configuration_moves_what_it_moves_in_pnpm() {
     }
 }
 
+/// A catalog with the entry `util`, or the alias `other-util` of it.
+fn util_catalog(entry: &str, range: &str) -> BTreeMap<String, BTreeMap<String, String>> {
+    let range = match entry {
+        "util" => range.to_string(),
+        _ => format!("npm:util@{range}"),
+    };
+    let entries = BTreeMap::from([(entry.to_string(), range)]);
+    BTreeMap::from([("default".to_string(), entries)])
+}
+
+/// What has 1.1.0 there: a package of `b`, or `b` itself.
+const BELOW: (&str, &str) = ("pins-1", "1.0.0");
+const ITSELF: (&str, &str) = ("util", "1.1.0");
+
+/// `a` uses the entry, which was recorded at 1.0.0 and admits every version. `b` has 1.1.0 by
+/// `other`, and `c` has it too if it `had` the entry.
+async fn recorded_entry(
+    resolver: impl Fn() -> Resolver,
+    entry: &'static str,
+    other: (&'static str, &'static str),
+    had: bool,
+) -> LockfileGraph {
+    let alias = (entry, "npm:util@1.1.0");
+    let c = had.then_some(if entry == "util" { ITSELF } else { alias });
+    let projects = [
+        ("a", vec![(entry, "catalog:")]),
+        ("b", vec![other]),
+        ("c", c.into_iter().collect()),
+    ];
+    let exact = resolver().with_catalogs(util_catalog(entry, "1.0.0"));
+    let mut locked = resolve(exact, &projects, None).await;
+    let recorded = locked.catalogs.get_mut("default").unwrap();
+    recorded.get_mut(entry).unwrap().specifier =
+        util_catalog(entry, "^1.0.0")["default"][entry].clone();
+    for dep in locked.importers.get_mut("c").unwrap() {
+        dep.specifier = Some("catalog:".to_string());
+    }
+    locked
+}
+
+/// The same projects, once `c` uses the entry and has something new.
+fn users_of(
+    entry: &'static str,
+    other: (&'static str, &'static str),
+) -> [(&'static str, Vec<(&'static str, &'static str)>); 3] {
+    [
+        ("a", vec![(entry, "catalog:")]),
+        ("b", vec![other]),
+        ("c", vec![(entry, "catalog:"), ("other", "1.0.0")]),
+    ]
+}
+
+/// A new user of an entry of which something changed: its range, still with 1.0.0 in it or
+/// without it, and the version that the projects have, by an override. And one beside a project
+/// that has 1.1.0 itself, where only the record speaks for the lower version.
+#[tokio::test]
+async fn what_a_catalogs_entry_records_counts_as_long_as_it_does_in_pnpm() {
+    const WIDER: &str = ">=1.0.0 <2";
+    for (range, overridden, other, expected) in [
+        ("^1.0.0", false, ITSELF, "0 0 0 0 1 1 0 0"),
+        (WIDER, false, BELOW, "1 1 1 1 1 1 0 0"),
+        (">=1.1.0 <2", false, BELOW, "1 1 1 1 1 1 1 1"),
+        ("^1.0.0", true, BELOW, "1 1 1 1 1 1 1 1"),
+    ] {
+        let mut got = Vec::new();
+        for pnpm in [
+            "10.13.1", "10.34.10", "11.21.0", "11.29.1", "12.0.0", "12.28.0", "12.29.0", "12.30.1",
+        ] {
+            let plain = || resolver_of(pnpm, false, registry());
+            let locked = recorded_entry(plain, "util", other, false).await;
+            let mut resolver = plain().with_catalogs(util_catalog("util", range));
+            if overridden {
+                resolver = resolver.with_overrides(overrides(RANGE));
+            }
+            let graph = resolve(resolver, &users_of("util", other), Some(&locked)).await;
+            got.push(minor_at(&graph, "c", &["util"]));
+        }
+        assert_eq!(
+            got.join(" "),
+            expected,
+            "{range}, {other:?}, override: {overridden}"
+        );
+    }
+}
+
+/// The minor version of `util` that a project gets which comes to use the entry, and one that
+/// the lockfile has at another version than the entry, after an install and after a dedupe.
+#[tokio::test]
+async fn a_catalogs_entry_gives_the_version_that_is_recorded_for_it_where_it_does_in_pnpm() {
+    for (pnpm, of_range, of_alias) in [
+        ("10.13.1", "0/0 1/0", "0/0 1/0"),
+        ("10.14.0", "0/1 1/1", "0/1 1/1"),
+        ("11.17.0", "0/1 1/1", "0/1 1/1"),
+        ("11.18.0", "0/0 1/0", "0/0 1/0"),
+        ("11.21.0", "0/0 1/0", "0/0 1/0"),
+        ("11.22.0", "0/0 0/0", "0/0 1/0"),
+        ("11.29.1", "0/0 0/0", "0/0 1/0"),
+        ("12.0.0", "1/1 1/1", "1/1 1/1"),
+        ("12.28.0", "1/1 1/1", "1/1 1/1"),
+        ("12.29.0", "0/1 0/1", "1/1 1/1"),
+        ("12.30.1", "0/1 0/1", "1/1 1/1"),
+    ] {
+        for (entry, expected) in [("util", of_range), ("other-util", of_alias)] {
+            let mut got = Vec::new();
+            for had in [false, true] {
+                let locked =
+                    recorded_entry(|| resolver_of(pnpm, false, registry()), entry, BELOW, had);
+                let locked = locked.await;
+                let resolver = |dedupe| {
+                    let catalog = util_catalog(entry, "^1.0.0");
+                    resolver_of(pnpm, dedupe, registry()).with_catalogs(catalog)
+                };
+                let after = users_of(entry, BELOW);
+                let installed = resolve(resolver(false), &after, Some(&locked)).await;
+                let deduping = lockfile_gives_versions(resolver(true), &locked);
+                let deduped = resolve(deduping, &after, None).await;
+                assert_eq!(minor_at(&installed, "a", &[entry]), "0", "{pnpm} {entry}");
+                let taken = [installed, deduped].map(|graph| minor_at(&graph, "c", &[entry]));
+                got.push(taken.join("/"));
+            }
+            assert_eq!(got.join(" "), expected, "{pnpm} {entry}");
+        }
+    }
+}
+
+/// A project that comes to use the entry gets that version in Nub's own projects, too. An
+/// update takes the newest one, and what a project has stays.
+#[tokio::test]
+async fn a_catalogs_entry_gives_the_version_that_is_recorded_for_it_in_nubs_own_projects() {
+    let own = || resolver(registry()).with_peer_hoisting(PeerHoisting::Pnpm11);
+    let updates: Unlocked = Arc::new(|name, _| name == "util");
+    for (had, update, expected) in [
+        (false, false, "0"),
+        (true, false, "1"),
+        (false, true, "2"),
+        (true, true, "2"),
+    ] {
+        let locked = recorded_entry(own, "util", BELOW, had).await;
+        let mut resolver = own().with_catalogs(util_catalog("util", "^1.0.0"));
+        if update {
+            resolver = resolver.with_unlocked("c".into(), updates.clone());
+        }
+        let graph = resolve(resolver, &users_of("util", BELOW), Some(&locked)).await;
+        let got = minor_at(&graph, "c", &["util"]);
+        assert_eq!(got, expected, "had {had}, update {update}");
+    }
+}
+
 /// The project asks for 1.0.0, and another package for 1.1.0.
 #[tokio::test]
 async fn an_override_changes_what_a_project_asks_for() {
@@ -2211,9 +2471,14 @@ fn dropped_by_the_primer() -> Option<(String, String, String)> {
             let has_dependencies = !meta.dependencies.is_empty()
                 || !meta.optional_dependencies.is_empty()
                 || !meta.peer_dependencies.is_empty();
-            let mut others = versions.keys().filter_map(|version| parse(version));
-            let is_followed = others.any(|other| other.major == it.major && other.minor > it.minor);
-            let fits = is_followed && !has_dependencies && !versions.contains_key(&dropped);
+            let others = versions.keys().filter_map(|version| parse(version));
+            let others = others.filter(|other| other.major == it.major);
+            let is_followed = others.clone().any(|other| other.minor > it.minor);
+            let is_highest = !others
+                .clone()
+                .any(|other| other.minor == it.minor && other.patch > it.patch);
+            let fits =
+                is_followed && is_highest && !has_dependencies && !versions.contains_key(&dropped);
             fits.then(|| (name.to_string(), dropped, highest.clone()))
         })
     })
@@ -2281,6 +2546,55 @@ async fn a_version_that_the_primer_dropped_can_be_the_one_to_take() {
         );
     }
     server.abort();
+}
+
+/// Which of two versions of the same weight comes first is up to the package's metadata.
+/// Without a network, what the primer has of it has to do.
+#[tokio::test]
+async fn the_primer_tells_equals_apart_without_a_network() {
+    let pair = crate::primer::names().find_map(|name| {
+        let versions = crate::primer::get(name)?.packument().versions;
+        let plain = versions.iter().filter(|(_, meta)| {
+            meta.dependencies.is_empty()
+                && meta.optional_dependencies.is_empty()
+                && meta.peer_dependencies.is_empty()
+        });
+        let plain = plain.filter_map(|(version, _)| node_semver::Version::parse(version).ok());
+        let mut stable: Vec<_> = plain
+            .filter(|it| it.pre_release.is_empty() && it.major > 0)
+            .collect();
+        stable.sort();
+        let highest = stable.pop()?;
+        let lower = stable.pop().filter(|it| it.major == highest.major)?;
+        Some((name.to_string(), lower.to_string(), highest.to_string()))
+    });
+    let Some((name, lower, highest)) = pair else {
+        return;
+    };
+    let range = format!("^{lower}");
+    let project = |importer, range| (importer, vec![(name.as_str(), range)]);
+    let before = [project("b", lower.as_str()), project("c", highest.as_str())];
+    let after = [&before[..], &[project("a", range.as_str())]].concat();
+    let online = [(
+        name.clone(),
+        make_packument(&name, &[&lower, &highest], &highest),
+    )];
+    let locked = resolve(resolver_of("12.30.1", false, online), &before, None).await;
+
+    let policy = DependencyPolicy {
+        trust_check: None,
+        ..Default::default()
+    };
+    let mut offline = resolver_of("12.30.1", true, []);
+    offline.client = Arc::new(aube_registry::client::RegistryClient::new(
+        "http://127.0.0.1:1/",
+    ));
+    let offline = offline
+        .with_force_metadata_primer(true)
+        .with_dependency_policy(policy);
+    let deduped = resolve(lockfile_gives_versions(offline, &locked), &after, None).await;
+    let taken = &deduped.packages[&deduped.importers["a"][0].dep_path];
+    assert_eq!(taken.version, highest, "{name}@{range}");
 }
 
 /// The metadata that `--prefer-offline` finds in the cache can be older than the version.

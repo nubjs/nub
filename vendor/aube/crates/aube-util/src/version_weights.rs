@@ -25,6 +25,10 @@ pub struct VersionWeights {
     pub every_project: bool,
     /// Whether a `catalog:` specifier counts as what it stands for. It says nothing otherwise.
     pub catalogs: bool,
+    /// Who goes by the version that the lockfile records for the entry of a catalog.
+    pub recorded_catalogs: RecordedCatalogs,
+    /// Whether a deprecated version comes after one of the same weight that isn't.
+    pub passes_deprecated: bool,
     /// Whether a dependency that stays locked is settled anew once a project got another
     /// version of the same package.
     pub weighs_locked: bool,
@@ -67,12 +71,37 @@ pub struct VersionWeights {
     pub peers_from: PeersFrom,
     /// What a version that only the lockfile still has is to an optional peer.
     pub locked_peers: LockedPeers,
+    /// The missing peers that this is about where `auto-install-peers` is off.
+    pub peers_without_install: PeersWithoutInstall,
     /// Whether a version that weighs the most gives way to a higher one of the project's
     /// own dependency.
     pub own_outranks: bool,
     /// Whether one project's tree is resolved after another. All of them take turns
     /// otherwise, level by level.
     pub one_project_at_a_time: bool,
+}
+
+/// The projects that take the version that the lockfile records for a catalog's entry, before
+/// any other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordedCatalogs {
+    NoUser,
+    /// Those that didn't use the entry before.
+    NewUsers,
+    /// Also one that the lockfile has at another version, unless the entry is an alias.
+    EveryUser,
+    /// The same, also once the entry has another range that admits the version. What is
+    /// recorded for an alias counts for nobody.
+    EveryUserInRange,
+}
+
+/// See [`VersionWeights::peers_without_install`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeersWithoutInstall {
+    None,
+    Optional,
+    /// Required ones as well.
+    All,
 }
 
 /// How a version that was chosen for several reasons weighs.
@@ -221,6 +250,7 @@ impl EngineContext {
         let current = self.pnpm_has_change((28, 7), (15, 0));
         let adds = self.pnpm_has_change((28, 0), (7, 0));
         let dedupe_frees = dedupe && !is_12 && self.pnpm_reaches((11, 27, 1));
+        let forgets_catalogs = self.pnpm_reaches((10, 14, 0)) && !self.pnpm_reaches((11, 18, 0));
         VersionWeights {
             declared: if current { 1_000_000 } else { 1000 },
             locked: if current || !is_11 || dedupe_frees {
@@ -237,6 +267,15 @@ impl EngineContext {
             },
             every_project: dedupe || !is_12 || !self.pnpm_reaches((12, 16, 0)),
             catalogs: adds,
+            recorded_catalogs: match is_12 {
+                true if !dedupe && self.pnpm_reaches((12, 29, 0)) => {
+                    RecordedCatalogs::EveryUserInRange
+                }
+                false if !dedupe && self.pnpm_reaches((11, 22, 0)) => RecordedCatalogs::EveryUser,
+                false if !(dedupe && forgets_catalogs) => RecordedCatalogs::NewUsers,
+                _ => RecordedCatalogs::NoUser,
+            },
+            passes_deprecated: self.pnpm_passes_deprecated(),
             weighs_locked: !is_12,
             raises_locked: match is_12 {
                 true if current => RaisesLocked::UnlessWhole,
@@ -289,6 +328,11 @@ impl EngineContext {
                 _ => PeersFrom::SameSpecifier,
             },
             locked_peers: self.locked_peers(),
+            peers_without_install: match is_12 {
+                true if self.pnpm_reaches((12, 21, 0)) => PeersWithoutInstall::Optional,
+                true => PeersWithoutInstall::All,
+                false => PeersWithoutInstall::None,
+            },
             own_outranks: dedupe && is_12 && !self.pnpm_reaches((12, 7, 0)),
             one_project_at_a_time: is_12,
         }
@@ -452,7 +496,8 @@ mod tests {
     }
 
     /// Whether an optional peer stays in an install and in a dedupe, whose peers count for a
-    /// project in each, and what a version that only the lockfile has is to it.
+    /// project in each, what a version that only the lockfile has is to it, and to which
+    /// peers without `auto-install-peers`.
     #[test]
     fn optional_peers_stay_as_they_do_in_each_release_of_pnpm() {
         use KeepsPeers::{Always, InTree, Never};
@@ -460,25 +505,32 @@ mod tests {
         use PeersFrom::{Lockfile, SamePackage, SameSpecifier};
         let specifier = (SameSpecifier, SameSpecifier);
         let lockfile = (Lockfile, Lockfile);
-        for (pnpm, keeps_peers, peers_from, locked) in [
-            ("10.34.10", (Never, Never), specifier, Equal),
-            ("11.5.0", (Never, Never), specifier, Dropped),
-            ("11.5.1", (Never, Never), specifier, Equal),
-            ("11.28.6", (Never, Never), specifier, Equal),
-            ("11.28.7", (InTree, Never), specifier, Last),
-            ("12.0.0", (Always, Always), lockfile, Equal),
-            ("12.9.0", (InTree, InTree), lockfile, Last),
+        let (none, optional, all) = (
+            PeersWithoutInstall::None,
+            PeersWithoutInstall::Optional,
+            PeersWithoutInstall::All,
+        );
+        for (pnpm, keeps_peers, peers_from, locked, missed) in [
+            ("10.34.10", (Never, Never), specifier, Equal, none),
+            ("11.5.0", (Never, Never), specifier, Dropped, none),
+            ("11.5.1", (Never, Never), specifier, Equal, none),
+            ("11.28.6", (Never, Never), specifier, Equal, none),
+            ("11.28.7", (InTree, Never), specifier, Last, none),
+            ("12.0.0", (Always, Always), lockfile, Equal, all),
+            ("12.9.0", (InTree, InTree), lockfile, Last, all),
             (
                 "12.21.0",
                 (InTree, InTree),
                 (SamePackage, SameSpecifier),
                 Last,
+                optional,
             ),
             (
                 "12.25.0",
                 (InTree, InTree),
                 (SamePackage, SameSpecifier),
                 Dropped,
+                optional,
             ),
         ] {
             let context = EngineContext {
@@ -490,6 +542,7 @@ mod tests {
             assert_eq!((it.keeps_peers, dedupe.keeps_peers), keeps_peers, "{pnpm}");
             assert_eq!((it.peers_from, dedupe.peers_from), peers_from, "{pnpm}");
             assert_eq!(it.locked_peers, locked, "{pnpm}");
+            assert_eq!(it.peers_without_install, missed, "{pnpm}");
         }
     }
 

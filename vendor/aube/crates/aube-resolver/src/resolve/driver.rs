@@ -1732,6 +1732,14 @@ impl<'a> ResolveDriver<'a> {
         }
 
         let mut by_weight = self.goes_by_weight(&task);
+        if self.choice.is_none()
+            && !self.leaves_locked(&task)
+            && self.importer_pin(&task).is_none()
+            && let Some(recorded) = self.recorded_in_catalog(&task)
+        {
+            let recorded = recorded.to_string();
+            task.stand_in(recorded);
+        }
         if by_weight {
             if self.cutoff_pending && !task.is_root {
                 self.deferred_transitives.push(task);
@@ -5851,6 +5859,9 @@ impl<'a> ResolveDriver<'a> {
         }
         let pkg = self.moved_by_override(task);
         let pkg = pkg.or_else(|| graph.packages.get(&key))?;
+        if self.follows_catalog(task, pkg) {
+            return None;
+        }
         // The version alone does not identify the package: a retargeted alias
         // (`x` from `npm:old@1` to `npm:new@1`) can keep a satisfying version. npm and
         // Bun can have bound another project's alias, which holds until the manifest or
