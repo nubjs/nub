@@ -2257,6 +2257,49 @@ fn test_parse_reads_each_local_path_from_the_base_bun_wrote_it_against() {
     assert_eq!(source("root-tar"), tar("../out/root-tar-1.0.0.tgz"));
 }
 
+/// bun 1.3 locks a folder or an archive whose manifest has no name without one.
+#[test]
+fn test_parse_names_a_nameless_package_after_the_dependency() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let content = r#"{
+  "lockfileVersion": 1,
+  "workspaces": {
+    "": {
+      "name": "root",
+      "dependencies": {
+        "@acme/folder": "file:./vendor/folder",
+        "archive": "file:./vendor/archive@1.0.0.tgz",
+        "remote": "https://example.com/remote.tgz"
+      }
+    },
+    "apps/a": {
+      "name": "a",
+      "dependencies": { "archive": "file:../../vendor/other.tgz" }
+    }
+  },
+  "packages": {
+    "@acme/folder": ["@file:vendor/folder", {}],
+    "a": ["a@workspace:apps/a"],
+    "a/archive": ["@../../vendor/other.tgz", {}],
+    "archive": ["@./vendor/archive@1.0.0.tgz", {}],
+    "remote": ["@https://example.com/remote.tgz", {}]
+  }
+}"#;
+    std::fs::write(tmp.path(), content).unwrap();
+    let graph = parse(tmp.path()).unwrap();
+    let source = |importer: &str, name: &str| {
+        let mut rows = graph.importers[importer].iter();
+        let row = rows.find(|row| row.name == name).unwrap();
+        let package = &graph.packages[&row.dep_path];
+        assert_eq!(package.name, name);
+        package.local_source.as_ref().unwrap().specifier()
+    };
+    assert_eq!(source(".", "@acme/folder"), "file:vendor/folder");
+    assert_eq!(source(".", "archive"), "file:./vendor/archive@1.0.0.tgz");
+    assert_eq!(source(".", "remote"), "https://example.com/remote.tgz");
+    assert_eq!(source("apps/a", "archive"), "file:vendor/other.tgz");
+}
+
 /// bun spells an archive as the project that declares it, so two can be spelled alike.
 /// Each stays its own package, and rewriting the lockfile changes no spelling.
 #[test]

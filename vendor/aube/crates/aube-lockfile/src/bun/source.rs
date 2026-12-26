@@ -354,6 +354,17 @@ pub(super) fn resolve_project_dep(
         .find(|key| contains(key))
 }
 
+/// `ident` with a name. bun 1.3 leaves it out where the manifest of a folder or an archive has
+/// none (`@file:vendor/x`), so it is the one the package is a dependency under.
+pub(super) fn with_name(key: &str, ident: &str) -> String {
+    let scope = ident.strip_prefix('@').and_then(|it| it.split('/').next());
+    let is_source = |it: &str| it.contains(':') || it.starts_with('.');
+    if scope.is_some_and(|it| is_source(it) || split_ident(ident).is_none()) {
+        return bun_key_to_alias_name(key) + ident;
+    }
+    ident.to_string()
+}
+
 /// Split a bun ident like `foo@1.2.3` or `@scope/pkg@1.2.3` into `(name, version)`.
 pub(super) fn split_ident(ident: &str) -> Option<(String, String)> {
     if let Some(rest) = ident.strip_prefix('@') {
