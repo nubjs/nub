@@ -79,6 +79,11 @@ pub fn is_tag_name(spec: &str) -> bool {
     !spec.is_empty() && !spec.starts_with('.') && spec.chars().all(plain)
 }
 
+/// Whether `spec` is a dist-tag, such as `latest`.
+pub fn is_tag(spec: &str) -> bool {
+    is_tag_name(spec) && aube_semver::parse_range(spec).is_err()
+}
+
 /// The protocol a bare path stands for. A tarball is always `file:`. A directory
 /// is `link:` to pnpm, which `links_directories` says, and `file:` to npm, Yarn
 /// and Bun.

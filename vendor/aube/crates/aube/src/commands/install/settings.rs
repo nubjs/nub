@@ -1641,6 +1641,9 @@ pub(crate) fn configure_resolver(
             target_lockfile_kind
                 .is_some_and(aube_lockfile::LockfileKind::records_archives_by_version),
         )
+        .with_locked_tags(target_lockfile_kind.is_some_and(|kind| {
+            kind.keeps_locked_tags(aube_util::engine_context().pnpm_reaches((11, 0, 0)))
+        }))
         .with_section_precedence(
             target_lockfile_kind
                 .map(aube_lockfile::SectionPrecedence::of)

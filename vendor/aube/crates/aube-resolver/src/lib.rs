@@ -247,6 +247,8 @@ pub struct Resolver {
     highest_locked_version: bool,
     /// See [`Resolver::with_archives_by_version`].
     archives_by_version: bool,
+    /// See [`Resolver::with_locked_tags`].
+    locked_tags: bool,
     /// See [`Resolver::with_missing_integrity_read`].
     missing_integrity_read: bool,
     /// See [`Resolver::with_peers_unlocked`].

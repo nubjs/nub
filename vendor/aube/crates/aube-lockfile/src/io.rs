@@ -198,6 +198,21 @@ impl LockfileKind {
         }
     }
 
+    /// Whether the format's own tool leaves a project's dependency on a tag, such as
+    /// `latest`, at the locked version when something else is added. pnpm did up to
+    /// version 10, and `pnpm_11` says that this is a later one.
+    pub fn keeps_locked_tags(self, pnpm_11: bool) -> bool {
+        match self {
+            LockfileKind::Pnpm => !pnpm_11,
+            LockfileKind::Aube
+            | LockfileKind::Npm
+            | LockfileKind::NpmShrinkwrap
+            | LockfileKind::Yarn
+            | LockfileKind::YarnBerry
+            | LockfileKind::Bun => true,
+        }
+    }
+
     /// Whether the format's own tool binds a range its lockfile does not hold
     /// yet to the highest locked version that satisfies it, rather than asking
     /// the registry. pnpm takes it from the versions the lockfile prefers, and
