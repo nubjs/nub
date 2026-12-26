@@ -295,3 +295,60 @@ fn selfowned_dry_run_prints_the_zip_artifact() {
         "expected the {expected} artifact URL, got: {stdout}"
     );
 }
+
+/// Where npm installed nub, the upgrade starts the npm on `PATH`, whatever the folder it
+/// runs in holds, and npm gets a version range as it was typed.
+#[test]
+fn npm_upgrade_starts_the_npm_on_path_with_the_range_as_typed() {
+    let root = tmp("npm");
+    let bin = root
+        .join("node_modules")
+        .join("@nubjs")
+        .join("nub")
+        .join("bin");
+    let tools = root.join("tools");
+    let project = root.join("project");
+    for dir in [&bin, &tools, &project] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::copy(scratch::nub_binary(), bin.join("nub.exe")).unwrap();
+    // The project's two are never started. One has the name of the npm on `PATH`, the
+    // other has a name that `PATH` can't answer for.
+    for npm in [
+        tools.join("npm.cmd"),
+        project.join("npm.bat"),
+        project.join("npm.cmd"),
+    ] {
+        std::fs::write(npm, "@> \"%~dp0started.txt\" echo %*\r\n").unwrap();
+    }
+
+    // Windows skips the empty entry a doubled `;` leaves in `PATH`.
+    let system = std::env::var_os("SystemRoot").unwrap();
+    let path = [
+        PathBuf::new(),
+        tools.clone(),
+        Path::new(&system).join("System32"),
+    ];
+    let out = scratch::command(bin.join("nub.exe"))
+        .args(["upgrade", "--version", "^1.0.0 || >=2"])
+        .env("PATH", std::env::join_paths(path).unwrap())
+        .current_dir(&project)
+        .output()
+        .unwrap();
+
+    assert_eq!(
+        std::fs::read_to_string(tools.join("started.txt"))
+            .unwrap_or_default()
+            .trim_end(),
+        r#"install -g "@nubjs/nub@^1.0.0 || >=2""#,
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut left: Vec<_> = std::fs::read_dir(&project)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    left.sort();
+    assert_eq!(left, ["npm.bat", "npm.cmd"]);
+}

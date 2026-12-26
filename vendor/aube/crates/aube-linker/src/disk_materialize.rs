@@ -87,47 +87,6 @@ impl PackageNameMatcher {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{PackageNameMatcher, package_name_matches};
-
-    #[test]
-    fn package_name_patterns_cover_wildcards_and_literals() {
-        assert!(package_name_matches("is-*", "is-number"));
-        assert!(!package_name_matches("is-*", "number-is"));
-        assert!(package_name_matches("@corp/tool-*", "@corp/tool-cli"));
-        assert!(!package_name_matches("@corp/tool-*", "@other/tool-cli"));
-        assert!(package_name_matches("is-number", "is-number"));
-        assert!(!package_name_matches("is-number", "is-positive"));
-    }
-
-    #[test]
-    fn matcher_resolves_plain_names_by_lookup_and_still_honors_wildcards() {
-        let matcher = PackageNameMatcher::new(&[
-            "is-number".to_string(),
-            "@corp/tool-*".to_string(),
-            "bad-[".to_string(),
-        ]);
-
-        assert_eq!(
-            matcher.globs.len(),
-            1,
-            "only the wildcard pattern should compile a glob; \
-             the plain name and the uncompilable pattern are literals"
-        );
-
-        assert!(matcher.matches("is-number"));
-        assert!(!matcher.matches("is-positive"));
-        assert!(matcher.matches("@corp/tool-cli"));
-        assert!(!matcher.matches("@other/tool-cli"));
-        assert!(
-            matcher.matches("bad-["),
-            "an uncompilable pattern keeps the literal-comparison fallback"
-        );
-        assert!(!PackageNameMatcher::default().matches("is-number"));
-    }
-}
-
 /// The materialization plan a [`DmExpandHook`] produces from the resolved graph.
 #[derive(Debug, Default, Clone)]
 pub struct DiskMaterializePlan {
@@ -168,5 +127,46 @@ pub fn expand_disk_materialize(graph: &LockfileGraph, seed: &[String]) -> DiskMa
         None => DiskMaterializePlan {
             names: seed.to_vec(),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PackageNameMatcher, package_name_matches};
+
+    #[test]
+    fn package_name_patterns_cover_wildcards_and_literals() {
+        assert!(package_name_matches("is-*", "is-number"));
+        assert!(!package_name_matches("is-*", "number-is"));
+        assert!(package_name_matches("@corp/tool-*", "@corp/tool-cli"));
+        assert!(!package_name_matches("@corp/tool-*", "@other/tool-cli"));
+        assert!(package_name_matches("is-number", "is-number"));
+        assert!(!package_name_matches("is-number", "is-positive"));
+    }
+
+    #[test]
+    fn matcher_resolves_plain_names_by_lookup_and_still_honors_wildcards() {
+        let matcher = PackageNameMatcher::new(&[
+            "is-number".to_string(),
+            "@corp/tool-*".to_string(),
+            "bad-[".to_string(),
+        ]);
+
+        assert_eq!(
+            matcher.globs.len(),
+            1,
+            "only the wildcard pattern should compile a glob; \
+             the plain name and the uncompilable pattern are literals"
+        );
+
+        assert!(matcher.matches("is-number"));
+        assert!(!matcher.matches("is-positive"));
+        assert!(matcher.matches("@corp/tool-cli"));
+        assert!(!matcher.matches("@other/tool-cli"));
+        assert!(
+            matcher.matches("bad-["),
+            "an uncompilable pattern keeps the literal-comparison fallback"
+        );
+        assert!(!PackageNameMatcher::default().matches("is-number"));
     }
 }

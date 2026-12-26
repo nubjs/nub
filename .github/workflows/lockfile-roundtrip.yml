@@ -44,6 +44,7 @@ on:
       - "tests/conversion/**"
       - "tests/mutation/**"
       - "tests/lib/**"
+      - "tests/registry/**"
       - "crates/**"
       - "vendor/aube/**"
       - "Cargo.lock"
@@ -55,6 +56,7 @@ on:
       - "tests/conversion/**"
       - "tests/mutation/**"
       - "tests/lib/**"
+      - "tests/registry/**"
       - ".github/workflows/lockfile-roundtrip.yml"
   schedule:
     # Nightly full matrix at 07:00 UTC.
@@ -125,17 +127,9 @@ jobs:
         # graph of every tight-set fixture (seeded via tests/registry/seed.mts).
         shell: bash
         run: |
-          set -euo pipefail
-          cd tests/registry
-          npm ci
-          npm test
-          node_modules/.bin/verdaccio --config config.yaml --listen "127.0.0.1:4874" > /tmp/nub-verdaccio.log 2>&1 &
-          cd "$GITHUB_WORKSPACE"
-          for _ in $(seq 1 50); do
-            if curl --silent --fail http://localhost:4874/is-positive >/dev/null 2>&1; then break; fi
-            sleep 0.2
-          done
-          curl --silent --fail http://localhost:4874/is-positive >/dev/null
+          (cd tests/registry && npm ci && npm test)
+          source tests/registry/start.bash
+          echo "NUB_TEST_REGISTRY=$NUB_TEST_REGISTRY" >> "$GITHUB_ENV"
       - name: Drop-in round-trip (tight fixture set, no yarn)
         # The tight set: table-stakes (simple, scoped) + the feature fixtures
         # that exercise the bug-prone diverging fields. yarn is skipped here to
@@ -150,7 +144,6 @@ jobs:
         # Verdaccio, so the tight set is fully hermetic.
         env:
           SKIP_YARN: "1"
-          NUB_TEST_REGISTRY: "http://localhost:4874"
           NO_PROXY: "localhost,127.0.0.1"
         run: tests/conformance/run.sh target/debug/nub simple scoped peers overrides-ref overrides-nested patched-deps catalog workspace workspace-dedup empty-root-importer platform-optional dist-tag-spec range-forms alias-scoped has-install-script injected-deps
 

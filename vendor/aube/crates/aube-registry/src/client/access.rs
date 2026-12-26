@@ -58,10 +58,11 @@ impl RegistryClient {
             let scope = entity.split_once(':').map_or(entity, |(scope, _)| scope);
             format!("{scope}/access")
         });
-        let registry_url = scope_package.as_deref().map_or_else(
-            || self.config.registry.as_str(),
-            |package| self.config_registry_for(package),
-        );
+        let registry_url = scope_package
+            .as_deref()
+            .map_or(self.config.registry.as_str(), |package| {
+                self.config_registry_for(package)
+            });
         let url = match entity.split_once(':') {
             Some((scope, team)) => format!(
                 "{}/-/team/{}/{}/package?format=cli",
