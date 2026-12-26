@@ -39,7 +39,9 @@ pub(crate) use layout::{
 pub use linked_peers::link_peers;
 pub use place::location;
 pub(crate) use read::parse_str;
-pub use read::{is_from_npm_12, marks_peers, parse, parse_for_projects, unlinked_members};
+pub use read::{
+    is_from_npm_12, links_folder, marks_peers, parse, parse_for_projects, unlinked_members,
+};
 pub(crate) use source::local_git_source_from_resolved;
 #[cfg(test)]
 pub(crate) use write::project_fields;

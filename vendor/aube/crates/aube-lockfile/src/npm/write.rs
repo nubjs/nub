@@ -1235,12 +1235,16 @@ fn canonical_packages(graph: &LockfileGraph) -> BTreeMap<String, &LockedPackage>
 
 /// The directory each of the graph's links points at, by its package's
 /// canonical key, as npm records it: an importer by its path, the root as
-/// `""`, any other by its path from the project.
+/// `""`, any other by its path from the project. A folder that is copied is one too, unless
+/// npm copies folders as well.
 fn folder_dirs(graph: &LockfileGraph, project_dir: &Path) -> BTreeMap<String, String> {
+    let keeps_copies = aube_util::engine_context().npm_copies_folders;
+    let is_copy = |source: &Option<LocalSource>| matches!(source, Some(LocalSource::Directory(_)));
     graph
         .packages
         .values()
         .filter(|pkg| super::is_folder(&pkg.local_source))
+        .filter(|pkg| !(keeps_copies && is_copy(&pkg.local_source)))
         .filter_map(|pkg| {
             let dir = match graph.linked_importer(pkg) {
                 Some(importer) => importer.to_string(),
