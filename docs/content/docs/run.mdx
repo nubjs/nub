@@ -288,6 +288,14 @@ script-shell = /bin/bash
 nub run --script-shell /bin/bash build
 ```
 
+On Windows, you can set it to `cmd`. Scripts and install scripts then use its syntax:
+
+```ini title=".npmrc"
+script-shell = cmd
+```
+
+In a pnpm project, `pnpm-workspace.yaml` can set it as `scriptShell`. On pnpm 11 and 12, it's read only from there and from pnpm's global `config.yaml`.
+
 <Callout>
 Read the [full docs](https://pnpm.io/settings/other#scriptshell) for pnpm's `scriptShell` setting on pnpm.io.
 </Callout>
@@ -315,6 +323,8 @@ verify-deps-before-run = warn
 | `error` | Print the message and refuse to run. |
 | `install` | Run `nub install`, then run. A failed install stops the run. |
 | `off` | Skip the check. |
+
+In a pnpm project, the same setting is `verifyDepsBeforeRun` in `pnpm-workspace.yaml`. On pnpm 11 and 12, it's read only from there and from pnpm's global `config.yaml`.
 
 The pnpm value `prompt` acts as `warn`. A project [`nub.jsonc`](/docs/config) sets the same policy under [`verifyDeps`](/docs/config#verifydeps), where `off` is spelled `false`:
 

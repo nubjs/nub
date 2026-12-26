@@ -1291,7 +1291,7 @@ pub fn shell_node_is_nub_shim() -> bool {
 }
 
 fn shell_node_is_nub_shim_in(path_var: &std::ffi::OsStr, persistent_shim: Option<&Path>) -> bool {
-    for dir in env::split_paths(path_var) {
+    for dir in crate::path_dirs(path_var) {
         if is_package_bin_dir(&dir) {
             continue;
         }
@@ -1399,7 +1399,7 @@ fn which_node_in(
     reentrant: &[PathBuf],
 ) -> Result<PathBuf, DiscoveryError> {
     let mut skipped_loop = None;
-    for dir in env::split_paths(path_var) {
+    for dir in crate::path_dirs(path_var) {
         if is_nub_shim_dir_with(&dir, persistent_shim) {
             continue;
         }

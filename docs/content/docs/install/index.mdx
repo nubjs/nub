@@ -16,7 +16,7 @@ A project Nub owns gets a `nub.lock`. In a repo that already uses npm, pnpm, Yar
 
 ## CLI
 
-Each command takes pnpm's flags, with the same spelling.
+Each command takes pnpm's flags, with the same spelling. The [CLI reference](/docs/cli) lists them all.
 
 ### `nub install`
 
@@ -32,7 +32,19 @@ nub ci                           # clean install from the lockfile
 nub ci -P                        # clean install, no devDependencies
 ```
 
-With `nub.lock`, `pnpm-lock.yaml` or `package-lock.json`, a dependency change inside a `file:` package updates the lockfile on the next install. Frozen installs fail until it does, and they refuse a `file:` tarball that no longer matches its recorded checksum (under `bun.lock` too). A project pinned to pnpm older than 11.28.7 passes frozen after a `package.json` change, as that pnpm does.
+A frozen install (`--frozen-lockfile` and `nub ci`) follows the project's package manager, at its pinned version:
+
+- In npm and Bun projects, a changed range in `package.json` passes when the locked version still satisfies it, as with `npm ci` and `bun install --frozen-lockfile`.
+- With `nub.lock`, `pnpm-lock.yaml`, or `package-lock.json`, a dependency change inside a `file:` package updates the lockfile on the next install. Frozen installs fail until it does. A project pinned to pnpm older than 11.28.7 passes frozen after a `package.json` change, as that pnpm does.
+- A `file:` tarball that no longer matches its recorded checksum is refused, whichever lockfile the project has.
+
+In CI, `nub install` fails if the lockfile is out of date. To update it there anyway, pass `--no-frozen-lockfile`:
+
+```bash
+nub install --no-frozen-lockfile
+```
+
+Nub checks the `CI` variable. In a pnpm project it also checks the ones pnpm knows, such as `TF_BUILD` on Azure Pipelines. Set `CI=false` to turn that off.
 
 The accepted flags are pnpm's spellings:
 
@@ -96,6 +108,7 @@ Resolves a package, links it, and writes the dependency into `package.json`:
 ```bash
 nub add <pkg>                  # alias: a
 nub add -D <pkg>               # --save-dev
+nub add -P <pkg>               # --save-prod (into dependencies)
 nub add -E <pkg>               # --save-exact (pin, no ^)
 nub add -O <pkg>               # --save-optional
 nub add --save-peer <pkg>      # peer + dev dependencies (pnpm parity)
@@ -108,7 +121,9 @@ nub add --allow-similar-name <pkg>  # clear the name check for this run
 nub add --no-save <pkg>        # link without persisting to package.json
 nub add <pkg>@<version>        # pin an exact version
 nub add <pkg>@<tag>            # a prerelease saves exact, a stable tag ^
+nub add https://example.com/pkg-1.0.0.tgz  # add a tarball by its URL
 nub add <pkg>@<version> --lockfile-only  # refresh the lockfile only
+nub add <pkg> --offline        # take it from the cache
 ```
 
 ### `nub remove`
@@ -124,11 +139,14 @@ nub remove -w <pkg>        # remove from the workspace root
 
 ### `nub update`
 
-Re-resolves dependencies within their ranges and raises each `^`/`~` range to the version it resolved. With `--latest`, it rewrites ranges to the newest release. A `catalog:` dependency's range is rewritten in the catalog that defines it, so every project using that entry moves together:
+Re-resolves direct and indirect dependencies within their ranges and raises each direct `^`/`~` range to the version it resolved. With `--latest`, it rewrites ranges to the newest release. A `catalog:` dependency's range is rewritten in the catalog that defines it, so every project using that entry moves together:
 
 ```bash
 nub update                 # up — refresh all deps within range
-nub update <pkg>           # update a single dependency
+nub update --depth 0       # direct dependencies in package.json only
+nub update <pkg>           # update one dependency, direct or indirect
+nub update '@types/*'      # match packages by glob
+nub update '!webpack'      # update everything except webpack
 nub update <pkg>@<version> # pin one dep, keeping its ^/~ operator
 nub update <pkg>@<tag>     # move one dep to a dist-tag, exact
 nub update -i              # --interactive: pick each package's target
@@ -144,6 +162,12 @@ In a workspace, `nub update` acts on the project you run it in, so at the worksp
 ```bash
 nub --filter frontend update @sveltejs/kit
 nub update -r @sveltejs/kit
+```
+
+A git dependency stays at the commit in the lockfile. To move it to the newest commit of its branch, update it by name:
+
+```bash
+nub update tool # "tool": "github:acme/tool#main"
 ```
 
 The interactive picker shows one row per outdated dependency:
@@ -195,6 +219,18 @@ fetch        link, unlink  audit
 licenses     bin           root
 store        config        pkg
 publish      pack          dlx          create
+```
+
+A scoped package is published to the registry of its scope, even when `--registry` names another one:
+
+```ini title=".npmrc"
+@acme:registry=https://npm.example.com/
+```
+
+To take a version back from any registry, name the registry:
+
+```bash
+nub unpublish @acme/ui@1.0.0 --registry https://npm.example.com/
 ```
 
 The [package meta-manager](/docs/pm), `nub pm`, is a separate tool. It fetches and runs the exact pnpm, npm, or Yarn release a project pins, as corepack does.
@@ -325,7 +361,7 @@ ignore-compatibility-db=true
 
 ### `patchedDependencies`
 
-Apply a patch file to a package's contents, keyed by name and version. `nub patch <pkg>@<version>` opens an editable copy of the package, and `nub patch-commit` writes the patch and this entry. Patching the same package again starts from its patched files, and the commit rewrites the patch with all of the changes. A key that matches no installed package fails the install.
+Apply a patch file to a package's contents, keyed by name and version. `nub patch <pkg>@<version>` opens an editable copy of the package, and `nub patch-commit` writes the patch and this entry. Patching the same package again starts from its patched files, and the commit rewrites the patch with all of the changes. A key that matches no installed package fails the install, or warns in a Bun project as Bun does.
 
 ```json title="package.json"
 {
@@ -348,6 +384,8 @@ Monorepo member globs. Members resolve to each other through a `workspace:` spec
   "workspaces": ["packages/*"]
 }
 ```
+
+A project that no pattern matches installs by itself, with its own lockfile. The workspace's registries, cooling window, and build approvals still apply to it.
 
 <Callout>
 Read the [full docs](https://docs.npmjs.com/cli/v11/configuring-npm/package-json#workspaces) on docs.npmjs.com.
@@ -398,7 +436,7 @@ Version 12 of npm gates its own install scripts on this same field, so one map c
 
 ### `dependenciesMeta`
 
-Per-dependency flags. Setting `injected` hard-copies a workspace dependency instead of linking it, and `built: false` denies that package's install scripts.
+Per-dependency flags. Setting `injected` copies a workspace dependency instead of linking it, and `built: false` denies that package's install scripts.
 
 ```json title="package.json"
 {
@@ -449,7 +487,7 @@ Read the [full docs](https://pnpm.io/settings/dependency-resolution#alloweddepre
 
 ### `engines`
 
-The Node and package-manager versions the project requires. Nub provisions the Node named here, and `engineStrict` decides whether a mismatch warns or fails.
+The Node and package-manager versions the project requires. Nub provisions the Node named here, and `engineStrict` decides whether a mismatch warns or fails. In Bun and Yarn 2+ projects it only warns, since neither tool checks the field.
 
 ```json title="package.json"
 {
@@ -465,7 +503,7 @@ Read the [full docs](https://pnpm.io/package_json#engines) on pnpm.io.
 
 ## Settings
 
-Registries, auth, peer-dependency behavior, and save behavior come from `.npmrc` and `npm_config_*` environment variables, in every project. The setting names are pnpm's:
+Registries, auth, peer-dependency behavior, and save behavior come from `.npmrc` and `npm_config_*` environment variables. In a pnpm project, `pnpm-workspace.yaml` can set everything but auth, and it wins. On pnpm 11 and 12, `.npmrc` counts only for registries and auth. The setting names are pnpm's:
 
 | Key | Reference |
 |---|---|
@@ -474,7 +512,9 @@ Registries, auth, peer-dependency behavior, and save behavior come from `.npmrc`
 | `strictPeerDependencies` | [pnpm.io](https://pnpm.io/settings/peer-dependencies#strictpeerdependencies) |
 | `dedupePeerDependents` | [pnpm.io](https://pnpm.io/settings/peer-dependencies#dedupepeerdependents) |
 | `resolvePeersFromWorkspaceRoot` | [pnpm.io](https://pnpm.io/settings/peer-dependencies#resolvepeersfromworkspaceroot) |
+| `frozenLockfile` | [pnpm.io](https://pnpm.io/settings/store#frozenlockfile) |
 | `linkWorkspacePackages` | [pnpm.io](https://pnpm.io/workspaces#linkworkspacepackages) |
+| `preferWorkspacePackages` | [pnpm.io](https://pnpm.io/workspaces#preferworkspacepackages) |
 | `saveWorkspaceProtocol` | [pnpm.io](https://pnpm.io/workspaces#saveworkspaceprotocol) |
 | `savePrefix` | [pnpm.io](https://pnpm.io/settings/other#saveprefix) |
 | `saveExact` | [docs.npmjs.com](https://docs.npmjs.com/cli/v11/using-npm/config#save-exact) |
@@ -483,6 +523,7 @@ Registries, auth, peer-dependency behavior, and save behavior come from `.npmrc`
 | `ignoredOptionalDependencies` | [pnpm.io](https://pnpm.io/settings/dependency-resolution#ignoredoptionaldependencies) |
 | `minimumReleaseAge` | [pnpm.io](https://pnpm.io/settings/dependency-resolution#minimumreleaseage) |
 | `minimumReleaseAgeExclude` | [pnpm.io](https://pnpm.io/settings/dependency-resolution#minimumreleaseageexclude) |
+| `trustLockfile` | [pnpm.io](https://pnpm.io/settings/dependency-resolution#trustlockfile), pnpm 11 and later |
 | `engineStrict` | [pnpm.io](https://pnpm.io/settings/cli#enginestrict) |
 | `registries`, `namedRegistries` | [pnpm.io](https://pnpm.io/settings/dependency-resolution#registries) |
 
@@ -607,7 +648,7 @@ A curated set of well-known packages, such as `esbuild`, may build without appro
 |---|---|
 | **Registry provenance** | Resolved from a registry. Git, file, link, tarball, and npm-alias specifiers never qualify. |
 | **Advisory vetting** | The [advisory check](#advisory-gate) ran against this graph, or the graph came from an already-checked lockfile (a frozen install, `nub ci`, a teammate's clone). |
-| **Cooling window** | The version is older than the [cooling window](#cooling-window). An unknown publish time fails the gate for a newly resolved version; a version kept from the existing lockfile passes it. |
+| **Cooling window** | The version is older than the [cooling window](#cooling-window). An unknown publish time fails the gate for a newly resolved version; a version kept from the existing lockfile passes it, unless the project [checks its lockfile](#locked-versions). |
 
 Explicit decisions outrank the floor: a package you approve always builds, and an explicit denial always wins.
 
@@ -639,7 +680,7 @@ ERR_NUB_IGNORED_BUILDS
 
 ## Supply-chain checks
 
-Three checks apply when Nub resolves a new version: a minimum age, a malware advisory lookup, and a comparison of publishing evidence.
+Three checks apply when Nub resolves a new version: a minimum age, a malware advisory lookup, and a comparison of publishing evidence. A pnpm project can have its [locked versions](#locked-versions) checked too.
 
 ### Cooling window
 
@@ -672,6 +713,13 @@ The exclude flag replaces the configured `minimumReleaseAgeExclude` for that run
 ```console
 $ nub add some-tool --minimum-release-age-exclude='@internal/*' \
     --minimum-release-age-exclude=some-tool
+```
+
+In an npm project, npm's own settings count too:
+
+```ini title=".npmrc"
+min-release-age=7                 # days
+min-release-age-exclude=@acme/*
 ```
 
 Publish dates come from the registry's `time` metadata:
@@ -709,7 +757,7 @@ On a fresh resolve, Nub checks the graph against OSV `MAL-*` advisories at `api.
 advisoryCheck=required
 ```
 
-A frozen reinstall (`nub ci`, `--frozen-lockfile`, a teammate's clone) reuses the vetting recorded when the lockfile was written. The cooling and provenance gates still apply on every install.
+A frozen reinstall (`nub ci`, `--frozen-lockfile`, a teammate's clone) reuses the vetting recorded when the lockfile was written. The age and evidence of its versions are checked again only in projects that [check their lockfile](#locked-versions).
 
 ### New names
 
@@ -746,7 +794,7 @@ WARN skipped fastq@1.20.2 (trustPolicy=no-downgrade): earlier published
      code=WARN_NUB_TRUST_DOWNGRADE_SKIPPED
 ```
 
-The substitute always satisfies the declared range. When no version in the range clears the check, the install stops with `ERR_NUB_TRUST_DOWNGRADE`. The check runs only when a version is newly resolved, so an install from an up-to-date lockfile trusts its recorded pins.
+The substitute always satisfies the declared range. When no version in the range clears the check, the install stops with `ERR_NUB_TRUST_DOWNGRADE`. An install from an up-to-date lockfile trusts its recorded versions, unless the project [checks its lockfile](#locked-versions).
 
 A maintenance release on an older major, published after a newer major adopted provenance, can trip the check. Versions older than 14 days are exempt. Adjust the check in `.npmrc`:
 
@@ -755,6 +803,32 @@ trustPolicyIgnoreAfter=20160        # exemption, minutes (default 14d)
 trustPolicyExclude=tailwind-merge   # exempt one package regardless of age
 trustPolicy=off                     # disable the check entirely
 ```
+
+### Locked versions
+
+A pnpm 11 or 12 project that sets `minimumReleaseAge` or `trustPolicy: no-downgrade` has the versions in its lockfile checked too, as pnpm does:
+
+```yaml title="pnpm-workspace.yaml"
+minimumReleaseAge: 1440
+trustPolicy: no-downgrade
+```
+
+The install stops before anything is linked or any dependency's script runs:
+
+```console wide
+$ nub install
+ERR_NUB_MINIMUM_RELEASE_AGE_VIOLATION
+
+  × 1 version in the lockfile is younger than minimumReleaseAge (1440 minutes):
+      left-pad@1.3.0, published 2026-12-22T20:25:29.087Z
+  help: to move to an older version, run `nub update left-pad`. To keep a
+        version, add it to `minimumReleaseAgeExclude`, or set `trustLockfile:
+        true` to install the lockfile without this check
+```
+
+Pass `--trust-lockfile` to skip the check for one run. A version that passed once isn't checked again on the same machine.
+
+With `trustPolicy: no-downgrade` set, a pnpm project gets the comparison of its own pnpm major. Only its `trustPolicyExclude` and `trustPolicyIgnoreAfter` exempt a version, and the 14 days don't apply.
 
 ## Lockfile compatibility
 
@@ -808,14 +882,14 @@ Under each incumbent, Nub reads that tool's branded config and no other's. It re
       href: '/docs/install/pnpm',
       items: [
         { code: 'pnpm-lock.yaml', ok: true, note: 'v6/v5.4 declined — re-lock under pnpm 9+.' },
-        { code: 'pnpm-workspace.yaml', ok: true, note: 'Workspace and resolution settings; layout keys are not read.' },
+        { code: 'pnpm-workspace.yaml', ok: true, note: 'Workspace and pnpm settings; layout, proxy, and TLS keys are not read.' },
         { code: '.pnpmfile.cjs', ok: true },
         { code: '.npmrc', ok: true },
-        { code: 'package.json#pnpm', ok: true },
-        { code: 'pnpm.overrides', ok: true },
-        { code: 'pnpm.packageExtensions', ok: true },
-        { code: 'pnpm.patchedDependencies', ok: true },
-        { code: 'resolutions', ok: true },
+        { code: 'package.json#pnpm', ok: true, note: 'pnpm 10 and unpinned projects; pnpm 11+ reads pnpm-workspace.yaml.' },
+        { code: 'pnpm.overrides', ok: true, note: 'pnpm 10 and unpinned projects; pnpm 11+ reads pnpm-workspace.yaml.' },
+        { code: 'pnpm.packageExtensions', ok: true, note: 'pnpm 10 and unpinned projects; pnpm 11+ reads pnpm-workspace.yaml.' },
+        { code: 'pnpm.patchedDependencies', ok: true, note: 'pnpm 10 and unpinned projects; pnpm 11+ reads pnpm-workspace.yaml.' },
+        { code: 'resolutions', ok: true, note: 'pnpm 10 and unpinned projects; pnpm 11+ reads pnpm-workspace.yaml.' },
         { code: 'catalog:', ok: true },
         { code: 'workspace:', ok: true },
         { code: 'workspaces', ok: true },
@@ -879,7 +953,7 @@ Under each incumbent, Nub reads that tool's branded config and no other's. It re
         },
         { code: 'trustedDependencies', ok: true },
         { code: 'overrides', ok: true },
-        { code: 'resolutions', ok: true },
+        { code: 'resolutions', ok: true, note: 'Used only when overrides is absent, as in Bun.' },
         { code: 'patchedDependencies', ok: true },
         { code: 'catalog:', ok: true },
         { code: 'workspace:', ok: true },
@@ -896,7 +970,7 @@ Under each incumbent, Nub reads that tool's branded config and no other's. It re
   ]}
 />
 
-A field the incumbent would ignore, Nub ignores too, and it says which field it skipped. In a pnpm project, a top-level `overrides` block changes nothing, because pnpm reads `resolutions` and `pnpm.overrides`:
+A field the incumbent would ignore, Nub ignores too, and it says which field it skipped. In a pnpm project, a top-level `overrides` block changes nothing, because pnpm 10 reads `resolutions` and `pnpm.overrides`, and later versions read `pnpm-workspace.yaml`:
 
 ```console
 # captured: nub 0.7.2, pnpm project with a top-level overrides block
