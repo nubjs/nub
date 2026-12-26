@@ -890,6 +890,60 @@ fn a_cold_prod_install_follows_a_chain_of_peers() {
     assert_eq!(project.load("first"), "first second third");
 }
 
+/// A `node_modules` can come without the store, as in CI that caches that folder alone. A
+/// package in it that is no longer what the lockfile has, or that has another dependency
+/// now, is linked anew, so its files are needed again.
+#[test]
+fn a_changed_package_is_fetched_again_where_the_store_is_gone() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "leaf@1.0.0",
+            source: "module.exports = 'leaf 1.0';",
+            ..Default::default()
+        },
+        Package {
+            spec: "leaf@1.1.0",
+            source: "module.exports = 'leaf 1.1';",
+            ..Default::default()
+        },
+        Package {
+            spec: "middle@1.0.0",
+            dependencies: &["leaf@^1.0.0"],
+            source: "module.exports = 'middle with ' + require('leaf');",
+            ..Default::default()
+        },
+        Package {
+            spec: "other@1.0.0",
+            ..Default::default()
+        },
+    ]);
+    let project = registry.project();
+    let direct = ["middle@1.0.0", "other@1.0.0"];
+    let manifest = json!({
+        "name": "app", "version": "1.0.0", "private": true, "dependencies": ranges(&direct),
+    });
+    project.write("package.json", &manifest.to_string());
+    let install = |leaf: &str| {
+        let locked = [direct[0], direct[1], leaf];
+        let lockfile = registry.lockfile(LockfileKind::Npm, &direct, &locked);
+        project.write("package-lock.json", &lockfile);
+        project.nub(&["install"]);
+    };
+    install("leaf@1.0.0");
+    assert_eq!(project.load("middle"), "middle with leaf 1.0");
+    registry.asked();
+
+    std::fs::remove_dir_all(&project.home).unwrap();
+    install("leaf@1.1.0");
+
+    assert_eq!(project.load("middle"), "middle with leaf 1.1");
+    let asked = registry.asked();
+    assert!(
+        !asked.iter().any(|path| path.contains("other")),
+        "{asked:?}"
+    );
+}
+
 /// A Docker stage that copies `node_modules` without the store has no manifest
 /// to read peers from, and the directory's name doesn't carry them either. The
 /// project declares Yarn beside another tool's lockfile.
