@@ -1652,6 +1652,7 @@ async fn run_inner(
             rewrite_lockfile,
             peers_unlocked,
             picks: &opts.picks,
+            placements: &opts.placements,
             cwd: &cwd,
             mode,
             reuse,
@@ -3316,6 +3317,7 @@ async fn run_inner(
             crate::commands::add::save_settled_ranges(
                 &cwd,
                 &opts.picks,
+                &opts.placements,
                 &mut graph,
                 &mut manifest,
                 &mut manifests,

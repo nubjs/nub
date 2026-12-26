@@ -72,6 +72,7 @@ pub async fn run(args: CiArgs) -> miette::Result<()> {
         // `ci` is an install in its own right, not a stage chained after
         // one — it runs the hook itself.
         picks: Default::default(),
+        placements: Default::default(),
         picks_anew: false,
         stays_in_project: false,
         clean: true,

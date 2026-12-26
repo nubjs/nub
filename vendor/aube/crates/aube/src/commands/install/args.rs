@@ -271,6 +271,7 @@ impl InstallArgs {
             pnpmfile: self.pnpmfile,
             global_pnpmfile: self.global_pnpmfile,
             picks: Default::default(),
+            placements: Default::default(),
             picks_anew: false,
             stays_in_project: false,
             clean: false,
@@ -381,6 +382,9 @@ pub struct InstallOptions {
     /// What `add` picked for each direct dependency it saved. The range it saved may
     /// admit others.
     pub picks: aube_resolver::Picks,
+    /// Where `add` saved those, by project and name. An npm project saves the range again if a
+    /// peer brings about another version.
+    pub placements: crate::commands::add::Placements,
     /// Set by an `add` that has a version from somewhere else than the range it was given: a
     /// tag, no range at all, or no registry. pnpm then resolves even where the lockfile has
     /// what the project asks for now.
@@ -633,6 +637,7 @@ impl InstallOptions {
             pnpmfile: None,
             global_pnpmfile: None,
             picks: Default::default(),
+            placements: Default::default(),
             picks_anew: false,
             stays_in_project: false,
             clean: false,

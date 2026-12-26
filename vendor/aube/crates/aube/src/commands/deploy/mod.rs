@@ -343,6 +343,7 @@ pub async fn run(
             // A fresh install into the deploy target, not a stage
             // chained after one — it runs the hook itself.
             picks: Default::default(),
+            placements: Default::default(),
             picks_anew: false,
             stays_in_project: false,
             clean: false,

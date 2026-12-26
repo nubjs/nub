@@ -1,5 +1,5 @@
 use super::AddArgs;
-use super::request::{Named, Project, Request, place};
+use super::request::{Named, Placement, Project, Request, place};
 use super::spec::local_path;
 use crate::commands::catalog_saving::{CatalogSaving, ToSave, reference};
 use crate::commands::member_versions::MemberVersions;
@@ -224,6 +224,8 @@ pub(super) struct ProjectPicks {
     pub(super) project: BTreeMap<String, Pick>,
     /// By catalog and name, for those that refer to a catalog.
     pub(super) catalogs: BTreeMap<String, BTreeMap<String, Pick>>,
+    /// Where those of the project were saved, by name.
+    pub(super) placements: BTreeMap<String, Placement>,
     /// See [`crate::commands::install::InstallOptions::picks_anew`].
     pub(super) anew: bool,
 }
@@ -878,7 +880,9 @@ pub(super) async fn update_manifest_for_add(
             };
             picks.insert(pkg_name_for_manifest, &specifier, pick);
         }
-        place(&mut manifest, pkg_name_for_manifest, specifier, &opts);
+        let placement = place(&mut manifest, pkg_name_for_manifest, specifier, &opts);
+        let name = pkg_name_for_manifest.to_string();
+        picks.placements.insert(name, placement);
         if save_types && !is_jsr && !spec.name.starts_with("@types/") {
             types_candidates.push((pkg_name_for_manifest.to_string(), package, resolved_version));
         }

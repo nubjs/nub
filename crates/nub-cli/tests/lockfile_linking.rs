@@ -28045,6 +28045,51 @@ fn an_add_saves_the_version_that_a_peer_brings_about_in_an_npm_project() {
     assert_eq!(web.load("h"), "1.1.0");
 }
 
+/// The range in `peerDependencies` is for the project's own dependents. npm saves another there
+/// with `--save-peer`. Without a flag it does for a package that is only a peer, or if the new
+/// range has nothing in common with the old one.
+#[test]
+fn an_add_saves_another_peer_range_only_where_npm_does() {
+    let registry = packages_of_npm_projects();
+    // `h` takes `t` 1 as its peer, and the newest is 2.
+    for (dev, peer, command, saved, published) in [
+        (None, "^2.0.0", &["-D", "t"][..], Some("^1.1.0"), "^2.0.0"),
+        (
+            Some("^1.0.0"),
+            "^1.0.0",
+            &["t@>=1.0.0"],
+            Some("^1.1.0"),
+            "^1.0.0",
+        ),
+        // npm leaves the dev range as it was typed.
+        (
+            Some("^1.0.0"),
+            "^1.0.0",
+            &["--save-peer", "t@>=1.0.0"],
+            Some("^1.1.0"),
+            "^1.1.0",
+        ),
+        (None, "^1.0.0", &["t@>=1.0.0"], None, "^1.1.0"),
+    ] {
+        let case = format!("dev {dev:?}, peer {peer}, add {command:?}");
+        let mut root = json!({ "peerDependencies": { "t": peer } });
+        if let Some(dev) = dev {
+            root["devDependencies"] = json!({ "t": dev });
+        }
+        let project = registry.npm_project(&root, &[], "");
+        project.nub_outside_ci(&[&["add", "-W", "h@1.0.0"], command].concat());
+        let manifest: Value = serde_json::from_str(&project.read("package.json")).unwrap();
+        let lockfile: Value = serde_json::from_str(&project.read("package-lock.json")).unwrap();
+        for sections in [&manifest, &lockfile["packages"][""]] {
+            assert_eq!(sections["devDependencies"]["t"].as_str(), saved, "{case}");
+            assert_eq!(sections["peerDependencies"]["t"], published, "{case}");
+            assert_eq!(sections["dependencies"]["t"], Value::Null, "{case}");
+        }
+        project.nub(&["ci"]);
+        assert_eq!(project.load("h"), "1.1.0", "{case}");
+    }
+}
+
 /// npm looks at every package that the root leads to, and at none that only a workspace
 /// project does, so that one stays with the version it has until an update.
 #[test]

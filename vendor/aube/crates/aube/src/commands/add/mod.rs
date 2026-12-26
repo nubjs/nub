@@ -15,6 +15,7 @@ use build_flags::{
 };
 use manifest::{AddManifestOptions, ProjectPicks, flag_pair, update_manifest_for_add};
 use miette::{Context, miette};
+pub use request::Placements;
 pub(crate) use settled::save_settled_ranges;
 
 /// Options for embedders that need npm-style `install(dir, { add })`
@@ -115,6 +116,7 @@ fn install_picks(
     let root = root.as_deref().unwrap_or(project_dir);
     let importer = super::workspace_importer_path(root, project_dir)?;
     opts.picks_anew |= picks.anew;
+    opts.placements.insert(importer.clone(), picks.placements);
     let all = &mut opts.picks;
     all.projects.insert(importer, picks.project);
     for (catalog, picks) in picks.catalogs {

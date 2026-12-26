@@ -11,6 +11,7 @@ use aube_manifest::PackageJson;
 use aube_registry::RegistryPackage;
 use aube_util::pkg::catalog_name;
 use aube_util::{AddConvention, NamedRegistries, NamedRegistry};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -301,10 +302,7 @@ fn section_of(manifest: &PackageJson, name: &str) -> Option<DepType> {
         .find(|section| dependencies(manifest, *section).contains_key(name))
 }
 
-fn dependencies(
-    manifest: &PackageJson,
-    section: DepType,
-) -> &std::collections::BTreeMap<String, String> {
+fn dependencies(manifest: &PackageJson, section: DepType) -> &BTreeMap<String, String> {
     match section {
         DepType::Production => &manifest.dependencies,
         DepType::Dev => &manifest.dev_dependencies,
@@ -312,11 +310,34 @@ fn dependencies(
     }
 }
 
-/// Where `add` saves a package.
-struct Placement {
-    section: Option<DepType>,
-    peer: bool,
+fn dependencies_mut(manifest: &mut PackageJson, section: DepType) -> &mut BTreeMap<String, String> {
+    match section {
+        DepType::Production => &mut manifest.dependencies,
+        DepType::Dev => &mut manifest.dev_dependencies,
+        DepType::Optional => &mut manifest.optional_dependencies,
+    }
 }
+
+/// Where `add` saves a package.
+#[derive(Clone, Debug)]
+pub struct Placement {
+    section: Option<DepType>,
+    own_peer: OwnPeer,
+}
+
+/// What happens to the package's range in `peerDependencies`, which is what the project asks
+/// of its own dependents.
+#[derive(Clone, Debug)]
+enum OwnPeer {
+    Saved,
+    /// Beside a dev dependency npm moves it only where the new range has nothing in common
+    /// with this one.
+    MovesFrom(String),
+    Stays,
+}
+
+/// See [`crate::commands::install::InstallOptions::placements`].
+pub type Placements = BTreeMap<String, BTreeMap<String, Placement>>;
 
 impl Placement {
     /// A `--save-*` flag names the section. Without one a dependency stays where
@@ -328,7 +349,7 @@ impl Placement {
             let dev = opts.convention != AddConvention::Npm || section == Some(DepType::Dev);
             return Self {
                 section: dev.then_some(DepType::Dev),
-                peer: true,
+                own_peer: OwnPeer::Saved,
             };
         }
         let flagged = if opts.save_dev {
@@ -341,56 +362,78 @@ impl Placement {
         if flagged.is_some() {
             return Self {
                 section: flagged,
-                peer: false,
+                own_peer: OwnPeer::Stays,
             };
         }
-        let is_peer = manifest.peer_dependencies.contains_key(name);
-        let updates_peer = match section {
-            None => true,
-            // npm moves the peer range of a dev dependency too, see `place`.
-            Some(DepType::Dev) => opts.convention == AddConvention::Npm,
-            Some(_) => false,
+        let peer = manifest.peer_dependencies.get(name);
+        let own_peer = match (peer, section) {
+            (Some(_), None) => OwnPeer::Saved,
+            (Some(range), Some(DepType::Dev)) if opts.convention == AddConvention::Npm => {
+                OwnPeer::MovesFrom(range.clone())
+            }
+            _ => OwnPeer::Stays,
         };
         Self {
-            section: section.or((!is_peer).then_some(DepType::Production)),
-            peer: is_peer && updates_peer,
+            section: section.or(peer.is_none().then_some(DepType::Production)),
+            own_peer,
+        }
+    }
+
+    /// Save `name` as `specifier` there, and drop it from the other sections.
+    fn save(&self, manifest: &mut PackageJson, name: &str, specifier: String) {
+        if let Some(range) = self.own_peer(&specifier) {
+            let peers = &mut manifest.peer_dependencies;
+            peers.insert(name.to_string(), range.to_string());
+        }
+        manifest.dependencies.remove(name);
+        manifest.dev_dependencies.remove(name);
+        manifest.optional_dependencies.remove(name);
+        if let Some(section) = self.section {
+            let dependencies = dependencies_mut(manifest, section);
+            dependencies.insert(name.to_string(), specifier);
+        }
+    }
+
+    /// Save `name` as `new` where it was saved as `old`, but for what was edited since.
+    pub(super) fn correct(&self, manifest: &mut PackageJson, name: &str, old: &str, new: &str) {
+        let replace = |ranges: &mut BTreeMap<String, String>, old: &str, new: &str| {
+            if let Some(range) = ranges.get_mut(name).filter(|range| *range == old) {
+                new.clone_into(range);
+            }
+        };
+        if let Some(section) = self.section {
+            replace(dependencies_mut(manifest, section), old, new);
+        }
+        if let Some((old, new)) = self.own_peer(old).zip(self.own_peer(new)) {
+            replace(&mut manifest.peer_dependencies, old, new);
+        }
+    }
+
+    /// What `peerDependencies` gets where `specifier` is saved.
+    fn own_peer<'a>(&'a self, specifier: &'a str) -> Option<&'a str> {
+        let range = |spec: &str| aube_semver::parse_range(spec).ok();
+        match &self.own_peer {
+            OwnPeer::Saved => Some(specifier),
+            OwnPeer::MovesFrom(declared) => {
+                let ranges = range(specifier).zip(range(declared));
+                let still_holds = ranges.is_some_and(|(new, old)| new.intersects(&old));
+                Some(if still_holds { declared } else { specifier })
+            }
+            OwnPeer::Stays => None,
         }
     }
 }
 
-/// Save `name` as `specifier` in the section it belongs to and drop it from the
-/// others. An entry in `peerDependencies` stays: it is what the project asks of
-/// its own dependents. Beside a dev dependency npm moves it only where the new
-/// range has nothing in common with it.
+/// Save `name` as `specifier` where it belongs, and say where that is.
 pub(super) fn place(
     manifest: &mut PackageJson,
     name: &str,
     specifier: String,
     opts: &AddManifestOptions,
-) {
-    let Placement { section, peer } = Placement::of(manifest, name, opts);
-    let still_holds = |declared: &String| {
-        let range = |spec: &str| aube_semver::parse_range(spec).ok();
-        let ranges = range(&specifier).zip(range(declared));
-        ranges.is_some_and(|(new, declared)| new.intersects(&declared))
-    };
-    let declared = manifest.peer_dependencies.get(name);
-    let stays = section.is_some() && !opts.save_peer && declared.is_some_and(still_holds);
-    if peer && !stays {
-        manifest
-            .peer_dependencies
-            .insert(name.to_string(), specifier.clone());
-    }
-    manifest.dependencies.remove(name);
-    manifest.dev_dependencies.remove(name);
-    manifest.optional_dependencies.remove(name);
-    let Some(section) = section else { return };
-    match section {
-        DepType::Production => &mut manifest.dependencies,
-        DepType::Dev => &mut manifest.dev_dependencies,
-        DepType::Optional => &mut manifest.optional_dependencies,
-    }
-    .insert(name.to_string(), specifier);
+) -> Placement {
+    let placement = Placement::of(manifest, name, opts);
+    placement.save(manifest, name, specifier);
+    placement
 }
 
 #[cfg(test)]
