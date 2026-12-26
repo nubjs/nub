@@ -171,7 +171,7 @@ impl TicketCache {
     }
 
     /// Persist the in-memory cache to disk. Atomic via
-    /// `aube_util::fs_atomic::atomic_write`.
+    /// `aube_util::fs_atomic::atomic_write_private`, as a ticket resumes a session.
     pub fn save(&self) -> std::io::Result<()> {
         if is_disabled() {
             return Ok(());
@@ -183,17 +183,7 @@ impl TicketCache {
             entries: inner.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
         };
         let bytes = serde_json::to_vec(&payload).map_err(std::io::Error::other)?;
-        crate::fs_atomic::atomic_write(&self.path, &bytes)?;
-        // Tighten POSIX perms after the atomic rename so ticket bytes
-        // are not world-readable. Windows inherits the parent ACL,
-        // which already restricts %LOCALAPPDATA% to the user; nothing
-        // to do there.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o600));
-        }
-        Ok(())
+        crate::fs_atomic::atomic_write_private(&self.path, &bytes)
     }
 
     /// Total ticket count across all hosts (for diagnostics).

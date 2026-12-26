@@ -58,6 +58,7 @@ Nub reads what the project's package manager reads.
 - **Logins in `_auth`** count in a project on pnpm 11.10 or later, for an install and for `nub publish`. [[vendor/aube/crates/aube-registry/src/config/saved_logins.rs#SavedLogins]] reads them. A value that pnpm refuses stops the command, and the error names the entry by its host and doesn't show the value.
 - **`npm_config_registry`** comes before a login in `config.yaml`. Nub reads that variable in every project.
 - **`nub login`, `nub logout`, and `nub config set --global`** edit the `.npmrc` that an install reads as the user's. [[vendor/aube/crates/aube/src/commands/npmrc.rs#user_npmrc_path]] names it. In a pnpm project `PNPM_CONFIG_USERCONFIG` counts too. pnpm's files are never edited, and `nub logout` names them if they have a login for the same registry.
+- **A saved login is for the file's owner alone** from the first byte on, through [[vendor/aube/crates/aube-util/src/fs_atomic.rs#atomic_write_private]]. On a file system that keeps no permissions it's saved with a warning, as npm saves one there too.
 
 ## Changelog
 
