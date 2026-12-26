@@ -836,9 +836,19 @@ pub(super) fn parse_berry_str(
 
     // A direct npm alias (`choice: npm:is-odd@1.0.0`) resolves to the real
     // package's block as well; point it at an alias-keyed package, as the
-    // transitive edges above are, so the linker installs it under its alias.
+    // transitive edges above are, so the linker installs it under its alias. One of
+    // a workspace is a link to its folder: the linker finds a sibling by its own name.
     for deps in importers.values_mut() {
         for dep in deps.iter_mut() {
+            let own_name = dep.dep_path.strip_prefix(dep.name.as_str());
+            if let Some(dir) = workspace_dirs.get(&dep.dep_path)
+                && !own_name.is_some_and(|version| version.starts_with('@'))
+            {
+                let link = super::workspace_link_package(&dep.name, dir);
+                dep.dep_path.clone_from(&link.dep_path);
+                packages.insert(link.dep_path.clone(), link);
+                continue;
+            }
             let Some(real) = packages.get(&dep.dep_path) else {
                 continue;
             };

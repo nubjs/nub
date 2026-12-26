@@ -8,7 +8,9 @@
 use crate::io::{ParseOptions, atomic_write_lockfile, parse_one, read_lockfile};
 use crate::{DirectDep, DriftStatus, Error, LockfileGraph, LockfileKind, NpmNode, Projects};
 use aube_manifest::PackageJson;
-use aube_util::pkg::{PlainRanges, range_binds_member, workspace_alias_target};
+use aube_util::pkg::{
+    NpmSpec, PlainRanges, parse_npm_spec, range_binds_member, workspace_alias_target,
+};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -158,8 +160,11 @@ impl LockfileGraph {
         self.bun_lockfile_version.is_some()
             && !self.importers.contains_key(importer)
             && rows.any(|row| {
-                manifest.name.as_ref() == Some(&row.name)
-                    && row.specifier.as_deref().is_some_and(is_too_old_or_new)
+                let asked = row.specifier.as_deref();
+                asked.is_some_and(|range| {
+                    let (package, range) = asked_package(&row.name, range);
+                    manifest.name.as_deref() == Some(package) && is_too_old_or_new(range)
+                })
             })
     }
 
@@ -339,6 +344,15 @@ pub fn project_label(importer: &str) -> &str {
     match importer {
         "." => "the root project",
         importer => importer,
+    }
+}
+
+/// The package of the registry that `key: range` asks for, and in which range.
+fn asked_package<'a>(key: &'a str, range: &'a str) -> (&'a str, &'a str) {
+    match parse_npm_spec(range) {
+        Some(NpmSpec::Alias { name, range }) => (name, range.unwrap_or("*")),
+        Some(NpmSpec::Range(range)) => (key, range),
+        None => (key, range),
     }
 }
 

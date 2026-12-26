@@ -2223,6 +2223,69 @@ fn an_npm_lockfile_lists_a_package_s_dependency_that_a_member_meets() {
     assert_eq!(project.load("odd"), "member");
 }
 
+/// Bun goes by one rule for what a project and what a registry package depends on: a member
+/// that meets the range is linked, and the registry isn't asked.
+#[test]
+fn a_package_s_dependency_links_the_member_in_a_bun_project() {
+    let wants = |spec, dependencies| Package {
+        spec,
+        dependencies,
+        source: "module.exports = require('ui');",
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        wants("ranged@1.0.0", &["ui@^1.0.0"]),
+        wants("any@1.0.0", &["ui@*"]),
+        wants("newer@1.0.0", &["ui@^2.0.0"]),
+        Package {
+            spec: "ui@2.0.0",
+            source: "module.exports = 'registry';",
+            ..Default::default()
+        },
+        Package {
+            spec: "extra@1.0.0",
+            ..Default::default()
+        },
+    ]);
+    let linking = ["ranged@1.0.0", "any@1.0.0"];
+    for (bun, linker) in [
+        ("bun@1.5.0", "isolated"),
+        ("bun@1.5.0", "hoisted"),
+        ("bun@1.3.14", "isolated"),
+    ] {
+        let case = format!("{bun}, {linker}");
+        let project = ui_workspace(&registry, bun, "", "1.0.0");
+        project.write(
+            "bunfig.toml",
+            &format!("[install]\nlinker = \"{linker}\"\n"),
+        );
+        let app = json!({ "name": "app", "dependencies": ranges(&linking) });
+        project.write("packages/app/package.json", &app.to_string());
+        project.write(
+            "packages/app/index.js",
+            "module.exports = [require('ranged'), require('any')].join();",
+        );
+        let _ = std::fs::remove_dir_all(&project.home);
+        registry.asked();
+        project.nub(&["install"]);
+        project.member("app").nub(&["add", "extra@1.0.0"]);
+        let asked = registry.asked();
+        assert!(!asked.contains(&"/ui".to_string()), "{case}: {asked:?}");
+        for command in ["ci", "install"] {
+            project.nub_outside_ci(&[command]);
+            let loaded = project.load("./packages/app");
+            assert_eq!(loaded, "member,member", "{case}, {command}");
+        }
+
+        project.member("app").nub(&["add", "newer@1.0.0"]);
+        project.write(
+            "packages/app/index.js",
+            "module.exports = require('newer');",
+        );
+        assert_eq!(project.load("./packages/app"), "registry", "{case}");
+    }
+}
+
 /// npm, pnpm and Bun save the URL as typed, under the name in the archive.
 #[test]
 fn add_takes_a_tarball_s_url() {
@@ -16765,7 +16828,7 @@ fn a_plain_range_links_a_member_with_the_name_of_the_root() {
 /// An update of every project hands the resolver the root after the projects that it depends
 /// on, and npm links a `file:` directory as one more project. Neither takes the place of a
 /// member with its name, also where the registry's copy of the member's version is installed,
-/// which `plugin` gets under Bun's rules and Nub's. npm has the member at the top for it.
+/// which `plugin` gets under Nub's rules. npm and Bun give it the member.
 #[test]
 fn a_member_comes_before_the_root_or_a_directory_of_its_name() {
     let package = |spec, dependencies, peers, source| Package {
@@ -16799,10 +16862,10 @@ fn a_member_comes_before_the_root_or_a_directory_of_its_name() {
             project.nub(args);
             let loaded = project.load("./packages/app");
             let context = format!("{manager}, {args:?}, {root}");
-            let for_plugin = if manager.starts_with("npm") {
-                "member"
-            } else {
+            let for_plugin = if manager.starts_with("nub") {
                 "registry"
+            } else {
+                "member"
             };
             assert_eq!(loaded, format!("member,{for_plugin},member"), "{context}");
         }
@@ -22045,6 +22108,83 @@ fn add_links_the_member_under_an_alias() {
         project.nub(&["install", "--frozen-lockfile"]);
         assert_eq!(project.load("card"), gets, "{case}, frozen");
     }
+}
+
+/// Bun links the member that has the name of the aliased package, for a project and for a
+/// registry package. For the others, `npm:` is the registry's.
+#[test]
+fn an_alias_links_the_member_it_names_in_a_bun_project() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "plugin@1.0.0",
+            dependencies: &["card@npm:ui@^1.0.0"],
+            source: "module.exports = require('card');",
+            ..Default::default()
+        },
+        Package {
+            spec: "ui@1.1.0",
+            source: "module.exports = 'registry';",
+            ..Default::default()
+        },
+    ]);
+    let bun = "bun@1.5.0";
+    let alias = |spec: &str| json!({ "card": spec });
+    for (manager, dependencies, gets) in [
+        (bun, alias("npm:ui@^1.0.0"), "member"),
+        (bun, alias("npm:ui"), "member"),
+        (bun, alias("npm:ui@*"), "member"),
+        (bun, alias("npm:ui@^1.1.0"), "registry"),
+        (bun, alias("npm:ui@latest"), "registry"),
+        (bun, json!({ "plugin": "1.0.0" }), "member"),
+        ("npm@12.2.0", alias("npm:ui@^1.0.0"), "registry"),
+        ("pnpm@12.30.1", alias("npm:ui@^1.0.0"), "registry"),
+        ("nub@1.0.0", alias("npm:ui@^1.0.0"), "registry"),
+    ] {
+        let source = dependencies.as_object().unwrap().keys().next().unwrap();
+        for dir in ["packages/app", "."] {
+            let case = format!("{manager}, {dependencies}, {dir}");
+            let project = ui_workspace(&registry, manager, "", "1.0.0");
+            let file = format!("{dir}/package.json");
+            let mut manifest = match dir {
+                "." => serde_json::from_str(&project.read("package.json")).unwrap(),
+                _ => json!({ "name": "app" }),
+            };
+            manifest["dependencies"] = dependencies.clone();
+            project.write(&file, &manifest.to_string());
+            project.write("packages/app/index.js", "");
+            project.write(
+                &format!("{dir}/index.js"),
+                &format!("module.exports = require('{source}');"),
+            );
+            for command in ["install", "ci"] {
+                project.nub(&[command]);
+                assert_eq!(project.load(&format!("./{dir}")), gets, "{case}, {command}");
+            }
+        }
+    }
+
+    // Out of the range, the member makes way for the registry's.
+    let project = ui_workspace(&registry, bun, "", "1.0.0");
+    let app = json!({ "name": "app", "dependencies": alias("npm:ui@^1.0.0") });
+    project.write("packages/app/package.json", &app.to_string());
+    project.write("packages/app/index.js", "module.exports = require('card');");
+    project.nub(&["install"]);
+    let ui = json!({ "name": "ui", "version": "2.0.0" });
+    project.write("packages/ui/package.json", &ui.to_string());
+    let stderr = one_line(&project.nub_fails(&["ci"]));
+    assert!(stderr.contains("ERR_NUB_OUTDATED_LOCKFILE"), "{stderr}");
+    project.nub_outside_ci(&["install"]);
+    assert_eq!(project.load("./packages/app"), "registry");
+
+    // And the other way round.
+    project.write(
+        "packages/ui/package.json",
+        &ui.to_string().replace("2.0.0", "1.0.0"),
+    );
+    let stderr = one_line(&project.nub_fails(&["ci"]));
+    assert!(stderr.contains("ERR_NUB_OUTDATED_LOCKFILE"), "{stderr}");
+    project.nub_outside_ci(&["install"]);
+    assert_eq!(project.load("./packages/app"), "member");
 }
 
 /// pnpm 10 and 11 link the sibling whatever `workspace:` range asks for it. pnpm 12
@@ -29664,8 +29804,10 @@ fn an_install_takes_a_lockfile_that_bun_left_a_project_out_of() {
         spec,
         ..Default::default()
     }));
-    let locked = |manager: &str, section: &str, member: &str| {
-        let root = json!({ section: { "leaf": "^1.0.0" } });
+    let plain = json!({ "leaf": "^1.0.0" });
+    let alias = json!({ "card": "npm:leaf@^1.0.0" });
+    let locked = |manager: &str, section: &str, asks: &Value, member: &str| {
+        let root = json!({ section: asks });
         let project = registry.workspace(manager, &root, &[(member, json!({}))]);
         project.nub(&["install"]);
         project
@@ -29678,15 +29820,19 @@ fn an_install_takes_a_lockfile_that_bun_left_a_project_out_of() {
         project.write("packages/new/package.json", &manifest.to_string());
     };
     let nothing = json!({});
-    for section in ["dependencies", "peerDependencies"] {
-        let project = locked("bun@1.4.0", section, "one");
+    for (section, asks) in [
+        ("dependencies", &plain),
+        ("peerDependencies", &plain),
+        ("dependencies", &alias),
+    ] {
+        let project = locked("bun@1.4.0", section, asks, "one");
         let lockfile = project.read("bun.lock");
         for (declared, warns) in [
             (&nothing, false),
             (&json!({ "dependencies": { "other": "1.0.0" } }), true),
             (&json!({ "peerDependencies": { "other": "1.0.0" } }), true),
         ] {
-            let case = format!("{section}, {declared}");
+            let case = format!("{section}, {asks}, {declared}");
             add(&project, "leaf", "2.0.0", declared);
             let said = project.nub_outside_ci(&["install", "--frozen-lockfile"]);
             let warning = "packages/new is not in bun.lock";
@@ -29706,7 +29852,7 @@ fn an_install_takes_a_lockfile_that_bun_left_a_project_out_of() {
         ("npm@12.2.3", "dependencies", "one", "leaf", "2.0.0"),
     ] {
         let case = format!("{manager}, {section}, {member}, {name}@{version}");
-        let project = locked(manager, section, member);
+        let project = locked(manager, section, &plain, member);
         if member == name {
             let moved = project.dir.join("packages/new");
             std::fs::rename(project.dir.join("packages/leaf"), moved).unwrap();

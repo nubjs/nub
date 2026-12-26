@@ -5428,7 +5428,7 @@ fn test_berry_member_links_workspace_sibling() {
     for (member, body) in [
         (
             "app",
-            r#"{ "name": "@x/app", "version": "1.0.0", "dependencies": { "@x/utils": "workspace:*", "@x/lib": "2.0.0" } }"#,
+            r#"{ "name": "@x/app", "version": "1.0.0", "dependencies": { "@x/utils": "workspace:*", "@x/lib": "2.0.0", "tools": "npm:@x/utils@^1.0.0" } }"#,
         ),
         ("utils", r#"{ "name": "@x/utils", "version": "1.0.0" }"#),
         ("lib", r#"{ "name": "@x/lib", "version": "2.0.0" }"#),
@@ -5450,6 +5450,7 @@ fn test_berry_member_links_workspace_sibling() {
   dependencies:
     "@x/lib": "npm:2.0.0"
     "@x/utils": "workspace:*"
+    tools: "npm:@x/utils@^1.0.0"
   languageName: unknown
   linkType: soft
 
@@ -5459,7 +5460,7 @@ fn test_berry_member_links_workspace_sibling() {
   languageName: unknown
   linkType: soft
 
-"@x/utils@workspace:*, @x/utils@workspace:packages/utils":
+"@x/utils@workspace:*, @x/utils@workspace:packages/utils, tools@npm:@x/utils@^1.0.0":
   version: 0.0.0-use.local
   resolution: "@x/utils@workspace:packages/utils"
   languageName: unknown
@@ -5490,17 +5491,24 @@ fn test_berry_member_links_workspace_sibling() {
         "a workspace-sibling dep must NOT have a packages entry"
     );
     assert!(graph.importers.contains_key("packages/utils"));
+    // The linker looks for a sibling called `tools` where there is no such entry.
+    let aliased = app.iter().find(|d| d.name == "tools").unwrap();
+    assert_eq!(
+        graph.packages[&aliased.dep_path].local_source,
+        Some(LocalSource::Link("packages/utils".into()))
+    );
 
     // Converted, each sibling is a link carrying the member's own range.
     let pnpm_lock = root.join("pnpm-lock.yaml");
     crate::pnpm::write(&pnpm_lock, &graph, &manifest).unwrap();
     let written = std::fs::read_to_string(&pnpm_lock).unwrap();
     for (name, specifier, dir) in [
-        ("@x/lib", "2.0.0", "lib"),
-        ("@x/utils", "workspace:*", "utils"),
+        ("'@x/lib'", "2.0.0", "lib"),
+        ("'@x/utils'", "workspace:*", "utils"),
+        ("tools", "npm:@x/utils@^1.0.0", "utils"),
     ] {
         let entry =
-            format!("'{name}':\n        specifier: {specifier}\n        version: link:../{dir}\n");
+            format!("{name}:\n        specifier: {specifier}\n        version: link:../{dir}\n");
         assert!(
             written.contains(&entry),
             "{name} must convert to {entry:?}:\n{written}"

@@ -331,6 +331,32 @@ fn order_reaches_through_projects_outside_the_selection() {
     );
 }
 
+/// Bun links the project that has the name of the aliased package, in the range that the
+/// alias asks for.
+#[test]
+fn an_alias_in_a_bun_workspace_is_an_edge_to_the_project_of_its_package() {
+    for (spec, plain_ranges, edge) in [
+        ("npm:ui@^1.0.0", PlainRanges::Members, true),
+        ("npm:ui", PlainRanges::Members, true),
+        ("npm:ui@*", PlainRanges::Members, true),
+        ("npm:ui@^2.0.0", PlainRanges::Members, false),
+        ("npm:ui@latest", PlainRanges::Members, false),
+        ("npm:ui@^1.0.0", PlainRanges::Registry, false),
+    ] {
+        let app = format!(r#"{{"name":"app","dependencies":{{"card":"{spec}"}}}}"#);
+        let projects = [("app", &*app), ("ui", r#"{"name":"ui","version":"1.0.0"}"#)];
+        for in_bun in [true, false] {
+            let linking = Linking {
+                plain_ranges,
+                bun_root: in_bun.then(PackageJson::default),
+                ..Linking::default()
+            };
+            let found = !edges(&projects, &linking, Sections::All).is_empty();
+            assert_eq!(found, edge && in_bun, "{spec}, {plain_ranges:?}, {in_bun}");
+        }
+    }
+}
+
 /// Bun links the project that a peer names whatever its version, unless the root has
 /// another package of that name.
 #[test]
