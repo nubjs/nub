@@ -50,7 +50,7 @@ use bind::{Binding, Reached};
 pub use database::DatabasePeers;
 use own::{OwnDependency, OwnPeers};
 pub(crate) use own::{peers_in_scope, restore_own_peers, take_own_peers};
-pub(crate) use recorded::{RecordedPeers, keeps_provider};
+pub(crate) use recorded::{PeerVersions, RecordedPeers, keeps_provider};
 pub use root_path::lends_own_paths;
 pub(crate) use root_path::{OwnPath, names_a_path};
 use root_path::{is_shared, own_path_of, own_paths};
@@ -215,12 +215,20 @@ pub(crate) fn hoist_picked_peers(
 /// Leaves everything else about the graph untouched — no packages are
 /// added or removed, only importer entries grow.
 pub fn hoist_auto_installed_peers(
+    graph: LockfileGraph,
+    options: &PeerContextOptions,
+) -> (LockfileGraph, AutoInstalledPeers) {
+    hoist_required_peers(graph, AutoInstalledPeers::new(), options)
+}
+
+/// [`hoist_auto_installed_peers`] beside those that were `hoisted` before.
+pub(crate) fn hoist_required_peers(
     mut graph: LockfileGraph,
+    mut hoisted: AutoInstalledPeers,
     options: &PeerContextOptions,
 ) -> (LockfileGraph, AutoInstalledPeers) {
     let hoisting = options.hoisting;
-    let mut hoisted_names: AutoInstalledPeers = BTreeMap::new();
-    let root_deps = options.offered_by_root(&graph);
+    let root_deps = options.offered_by_root(&graph, &hoisted);
     let importer_paths: Vec<String> = graph.importers.keys().cloned().collect();
     let packages = graph.packages.values();
     let packages = packages.filter(|pkg| is_shared(options.root_path_peers, &graph, pkg));
@@ -381,17 +389,15 @@ pub fn hoist_auto_installed_peers(
                 additions.len(),
                 importer_path
             );
-            hoisted_names.insert(
-                importer_path.clone(),
-                additions.iter().map(|d| d.name.clone()).collect(),
-            );
+            let names = hoisted.entry(importer_path.clone()).or_default();
+            names.extend(additions.iter().map(|d| d.name.clone()));
             if let Some(deps) = graph.importers.get_mut(&importer_path) {
                 deps.extend(additions);
                 deps.sort_by(|a, b| a.name.cmp(&b.name));
             }
         }
     }
-    (graph, hoisted_names)
+    (graph, hoisted)
 }
 
 /// The packages that can stand in for a missing peer, by the name they are installed under.
@@ -514,10 +520,15 @@ pub(crate) fn hoist_missing_peers(
     let mut found = FoundPeers::new();
     loop {
         let path = Binding::new(&graph, hoisted, &path_probe, None);
+        let round = HoistingRound {
+            graph: &graph,
+            hoisted,
+            own_peers,
+            recorded,
+            options,
+        };
         let hoistable = |missing: MissingPeers, left_out: &FxHashSet<&str>, optional| {
-            hoistable_peers(
-                &graph, missing, left_out, optional, own_peers, recorded, options,
-            )
+            hoistable_peers(&round, missing, left_out, optional)
         };
         let missing = missing_peers(&path, false, options);
         let mut additions = found_before(&graph, &found, &missing);
@@ -582,18 +593,31 @@ fn found_before(
     additions
 }
 
+struct HoistingRound<'a, 'g> {
+    graph: &'a LockfileGraph,
+    /// What the rounds before gave the importers.
+    hoisted: &'a AutoInstalledPeers,
+    own_peers: &'a OwnPeers,
+    recorded: Option<&'a RecordedPeers<'g>>,
+    options: &'a PeerContextOptions,
+}
+
 /// One round of [`hoist_missing_peers`]: what each importer can hoist of its `missing`
 /// peers, which are `optional` or else required, from the packages of `graph` that aren't
 /// [`left_out`](Binding::left_out).
 fn hoistable_peers(
-    graph: &LockfileGraph,
+    round: &HoistingRound<'_, '_>,
     missing: MissingPeers,
     left_out: &FxHashSet<&str>,
     optional: bool,
-    own_peers: &OwnPeers,
-    recorded: Option<&RecordedPeers<'_>>,
-    options: &PeerContextOptions,
 ) -> BTreeMap<String, Vec<DirectDep>> {
+    let HoistingRound {
+        graph,
+        hoisted,
+        own_peers,
+        recorded,
+        options,
+    } = *round;
     let kept = graph
         .packages
         .iter()
@@ -601,20 +625,14 @@ fn hoistable_peers(
     let kept = kept.map(|(_, pkg)| pkg);
     let kept = kept.filter(|pkg| is_shared(options.root_path_peers, graph, pkg));
     let providers = peer_candidates(kept, options.hoisting);
-    let direct_versions = |deps: &[DirectDep]| -> FxHashMap<String, String> {
-        deps.iter()
-            .filter_map(|d| {
-                let pkg = graph.packages.get(&d.dep_path)?;
-                Some((d.name.clone(), pkg.version.clone()))
-            })
-            .collect()
+    let version_of = |d: &DirectDep| {
+        let pkg = graph.packages.get(&d.dep_path)?;
+        Some((d.name.clone(), pkg.version.clone()))
     };
-    let root_versions = graph
-        .importers
-        .get(".")
-        .map(|deps| direct_versions(deps))
-        .unwrap_or_default();
-    let root_deps = options.offered_by_root(graph);
+    // For a candidate's own peers, what the root got for its packages counts as well.
+    let of_root = graph.importers.get(".").into_iter().flatten();
+    let root_versions: FxHashMap<String, String> = of_root.filter_map(version_of).collect();
+    let root_deps = options.offered_by_root(graph, hoisted);
     let root_paths = own_paths(options.root_path_peers, graph);
     let root_paths: FxHashSet<&str> = root_paths
         .filter(|_| options.resolve_from_workspace_root)
@@ -624,9 +642,7 @@ fn hoistable_peers(
     for (importer_path, missing) in missing {
         let direct_deps = graph.importers.get(importer_path);
         let mut provided = root_versions.clone();
-        provided.extend(direct_versions(
-            direct_deps.map(Vec::as_slice).unwrap_or_default(),
-        ));
+        provided.extend(direct_deps.into_iter().flatten().filter_map(version_of));
         let recorded = recorded.filter(|it| optional && it.come_first() && !missing.is_empty());
         let recorded = recorded.map(|it| it.of_project_in(graph, importer_path));
         for (peer, ranges) in missing {

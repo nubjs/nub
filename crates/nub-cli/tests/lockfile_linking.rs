@@ -8347,6 +8347,94 @@ fn a_range_in_a_pnpm_project_takes_the_version_its_pnpm_gives_it() {
     }
 }
 
+/// pnpm installs a peer that a project misses in a range that suits all of its packages, up to
+/// pnpm 11 also those that can do without it. It stays with the lockfile, and an `update` goes
+/// by the project: one that names the peer raises it from 11.28 on, one that names nothing
+/// since pnpm 12.
+#[test]
+fn a_missing_peer_suits_the_whole_project_and_goes_up_with_an_update_as_in_pnpm() {
+    let compiler = |spec, source| Package {
+        spec,
+        source,
+        ..Default::default()
+    };
+    let checks = |spec, peers| Package {
+        spec,
+        peers,
+        source: "module.exports = require('compiler')",
+        ..Default::default()
+    };
+    let bundles = |spec, manifest| Package {
+        spec,
+        manifest,
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        compiler("compiler@1.1.0", "module.exports = '1.1.0'"),
+        compiler("compiler@1.2.0", "module.exports = '1.2.0'"),
+        compiler("compiler@2.0.0", "module.exports = '2.0.0'"),
+        checks("checks@1.0.0", &["compiler@>=1.0.0"]),
+        checks("checks-1@1.0.0", &["compiler@^1.0.0"]),
+        bundles(
+            "bundles-1@1.0.0",
+            r#"{ "peerDependencies": { "compiler": "^1.0.0" },
+                "peerDependenciesMeta": { "compiler": { "optional": true } } }"#,
+        ),
+        bundles(
+            "bundles-3@1.0.0",
+            r#"{ "peerDependencies": { "compiler": "^3.0.0 || ~1.3.0" },
+                "peerDependenciesMeta": { "compiler": { "optional": true } } }"#,
+        ),
+    ]);
+    let project_of = |pnpm: &str, deps: &[&str]| {
+        let project = registry.project();
+        project.depend_on(&format!("pnpm@{pnpm}"), ranges(deps).into());
+        let stderr = project.nub_outside_ci(&["install"]);
+        (project, stderr)
+    };
+    let update = ["update"].as_slice();
+    let whole = ["update", "--depth", "0"].as_slice();
+    let named = ["update", "compiler"].as_slice();
+    let parent = ["update", "checks"].as_slice();
+    for (pnpm, narrowed, updates) in [
+        ("10.34.10", "1.2.0", [(update, "1.1.0"), (named, "1.1.0")]),
+        ("11.29.1", "1.2.0", [(update, "1.1.0"), (named, "1.2.0")]),
+        ("12.30.1", "2.0.0", [(update, "1.2.0"), (named, "1.2.0")]),
+    ] {
+        let (project, _) = project_of(pnpm, &["bundles-1@1.0.0", "checks@1.0.0"]);
+        assert_eq!(project.load("checks"), narrowed, "{pnpm}");
+        // No version suits both, so the one that needs it decides, and that isn't worth a word.
+        let (project, stderr) = project_of(pnpm, &["bundles-3@1.0.0", "checks-1@1.0.0"]);
+        assert_eq!(project.load("checks-1"), "1.2.0", "{pnpm}");
+        assert!(!stderr.contains("skipping optional"), "{pnpm}: {stderr}");
+
+        let raised_by_all = updates[0].1;
+        let updates = updates.into_iter();
+        for (update, expected) in updates.chain([(whole, raised_by_all), (parent, "1.1.0")]) {
+            let both = ["checks@1.0.0", "checks-1@1.0.0"];
+            let (project, _) = project_of(pnpm, &[&both[..], &["compiler@1.1.0"]].concat());
+            project.depend_on(&format!("pnpm@{pnpm}"), ranges(&both).into());
+            project.nub_outside_ci(&["install"]);
+            assert_eq!(project.load("checks"), "1.1.0", "{pnpm}");
+            project.nub_outside_ci(update);
+            let case = format!("{pnpm}, nub {update:?}");
+            assert_eq!(project.load("checks"), expected, "{case}");
+            assert_eq!(project.load("checks-1"), expected, "{case}");
+        }
+
+        // A version that the lockfile has is taken without a question.
+        let (project, _) = project_of(pnpm, &["compiler@1.1.0"]);
+        project.depend_on(&format!("pnpm@{pnpm}"), ranges(&["checks@1.0.0"]).into());
+        std::fs::remove_dir_all(project.home.join(".cache/nub")).unwrap();
+        registry.asked();
+        project.nub_outside_ci(&["install"]);
+        assert_eq!(project.load("checks"), "1.1.0", "{pnpm}");
+        let asked = registry.asked();
+        let is_asked = ["/checks", "/compiler"].map(|path| asked.iter().any(|it| it == path));
+        assert_eq!(is_asked, [true, false], "{pnpm}: {asked:?}");
+    }
+}
+
 /// From 11.22 on, pnpm edits its lockfile where that has all that the projects ask for now,
 /// and moves nothing else. Any other pnpm resolves, which gives `wants` the project's version.
 #[test]

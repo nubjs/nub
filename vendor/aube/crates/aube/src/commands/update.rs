@@ -1100,9 +1100,22 @@ impl<'a> Update<'a> {
                     kept.remove(&frame(pkg));
                 }
             }
+            // A peer that the project misses has nothing above it. pnpm raises the ones that
+            // are named, and since 12 all if nothing is, however deep an update goes.
+            let engine = aube_util::engine_context();
+            let raises_named = engine.pnpm_has_change((28, 0), (0, 0));
+            let raises_all = update_all && !args.interactive && !args.dev;
+            let raises_all = raises_all && engine.pnpm_reaches((12, 0, 0));
+            let mut missing = indirect_arg_names.clone();
+            missing.retain(|name| raises_named && !settled.contains(name));
+            let declared: BTreeSet<String> = (all_direct_keys.iter().copied())
+                .chain(manifest.peer_dependencies.keys().map(String::as_str))
+                .map(str::to_string)
+                .collect();
             let (depth, ignored) = (self.depth, ignored_updates);
             std::sync::Arc::new(move |name, above| match above.last() {
-                None => direct.contains(name),
+                None if declared.contains(name) => direct.contains(name),
+                None => raises_all && !ignored.matches(name) || missing.contains(name),
                 Some(_) if ignored.matches(name) || settled.contains(name) => false,
                 Some(parent) => {
                     named.contains(name)

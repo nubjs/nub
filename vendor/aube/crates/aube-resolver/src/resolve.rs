@@ -8,9 +8,11 @@ pub use driver::set_manifest_fields;
 use crate::asked::Overrides;
 use crate::local_source::{importer_specifier, is_non_registry_specifier};
 use crate::manifest_rewrite::rewrite_projects;
-use crate::peer_context::{PickedPeers, ProjectCopies, hoist_missing_peers, hoist_picked_peers};
+use crate::peer_context::{
+    PickedPeers, ProjectCopies, hoist_missing_peers, hoist_picked_peers, hoist_required_peers,
+};
 use crate::semver_util::version_satisfies;
-use crate::{Error, FxHashMap, PeerContextOptions, Resolver, catalog, hoist_auto_installed_peers};
+use crate::{Error, FxHashMap, PeerContextOptions, Resolver, catalog};
 use aube_lockfile::npm::JudgedFinds;
 use aube_lockfile::{
     DirectDep, LocalSource, LockedPackage, LockfileGraph, ProjectFold, SectionPrecedence,
@@ -495,17 +497,13 @@ impl Resolver {
         // installed for the first project that misses it, and the rest take it
         // from the graph.
         let recorded = self.recorded_peers(existing);
+        let recorded = recorded.map(|recorded| recorded.beside(picked_peers));
         let recorded = recorded.as_ref();
-        let mut auto_installed_peers = hoist_picked_peers(&mut canonical, picked_peers);
-        let hoisted = if self.auto_install_peers {
-            let (hoisted, installed) = hoist_auto_installed_peers(canonical, &peer_options);
-            for (project, peers) in installed {
-                let of_project = auto_installed_peers.entry(project).or_default();
-                of_project.extend(peers);
-            }
-            hoisted
+        let picked = hoist_picked_peers(&mut canonical, picked_peers);
+        let (hoisted, auto_installed_peers) = if self.auto_install_peers {
+            hoist_required_peers(canonical, picked, &peer_options)
         } else {
-            canonical
+            (canonical, picked)
         };
 
         // Third pass: compute peer-context suffixes for every reachable

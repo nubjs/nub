@@ -594,6 +594,9 @@ mod remote_tarball_tests;
 mod optional_peer_tests;
 
 #[cfg(test)]
+mod project_peer_tests;
+
+#[cfg(test)]
 mod root_path_tests;
 
 #[cfg(test)]

@@ -13,7 +13,7 @@ const RELEASES: [&str; 8] = [
     "10.34.10", "11.0.0", "11.27.1", "11.28.0", "11.29.1", "12.0.0", "12.7.0", "12.30.1",
 ];
 
-type Projects = &'static [(&'static str, &'static [(&'static str, &'static str)])];
+pub(super) type Projects = &'static [(&'static str, &'static [(&'static str, &'static str)])];
 
 /// What is installed when the lockfile is written, if there is one, then what the projects
 /// ask for now, and the minor version of `util` that `wants` (or else the project `b`)
@@ -666,8 +666,9 @@ const REQUIRED: &[RequiredRow] = &[
     (
         "a lower one stays",
         &[("pins-1", "1.0.0"), ("pins-2", "1.0.0")],
+        // Up to 11.28.11 and 12.19, pnpm takes this out of the lockfile without a resolve.
         &[("pins-1", "1.0.0")],
-        ["2/2 2/2 2/2 2/1 1/1 2/2 2/1 1/1 1/1 1/1"; 2],
+        ["2/2 2/2 2/2 1/1 1/1 2/2 1/1 1/1 1/1 1/1"; 2],
     ),
     (
         "a lower one stays and is asked for again",
@@ -678,8 +679,9 @@ const REQUIRED: &[RequiredRow] = &[
     (
         "a package has a lower one of its own",
         &[("brings", "1.0.0"), ("pins-1", "1.0.0")],
+        // As above.
         &[("brings", "1.0.0")],
-        ["1/1 1/1 1/1 1/0 0/0 1/1 1/0 0/0 0/0 0/0"; 2],
+        ["1/1 1/1 1/1 0/0 0/0 1/1 0/0 0/0 0/0 0/0"; 2],
     ),
 ];
 
@@ -999,11 +1001,19 @@ pub(super) fn resolver_of(
         .with_version_weights(Some(weights))
 }
 
-async fn resolve(
-    mut resolver: Resolver,
+pub(super) async fn resolve(
+    resolver: Resolver,
     projects: &[(&str, Vec<(&str, &str)>)],
     locked: Option<&LockfileGraph>,
 ) -> LockfileGraph {
+    try_resolve(resolver, projects, locked).await.unwrap()
+}
+
+pub(super) async fn try_resolve(
+    mut resolver: Resolver,
+    projects: &[(&str, Vec<(&str, &str)>)],
+    locked: Option<&LockfileGraph>,
+) -> Result<LockfileGraph, Error> {
     let mut manifests = Vec::new();
     if projects.iter().all(|(path, _)| *path != ".") {
         manifests.push((".".to_string(), manifest(&[])));
@@ -1034,7 +1044,6 @@ async fn resolve(
             &aube_workspace::Members::default(),
         )
         .await
-        .unwrap()
 }
 
 async fn install(
@@ -1046,7 +1055,7 @@ async fn install(
 }
 
 /// What `aube dedupe` starts from: the lockfile gives versions, and no edges.
-fn lockfile_gives_versions(resolver: Resolver, locked: &LockfileGraph) -> Resolver {
+pub(super) fn lockfile_gives_versions(resolver: Resolver, locked: &LockfileGraph) -> Resolver {
     resolver
         .with_preferred_versions(locked)
         .with_recorded_lockfile(Arc::new(locked.clone()))
@@ -1061,7 +1070,7 @@ async fn dedupe(
     resolve(resolver, projects, None).await
 }
 
-fn owned(projects: Projects) -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> {
+pub(super) fn owned(projects: Projects) -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> {
     let projects = projects.iter();
     projects
         .map(|(path, deps)| (*path, deps.to_vec()))
@@ -1158,6 +1167,7 @@ async fn a_locked_version_that_a_policy_refuses_gives_way_to_another_in_range() 
                 packument.time.insert(version.clone(), time);
             }
         }
+        packuments.retain(|(name, _)| name != "util" || policy != "unread, limit");
         packuments
     };
     let resolver = |pnpm, dedupe, policy: &str| {
@@ -1222,6 +1232,26 @@ async fn a_locked_version_that_a_policy_refuses_gives_way_to_another_in_range() 
         let deduped = resolve(deduped, &own, None).await;
         let ways = [&["util"][..], &["wants", "util"]].map(|way| minor_at(&deduped, "a", way));
         assert_eq!(ways, ["2", "1"], "{pnpm}");
+    }
+    // One that the tree has under another name is there, however new it is.
+    let aliased = [
+        ("a", vec![("needs", "1.0.0")]),
+        ("b", vec![("old", "npm:util@1.2.0")]),
+    ];
+    for pnpm in releases {
+        let fresh = resolve(resolver(pnpm, false, "limit"), &aliased, None).await;
+        let deduped = lockfile_gives_versions(resolver(pnpm, true, "limit"), &fresh);
+        let deduped = resolve(deduped, &aliased, None).await;
+        let got = [fresh, deduped].map(|graph| minor_at(&graph, "a", &["needs", "util"]));
+        assert_eq!(got, ["2", "2"], "{pnpm}");
+    }
+    // An install takes what the lockfile has, however new it is, and reads nothing about it.
+    for pnpm in releases {
+        let locked = resolve(resolver(pnpm, false, ""), &own, None).await;
+        let installed = resolver(pnpm, false, "unread, limit");
+        let installed = resolve(installed, &[("a", vec![("needs", "1.0.0")])], Some(&locked)).await;
+        let got = minor_at(&installed, "a", &["needs", "util"]);
+        assert_eq!(got, "2", "{pnpm}");
     }
     // In these releases a missing peer goes to the lockfile's version if that is higher than
     // what the tree has.
@@ -1701,7 +1731,7 @@ impl Changed {
     }
 }
 
-fn overrides(rules: &[(&str, &str)]) -> aube_util::overrides::OverrideMap {
+pub(super) fn overrides(rules: &[(&str, &str)]) -> aube_util::overrides::OverrideMap {
     let rules = rules.iter();
     rules
         .map(|(key, value)| (key.to_string(), value.to_string()))

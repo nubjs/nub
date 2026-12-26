@@ -33,6 +33,8 @@ Yarn's answer is not a choice of its own. It moves `inner` to the top of `node_m
 
 An optional peer doesn't bring a package in. pnpm binds it to an `inner` that something else installs. It takes an alias from elsewhere only where another package of the project has bound that one from its parent. npm and Bun take any, and under Yarn it finds what a required one would.
 
+The other way round, the alias tells pnpm which version of `alt` the graph has. A missing peer `alt` gets the same version, required or optional, and pnpm installs it under its own name as well.
+
 ## When the alias goes away
 
 A lockfile keeps a version that still fits, and an alias can leave one behind that belongs to another package.
@@ -64,7 +66,7 @@ A lookup by name alone would find either package, so each one also says which pa
 - Under npm's and Bun's rules a project's dependency stays on an alias that the lockfile gave it only if the same override applies now as did then. `package-lock.json` records no overrides, so one that is there counts as new, and Nub installs what it names as soon as it resolves the project again.
 - A nested override can reach a package that is resolved already, and what is below it is then resolved again. It stays the package it was, which under npm's rules isn't always the one that the second path asks for (`look_up`).
 - An edge in a lockfile gives an aliased child's version and not its package. [[vendor/aube/crates/aube-resolver/src/locked_index.rs#LockedIndex]] finds it among the locked packages, and the edge carries it from there on.
-- Under pnpm's rules a dependency that is new takes a version the lockfile has of its package, also when that is there under another name.
+- Under pnpm's rules a dependency that is new takes a version the lockfile has of its package, also when that is there under another name. So does a missing peer, from the graph or the lockfile, as in [[research/pnpm-version-choice#Which version a range takes under pnpm#Required peers that nothing provides]].
 - The search for a missing peer leaves aliases out under pnpm's rules, as [[research/pnpm-peer-copies#How many copies of a package pnpm installs#Hoisting a missing peer]] describes. A peer that an alias provided is bound again on each resolve. pnpm 11, and 12 where another version could take its place, keep it as long as the alias's package is in the tree at all, under whatever name.
 - From a `yarn.lock`, a missing peer does get an alias when no other package has the name (`peer_candidates`).
 
@@ -72,6 +74,7 @@ A lookup by name alone would find either package, so each one also says which pa
 
 Revision history.
 
+- 2026-12-25 — Added that a missing peer takes the version its package has under another name.
 - 2026-12-24 — Added what a nested override does to an alias that it reaches on a second path.
 - 2026-12-23 — Added what an override does to a project's own dependency, measured on Bun 1.5.0 and 1.3.14 and npm 11.20.
 - 2026-12-23 — Initial publication.

@@ -220,6 +220,8 @@ pub(super) struct Binding<'g> {
     /// The entries of the [`Frame::Pinned`] places, and the place of each package there.
     pinned: Vec<Entry<'g>>,
     pinned_places: FxHashMap<PackageId, PlaceId>,
+    /// The packages that something depends on, if anything is picked for a project.
+    depended_on: FxHashSet<PackageId>,
     places: Vec<Place>,
     copies: Vec<PackageCopy<'g>>,
     by_identity: FxHashMap<CopyKey<'g>, CopyId>,
@@ -383,6 +385,12 @@ impl<'g> Binding<'g> {
             .filter_map(|name| peers.get(name).copied())
             .collect();
 
+        let of_packages = packages.iter().flat_map(|package| &package.entries);
+        let of_projects = importers.iter().flat_map(|project| &project.entries);
+        let depended_on = (of_packages.chain(of_projects))
+            .filter(|entry| entry.depended_on && pins.is_some_and(Pins::has_picks))
+            .filter_map(|entry| entry.package)
+            .collect();
         let words = peer_names.len().div_ceil(64);
         let escaping = escaping_peers(&packages, words, rules.hoisting.is_pnpm());
         let mut binding = Self {
@@ -400,6 +408,7 @@ impl<'g> Binding<'g> {
             pins,
             pinned: Vec::new(),
             pinned_places: FxHashMap::default(),
+            depended_on,
             places,
             copies: Vec::new(),
             by_identity: FxHashMap::default(),
@@ -574,7 +583,9 @@ impl<'g> Binding<'g> {
             }
             if self.pins.is_some() && self.is_hoisted(provider) {
                 let locked = *locked.get_or_insert_with(|| self.locked_at(place, package));
+                let is_picked = self.is_picked(provider);
                 let pinned = locked.and_then(|locked| self.pin(package, peer, locked));
+                let pinned = pinned.filter(|place| !is_picked || self.is_depended_on(*place));
                 provider = pinned.unwrap_or(provider);
             }
             let id = if provider == place {
@@ -603,6 +614,22 @@ impl<'g> Binding<'g> {
     /// Whether `place` holds what is there for the peers of the packages below only.
     fn is_hoisted(&self, place: PlaceId) -> bool {
         !matches!(self.places[place].frame, Frame::Copy(_)) && !self.entry(place).depended_on
+    }
+
+    /// Whether `place` holds what was picked for a project in the range of all its packages.
+    fn is_picked(&self, place: PlaceId) -> bool {
+        let Frame::Importer(id) = self.places[place].frame else {
+            return false;
+        };
+        let project = self.importer_paths[id];
+        (self.pins).is_some_and(|pins| pins.is_picked(project, self.entry(place).name))
+    }
+
+    /// Whether anything depends on the package at `place`, and doesn't only have it for a
+    /// peer. pnpm goes on with no other (`lockedPeerProviderIsStable`).
+    fn is_depended_on(&self, place: PlaceId) -> bool {
+        let package = self.entry(place).package;
+        package.is_some_and(|package| self.depended_on.contains(&package))
     }
 
     /// What the lockfile has at `place`, which holds `package`.
