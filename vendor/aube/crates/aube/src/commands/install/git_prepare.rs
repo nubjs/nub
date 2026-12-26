@@ -2,7 +2,7 @@ use crate::diagnostic::IntoDiagnostic;
 use miette::{Context, miette};
 
 use super::default_trust::decide_source_build;
-use super::{FrozenMode, InstallOptions, run};
+use super::{FrozenMode, InstallOptions, own_stack, run};
 use crate::commands::LifecycleScripts;
 
 /// What an install hands down to the one that builds a git dependency.
@@ -400,26 +400,10 @@ pub(super) async fn run_git_dep_prepare(
     };
     match CHECKOUT_PREPARER.get() {
         Some(prepare) => prepare(checkout).await,
-        None => prepare_checkout_on_own_runtime(checkout, spec).await,
+        None => own_stack::run(move || prepare_checkout(checkout)).await,
     }
     .wrap_err_with(|| format!("git dep {spec}: nested install for `prepare` failed"))?;
     Ok(tarball)
-}
-
-async fn prepare_checkout_on_own_runtime(checkout: GitCheckout, spec: &str) -> miette::Result<()> {
-    // The outer install waits for these scripts too, on another thread.
-    let outer = aube_scripts::CurrentScope::capture();
-    tokio::task::spawn_blocking(move || -> miette::Result<()> {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .into_diagnostic()
-            .wrap_err("failed to build nested git prepare runtime")?
-            .block_on(outer.run(prepare_checkout(checkout)))
-    })
-    .await
-    .into_diagnostic()
-    .wrap_err_with(|| format!("git dep {spec}: nested install task failed"))?
 }
 
 /// Install `checkout` as a root of its own, run what its `prepare` runs, and

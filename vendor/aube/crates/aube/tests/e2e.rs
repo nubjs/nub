@@ -1404,6 +1404,25 @@ fn git_dep_prepare_runs_with_no_cp_on_path() {
     );
 }
 
+/// A git dependency is prepared by an install of its own, on a stack of its own. The threads
+/// that wait for it have less here than an install takes, and a third of what Tokio gives.
+#[test]
+fn git_dep_prepare_takes_no_stack_from_the_install_that_waits_for_it() {
+    let _guard = e2e_lock();
+    let sbx = Sandbox::new();
+    let url = git_repo_with_prepare(&sbx);
+    sbx.write_manifest(&format!(
+        r#"{{ "name": "consumer", "version": "0.0.0", "dependencies": {{ "prep-demo": "{url}" }},
+             "pnpm": {{ "allowBuilds": {{ "prep-demo@{url}": true }} }} }}"#
+    ));
+
+    sbx.cmd()
+        .arg("install")
+        .env("RUST_MIN_STACK", (640 * 1024).to_string())
+        .assert()
+        .success();
+}
+
 /// Offline, a git dependency comes from the cache or stops the install by its name,
 /// whichever lockfile holds it: npm's records the commit alone, Bun's seven digits of
 /// it, pnpm 10's the archive without its hash. The install that builds one is offline too.
