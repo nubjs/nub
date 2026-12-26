@@ -27090,7 +27090,30 @@ fn packages_of_npm_projects() -> Registry {
         loads("u@1.0.0", &[], "module.exports = '1.0.0';"),
         loads("u@1.1.0", &[], "module.exports = '1.1.0';"),
         loads("u@1.2.0", &[], "module.exports = '1.2.0';"),
-        package("u@2.0.0", &[]),
+        loads("u@2.0.0", &[], "module.exports = '2.0.0';"),
+        Package {
+            peers: &["u@^1.0.0"],
+            ..loads("g@1.0.0", &[], "module.exports = require('u');")
+        },
+        loads("a@1.0.0", &["g@1.0.0"], "module.exports = require('g');"),
+        package("gu@1.0.0", &["g@1.0.0", "u@^1.0.0"]),
+        loads("gu@1.1.0", &["g@1.0.0"], "module.exports = require('g');"),
+        Package {
+            peers: &["u@^2.0.0"],
+            ..loads("b@1.0.0", &[], "module.exports = require('u');")
+        },
+        package("i@1.0.0", &["b@1.0.0"]),
+        Package {
+            peers: &["u@>=1.0.0"],
+            ..loads("bu@1.0.0", &["b@1.0.0"], "module.exports = require('b');")
+        },
+        loads(
+            "cu@1.0.0",
+            &["bu@1.0.0", "u@^2.0.0"],
+            "module.exports = require('bu');",
+        ),
+        package("ib@1.0.0", &["bu@1.0.0"]),
+        package("r@1.0.0", &["u@>=1.0.0"]),
         Package {
             peers: &["o@^1.0.0"],
             meta_peers: &["o"],
@@ -27108,6 +27131,7 @@ fn packages_of_npm_projects() -> Registry {
             ..loads("h@1.0.0", &[], "module.exports = require('t');")
         },
         package("h@2.0.0", &[]),
+        package("ht@1.0.0", &["h@1.0.0", "t@>=1.0.0"]),
         package("s@1.0.0", &["t@1.0.0"]),
         package("s@2.0.0", &["t@1.1.0"]),
         loads("t@1.0.0", &["td@1.0.0"], "module.exports = '1.0.0';"),
@@ -27136,7 +27160,7 @@ fn packages_of_npm_projects() -> Registry {
         loads("v@1.0.0", &["t@^1.0.0"], "module.exports = require('t');"),
         package("v@2.0.0", &[]),
         package("x@1.0.0", &["h@1.0.0", "t@1.0.0"]),
-        package("y@1.0.0", &["h@1.0.0"]),
+        loads("y@1.0.0", &["h@1.0.0"], "module.exports = require('h');"),
         package("e@1.0.0", &[]),
         Package {
             peers: &["t@^1.0.0"],
@@ -27144,6 +27168,25 @@ fn packages_of_npm_projects() -> Registry {
         },
         package("f@1.0.0", &["e@^1.0.0"]),
         package("j@1.0.0", &["f@1.0.0"]),
+        Package {
+            peers: &["spy@1.0.0"],
+            ..package("lens@1.0.0", &[])
+        },
+        Package {
+            peers: &["spy@1.1.0"],
+            ..package("lens@1.1.0", &[])
+        },
+        Package {
+            peers: &["spy@1.0.0"],
+            ..package("zoom@1.0.0", &[])
+        },
+        package("pin@1.0.0", &["spy@1.1.0"]),
+        package("spy@1.0.0", &[]),
+        Package {
+            peers: &["lens@1.1.0", "zoom@1.1.0"],
+            meta_peers: &["lens", "zoom"],
+            ..package("spy@1.1.0", &[])
+        },
     ])
 }
 
@@ -27216,12 +27259,16 @@ impl Registry {
 impl Project {
     /// The entries of `package-lock.json` that change when the root gets the package `plain`.
     fn changed_by_adding_plain(&self) -> Vec<String> {
+        self.changed_by_adding("plain@1.0.0")
+    }
+
+    fn changed_by_adding(&self, spec: &str) -> Vec<String> {
         let packages = || -> Map<String, Value> {
             let lock: Value = serde_json::from_str(&self.read("package-lock.json")).unwrap();
             lock["packages"].as_object().unwrap().clone()
         };
         let before = packages();
-        self.nub(&["add", "-W", "plain@1.0.0"]);
+        self.nub(&["add", "-W", spec]);
         let after = packages();
         let paths: BTreeSet<&String> = before.keys().chain(after.keys()).collect();
         let changed = paths
@@ -27540,7 +27587,7 @@ fn a_copy_in_an_npm_lockfile_takes_part_in_a_change() {
 
 /// As every package manager has it, in the lockfile and in what is linked right after. With
 /// two versions of React, say, the library would call hooks on the other one. For the library
-/// of a package, npm installs a version in range beside it instead.
+/// of a package, npm installs the newest version in range beside it instead.
 #[test]
 fn a_library_goes_with_the_project_that_moves_its_peer() {
     let loads = |spec, dependencies, source| Package {
@@ -27577,9 +27624,9 @@ fn a_library_goes_with_the_project_that_moves_its_peer() {
             (&["t@2.0.0"], &["h@1.0.0", "t@1.0.0"], "h", "2.0.0"),
         ] {
             let case = format!("{file}: {root:?}, {member:?} to {to}");
-            let stays = file == "package-lock.json" && library == "x";
-            let found = if stays { "1.0.0" } else { to };
-            let old_is_locked = stays || root.contains(&"k@1.0.0");
+            let gets_its_own = file == "package-lock.json" && library == "x";
+            let found = if gets_its_own { "1.1.0" } else { to };
+            let old_is_locked = root.contains(&"k@1.0.0");
             let web = [("web", json!({ "dependencies": ranges(member) }))];
             let root = json!({ "dependencies": ranges(root) });
             let project = registry.workspace(manager, &root, &web);
@@ -27603,6 +27650,354 @@ fn a_library_goes_with_the_project_that_moves_its_peer() {
             let is_locked = lock.contains(&registry.integrity["t@1.0.0"]);
             assert_eq!(is_locked, old_is_locked, "{case}: {lock}");
         }
+    }
+}
+
+/// As npm 11 and 12 have it. The other package managers leave a package with what is beside it.
+#[test]
+fn an_npm_project_gets_a_version_that_the_peers_of_its_packages_take() {
+    let loads = |spec, dependencies, source| Package {
+        spec,
+        dependencies,
+        source,
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        Package {
+            peers: &["t@~1.1.0"],
+            ..loads("h@1.0.0", &[], "module.exports = require('t');")
+        },
+        loads("x@1.0.0", &["h@1.0.0"], "module.exports = require('h');"),
+        loads("t@1.1.0", &[], "module.exports = '1.1.0';"),
+        loads("t@1.2.0", &[], "module.exports = '1.2.0';"),
+    ]);
+    for (file, manager) in FORMATS {
+        for (root, member, library, own, found) in [
+            (&["h@1.0.0", "t@^1.0.0"][..], &[][..], "h", "1.1.0", "1.1.0"),
+            (&["t@^1.0.0", "x@1.0.0"], &[], "x", "1.1.0", "1.1.0"),
+            (&["t@^1.2.0", "x@1.0.0"], &[], "x", "1.2.0", "1.1.0"),
+            (&["t@^1.0.0"], &["h@1.0.0"], "h", "1.1.0", "1.1.0"),
+            (&["t@^1.2.0"], &["h@1.0.0"], "h", "1.2.0", "1.1.0"),
+        ] {
+            let case = format!("{file}: {root:?}, {member:?}");
+            let web = [("web", json!({ "dependencies": ranges(member) }))];
+            let root = json!({ "dependencies": ranges(root) });
+            let project = registry.workspace(manager, &root, &web);
+            project.nub_outside_ci(&["install"]);
+            assert!(!project.read(file).is_empty(), "{case}");
+            let web = project.member("web");
+            let user = if member.is_empty() { &project } else { &web };
+            if file == "package-lock.json" {
+                let loaded = (project.load("t"), user.load(library));
+                assert_eq!(loaded, (own.to_string(), found.to_string()), "{case}");
+            } else {
+                assert_eq!(project.load("t"), "1.2.0", "{case}");
+            }
+            project.nub(&["install", "--frozen-lockfile"]);
+        }
+    }
+}
+
+/// npm resolves with what the command asks for, and saves the range of what comes out.
+#[test]
+fn an_add_saves_the_version_that_a_peer_brings_about_in_an_npm_project() {
+    let registry = packages_of_npm_projects();
+    let range_in = |package: &Value| {
+        let sections = ["dependencies", "devDependencies"].map(|section| &package[section]["t"]);
+        let range = sections.into_iter().find_map(Value::as_str);
+        range.map(str::to_string)
+    };
+    // One that has to look at the packages says how many there are.
+    let is_quick = |said: &str| said.trim_end().ends_with("Already up to date");
+    // `h` takes `t` 1 as its peer, and the newest is 2.
+    for (there, command, saved, locked) in [
+        (&[][..], &["t", "h@1.0.0"][..], "^1.1.0", "1.1.0"),
+        (
+            &[],
+            &["--lockfile-only", "-D", "t@>=1.0.0", "h@1.0.0"],
+            "^1.1.0",
+            "1.1.0",
+        ),
+        (&[], &["-E", "h@1.0.0", "t"], "1.1.0", "1.1.0"),
+        (
+            &[],
+            &["t@>=1.0.0 <2.0.1", "h@1.0.0"],
+            ">=1.0.0 <2.0.1",
+            "1.1.0",
+        ),
+        (&["h@1.0.0"], &["t"], "^1.1.0", "1.1.0"),
+        // `y` brings `h`, which had the `t` at the root.
+        (&["y@1.0.0"], &["t"], "^1.1.0", "1.1.0"),
+        // What the command names goes to the newest that fits, not to the locked one.
+        (&["t@1.0.0", "h@1.0.0"], &["t@>=1.0.0"], "^1.1.0", "1.1.0"),
+        (&[], &["t@latest", "h@1.0.0"], "^2.0.0", "2.0.0"),
+        (&[], &["t@2.0.0", "h@1.0.0"], "^2.0.0", "2.0.0"),
+    ] {
+        let case = format!("{there:?}, add {command:?}");
+        let root = json!({ "dependencies": ranges(there) });
+        let project = registry.npm_project(&root, &[], "");
+        if !there.is_empty() {
+            project.nub_outside_ci(&["install"]);
+        }
+        let said = project.nub_outside_ci(&[&["add", "-W"], command].concat());
+        let reason = "+ t@1.1.0 (specifier: ^1.1.0), since h@1.0.0 doesn't accept 2.0.0";
+        let is_moved = saved == "^1.1.0";
+        assert_eq!(said.contains(reason), is_moved, "{case}: {said}");
+        let manifest: Value = serde_json::from_str(&project.read("package.json")).unwrap();
+        assert_eq!(range_in(&manifest).as_deref(), Some(saved), "{case}");
+        let lockfile: Value = serde_json::from_str(&project.read("package-lock.json")).unwrap();
+        let recorded = range_in(&lockfile["packages"][""]);
+        assert_eq!(recorded.as_deref(), Some(saved), "{case}");
+        let copies = project.npm_locked().into_iter();
+        let copies: Vec<_> = copies.filter(|it| it.contains("t@")).collect();
+        assert_eq!(copies, [format!("t@{locked}")], "{case}");
+        if !command.contains(&"--lockfile-only") {
+            let again = project.nub_outside_ci(&["install"]);
+            assert!(is_quick(&again), "{case}: {again}");
+        }
+        project.nub(&["ci"]);
+        let plugin = if there == ["y@1.0.0"] { "y" } else { "h" };
+        assert_eq!(project.load(plugin), locked, "{case}");
+    }
+
+    // What a package of a workspace project brings has its say at the root. A plugin that the
+    // project has itself goes along.
+    for (there, saved, found) in [
+        ("y@1.0.0", "^1.1.0", "1.1.0"),
+        ("h@1.0.0", "^2.0.0", "2.0.0"),
+    ] {
+        let web = json!({ "dependencies": ranges(&[there]) });
+        let project = registry.npm_project(&json!({}), &[("web", web)], "");
+        project.nub_outside_ci(&["install"]);
+        project.nub_outside_ci(&["add", "-W", "t"]);
+        let manifest: Value = serde_json::from_str(&project.read("package.json")).unwrap();
+        assert_eq!(range_in(&manifest).as_deref(), Some(saved), "{there}");
+        project.nub(&["ci"]);
+        let loaded = project.member("web").load(split(there).0);
+        assert_eq!(loaded, found, "{there}");
+    }
+
+    let members = [("app", json!({})), ("web", json!({}))];
+    let project = registry.npm_project(&json!({}), &members, "");
+    let web = project.member("web");
+    web.nub_outside_ci(&["add", "t", "h@1.0.0"]);
+    let manifest: Value = serde_json::from_str(&web.read("package.json")).unwrap();
+    assert_eq!(range_in(&manifest).as_deref(), Some("^1.1.0"));
+    let again = project.nub_outside_ci(&["install"]);
+    assert!(is_quick(&again), "{again}");
+    project.nub(&["ci"]);
+    assert_eq!(web.load("h"), "1.1.0");
+}
+
+/// npm looks at every package that the root leads to, and at none that only a workspace
+/// project does, so that one stays with the version it has until an update.
+#[test]
+fn a_new_package_leaves_a_workspace_projects_peer_out_of_range() {
+    let registry = packages_of_npm_projects();
+    let depends = |specs: &[&str]| json!({ "dependencies": ranges(specs) });
+    let (both, nothing) = (depends(&["h@1.0.0", "t@>=1.0.0"]), json!({}));
+    let places = "h@1.0.0 t@2.0.0";
+    let split = (depends(&["t@>=1.0.0"]), depends(&["h@1.0.0"]));
+    let leaves = |root: &Value, web: &Value| {
+        let project = registry.npm_project(root, &[("web", web.clone())], places);
+        let changed = project.changed_by_adding_plain();
+        assert_eq!(changed, ["", "node_modules/plain"], "{root}, {web}");
+        project
+    };
+    leaves(&split.0, &split.1);
+    let project = leaves(&nothing, &both);
+    project.member("web").nub_outside_ci(&["update", "t"]);
+    let copies = project.npm_locked().into_iter();
+    let copies = copies.filter(|it| it.contains("t@"));
+    assert_eq!(copies.collect::<Vec<_>>(), ["t@1.1.0"]);
+    project.nub(&["ci"]);
+    assert_eq!(project.member("web").load("h"), "1.1.0");
+
+    // As with a dependency that is wrong. The `w` in `n` has the right one.
+    let root = depends(&["n@1.0.0", "u@2.0.0"]);
+    let web = [("web", depends(&["w@1.0.0"]))];
+    let wrong = "n@1.0.0 n/u@1.1.0 n/w@1.0.0 u@2.0.0 w@1.0.0";
+    let project = registry.npm_project(&root, &web, wrong);
+    let changed = project.changed_by_adding_plain();
+    assert_eq!(changed, ["", "node_modules/plain"]);
+
+    let project = registry.npm_project(&both, &[("web", nothing.clone())], places);
+    let changed = project.changed_by_adding_plain();
+    let moved = [
+        "",
+        "node_modules/plain",
+        "node_modules/t",
+        "node_modules/td",
+    ];
+    assert_eq!(changed, moved);
+    assert_eq!(project.load("h"), "1.1.0");
+
+    // npm stops at a peer that the project's version of its package refuses, and writes nothing.
+    // It leaves one below another package as it is, and the version that a package has inside,
+    // though the peer's would do as well. A peer that holds the version at the root goes further
+    // down, unless the project asks for the package that has it, or what brings that package has
+    // the peer as well. It goes by name, so `spy` has moved for `lens` before its own peer counts,
+    // but not for `zoom`, or if `pin` keeps it.
+    let movable = ["g@1.0.0", "u@>=1.0.0"];
+    let left = ["g@1.0.0", "t@2.0.0", "u@>=1.0.0", "y@1.0.0"];
+    let stops = ["g@1.0.0", "h@1.0.0", "t@2.0.0", "u@>=1.0.0"];
+    let places = "g@1.0.0 h@1.0.0 t@2.0.0 u@2.0.0";
+    let moved = ["", "node_modules/plain", "node_modules/u"];
+    let below = "b@1.0.0 g@1.0.0 i@1.0.0 r@1.0.0 u@2.0.0";
+    let inside = "h@1.0.0 ht@1.0.0 ht/t@2.0.0 peer:t@1.1.0 peer:td@2.0.0";
+    let further = [
+        "",
+        "node_modules/b",
+        "node_modules/i/node_modules/b",
+        "node_modules/i/node_modules/u",
+        "node_modules/plain",
+        "node_modules/u",
+    ];
+    for (root, places, moved) in [
+        (&movable[..], "g@1.0.0 u@2.0.0", &moved[..]),
+        (&left, &format!("{places} y@1.0.0"), &moved),
+        (&stops, places, &moved[..2]),
+        (&["g@1.0.0", "i@1.0.0", "r@1.0.0"], below, &further),
+        (
+            &["b@1.0.0", "g@1.0.0", "i@1.0.0", "r@1.0.0"],
+            below,
+            &moved[..2],
+        ),
+        (
+            &["g@1.0.0", "ib@1.0.0", "r@1.0.0"],
+            "b@1.0.0 bu@1.0.0 g@1.0.0 ib@1.0.0 r@1.0.0 u@2.0.0",
+            &moved[..2],
+        ),
+        (&["ht@1.0.0"], inside, &moved[..2]),
+        (
+            &["lens@1.0.0", "spy@^1.0.0"],
+            "lens@1.0.0 spy@1.1.0",
+            &["", "node_modules/plain", "node_modules/spy"],
+        ),
+        (
+            &["lens@1.0.0", "pin@1.0.0", "spy@^1.0.0"],
+            "lens@1.0.0 pin@1.0.0 spy@1.1.0",
+            &moved[..2],
+        ),
+        (
+            &["spy@^1.0.0", "zoom@1.0.0"],
+            "spy@1.1.0 zoom@1.0.0",
+            &moved[..2],
+        ),
+    ] {
+        let project = registry.npm_project(&depends(root), &[("web", json!({}))], places);
+        assert_eq!(project.changed_by_adding_plain(), moved, "{root:?}");
+    }
+
+    // Without a network the new version may not be there, though the metadata has it.
+    let root = depends(&movable);
+    let project = registry.npm_project(&root, &[("web", json!({}))], "g@1.0.0 u@2.0.0");
+    let files = ["package.json", "package-lock.json"].map(|it| (it, project.read(it)));
+    let add = ["add", "-W", "plain@1.0.0", "--lockfile-only", "--offline"];
+    for (args, version) in [(&add[..4], "u@1.2.0"), (&add, "u@2.0.0")] {
+        for (file, text) in &files {
+            project.write(file, text);
+        }
+        project.nub(args);
+        let locked = project.npm_locked();
+        assert!(
+            locked.contains(&version.to_string()),
+            "{args:?}: {locked:?}"
+        );
+    }
+
+    // The version that would suit the peer of `g` is there already, and stays with `n`. Nested
+    // overrides apply to `g` as well.
+    let mut root = depends(&["a@1.0.0", "b@1.0.0", "n@1.0.0", "r@1.0.0"]);
+    root["overrides"] = json!({ "a": { "td": "1.0.0" } });
+    let places = "a@1.0.0 b@1.0.0 g@1.0.0 n@1.0.0 n/u@1.1.0 n/w@1.0.0 r@1.0.0 u@2.0.0";
+    let project = registry.npm_project(&root, &[("web", nothing.clone())], places);
+    assert_eq!(project.changed_by_adding_plain(), moved[..2]);
+
+    // The peer of a new package goes by the copy at the root.
+    let project = registry.npm_project(&depends(&["ht@1.0.0"]), &[("web", nothing)], inside);
+    let changed = project.changed_by_adding("e@1.1.0");
+    assert_eq!(changed, ["", "node_modules/e"]);
+
+    // A version in the command stays, though the range that is saved also takes the one that
+    // `spy` has as its peer.
+    let root = depends(&["spy@^1.0.0"]);
+    let project = registry.npm_project(&root, &[("web", json!({}))], "spy@1.1.0");
+    project.nub(&["add", "-W", "lens@1.0.0"]);
+    let locked = ["lens@1.0.0", "spy@1.0.0", "packages/web@1.0.0"];
+    assert_eq!(project.npm_locked(), locked);
+}
+
+/// `npm update` goes to the newest version that suits all, for what only a package needs and
+/// for a peer of the project's. It starts without the old tree. So a package that needs another
+/// version than the project can move inside, one can keep its peer though what brought that is
+/// gone, and `u` 2 can take the root from the workspace project's: below `bu`, which takes
+/// either, `b` can't have its own.
+#[test]
+fn an_update_goes_to_a_version_that_the_peers_of_an_npm_projects_packages_take() {
+    let registry = packages_of_npm_projects();
+    let on = |specs| json!({ "dependencies": ranges(specs) });
+    let peer = json!({
+        "dependencies": ranges(&["g@1.0.0"]),
+        "peerDependencies": ranges(&["u@>=1.0.0"]),
+    });
+    let none = || json!({});
+    for (root, web, places, library, version) in [
+        (
+            on(&["a@1.0.0", "r@1.0.0"]),
+            none(),
+            "a@1.0.0 g@1.0.0 r@1.0.0 u@1.0.0",
+            "a",
+            "1.2.0",
+        ),
+        (peer, none(), "g@1.0.0 peer:u@1.0.0", "g", "1.2.0"),
+        (
+            on(&["a@1.0.0", "b@1.0.0"]),
+            none(),
+            "a@1.0.0 b@1.0.0 g@1.0.0 peer:u@2.0.0",
+            "a",
+            "1.2.0",
+        ),
+        (
+            on(&["gu@^1.0.0"]),
+            none(),
+            "g@1.0.0 gu@1.0.0 u@1.0.0",
+            "gu",
+            "1.2.0",
+        ),
+        (
+            on(&["cu@1.0.0"]),
+            on(&["u@^1.0.0"]),
+            "b@1.0.0 bu@1.0.0 cu@1.0.0 cu/u@2.0.0 u@1.2.0",
+            "cu",
+            "2.0.0",
+        ),
+    ] {
+        let project = registry.npm_project(&root, &[("web", web)], places);
+        project.nub_outside_ci(&["update"]);
+        project.nub(&["ci"]);
+        assert_eq!(project.load(library), version, "{root}");
+    }
+
+    // What isn't in the way stays, `td` below `dv` as well.
+    let root = on(&["a@1.0.0", "b@1.0.0", "dv@1.0.0"]);
+    let places = "a@1.0.0 b@1.0.0 dv@1.0.0 dv/td@1.0.0 g@1.0.0 peer:u@2.0.0";
+    let project = registry.npm_project(&root, &[], places);
+    project.nub_outside_ci(&["update", "u"]);
+    let locked = "a@1.0.0 a/g@1.0.0 a/u@1.2.0 b@1.0.0 dv@1.0.0 dv/td@1.0.0 u@2.0.0";
+    assert_eq!(project.npm_locked().join(" "), locked);
+    assert_eq!(project.load("a"), "1.2.0");
+
+    // With `--depth 0` a version that the lockfile has comes first, as only a package needs it.
+    let root = on(&["a@1.0.0", "m@1.0.0", "r@1.0.0"]);
+    let places = "a@1.0.0 g@1.0.0 m@1.0.0 m/u@1.0.0 m/w@1.0.0 r@1.0.0 u@2.0.0";
+    for (args, version) in [
+        (&["update"][..], "1.2.0"),
+        (&["update", "--depth", "0"], "1.0.0"),
+    ] {
+        let project = registry.npm_project(&root, &[], places);
+        project.nub_outside_ci(args);
+        assert_eq!(project.load("a"), version, "{args:?}");
     }
 }
 
@@ -34675,6 +35070,12 @@ fn registry_of_a_tool() -> Registry {
             ..package("elsewhere@1.0.0", &[])
         },
         tool("lost@1.0.0", &["here@^9.0.0", "nowhere@1.0.0"]),
+        tool("host@1.0.0", &[]),
+        tool("host@1.1.0", &["here@1.0.0"]),
+        Package {
+            peers: &["host@1.0.0"],
+            ..package("plug@1.0.0", &[])
+        },
         tool("young@1.0.0", &["unborn@1.0.0"]),
         tool("ranged@1.0.0", &["plain@^1.0.0"]),
         tool("stuck@1.0.0", &["half@1.0.0"]),
@@ -35011,12 +35412,18 @@ fn an_install_names_the_optional_packages_that_it_could_not_fetch() {
         }
     }
 
-    // One that the registry doesn't have is no gap.
-    let registry = registry_of_a_tool();
-    let root = json!({ "dependencies": { "lost": "1.0.0" } });
-    let project = registry.workspace("npm@11.21.3", &root, &[]);
-    let said = project.nub_outside_ci(&["install"]);
-    assert!(!said.contains("could not be fetched"), "{said}");
+    // One that the registry doesn't have is no gap, nor one of a version that a peer refuses.
+    for (dependencies, failing) in [
+        (json!({ "lost": "1.0.0" }), &[][..]),
+        (json!({ "host": "^1.0.0", "plug": "1.0.0" }), &["here"]),
+    ] {
+        let registry = registry_of_a_tool();
+        registry.answer(500, failing);
+        let root = json!({ "dependencies": dependencies });
+        let project = registry.workspace("npm@11.21.3", &root, &[]);
+        let said = project.nub_outside_ci(&["install"]);
+        assert!(!said.contains("could not be fetched"), "{said}");
+    }
 }
 
 /// pnpm keeps such a package in the lockfile, and since 12.30 a new lockfile has to have what

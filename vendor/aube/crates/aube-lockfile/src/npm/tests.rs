@@ -8311,6 +8311,49 @@ fn test_write_puts_a_plug_above_a_package_that_needs_other_versions_of_its_peers
     assert_eq!(write_with("2.0.0"), one);
 }
 
+/// `pass` brings a plug and has the plug's peer itself. The plug goes by what suits `pass`,
+/// though that isn't in its range. npm leaves such a peer as it is, and `npm ci` takes it.
+#[test]
+fn test_write_puts_a_plug_by_the_peer_of_the_package_that_brings_it() {
+    let root = [("mid", "1.0.0"), ("needs", "1.0.0"), ("old", "1.0.0")];
+    let mut graph = registry_graph(
+        &[
+            ("h", "1.1.0", &[]),
+            ("h", "1.4.0", &[]),
+            ("mid", "1.0.0", &[("pass", "1.0.0")]),
+            ("needs", "1.0.0", &[("h", "1.4.0")]),
+            ("old", "1.0.0", &[]),
+            ("pass", "1.0.0", &[("plug", "1.0.0")]),
+            ("plug", "1.0.0", &[]),
+        ],
+        &root,
+    );
+    for (name, range, version) in [
+        ("old", "<1.2.0", "1.1.0"),
+        ("pass", "^1.0.0", "1.1.0"),
+        ("plug", ">=1.4.0", "1.4.0"),
+    ] {
+        let package = graph.packages.get_mut(&format!("{name}@1.0.0")).unwrap();
+        package.dependencies.insert("h".into(), version.into());
+        package.peer_dependencies.insert("h".into(), range.into());
+    }
+    let needs = graph.packages.get_mut("needs@1.0.0").unwrap();
+    let declared = &mut needs.declared_dependencies;
+    declared.insert("h".into(), "^1.0.0".into());
+    assert_eq!(
+        fresh_npm_write(&graph, &root).1,
+        [
+            "node_modules/h 1.1.0",
+            "node_modules/mid 1.0.0",
+            "node_modules/needs 1.0.0",
+            "node_modules/needs/node_modules/h 1.4.0",
+            "node_modules/old 1.0.0",
+            "node_modules/pass 1.0.0",
+            "node_modules/plug 1.0.0",
+        ]
+    );
+}
+
 /// npm 11.19.0's lock for crossing peer sets in nested members: `t` takes
 /// `xs@3`, whose peer is `xp@1`, after `inner` placed `xr@2`, whose peer is
 /// `xp@3`, in `t`. At `t`, the deepest place `xp@1` can go, Arborist replaces
@@ -9993,6 +10036,55 @@ fn test_rewrite_leaves_a_peer_unmet_that_the_file_leaves_so() {
     assert_eq!(copies_of("s", &written), Vec::<String>::new());
 }
 
+/// The required peers in `written` that a package finds in another version than `graph` has for
+/// it, each with whether a project asks for the package. npm can stop at one of those.
+fn refused_peers(graph: &LockfileGraph, written: &str) -> Vec<(bool, String)> {
+    let packages = lock_packages(written);
+    let projects = packages
+        .iter()
+        .filter(|(path, _)| !path.contains("node_modules/"));
+    let asked_for: BTreeSet<String> = projects
+        .flat_map(|(path, entry)| {
+            let sections = ["dependencies", "devDependencies", "optionalDependencies"];
+            let needs = sections
+                .map(|it| entry[it].as_object())
+                .into_iter()
+                .flatten();
+            let names = needs.flat_map(|needs| needs.keys());
+            names.filter_map(|name| super::layout::resolve_nested(path, name, &packages))
+        })
+        .collect();
+    let mut refused = Vec::new();
+    for (path, entry) in &packages {
+        let Some(package) = package_name_from_install_path(path)
+            .and_then(|name| Some(format!("{name}@{}", entry["version"].as_str()?)))
+        else {
+            continue;
+        };
+        let package = &graph.packages[&package];
+        for (peer, _) in package.manifest_peer_dependencies() {
+            let meta = package.peer_dependencies_meta.get(peer);
+            let found = super::layout::resolve_nested(path, peer, &packages).map(|slot| {
+                // A link there can lead to a copy above.
+                let above = packages[&slot]["resolved"].as_str();
+                let above = above.and_then(|it| packages.get(it));
+                above.unwrap_or(&packages[&slot])["version"].clone()
+            });
+            if meta.is_none_or(|it| !it.optional)
+                && !package.declared_dependencies.contains_key(peer)
+                && let (Some(found), Some(version)) = (found, package.dependencies.get(peer))
+                && found != **version
+            {
+                refused.push((
+                    asked_for.contains(path),
+                    format!("{path} has the peer {peer} {version}, finds {found}"),
+                ));
+            }
+        }
+    }
+    refused
+}
+
 /// Where a lockfile has copies of `name`, each with its version, and links.
 fn copies_of(name: &str, written: &str) -> Vec<String> {
     lock_packages(written)
@@ -10076,23 +10168,22 @@ fn test_rewrite_moves_copies_as_npm_does() {
             "r",
             &["node_modules/r 3.0.0", "packages/t/node_modules/r 2.0.0"],
         ),
-        // The `s` 3 stays that hides an older one from `inner`'s `q` 1,
-        // whose peer that is.
+        // npm keeps the `s` 3 that hides an older one from `inner`'s `q` 1,
+        // whose peer that is. Nothing else needs the 3, so here it goes.
         (
             &[(3, &[(3, 2, true)])],
             [&[], &[(3, 2)], &[], &[(3, 3)]],
             [&[(1, 2)], &[], &[], &[(1, 1)]],
             "s",
-            &["packages/t/node_modules/s 3.0.0"],
+            &["node_modules/s 2.0.0"],
         ),
-        // The `q` 3 that `t` 2 has as a peer is not placed where the `q` 2
-        // beside it hides it.
+        // So it does with the `q` 2 beside `t` 2, whose peer `q` 3 is.
         (
             &[(7, &[(1, 2, false)]), (13, &[(1, 3, true)])],
             [&[], &[(1, 1)], &[(2, 3)], &[(2, 2)]],
             [&[], &[], &[(4, 2)], &[]],
             "q",
-            &["packages/t/node_modules/q 2.0.0"],
+            &["packages/t/node_modules/q 3.0.0"],
         ),
         // `a`'s `t` 1 and `inner` share the root's `p` 1. Pruned by path, the
         // copies would leave one below `inner`.
@@ -10561,13 +10652,30 @@ fn assert_rewrite_holds(
     assert_holds(&graph, &manifest, path, false)?;
     let written = std::fs::read_to_string(path).unwrap();
     proptest::prop_assert_eq!(flagged_extraneous(&written), Vec::<String>::new());
+    std::fs::remove_file(path).unwrap();
+    write(path, &graph, &manifest).unwrap();
+    let fresh = std::fs::read_to_string(path).unwrap();
+    let refused = refused_peers(&graph, &written);
+    let anew = refused_peers(&graph, &fresh);
+    let asked_for = |refused: &[(bool, String)]| refused.iter().filter(|it| it.0).count();
+    proptest::prop_assert!(
+        refused.len() <= anew.len() || asked_for(&refused) < asked_for(&anew),
+        "{:#?}\nin\n{}\nfrom nothing\n{}",
+        refused,
+        written,
+        fresh
+    );
     Ok(())
 }
 
 /// Inputs of the property below that a random one meets once in thousands of runs. In two, a copy
 /// goes when all is placed, and what needed it finds one that nobody has asked for its
-/// dependencies yet. In the third, a package loses what it was given. In the last, one is asked
-/// for what npm leaves until all is placed, and gets it only then.
+/// dependencies yet. In the third, a package loses what it was given. In the fourth, one is
+/// asked for what npm leaves until all is placed, and gets it only then. In the fifth, one has two
+/// peers in the way, and room for one. In the sixth, a copy comes upon the new version once what
+/// was in the way has gone, and the other copy needs it as well. In the seventh, two that nothing
+/// needs any more hold each other in the folder of a new package. In the last, only asking again
+/// helps, and no new tree.
 #[test]
 fn test_rewrite_asks_again_after_a_late_change() {
     // Each package by its index, with the name and the version that it needs; then its peers,
@@ -10600,6 +10708,58 @@ fn test_rewrite_asks_again_after_a_late_change() {
             [&[], &[], &[], &[(1, 3), (4, 3)]],
             &[(12, 1, 1)],
             [&[(0, 1), (1, 3)], &[(1, 2)], &[], &[(0, 3)]],
+        ),
+        (
+            &[(11, 0, 1), (11, 2, 3)],
+            &[(0, 3, 3), (7, 0, 2), (7, 3, 1)],
+            [&[(2, 3)], &[(2, 2)], &[], &[]],
+            &[(11, 0, 3), (11, 2, 2)],
+            [&[], &[(0, 1)], &[], &[]],
+        ),
+        (
+            &[
+                (1, 1, 2),
+                (1, 3, 3),
+                (4, 4, 2),
+                (5, 4, 3),
+                (7, 0, 2),
+                (13, 3, 3),
+            ],
+            &[(14, 3, 1)],
+            [&[(1, 3)], &[(0, 2)], &[], &[(1, 2)]],
+            &[(13, 3, 1)],
+            [&[], &[], &[], &[(4, 3), (2, 2)]],
+        ),
+        (
+            &[
+                (1, 1, 1),
+                (2, 3, 2),
+                (3, 2, 1),
+                (6, 3, 3),
+                (9, 1, 2),
+                (10, 1, 2),
+                (12, 2, 2),
+            ],
+            &[(3, 3, 1)],
+            [&[(3, 1)], &[], &[(4, 1)], &[(0, 2)]],
+            &[(6, 3, 2), (9, 1, 1), (10, 1, 1)],
+            [&[(3, 3)], &[], &[], &[(0, 3)]],
+        ),
+        (
+            &[
+                (1, 1, 3),
+                (1, 3, 1),
+                (3, 3, 3),
+                (5, 2, 1),
+                (6, 0, 2),
+                (11, 0, 2),
+                (12, 2, 1),
+                (14, 1, 1),
+            ],
+            &[(5, 3, 2), (9, 4, 3)],
+            [&[], &[(0, 2)], &[(0, 3)], &[(0, 2)]],
+            &[],
+            [&[(3, 1)], &[(0, 1)], &[(2, 2)], &[(4, 1), (1, 3)]],
         ),
     ] {
         let workspace =
@@ -10653,12 +10813,14 @@ proptest::proptest! {
     /// A rewrite for changed importers keeps every resolution of the new
     /// graph but a peer's, which npm leaves unmet with a warning where the
     /// tree it starts from holds the peer's dependent where the peer cannot
-    /// go, and leaves nothing behind it no longer reaches; a rewrite of an
-    /// unchanged graph drops only what the first write left extraneous, as
-    /// npm's does. The next one flags what an optional peer finds in place of
-    /// a copy that went, and then nothing changes. A package keeps its
-    /// dependencies, as a published version does, but an update can give it other
-    /// versions of them.
+    /// go (but never more of them than a lockfile from nothing that npm
+    /// takes), and leaves nothing behind it no longer reaches; a rewrite of
+    /// an unchanged graph drops only what the first write left extraneous,
+    /// as npm's does, or finds room for a peer. The next one flags what an
+    /// optional peer finds in place of a copy that went, and leaves out one
+    /// that only an extraneous one made necessary, and then nothing changes.
+    /// A package keeps its dependencies, as a published version does, but an
+    /// update can give it other versions of them.
     #[test]
     fn prop_npm_rewrite_keeps_every_resolution(
         before in generated(),
@@ -10675,15 +10837,27 @@ proptest::proptest! {
         let pruned = npm_pruned(&first);
         write(&path, &graph, &manifest).unwrap();
         let second = std::fs::read_to_string(&path).unwrap();
-        proptest::prop_assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&second).unwrap(),
-            pruned,
-            "{}",
-            first
-        );
+        // Two packages can push each other's peer out of one place, until one goes without.
+        if refused_peers(&graph, &second).len() >= refused_peers(&graph, &first).len() {
+            proptest::prop_assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&second).unwrap(),
+                pruned,
+                "{}",
+                first
+            );
+        }
         write(&path, &graph, &manifest).unwrap();
         let third = std::fs::read_to_string(&path).unwrap();
-        proptest::prop_assert_eq!(without_flags(&third), without_flags(&second));
+        let extraneous = flagged_extraneous(&first);
+        let mut left = without_flags(&second);
+        let kept = lock_packages(&third);
+        left["packages"].as_object_mut().unwrap().retain(|place, _| {
+            let name = package_name_from_install_path(place);
+            let is_of = |other: &String| package_name_from_install_path(other) == name;
+            kept.contains_key(place) || !extraneous.iter().any(is_of)
+        });
+        proptest::prop_assert_eq!(without_flags(&third), left);
+        assert_holds(&graph, &manifest, &path, false)?;
         write(&path, &graph, &manifest).unwrap();
         proptest::prop_assert_eq!(&std::fs::read_to_string(&path).unwrap(), &third);
         let mut packages = before.0;

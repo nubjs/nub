@@ -2645,6 +2645,14 @@ fn carry_over_other_importers(
     mut previous: aube_lockfile::LockfileGraph,
     kind: aube_lockfile::LockfileKind,
 ) -> aube_lockfile::LockfileGraph {
+    // npm lists what a project depends on for the root's link to it too. The project's own
+    // rows are the ones that the update moved.
+    for package in previous.packages.values_mut() {
+        if updated.linked_importer(package).is_some() {
+            package.dependencies.clear();
+            package.optional_dependencies.clear();
+        }
+    }
     let resolved = |key: &str| updated.importers.contains_key(key);
     previous.importers.retain(|key, _| !resolved(key));
     previous

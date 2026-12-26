@@ -591,6 +591,9 @@ mod alias_tests;
 mod remote_tarball_tests;
 
 #[cfg(test)]
+mod npm_peer_tests;
+
+#[cfg(test)]
 mod optional_peer_tests;
 
 #[cfg(test)]

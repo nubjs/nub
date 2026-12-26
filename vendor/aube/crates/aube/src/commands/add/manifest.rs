@@ -865,8 +865,18 @@ pub(super) async fn update_manifest_for_add(
                 specifier::admits(specifier::range_of(range), version)
             });
         if request.kept.is_none() && !range_is_typed && !is_linked {
-            let picked = Pick::Version(resolved_version.clone());
-            picks.insert(pkg_name_for_manifest, &specifier, picked);
+            let asked = match (is_tag(packument), spec.has_explicit_range) {
+                // Each project that refers to the entry gets what that says.
+                _ if catalog_name(&specifier).is_some() => specifier::range_of(range),
+                (true, true) => &resolved_version,
+                (true, false) => "*",
+                (false, _) => &spec.range,
+            };
+            let pick = Pick::Version {
+                version: resolved_version.clone(),
+                asked: asked.to_string(),
+            };
+            picks.insert(pkg_name_for_manifest, &specifier, pick);
         }
         place(&mut manifest, pkg_name_for_manifest, specifier, &opts);
         if save_types && !is_jsr && !spec.name.starts_with("@types/") {
@@ -1680,24 +1690,72 @@ mod tests {
             (Pnpm, "file:./folder", "x", "file:./folder", None),
             (Pnpm, "catalog:", "x", "catalog:", None),
             // npm takes the newest version the range admits, Bun the latest.
-            (Npm, "~2.0.0", "x", "~2.0.0", Some("2.0.0")),
-            (Npm, "^2.0.0", "x", "^2.1.3", Some("2.1.3")),
-            (Npm, "2.1.0", "x", "^2.1.0", Some("2.1.0")),
-            (Npm, "", "x", "^3.0.0", Some("3.0.0")),
+            (Npm, "~2.0.0", "x", "~2.0.0", Some(("2.0.0", "~2.0.0"))),
+            (Npm, "^2.0.0", "x", "^2.1.3", Some(("2.1.3", "^2.0.0"))),
+            (Npm, "2.1.0", "x", "^2.1.0", Some(("2.1.0", "2.1.0"))),
+            (Npm, "", "x", "^3.0.0", Some(("3.0.0", "*"))),
             (Npm, "file:./folder", "x", "file:./folder", None),
-            (Bun, "~2.0.0", "x", "^3.0.0", Some("3.0.0")),
+            (Bun, "~2.0.0", "x", "^3.0.0", Some(("3.0.0", "*"))),
             // A typed version or range wins.
-            (Pnpm, "~2.0.0", "x@latest", "~3.0.0", Some("3.0.0")),
-            (Pnpm, "~2.0.0", "x@^2.0.0", "^2.1.2", Some("2.1.2")),
-            (Pnpm, "catalog:", "x@^2.0.0", "^2.1.2", Some("2.1.2")),
-            (Npm, "~2.0.0", "x@latest", "^3.0.0", Some("3.0.0")),
-            (Npm, "~2.0.0", "x@^2.0.0", "^2.1.3", Some("2.1.3")),
-            (Npm, "~2.0.0", "x@2.1.0", "^2.1.0", Some("2.1.0")),
+            (
+                Pnpm,
+                "~2.0.0",
+                "x@latest",
+                "~3.0.0",
+                Some(("3.0.0", "3.0.0")),
+            ),
+            (
+                Pnpm,
+                "~2.0.0",
+                "x@^2.0.0",
+                "^2.1.2",
+                Some(("2.1.2", "^2.0.0")),
+            ),
+            (
+                Pnpm,
+                "catalog:",
+                "x@^2.0.0",
+                "^2.1.2",
+                Some(("2.1.2", "^2.0.0")),
+            ),
+            (
+                Npm,
+                "~2.0.0",
+                "x@latest",
+                "^3.0.0",
+                Some(("3.0.0", "3.0.0")),
+            ),
+            (
+                Npm,
+                "~2.0.0",
+                "x@^2.0.0",
+                "^2.1.3",
+                Some(("2.1.3", "^2.0.0")),
+            ),
+            (Npm, "~2.0.0", "x@2.1.0", "^2.1.0", Some(("2.1.0", "2.1.0"))),
             (Bun, "~2.0.0", "x@^2.0.0", "^2.0.0", None),
             // The package's own name needs no `npm:`.
-            (Npm, "npm:x@^2.0.0", "x", "^2.1.3", Some("2.1.3")),
-            (Pnpm, "~2.0.0", "npm:x@^2.0.0", "^2.1.2", Some("2.1.2")),
-            (Pnpm, "~2.0.0", "x@npm:x@2.1.0", "2.1.0", Some("2.1.0")),
+            (
+                Npm,
+                "npm:x@^2.0.0",
+                "x",
+                "^2.1.3",
+                Some(("2.1.3", "^2.0.0")),
+            ),
+            (
+                Pnpm,
+                "~2.0.0",
+                "npm:x@^2.0.0",
+                "^2.1.2",
+                Some(("2.1.2", "^2.0.0")),
+            ),
+            (
+                Pnpm,
+                "~2.0.0",
+                "x@npm:x@2.1.0",
+                "2.1.0",
+                Some(("2.1.0", "2.1.0")),
+            ),
         ] {
             let case = format!("{convention:?}, {declared}, add {typed}");
             let manifest = json!({ "devDependencies": { "x": declared } });
@@ -1712,7 +1770,10 @@ mod tests {
             let manifest = aube_manifest::PackageJson::from_path(&manifest_path).unwrap();
             assert_eq!(manifest.dev_dependencies["x"], saved, "{case}");
             assert!(manifest.dependencies.is_empty(), "{case}");
-            let picked = picked.map(|version| Pick::Version(version.to_string()));
+            let picked = picked.map(|(version, asked)| Pick::Version {
+                version: version.to_string(),
+                asked: asked.to_string(),
+            });
             assert_eq!(picks.project.get("x"), picked.as_ref(), "{case}");
         }
 
@@ -1804,8 +1865,11 @@ mod tests {
                 manifest.dependencies["x"], saved,
                 "{a} and {b}, add {typed}"
             );
-            let picked = Pick::Version(picked.to_string());
-            assert_eq!(picks.project["x"], picked, "{a} and {b}, add {typed}");
+            assert_eq!(
+                picks.project["x"].version(),
+                Some(picked),
+                "{a} and {b}, add {typed}"
+            );
         }
         server.abort();
     }

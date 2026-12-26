@@ -405,6 +405,21 @@ pub(super) async fn run_lockfile_only(mut input: LockfileOnlyInput<'_>) -> miett
     crate::commands::member_links::assert_members_linked(
         cwd, write_kind, manifests, &graph, locked, picks,
     );
+    let (mut manifest, mut manifests) = (manifest.clone(), manifests.to_vec());
+    crate::commands::add::save_settled_ranges(
+        cwd,
+        picks,
+        &mut graph,
+        &mut manifest,
+        &mut manifests,
+        &mut BTreeMap::new(),
+    )?;
+    let (manifest, manifests) = (&manifest, &*manifests);
+    input = LockfileOnlyInput {
+        manifest,
+        manifests,
+        ..input
+    };
     drop(resolver);
     // Drain the readPackage stderr forwarders so every `ctx.log`
     // record they captured during resolve flushes to stdout before

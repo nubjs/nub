@@ -452,10 +452,24 @@ pub enum ResolutionMode {
 /// What a command picked for a dependency before the resolve.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Pick {
-    Version(String),
+    Version {
+        version: String,
+        /// What the command asks for, which takes more than the range that's saved for the
+        /// version. In an npm project a peer can bring about another version in it.
+        asked: String,
+    },
     /// The newest commit a git dependency's spec leads to, whichever one the lockfile
     /// holds.
     NewestCommit,
+}
+
+impl Pick {
+    pub fn version(&self) -> Option<&str> {
+        match self {
+            Self::Version { version, .. } => Some(version),
+            Self::NewestCommit => None,
+        }
+    }
 }
 
 /// See [`Resolver::with_picks`](crate::Resolver::with_picks). The inner maps go by the name in `package.json`.
