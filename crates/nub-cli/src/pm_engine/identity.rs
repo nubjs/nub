@@ -381,6 +381,8 @@ pub(crate) const NUB: aube_util::Embedder = aube_util::Embedder {
 /// program nub runs.
 fn run_child(cmd: &mut std::process::Command) -> std::io::Result<std::process::ExitStatus> {
     use nub_core::node::spawn::{Reach, status_forwarding_signals};
+    #[cfg(windows)]
+    crate::cli::keep_given_files(cmd);
     let reach = Reach::of(cmd);
     status_forwarding_signals(cmd, reach)
 }

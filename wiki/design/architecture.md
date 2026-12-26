@@ -111,6 +111,8 @@ How far the job reaches depends on the child. Node already puts its own children
 
 A batch file is the one child Nub does not wait out. After Ctrl+C `cmd` asks whether to terminate the job and holds the terminal, so once the program it ran has gone, Nub ends `cmd` as well.
 
+When Nub has no console, as under `detached` of Node's `spawn`, Windows would open a window with one for the program. Plain Node opens none there, so [[crates/nub-given-files/src/windows.rs#console_flags]] asks for a start without a window.
+
 The same rule holds for the wrappers in front of Nub on Windows. The `nubx.exe` stub holds `nub.exe` in a job of its own, and the npm launcher outlives Ctrl+C without passing it on, because Node's `kill` on Windows ends the target at once.
 
 ### The terminal on Linux and macOS
@@ -148,6 +150,12 @@ What Nub prints waits until the reader has room, even when another program has s
 A write that finds no room fails there instead of waiting. Rust's `println!` panics on that, and text whose errors are ignored is lost. So Nub prints through [[crates/nub-output/src/lib.rs#Waiting]], which asks the system when there is room again and goes on from there. The macros of that crate replace the standard four in every crate that prints. `scripts/output-writes.test.mts` fails if something writes past it.
 
 Giving each script a pipe of its own would cover less. The program that switched the output can also be the one that started Nub, or another one in the same pipeline. It would also change the order in which a script's two outputs arrive.
+
+On Windows a program is handed its stdio and nothing else. Files past that, such as the message channel of Node's `fork`, travel in a table that the C runtime of the parent writes into the start and the one in the program reads. Rust's `Command` leaves the table empty. Nub keeps the one it was started with ([[crates/nub-given-files/src/lib.rs#remember]]), and only when there is one does it start the program with a `CreateProcessW` of its own ([[crates/nub-given-files/src/windows.rs#start]]). Every other start stays Rust's.
+
+`cmd` keeps the table to itself, so a tool that comes as a `.cmd` is then started by the shell script beside it, as `nub run` always does. With `script-shell=cmd` the files are lost, under Nub as under plain Node.
+
+A parent sees that a program closed a pipe once nobody else has it open. Where Nub replaces itself with the program on Unix, it closes its copies on Windows ([[crates/nub-core/src/node/spawn.rs#run_in_place]]).
 
 ## Nub from npm on Windows
 

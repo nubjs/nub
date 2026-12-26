@@ -9,8 +9,8 @@
 //! Invoked, it takes the verb from its own file stem, finds the `nub` binary
 //! ([`nub_candidates`]), and runs it with the verb in `__NUB_ARGV0` — the channel
 //! the npm launcher already uses, which nub reads once and erases so no
-//! grandchild inherits it. Arguments, stdio and the exit status pass straight
-//! through.
+//! grandchild inherits it. Arguments, stdio, other files the stub was given and the
+//! exit status pass straight through.
 //!
 //! On Unix the stub execs nub in place with argv[0] set to the verb, so it also
 //! serves as a local check of the dispatch without a Windows machine.
@@ -22,6 +22,11 @@ use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
+/// Files that Windows and `Command` don't pass on, such as the channel of Node's `fork`.
+#[cfg(windows)]
+#[path = "../../nub-given-files/src/windows.rs"]
+mod given_files;
+
 const NUB_EXE: &str = if cfg!(windows) { "nub.exe" } else { "nub" };
 
 /// The npm package that carries the binary, and this stub with it.
@@ -32,6 +37,8 @@ const PACKAGE: &str = if cfg!(target_arch = "aarch64") {
 };
 
 fn main() -> ExitCode {
+    #[cfg(windows)]
+    given_files::remember();
     let me = match env::current_exe() {
         Ok(p) => p,
         Err(e) => return fatal(format!("could not locate this executable: {e}")),
@@ -96,14 +103,20 @@ fn run(nub: &PathBuf, verb: &str, args: &[OsString]) -> ExitCode {
     unsafe {
         SetConsoleCtrlHandler(Some(swallow_ctrl_event), 1);
     }
-    let status = Command::new(nub)
-        .args(args)
-        .env("__NUB_ARGV0", verb)
-        .spawn()
-        .and_then(|mut child| {
+    let mut cmd = Command::new(nub);
+    cmd.args(args).env("__NUB_ARGV0", verb);
+    let status = if let Some(child) = given_files::start(&cmd) {
+        end_with_this_process(&child);
+        given_files::let_go();
+        child.wait()
+    } else {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(given_files::console_flags());
+        cmd.spawn().and_then(|mut child| {
             end_with_this_process(&child);
             child.wait()
-        });
+        })
+    };
     match status {
         Ok(status) => match status.code() {
             Some(code) => std::process::exit(code),
@@ -134,8 +147,7 @@ unsafe extern "system" fn swallow_ctrl_event(ctrl_type: u32) -> i32 {
 /// it has always exited by the time the stub does. Best effort: a refusal leaves
 /// the child unguarded.
 #[cfg(windows)]
-fn end_with_this_process(child: &std::process::Child) {
-    use std::os::windows::io::AsRawHandle;
+fn end_with_this_process(child: &impl std::os::windows::io::AsRawHandle) {
     const EXTENDED_LIMIT_INFORMATION: i32 = 9;
     const BREAKAWAY_OK: u32 = 0x800;
     const SILENT_BREAKAWAY_OK: u32 = 0x1000;

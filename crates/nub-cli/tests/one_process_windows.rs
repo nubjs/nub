@@ -18,10 +18,12 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
-use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, GenerateConsoleCtrlEvent};
+use windows_sys::Win32::System::Console::{
+    AttachConsole, CTRL_BREAK_EVENT, FreeConsole, GenerateConsoleCtrlEvent, GetConsoleWindow,
+};
 use windows_sys::Win32::System::Threading::{
-    CREATE_NEW_PROCESS_GROUP, OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
-    TerminateProcess, WaitForSingleObject,
+    CREATE_NEW_CONSOLE, CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS, OpenProcess,
+    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
 };
 
 /// Reports its pid in `<name>.pid`. On Ctrl+Break it shuts down the way a server
@@ -296,6 +298,47 @@ fn an_interrupt_stops_a_recursive_run() {
         "nub went on to the next package after the interrupt (exit {code})"
     );
     assert_eq!(code, CTRL_C_EXIT, "an interrupted run must say so");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Under plain Node, `spawn` with `detached` opens no window for a console program.
+#[test]
+fn a_program_gets_no_console_window_when_nub_has_no_console() {
+    const PROBED: &str = "CONSOLE_WINDOW_OF";
+    if let Ok(pid) = std::env::var(PROBED) {
+        // SAFETY: plain calls. This process is only here to change consoles.
+        let window = unsafe {
+            FreeConsole();
+            AttachConsole(pid.parse().unwrap()) != 0 && !GetConsoleWindow().is_null()
+        };
+        std::process::exit(window.into());
+    }
+    let has_window = |pid_file: &str, dir: &Path| {
+        let _program = Program::reported_in(dir.join(pid_file));
+        let probe = scratch::command(std::env::current_exe().unwrap())
+            .args(["a_program_gets_no_console_window", "--nocapture"])
+            .env(PROBED, std::fs::read_to_string(dir.join(pid_file)).unwrap())
+            .status()
+            .unwrap();
+        probe.code() == Some(1)
+    };
+
+    let dir = project("console", r#"{"serve":"node server.js script"}"#);
+    for ((how, mut command), name) in launches(&dir).into_iter().zip(SERVERS) {
+        // Node starts nub there, and opens the window itself.
+        if name == "npm" {
+            continue;
+        }
+        let leader = command.creation_flags(DETACHED_PROCESS).spawn().unwrap();
+        assert!(!has_window(&format!("{name}.pid"), &dir), "{how}");
+        exit_code(leader, how);
+    }
+    let leader = nub(&scratch::nub_binary(), &dir, &["server.js", "seen"])
+        .creation_flags(CREATE_NEW_CONSOLE)
+        .spawn()
+        .unwrap();
+    assert!(has_window("seen.pid", &dir), "the probe sees no window");
+    exit_code(leader, "nub in a console of its own");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
