@@ -204,6 +204,9 @@ function leadsToUs(entry, st, ourReal) {
 // our binary — worse than the POSIX case, because PATHEXT makes our `.exe` win over
 // their `.cmd` silently.
 //
+// Only npm's. Nub's own global bin dir holds batch shims that read the same, and a
+// `nub.exe` in there would outlive the `nub remove -g` that takes them away.
+//
 // npm's batch shim references its target as `"%dp0%\..\<pkg>\bin\nub"`, so the scan is
 // the same shape as the sh one: pull quoted tokens, expand the basedir variable, realpath,
 // compare. `%dp0%` already ends in a separator (`%~dp0` expands with a trailing slash),
@@ -211,6 +214,7 @@ function leadsToUs(entry, st, ourReal) {
 function cmdShimLeadsToUs(dir, verb, ourReal) {
   try {
     const body = fs.readFileSync(path.join(dir, `${verb}.cmd`), "utf8");
+    if (!/^@echo off/i.test(body)) return false;
     for (const q of body.match(/"([^"]*)"/g) || []) {
       let p = q.slice(1, -1).replace(/%dp0%\\?/gi, `${dir}${path.sep}`);
       if (!p.includes(path.sep) && !p.includes("/")) continue;
