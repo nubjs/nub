@@ -9,8 +9,9 @@ use super::source::{
 use crate::source::with_declared_subpath;
 use crate::{
     DepType, DirectDep, Error, LocalSource, LockedPackage, LockfileGraph, PeerDepMeta,
-    parse_git_spec, version_protocol,
+    overrides_with_catalogs, parse_git_spec, version_protocol,
 };
+use aube_manifest::catalogs::CatalogMap;
 use aube_util::named_registry::aliased_version;
 use aube_util::overrides::{Above, Blocks, Declared, OverrideMap, OverrideSelection};
 use std::collections::{BTreeMap, BTreeSet};
@@ -247,29 +248,33 @@ fn build_graph(
         .map(String::as_str)
         .collect();
 
-    let overrides = RawBunOverride::rules(raw.overrides);
     // Translate bun's unnamed `catalog:` / named `catalogs:` blocks
     // into the shared `LockfileGraph.catalogs` shape — outer key is
     // the catalog name (`default` for the unnamed one), inner key is
     // the package name. bun.lock holds no version, so an entry's is its
     // range until the projects are read, which are locked to one.
-    let ranges = |entries: BTreeMap<String, String>| {
-        entries.into_iter().map(|(package, range)| {
-            let entry = crate::CatalogEntry {
-                specifier: range.clone(),
-                version: range,
-            };
-            (package, entry)
-        })
-    };
-    let mut catalogs: BTreeMap<String, BTreeMap<String, crate::CatalogEntry>> = BTreeMap::new();
+    let mut ranges = CatalogMap::new();
     if !raw.catalog.is_empty() {
-        catalogs.insert("default".to_string(), ranges(raw.catalog).collect());
+        ranges.insert("default".to_string(), raw.catalog);
     }
     // `catalogs.default` is the default catalog too, and a project can use both.
     for (name, entries) in raw.catalogs {
-        catalogs.entry(name).or_default().extend(ranges(entries));
+        ranges.entry(name).or_default().extend(entries);
     }
+    // An override keeps its reference here when the entry changes. The graph has the range that
+    // it stood for, as pnpm's lockfile does.
+    let overrides = overrides_with_catalogs(&RawBunOverride::rules(raw.overrides), &ranges);
+    let entry = |(package, range): (String, String)| {
+        let entry = crate::CatalogEntry {
+            specifier: range.clone(),
+            version: range,
+        };
+        (package, entry)
+    };
+    let mut catalogs: BTreeMap<String, BTreeMap<String, crate::CatalogEntry>> = ranges
+        .into_iter()
+        .map(|(name, entries)| (name, entries.into_iter().map(entry).collect()))
+        .collect();
     let directory_specs = git_directory_specs(
         &raw.workspaces,
         &entries,
