@@ -111,8 +111,10 @@ impl Unfetched {
             Error::Registry(_, why) | Error::Unpublished(_, why) => why.clone(),
             _ => error.to_string(),
         };
-        let is_unanswered = matches!(error, Error::Registry(..));
-        Self { why, is_unanswered }
+        Self {
+            why,
+            is_unanswered: error.is_unanswered(),
+        }
     }
 }
 

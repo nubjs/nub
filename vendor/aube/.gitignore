@@ -6,5 +6,4 @@
 /sandbox/
 /bench-install.sh
 /.claude/
-/crates/aube-resolver/data/primer-top*.json
-/crates/aube-resolver/data/popular-top*.json
+/crates/aube-resolver/data/

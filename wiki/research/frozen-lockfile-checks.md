@@ -181,7 +181,7 @@ Nub stops where the project's pnpm does. Elsewhere it leaves the package out and
 - In the other formats the next `nub install` adds what the project declares, except in Bun's, and nothing that a package declares. The warning then says to restore the lockfile and run the command again.
 - A project of Nub's own stops if the lockfile has a version that fits, and warns otherwise.
 - A 404 counts as a failed request if the lockfile has a version that fits. A private registry gives that answer to whoever isn't logged in. Without a version in the lockfile Nub says nothing, since that is what a package looks like that never existed.
-- An optional dependency on a version that doesn't exist is left out with a warning. The lockfile records that where its format can, so a frozen install takes it.
+- An optional dependency on a version that doesn't exist is left out with a warning. The lockfile records that where its format can, so a frozen install takes it. With `--offline`, a version that the cache lacks counts as a failed request, because the registry may have it.
 - An optional package that requires what can't be had is left out as a whole in npm projects, in Nub's own, and from pnpm 12.9 on. Bun and older releases of pnpm stop. The trust policy uses the same code ([[vendor/aube/crates/aube-resolver/src/platform.rs#leave_out_what_needs]]).
 
 ### Archives that could not be fetched
@@ -575,19 +575,20 @@ Which folders are projects is decided in one place, [[vendor/aube/crates/aube-wo
 
 Revision history.
 
-- 2026-12-22 — Initial publication.
 - 2026-12-23 — Added what a locked package may depend on, measured with seven pnpm releases.
+- 2026-12-22 — Initial publication.
 - 2026-12-23 — Added what a linked directory bundles, and the declarations a plain install of an npm project compares.
 - 2026-12-23 — Added what a package ships in its tarball.
 - 2026-12-23 — A copy counts as shipped where npm's or Bun's lockfile marks it, no longer wherever the package lists it.
 - 2026-12-23 — Added which manifests a project rewrites.
 - 2026-12-23 — Added the `packageExtensions` of npm 12 and Bun 1.4.4.
-- 2026-12-23 — Added what becomes of a listed package that the tarball lacks, also outside npm's format.
-- 2026-12-23 — Corrected the order: the compatibility database comes before the project's own extensions in pnpm and Yarn. Added how `yarn.lock` is read with both.
 - 2026-12-24 — Added what a plain install updates, projects without a name, and how an npm project's overrides are compared.
 - 2026-12-24 — Added which changes to a workspace's projects are refused, and which wrong copies `npm ci` accepts.
 - 2026-12-24 — Added when a resolve keeps a git or archive dependency of a locked package.
 - 2026-12-24 — Added the document that pins pnpm.
+- 2026-12-25 — Added what happens to an optional package whose version, archive, or required dependency can't be had.
+- 2026-12-23 — Added what becomes of a listed package that the tarball lacks, also outside npm's format.
+- 2026-12-23 — Corrected the order: the compatibility database comes before the project's own extensions in pnpm and Yarn. Added how `yarn.lock` is read with both.
 - 2026-12-24 — Added what each package manager does when a project that the lockfile links has changed.
 - 2026-12-24 — Added a registry package in the place of a workspace's project.
 - 2026-12-24 — Added the project that Bun before 1.4.4 leaves out of its lockfile.
@@ -606,7 +607,6 @@ Revision history.
 - 2026-12-24 — Several of Yarn's patches on a package are applied now, not refused.
 - 2026-12-24 — Added what a switch does with `patchedDependencies`.
 - 2026-12-24 — **REVERSAL:** `npm ci` does look at the packages below the root, and refuses a lockfile in which one lacks an override. The page said that it looks only at what the projects declare. That holds below a link. Added which wrong copies `npm ci` takes, what npm does where nested overrides meet, and how many projects need a record for each copy.
-- 2026-12-25 — Added what happens to an optional package whose version, archive, or required dependency can't be had.
 - 2026-12-25 — Added what pnpm does with an optional dependency that its trust policy refuses.
 - 2026-12-25 — Added the hash beside a Git package.
 - 2026-12-25 — Added the `file:` folders that npm copies under `install-links`.
@@ -628,5 +628,6 @@ Revision history.
 - 2026-12-25 — Added what a switch from pnpm to Bun does with approved builds, measured on pnpm 10.34, 11.29, and 12.30, and Bun 1.5.
 - 2026-12-25 — Added what the other switches do with approved and denied builds, measured on npm 11.21 and 12.2, pnpm 10.34 and 11.29, Yarn 1.22, 3.8, and 4.19, and Bun 1.5.
 - 2026-12-25 — Added the checksums of pnpm 9, measured on 9.15.9 and 10.34.10.
+- 2026-12-25 — Added what `--offline` does with an optional version that the cache lacks.
 - 2026-12-25 — Added how a path in an npm project's override is compared.
 - 2026-12-25 — Added the entries for `resolutions` in Yarn 1's lockfile, measured on Yarn 1.22.

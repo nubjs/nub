@@ -3154,12 +3154,6 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
     // neutral npm config env (`npm_config_*`) or Nub-owned env where the
     // embedder profile defines one. This preserves the public brand boundary
     // while keeping aube's standalone surface intact.
-    //
-    // Resolver primer cache (RESOLVED by the brand-boundary-env migration): the
-    // primer now derives its cache dir from the embedder's `cache_namespace`, so
-    // under nub it lands at `…/nub/pm/primer` (not aube's name), and its env
-    // override is read via `config_env("CACHE_DIR")` → `NUB_CACHE_DIR` under nub
-    // (the branded `AUBE_CACHE_DIR` is never read under nub).
     identity::register();
     // Config surface follows role (two-mode model, the maintainer 2026-06-10): under
     // NUB identity the pnpm surface is OFF — `pnpm-workspace.yaml` unread and
@@ -4041,8 +4035,8 @@ fn yarnrc_node_linker(root: &Path) -> Option<String> {
 ///   `resolved_cache_dir`, embedder defaults included. (Both halves of this
 ///   bullet used to say otherwise: an `.npmrc`-only presence gate in front of
 ///   the accessor made every other source inert until it was dropped by the
-///   v1.35.0 engine sync (#621), and the host-branded `NUB_CACHE_DIR` reached
-///   only the resolver primer until #654. `nub_setting_defaults` is pinned by
+///   v1.35.0 engine sync (#621), and the host-branded `NUB_CACHE_DIR` did not
+///   reach the PM cache until #654. `nub_setting_defaults` is pinned by
 ///   `pm_env_matrix::cache_dir_env_moves_the_pm_cache`.) The handful of
 ///   non-settings consumers that deliberately stay on the platform default
 ///   regardless — the OSV advisory mirror, the bootstrapped node-gyp, git

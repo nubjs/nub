@@ -53,13 +53,11 @@ impl RegistryClient {
             return CachedPackumentLookup {
                 outdated: cached.is_outdated(),
                 packument: Some(cached.packument),
-                stale: false,
                 cached: None,
             };
         }
         CachedPackumentLookup {
             packument: None,
-            stale: true,
             outdated: false,
             cached: Some(CachedPackumentLookupEntry::Abbreviated(cached)),
         }
@@ -76,39 +74,6 @@ impl RegistryClient {
             return CachedPackumentLookup::default();
         };
         read_cached_full_packument_typed_lookup(&cache_path, self.cache_trust(package))
-    }
-
-    pub fn seed_packument_cache(
-        &self,
-        package: &RegistryPackage,
-        cache_dir: &Path,
-        packument: &Packument,
-        etag: Option<&str>,
-        last_modified: Option<&str>,
-        fresh: bool,
-    ) {
-        let name = package.name();
-        let registry_url = self.registry_url_for(package);
-        let Some(cache_path) = packument_cache_path(cache_dir, name, &registry_url) else {
-            return;
-        };
-        if cache_path.exists() {
-            return;
-        }
-        let cached = CachedPackument {
-            format: PACKUMENT_CACHE_FORMAT,
-            etag: etag.map(str::to_owned),
-            last_modified: last_modified.map(str::to_owned),
-            fetched_at: if fresh { now_secs() } else { 0 },
-            max_age_secs: (!fresh).then_some(0),
-            packument: packument.clone(),
-        };
-        if let Err(e) = write_cached_packument(&cache_path, &cached) {
-            tracing::debug!(
-                "failed to seed packument cache {} from bundled primer: {e}",
-                cache_path.display()
-            );
-        }
     }
 
     pub fn replace_packument_cache(
@@ -139,42 +104,32 @@ impl RegistryClient {
         }
     }
 
-    pub fn seed_full_packument_cache(
+    /// The full-document counterpart of [`Self::replace_packument_cache`].
+    pub fn replace_full_packument_cache(
         &self,
         package: &RegistryPackage,
         cache_dir: &Path,
         packument: &Packument,
-        etag: Option<&str>,
-        last_modified: Option<&str>,
-        fresh: bool,
     ) {
         let name = package.name();
         let registry_url = self.registry_url_for(package);
         let Some(cache_path) = packument_full_cache_path(cache_dir, name, &registry_url) else {
             return;
         };
-        if cache_path.exists() {
-            return;
-        }
         let Ok(packument) = serde_json::to_value(packument) else {
             return;
         };
-        let fetched_at = if fresh { now_secs() } else { 0 };
-        let max_age_secs = (!fresh).then_some(0);
-        if let Err(e) = write_cached_full_packument(
-            &cache_path,
-            etag,
-            last_modified,
-            fetched_at,
-            max_age_secs,
-            &packument,
-        ) {
-            tracing::debug!(
-                "failed to seed full packument cache {} from bundled primer: {e}",
+        if let Err(e) =
+            write_cached_full_packument(&cache_path, None, None, now_secs(), None, &packument)
+        {
+            tracing::warn!(
+                code = aube_codes::warnings::WARN_AUBE_PACKUMENT_CACHE_WRITE,
+                "failed to write packument cache {}: {e}",
                 cache_path.display()
             );
         }
     }
+
     pub async fn fetch_packument_full_cached(
         &self,
         package: &RegistryPackage,

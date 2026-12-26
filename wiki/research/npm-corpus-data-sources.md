@@ -64,7 +64,7 @@ Two properties of the field are easy to get wrong in the unsafe direction.
 
 Requesting with `accept: application/json` returns the full document, which carries the complete per-version `scripts` object and the `time` map of publish dates. It does **not** carry `hasInstallScript` — the two forms are complementary, not nested.
 
-The accept header has to name `application/json` alone. Content negotiation prefers the abbreviated form whenever it is named or a `*/*` wildcard appears, regardless of q-values, so a permissive header silently yields a document with no `time` map. The same trap is documented in this repo's vendored engine at [`vendor/aube/scripts/generate-primer.mjs`](../../vendor/aube/scripts/generate-primer.mjs).
+The accept header has to name `application/json` alone. Content negotiation prefers the abbreviated form whenever it is named or a `*/*` wildcard appears, regardless of q-values, so a permissive header silently yields a document with no `time` map.
 
 ### Replication (`replicate.npmjs.com`)
 
@@ -188,12 +188,7 @@ Two pieces of machinery in the vendored engine look relevant, and only one is.
 
 **The OSV bloom filter is not reusable for this.** [`vendor/aube/crates/aube-registry/src/osv_bloom_client.rs`](../../vendor/aube/crates/aube-registry/src/osv_bloom_client.rs) fetches a roughly 380 KB `filter.bin` that `endevco/osv-bloom` regenerates every ten minutes and publishes to GitHub Pages, then probes `(name, semver-major-bucket)` pairs against it and escalates hits to the live OSV API. It encodes malicious-advisory membership and nothing else — no version existence, no release dates, no script presence — and a bloom filter is membership-only and lossy by construction, so it cannot enumerate and admits false positives by design. The name invites the assumption that it carries release data; the code does not.
 
-**The primer pipeline is directly reusable.** Two scripts already solve most of the corpus problem:
-
-- [`vendor/aube/scripts/generate-primer.mjs`](../../vendor/aube/scripts/generate-primer.mjs) fetches full packuments and already extracts `hasInstallScript` into its compact schema, along with the accept-header gotcha documented in a comment.
-- [`vendor/aube/scripts/fetch-download-weights.mjs`](../../vendor/aube/scripts/fetch-download-weights.mjs) is the two-signal download harvester this survey converges on independently: bulk `downloads/range` for package-level ranking, sequential per-version `last-week` for version-level weight, with the 128-name cap and the scoped-name exclusion handled.
-
-The name list those scripts consume comes from `jdx/aube-primer-packages`, whose GitHub Actions cron publishes a 100,000-name popularity ranking plus a transitive-dependency list on the first of each month — a maintained, ready-made ranking.
+**The list of popular names is directly reusable.** [`vendor/aube/scripts/generate-popular-names.mjs`](../../vendor/aube/scripts/generate-popular-names.mjs) downloads the names of the 100,000 most downloaded packages, in that order. It reads them from `jdx/aube-primer-packages`, whose GitHub Actions cron publishes the ranking on the first of each month. The script pins one commit of that repository and the file's SHA-256, because the similar-name check on `add` lets every listed name pass, and each Nub release embeds that list.
 
 ## Recommended pipeline
 
@@ -221,3 +216,4 @@ Four hard limits: no historical per-version downloads, no script bodies without 
 Every revision to this document, with the date and what changed.
 
 - 2026-08-01 — Initial write-up.
+- 2026-12-22 — Nub no longer embeds registry metadata, so the scripts that collected it are gone from the vendored engine. The list of popular names and its source stay.

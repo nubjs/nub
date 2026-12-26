@@ -415,36 +415,16 @@ impl Lookup {
         }
     }
 
-    /// The bundled primer, then the cached packuments, which date a version for
-    /// good however old they are.
+    /// The cached packuments, which date a version for good however old they are.
     async fn read_local(&mut self) {
         let (check, package) = (self.check.clone(), self.package.clone());
-        let versions: Vec<String> = self.open.iter().map(|one| one.version.clone()).collect();
         let read = move || {
-            let seed = (check.client.uses_default_npm_registry_for(&package)
-                && crate::primer::primer_within_ttl())
-            .then(|| crate::primer::get(package.name()))
-            .flatten();
-            let seeded: Vec<Option<PublishTime>> = versions
+            [check.full_dir(), check.abbreviated_dir()]
                 .iter()
-                .map(|version| Some(PublishTime::At(seed.as_ref()?.published_at(version)?)))
-                .collect();
-            let cached = if seeded.iter().all(Option::is_some) {
-                Vec::new()
-            } else {
-                [check.full_dir(), check.abbreviated_dir()]
-                    .iter()
-                    .filter_map(|dir| check.client.cached_published_versions(&package, dir))
-                    .collect()
-            };
-            (seeded, cached)
+                .filter_map(|dir| check.client.cached_published_versions(&package, dir))
+                .collect::<Vec<_>>()
         };
-        let Ok((seeded, cached)) = tokio::task::spawn_blocking(read).await else {
-            return;
-        };
-        let mut seeded = seeded.into_iter();
-        self.settle(true, |_| seeded.next().flatten());
-        for packument in cached {
+        for packument in tokio::task::spawn_blocking(read).await.unwrap_or_default() {
             self.settle_from(&packument);
         }
     }

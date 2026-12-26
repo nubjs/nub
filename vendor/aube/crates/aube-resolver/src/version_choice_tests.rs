@@ -2457,144 +2457,32 @@ async fn an_override_that_changes_no_range_moves_nothing() {
     }
 }
 
-/// A package of the bundled primer without dependencies, a version that the primer dropped,
-/// and the highest one of that line. A higher line follows, so that nothing but the dropped
-/// version makes the resolver ask the registry.
-fn dropped_by_the_primer() -> Option<(String, String, String)> {
-    let parse = |version: &str| node_semver::Version::parse(version).ok();
-    crate::primer::names().find_map(|name| {
-        let seed = crate::primer::get(name).filter(|seed| seed.sparse)?;
-        let versions = seed.packument().versions;
-        versions.iter().find_map(|(highest, meta)| {
-            let it = parse(highest).filter(|it| it.pre_release.is_empty() && it.patch > 0)?;
-            let dropped = format!("{}.{}.{}", it.major, it.minor, it.patch - 1);
-            let has_dependencies = !meta.dependencies.is_empty()
-                || !meta.optional_dependencies.is_empty()
-                || !meta.peer_dependencies.is_empty();
-            let others = versions.keys().filter_map(|version| parse(version));
-            let others = others.filter(|other| other.major == it.major);
-            let is_followed = others.clone().any(|other| other.minor > it.minor);
-            let is_highest = !others
-                .clone()
-                .any(|other| other.minor == it.minor && other.patch > it.patch);
-            let fits =
-                is_followed && is_highest && !has_dependencies && !versions.contains_key(&dropped);
-            fits.then(|| (name.to_string(), dropped, highest.clone()))
-        })
-    })
-}
-
-/// The primer has neither the publish time nor the weight of a version that it dropped.
-#[tokio::test]
-async fn a_version_that_the_primer_dropped_can_be_the_one_to_take() {
-    let Some((name, dropped, highest)) = dropped_by_the_primer() else {
-        return;
-    };
-    let mut full = make_packument(&name, &[&dropped, &highest], &highest);
-    for version in [&dropped, &highest] {
-        let time = "2020-01-01T00:00:00.000Z".to_string();
-        full.time.insert(version.clone(), time);
-    }
-    let (registry, _, server) = crate::tests::serve(&[full]).await;
-    let resolver = |pnpm, dedupe| {
-        let policy = DependencyPolicy {
-            trust_check: None,
-            ..Default::default()
-        };
-        let mut resolver = resolver_of(pnpm, dedupe, []);
-        resolver.client = Arc::new(aube_registry::client::RegistryClient::new(&registry));
-        resolver
-            .with_force_metadata_primer(true)
-            .with_dependency_policy(policy)
-    };
-    let line = format!("~{}", dropped.rsplit_once('.').unwrap().0);
-    let in_range = ("a", vec![(name.as_str(), line.as_str())]);
-    let exact = ("b", vec![(name.as_str(), dropped.as_str())]);
-    let taken = |graph: &LockfileGraph| {
-        graph.packages[&graph.importers["a"][0].dep_path]
-            .version
-            .clone()
-    };
-    // Whether a specifier of another project counts.
-    for (pnpm, counts) in [("10.34.10", true), ("11.29.1", true), ("12.30.1", false)] {
-        let alone = [in_range.clone()];
-        let fresh = resolve(resolver(pnpm, false), &alone, None).await;
-        assert_eq!(taken(&fresh), highest, "{name}@{line} alone, {pnpm}");
-
-        let both = [in_range.clone(), exact.clone()];
-        let fresh = resolve(resolver(pnpm, false), &both, None).await;
-        let expected = if counts { &dropped } else { &highest };
-        assert_eq!(
-            taken(&fresh),
-            *expected,
-            "{name}@{line} beside {dropped}, {pnpm}"
-        );
-
-        let limit = MinimumReleaseAge {
-            limit: AgeLimit::Minutes(1440),
-            strict: true,
-            ..Default::default()
-        };
-        let locked = resolve(resolver(pnpm, false), std::slice::from_ref(&exact), None).await;
-        let deduped = lockfile_gives_versions(resolver(pnpm, true), &locked);
-        let deduped = deduped.with_minimum_release_age(Some(limit));
-        let deduped = resolve(deduped, &alone, None).await;
-        assert_eq!(
-            taken(&deduped),
-            dropped,
-            "{name}@{line} in a dedupe, {pnpm}"
-        );
-    }
-    server.abort();
-}
-
 /// Which of two versions of the same weight comes first is up to the package's metadata.
-/// Without a network, what the primer has of it has to do.
+/// Without a network the cache has it.
 #[tokio::test]
-async fn the_primer_tells_equals_apart_without_a_network() {
-    let pair = crate::primer::names().find_map(|name| {
-        let versions = crate::primer::get(name)?.packument().versions;
-        let plain = versions.iter().filter(|(_, meta)| {
-            meta.dependencies.is_empty()
-                && meta.optional_dependencies.is_empty()
-                && meta.peer_dependencies.is_empty()
-        });
-        let plain = plain.filter_map(|(version, _)| node_semver::Version::parse(version).ok());
-        let mut stable: Vec<_> = plain
-            .filter(|it| it.pre_release.is_empty() && it.major > 0)
-            .collect();
-        stable.sort();
-        let highest = stable.pop()?;
-        let lower = stable.pop().filter(|it| it.major == highest.major)?;
-        Some((name.to_string(), lower.to_string(), highest.to_string()))
-    });
-    let Some((name, lower, highest)) = pair else {
-        return;
-    };
-    let range = format!("^{lower}");
-    let project = |importer, range| (importer, vec![(name.as_str(), range)]);
-    let before = [project("b", lower.as_str()), project("c", highest.as_str())];
-    let after = [&before[..], &[project("a", range.as_str())]].concat();
-    let online = [(
-        name.clone(),
-        make_packument(&name, &[&lower, &highest], &highest),
-    )];
+async fn cached_metadata_tells_equals_apart_without_a_network() {
+    let util = make_packument("util", &["1.0.0", "1.1.0"], "1.0.0");
+    let project = |importer, range| (importer, vec![("util", range)]);
+    let before = [project("b", "1.0.0"), project("c", "1.1.0")];
+    let after = [&before[..], &[project("a", "^1.0.0")]].concat();
+    let online = [("util".to_string(), util.clone())];
     let locked = resolve(resolver_of("12.30.1", false, online), &before, None).await;
 
+    let cache = tempfile::tempdir().unwrap();
+    let client = aube_registry::client::RegistryClient::new("http://127.0.0.1:1/")
+        .with_network_mode(aube_registry::NetworkMode::Offline);
+    client.replace_packument_cache(&RegistryPackage::configured("util"), cache.path(), &util);
     let policy = DependencyPolicy {
         trust_check: None,
         ..Default::default()
     };
     let mut offline = resolver_of("12.30.1", true, []);
-    offline.client = Arc::new(aube_registry::client::RegistryClient::new(
-        "http://127.0.0.1:1/",
-    ));
+    offline.client = Arc::new(client);
     let offline = offline
-        .with_force_metadata_primer(true)
+        .with_packument_cache(cache.path().to_path_buf())
         .with_dependency_policy(policy);
     let deduped = resolve(lockfile_gives_versions(offline, &locked), &after, None).await;
-    let taken = &deduped.packages[&deduped.importers["a"][0].dep_path];
-    assert_eq!(taken.version, highest, "{name}@{range}");
+    assert_eq!(utils(&deduped)["a"], "1.0.0");
 }
 
 /// The metadata that `--prefer-offline` finds in the cache can be older than the version.
@@ -2613,7 +2501,7 @@ async fn a_dedupe_keeps_a_version_that_the_cached_metadata_lacks() {
         .with_network_mode(aube_registry::NetworkMode::PreferOffline);
     let cache = tempfile::tempdir().unwrap();
     let package = RegistryPackage::configured("util");
-    client.seed_full_packument_cache(&package, cache.path(), &util(&["1.0.0"]), None, None, true);
+    client.replace_full_packument_cache(&package, cache.path(), &util(&["1.0.0"]));
 
     let locked = install("12.30.1", &[("a", vec![("util", "1.1.0")])], None).await;
     let mut resolver = resolver_of("12.30.1", true, []);

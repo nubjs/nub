@@ -22,6 +22,7 @@ use glob::Pattern;
 use miette::miette;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 #[derive(Debug, usage_rs::Args)]
 pub struct CacheArgs {
@@ -48,7 +49,7 @@ pub enum CacheCommand {
     ListRegistries,
     /// Print the cache's directory.
     Path,
-    /// Delete old bundled metadata files.
+    /// Delete files that older versions left in the metadata cache.
     Prune(PruneArgs),
     /// Show a package's cached metadata.
     ///
@@ -219,20 +220,68 @@ fn delete(args: DeleteArgs) -> miette::Result<()> {
 }
 
 fn prune(args: PruneArgs) -> miette::Result<()> {
-    let age = std::time::Duration::from_secs(args.age_days.saturating_mul(24 * 60 * 60));
-    let stats = aube_resolver::prune_primer_cache(args.dry_run, age)
-        .into_diagnostic()
-        .map_err(|e| miette!("failed to prune primer cache: {e}"))?;
+    let age = Duration::from_secs(args.age_days.saturating_mul(24 * 60 * 60));
+    let (files, bytes) = match unpacked_metadata_dir() {
+        Some(dir) => prune_unpacked_metadata(&dir, age, args.dry_run)
+            .into_diagnostic()
+            .map_err(|e| miette!("failed to prune {}: {e}", dir.display()))?,
+        None => (0, 0),
+    };
     let label = if args.dry_run {
         "would prune"
     } else {
         "pruned"
     };
-    println!(
-        "primer cache {label} {} file(s), {} byte(s)",
-        stats.files, stats.bytes
-    );
+    println!("{label} {files} file(s), {bytes} byte(s)");
     Ok(())
+}
+
+/// Where older versions unpacked the registry metadata that came with the
+/// binary, one large file per release.
+fn unpacked_metadata_dir() -> Option<PathBuf> {
+    // They read no `cacheDir` from `.npmrc` here.
+    aube_util::env::config_env("CACHE_DIR")
+        .map(PathBuf::from)
+        .or_else(aube_store::dirs::cache_dir)
+        .map(|dir| dir.join("primer"))
+}
+
+/// Remove what older versions unpacked once it is a month old, as they did
+/// themselves. One that is still in use unpacks its file again.
+pub(crate) fn tidy_unpacked_metadata() {
+    if let Some(dir) = unpacked_metadata_dir()
+        && let Err(e) = prune_unpacked_metadata(&dir, Duration::from_secs(30 * 24 * 60 * 60), false)
+    {
+        tracing::debug!("failed to prune {}: {e}", dir.display());
+    }
+}
+
+/// The number of files older than `age` in `dir`, and their size.
+fn prune_unpacked_metadata(
+    dir: &Path,
+    age: Duration,
+    dry_run: bool,
+) -> std::io::Result<(u64, u64)> {
+    let entries = match std::fs::read_dir(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((0, 0)),
+        entries => entries?,
+    };
+    let (mut files, mut bytes) = (0, 0);
+    for entry in entries {
+        let entry = entry?;
+        let metadata = entry.metadata()?;
+        if entry.path().extension().is_none_or(|ext| ext != "rkyv")
+            || metadata.modified()?.elapsed().unwrap_or_default() <= age
+        {
+            continue;
+        }
+        if !dry_run {
+            std::fs::remove_file(entry.path())?;
+        }
+        files += 1;
+        bytes += metadata.len();
+    }
+    Ok((files, bytes))
 }
 
 fn view(args: ViewArgs) -> miette::Result<()> {
@@ -358,6 +407,28 @@ mod tests {
         // only collides for scoped names, where the first `__` is the
         // scope/pkg separator.
         assert_eq!(decode_safe_name("foo__bar"), "foo__bar");
+    }
+
+    #[test]
+    fn unpacked_metadata_is_pruned_by_age() {
+        let tmp = tempfile::tempdir().unwrap();
+        let day = Duration::from_secs(24 * 60 * 60);
+        for (name, days) in [("old.rkyv", 40), ("new.rkyv", 20), (".auto_prune", 40)] {
+            let file = std::fs::File::create(tmp.path().join(name)).unwrap();
+            file.set_len(5).unwrap();
+            file.set_modified(std::time::SystemTime::now() - day * days)
+                .unwrap();
+        }
+        let prune = |dry_run| prune_unpacked_metadata(tmp.path(), day * 30, dry_run).unwrap();
+        assert_eq!(prune(true), (1, 5));
+        assert_eq!(prune(false), (1, 5), "a dry run removes nothing");
+        assert_eq!(prune(false), (0, 0));
+        assert!(tmp.path().join("new.rkyv").exists());
+        let missing = tmp.path().join("missing");
+        assert_eq!(
+            prune_unpacked_metadata(&missing, day, false).unwrap(),
+            (0, 0)
+        );
     }
 
     #[test]

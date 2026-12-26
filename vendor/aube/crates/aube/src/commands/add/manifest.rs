@@ -115,9 +115,11 @@ fn package_not_found_error_for_registry(
     client: &aube_registry::client::RegistryClient,
     package: &RegistryPackage,
 ) -> miette::Report {
-    let corpus = aube_resolver::popular_package_names_are_ranked()
-        .then(aube_resolver::popular_package_names);
-    package_not_found_error_for_registry_with_corpus(client, package, corpus)
+    package_not_found_error_for_registry_with_corpus(
+        client,
+        package,
+        aube_resolver::popular_package_names(),
+    )
 }
 
 fn package_not_found_error_for_registry_with_corpus(
@@ -1258,13 +1260,10 @@ mod tests {
         }))
         .unwrap();
         let cache_dir = crate::commands::packument_cache_dir_for_cwd(project.path());
-        crate::commands::make_client(project.path()).seed_packument_cache(
+        crate::commands::make_client(project.path()).replace_packument_cache(
             &RegistryPackage::configured("cached-only"),
             &cache_dir,
             &packument,
-            None,
-            None,
-            true,
         );
 
         update_manifest_for_add(
@@ -1306,13 +1305,10 @@ mod tests {
         }))
         .unwrap();
         let cache_dir = crate::commands::packument_cache_dir_for_cwd(project.path());
-        crate::commands::make_client(project.path()).seed_packument_cache(
+        crate::commands::make_client(project.path()).replace_packument_cache(
             &RegistryPackage::configured("tagged"),
             &cache_dir,
             &packument,
-            None,
-            None,
-            true,
         );
 
         let add = |spec: &'static str| {
@@ -1868,13 +1864,10 @@ mod tests {
         }))
         .unwrap();
         let full_cache_dir = crate::commands::packument_full_cache_dir_for_cwd(project.path());
-        crate::commands::make_client(project.path()).seed_full_packument_cache(
+        crate::commands::make_client(project.path()).replace_full_packument_cache(
             &RegistryPackage::configured("full-cached-only"),
             &full_cache_dir,
             &packument,
-            None,
-            None,
-            true,
         );
 
         update_manifest_for_add(
@@ -1914,13 +1907,10 @@ mod tests {
         )
         .unwrap();
         let cached: aube_registry::Packument = serde_json::from_str(&old).unwrap();
-        crate::commands::make_client(project.path()).seed_packument_cache(
+        crate::commands::make_client(project.path()).replace_packument_cache(
             &RegistryPackage::configured("lib"),
             &crate::commands::packument_cache_dir_for_cwd(project.path()),
             &cached,
-            None,
-            None,
-            true,
         );
 
         update_manifest_for_add(

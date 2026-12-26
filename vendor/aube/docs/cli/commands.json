@@ -2247,8 +2247,8 @@
               {
                 "name": "age-days",
                 "usage": "--age-days <AGE_DAYS>",
-                "help": "Minimum age in days before an old primer file is removed.",
-                "help_first_line": "Minimum age in days before an old primer file is removed.",
+                "help": "Delete files older than this many days.",
+                "help_first_line": "Delete files older than this many days.",
                 "short": [],
                 "long": [
                   "age-days"
@@ -2269,8 +2269,8 @@
               {
                 "name": "dry-run",
                 "usage": "--dry-run",
-                "help": "Do not actually delete anything.",
-                "help_first_line": "Do not actually delete anything.",
+                "help": "Print what would be deleted without deleting it.",
+                "help_first_line": "Print what would be deleted without deleting it.",
                 "short": [],
                 "long": [
                   "dry-run"
@@ -2300,7 +2300,7 @@
             "unknown_flags": null,
             "hide": false,
             "args_override_self": true,
-            "help": "Remove stale extracted primer files from the metadata cache.",
+            "help": "Delete files that older versions left in the metadata cache.",
             "name": "prune",
             "aliases": [],
             "hidden_aliases": [],

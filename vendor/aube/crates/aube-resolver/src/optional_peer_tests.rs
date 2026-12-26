@@ -7,6 +7,7 @@ use crate::tests::make_packument;
 use aube_lockfile::{LockedPackage, LockfileGraph};
 use aube_manifest::PackageJson;
 use aube_registry::client::RegistryClient;
+use aube_registry::config::{FetchPolicy, NpmConfig};
 use aube_registry::{Packument, RegistryPackage};
 use aube_workspace::Members;
 use std::collections::{BTreeMap, BTreeSet};
@@ -47,9 +48,19 @@ pub(super) fn manifest(deps: &[(&str, &str)]) -> PackageJson {
 }
 
 pub(super) fn resolver(packuments: impl IntoIterator<Item = (String, Packument)>) -> Resolver {
-    // One for all, since each new one reads the system's certificates.
-    static CLIENT: LazyLock<Arc<RegistryClient>> =
-        LazyLock::new(|| Arc::new(RegistryClient::new("http://127.0.0.1:0")));
+    // One for all, since each new one reads the system's certificates. Nothing answers there,
+    // so a second try would only be a wait.
+    static CLIENT: LazyLock<Arc<RegistryClient>> = LazyLock::new(|| {
+        let config = NpmConfig {
+            registry: "http://127.0.0.1:0/".to_string(),
+            ..Default::default()
+        };
+        let policy = FetchPolicy {
+            retries: 0,
+            ..Default::default()
+        };
+        Arc::new(RegistryClient::from_config_with_policy(config, policy))
+    });
     let mut resolver = Resolver::new(CLIENT.clone());
     cache(&mut resolver, packuments);
     resolver

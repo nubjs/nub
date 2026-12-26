@@ -3486,27 +3486,6 @@ examples = [
     "echo 'registry-supports-time-field=true' >> .npmrc",
 ]
 
-[forceMetadataPrimer]
-description = "Force the bundled metadata primer on for custom registries."
-type = "bool"
-default = "false"
-docs = """
-By default aube only uses its bundled npm metadata primer when the
-effective registry is npmjs.org, because the primer is generated from
-npmjs metadata. Enable this for trusted npm-compatible mirrors and
-controlled benchmarks where the mirror serves the same packages but
-uses a different registry URL. When forced, aube rewrites primer
-tarball URLs to the configured registry before seeding the cache, so
-tarball bytes still come from the mirror rather than npmjs.org.
-"""
-sources.cli = []
-sources.env = ["npm_config_force_metadata_primer", "NPM_CONFIG_FORCE_METADATA_PRIMER", "AUBE_FORCE_METADATA_PRIMER"]
-sources.npmrc = ["force-metadata-primer", "forceMetadataPrimer"]
-examples = [
-    "echo 'force-metadata-primer=true' >> .npmrc",
-]
-notInPnpm = true
-
 [extendNodePath]
 description = "Set NODE_PATH in command shims."
 type = "bool"
