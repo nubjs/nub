@@ -17,7 +17,7 @@ import { fileURLToPath } from "node:url";
  * `msvcrt.dll`, `ucrtbase.dll` and `api-ms-win-crt-*` aren't here because Windows has them;
  * the digit after `msvcr` is what lets the first of them pass.
  */
-const REDISTRIBUTABLE = /^(vcruntime|msvcp|msvcr|concrt|vcomp|vcamp|mfcm?)\d/i;
+const REDISTRIBUTABLE = /^(vcruntime|vccorlib|msvcp|msvcr|concrt|vcomp|vcamp|mfcm?)\d/i;
 
 const MZ = 0x5a4d;
 const PE = 0x4550;

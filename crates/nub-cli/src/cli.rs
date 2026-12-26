@@ -2389,8 +2389,9 @@ fn run_nub() -> Result<i32> {
                     nub_core::workspace::scripts::resolve_script(&p.manifest, first).is_some()
                 });
             if is_known_script || COMMON_SCRIPTS.contains(&first.as_str()) {
+                let line = command_to_copy("nub", &["run", first.as_str()]);
                 bail!(
-                    "nub: \"{first}\" is not a nub command — did you mean `nub run {first}`?\n\
+                    "nub: \"{first}\" is not a nub command — did you mean `{line}`?\n\
                      \x20\x20(to run a file instead: nub ./{first})"
                 );
             }
