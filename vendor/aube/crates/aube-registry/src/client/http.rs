@@ -48,77 +48,14 @@ pub(super) fn build_http_client(
     config: &NpmConfig,
     registry_config: Option<&crate::config::AuthConfig>,
     fetch_policy: &FetchPolicy,
-    extra_ca_certs: &[reqwest::Certificate],
 ) -> reqwest::Client {
-    build_http_client_inner(config, registry_config, fetch_policy, extra_ca_certs, false)
+    build_http_client_inner(config, registry_config, fetch_policy, false)
 }
 
-/// Load the PEM bundle named by `NODE_EXTRA_CA_CERTS` as extra trust
-/// roots, to be added to every client built from one config.
-///
-/// `NODE_EXTRA_CA_CERTS` is the standard Node convention for appending
-/// a CA to the default trust store; npm/pnpm inherit it transitively
-/// because they run on Node, and aube reads it explicitly so native
-/// installs stay compatible with corporate MITM proxies and self-signed
-/// registries configured the Node way.
-///
-/// Loaded once per [`RegistryClient`] construction (see
-/// `from_config_with_policy`) rather than inside each builder — one
-/// `RegistryClient` builds the default client, the tarball client, and
-/// one client per per-registry / scoped override, so reading and
-/// parsing the bundle per builder would repeat the work N times. The
-/// returned certs are additive and lowest-priority: applied before the
-/// `.npmrc` `ca` / `cafile` roots, on top of the OS / webpki roots
-/// (ordering is immaterial — `add_root_certificate` forms a union). A
-/// missing, unreadable, or malformed file is warned and yields an empty
-/// list, never fatal — matching the `.npmrc cafile` handling.
-pub(super) fn load_node_extra_ca_certs() -> Vec<reqwest::Certificate> {
-    let Some(path) = std::env::var_os("NODE_EXTRA_CA_CERTS").filter(|value| !value.is_empty())
-    else {
-        return Vec::new();
-    };
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(e) => {
-            tracing::warn!(
-                code = aube_codes::warnings::WARN_AUBE_UNREADABLE_CAFILE,
-                "ignoring unreadable NODE_EXTRA_CA_CERTS {}: {e}",
-                Path::new(&path).display()
-            );
-            return Vec::new();
-        }
-    };
-    match reqwest::Certificate::from_pem_bundle(&bytes) {
-        Ok(certs) => certs,
-        Err(e) => {
-            tracing::warn!(
-                code = aube_codes::warnings::WARN_AUBE_INVALID_CAFILE,
-                "ignoring invalid NODE_EXTRA_CA_CERTS {}: {e}",
-                Path::new(&path).display()
-            );
-            Vec::new()
-        }
-    }
-}
-
-/// Trust roots for the auxiliary probe clients — live OSV
-/// (`api.osv.dev`), the OSV bloom/mirror dumps, and the npmjs
-/// downloads API (`api.npmjs.org`).
-///
-/// Those clients are built outside [`RegistryClient`], so they miss
-/// the `NODE_EXTRA_CA_CERTS` roots every registry client gets from
-/// `from_config_with_policy`. Behind a TLS-terminating proxy that is
-/// the difference between a working probe and a handshake failure —
-/// and under the default `advisoryCheck = on` a probe failure fails
-/// *open*, so the `MAL-*` gate silently stops running on a host that
-/// is configured correctly and online.
+/// For the clients beside [`RegistryClient`]: live OSV (`api.osv.dev`), the OSV
+/// bloom/mirror dumps, and the npmjs downloads API (`api.npmjs.org`).
 pub(crate) fn probe_client_builder() -> reqwest::ClientBuilder {
-    let mut builder =
-        aube_util::http::client_builder().dns_resolver(aube_util::http::dns::shared());
-    for cert in load_node_extra_ca_certs() {
-        builder = builder.add_root_certificate(cert);
-    }
-    builder
+    aube_util::http::client_builder().dns_resolver(aube_util::http::dns::shared())
 }
 
 /// HTTP/1.1-only variant for tarball downloads. Tarballs are large
@@ -144,16 +81,14 @@ pub(super) fn build_http_tarball_client(
     config: &NpmConfig,
     registry_config: Option<&crate::config::AuthConfig>,
     fetch_policy: &FetchPolicy,
-    extra_ca_certs: &[reqwest::Certificate],
 ) -> reqwest::Client {
-    build_http_client_inner(config, registry_config, fetch_policy, extra_ca_certs, true)
+    build_http_client_inner(config, registry_config, fetch_policy, true)
 }
 
 fn build_http_client_inner(
     config: &NpmConfig,
     registry_config: Option<&crate::config::AuthConfig>,
     fetch_policy: &FetchPolicy,
-    extra_ca_certs: &[reqwest::Certificate],
     for_tarball: bool,
 ) -> reqwest::Client {
     // `maxsockets` (when set) overrides the default pool size. pnpm
@@ -302,15 +237,6 @@ fn build_http_client_inner(
         }
     }
 
-    // `NODE_EXTRA_CA_CERTS` roots, loaded once per `RegistryClient`
-    // construction (see `load_node_extra_ca_certs`) and shared across
-    // every client this config builds. Additive and lowest-priority:
-    // applied before the `.npmrc` `ca` / `cafile` roots; ordering is
-    // immaterial since `add_root_certificate` forms a union.
-    for cert in extra_ca_certs {
-        builder = builder.add_root_certificate(cert.clone());
-    }
-
     // Top-level `cafile` / `ca` (unscoped npmrc keys) apply to every
     // client built from this config, matching npm/pnpm semantics.
     builder = apply_extra_root_certs(builder, &config.ca, config.cafile.as_deref(), "top-level");
@@ -357,7 +283,7 @@ fn client_identity(cert: &str, key: &str) -> reqwest::Result<reqwest::Identity> 
     }
     pem.extend_from_slice(key.as_bytes());
     let identity = reqwest::Identity::from_pem(&pem)?;
-    reqwest::Client::builder()
+    aube_util::http::client_builder()
         .use_rustls_tls()
         .identity(identity.clone())
         .build()?;
@@ -386,7 +312,7 @@ pub(super) fn force_full_packument() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_http_client, client_identity, load_node_extra_ca_certs};
+    use super::{build_http_client, client_identity};
     use crate::config::{AuthConfig, FetchPolicy, NpmConfig, TlsConfig};
     use rcgen::{
         BasicConstraints, CertificateParams, CertifiedIssuer, DnType, ExtendedKeyUsagePurpose,
@@ -397,21 +323,6 @@ mod tests {
     use tokio_rustls::TlsAcceptor;
     use tokio_rustls::rustls::ServerConfig;
     use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
-
-    /// A minimal self-signed certificate. Lives in
-    /// `tests/fixtures/test-ca.pem` so the base64 body stays out of the
-    /// spellchecker dictionary. Regenerate with:
-    ///
-    /// ```text
-    /// openssl req -x509 -newkey rsa:2048 -nodes -days 36500 \
-    ///     -subj '/CN=aube-test' -keyout /dev/null \
-    ///     -out crates/aube-registry/tests/fixtures/test-ca.pem
-    /// ```
-    ///
-    /// The private key is discarded — nothing pins a specific issuer or
-    /// fingerprint, the fixture only needs to be a valid X.509 PEM.
-    const TEST_CA_FIXTURE: &str =
-        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/test-ca.pem");
 
     /// RAII guard for `NODE_EXTRA_CA_CERTS`: serializes env-mutating
     /// tests on a process-wide lock and restores the variable's prior
@@ -457,45 +368,6 @@ mod tests {
         }
     }
 
-    /// `load_node_extra_ca_certs` parses a valid bundle into trust
-    /// roots, and treats a missing / unreadable / malformed file as an
-    /// empty list (warned, never fatal) so client construction always
-    /// succeeds. `build_http_client` accepts whatever it returns.
-    #[test]
-    fn node_extra_ca_certs_is_loaded_and_failures_are_non_fatal() {
-        let env = EnvVarGuard::acquire();
-
-        // Empty value: nothing to add.
-        env.set("");
-        assert!(load_node_extra_ca_certs().is_empty());
-
-        // A valid PEM bundle parses into one trust root, and a client
-        // built with it succeeds (`build_http_client` ends in
-        // `.expect(...)`, so a build failure would panic the test).
-        env.set(TEST_CA_FIXTURE);
-        let certs = load_node_extra_ca_certs();
-        assert_eq!(certs.len(), 1);
-        drop(build_http_client(
-            &NpmConfig::default(),
-            None,
-            &FetchPolicy::default(),
-            &certs,
-        ));
-
-        // A readable file that isn't valid PEM: warned, ignored → empty.
-        let bad =
-            std::env::temp_dir().join(format!("aube-node-extra-ca-{}.pem", std::process::id()));
-        std::fs::write(&bad, b"not a certificate").expect("write temp ca bundle");
-        env.set(&bad);
-        assert!(load_node_extra_ca_certs().is_empty());
-        let _ = std::fs::remove_file(&bad);
-
-        // A nonexistent file: unreadable, warned, ignored → empty.
-        env.set("/aube/does-not-exist.pem");
-        assert!(load_node_extra_ca_certs().is_empty());
-        // `env` restores NODE_EXTRA_CA_CERTS on drop, even on panic.
-    }
-
     /// A certificate and key from different pairs parse, and only building a
     /// client finds out. The install goes on without the identity.
     #[test]
@@ -529,7 +401,6 @@ mod tests {
             &NpmConfig::default(),
             Some(&registry),
             &FetchPolicy::default(),
-            &[],
         ));
     }
 
@@ -554,7 +425,7 @@ mod tests {
             strict_ssl: false,
             ..Default::default()
         };
-        let client = build_http_client(&npm_config, None, &FetchPolicy::default(), &[]);
+        let client = build_http_client(&npm_config, None, &FetchPolicy::default());
         let request = tokio::spawn(client.get(format!("https://{address}/")).send());
 
         let first_settings = async {

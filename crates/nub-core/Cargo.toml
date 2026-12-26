@@ -83,6 +83,8 @@ aube-npmrc = { path = "../../vendor/aube/crates/aube-npmrc" }
 # The host guard: refuses persistent-environment writes outside temp and
 # third-party downloads off disposable hosts in test and development builds.
 nub-host-guard = { path = "../nub-host-guard" }
+# What an HTTP client trusts, shared with the engine.
+nub-http = { path = "../nub-http" }
 # The files a program gets from nub, which the engine's scripts share.
 nub-given-files = { path = "../nub-given-files" }
 # Where a home folder is, one name per question.

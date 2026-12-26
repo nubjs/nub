@@ -132,10 +132,10 @@ mimalloc = ["dep:mimalloc"]
 # `aube publish` provenance/signing. Off for embedders that only need the
 # install/resolve library surface, keeping the sigstore stack out of their build.
 publish = ["dep:sigstore-sign", "dep:sigstore-oidc", "dep:sigstore-types", "dep:ambient-id"]
-# TLS backend for the crate's own reqwest clients and the aube-registry /
-# aube-util it re-exports. rustls only (no OpenSSL / native-tls — see CLAUDE.md);
+# TLS backend for the crate's own reqwest clients and the aube-registry it
+# re-exports. rustls only (no OpenSSL / native-tls — see CLAUDE.md);
 # required. Embedders depend with `default-features = false, features = ["rustls"]`.
-rustls = ["reqwest/rustls", "aube-registry/rustls", "aube-util/rustls"]
+rustls = ["reqwest/rustls", "aube-registry/rustls"]
 # Preserve comments and formatting when commands mutate existing workspace
 # YAML. Embedders can omit this to avoid yamlpath's tree-sitter dependencies.
 workspace-yaml-preserve = ["aube-manifest/workspace-yaml-preserve"]

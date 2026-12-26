@@ -60,9 +60,9 @@ if [ -e /etc/alpine-release ]; then
 else
   # A slow mirror is not what this tests, and the command Nub names uses it too.
   echo 'Acquire::Retries "3";' > /etc/apt/apt.conf.d/80-retries
-  # Nothing can be downloaded over HTTPS without these.
-  log="$(apt-get update 2>&1 && apt-get install -y ca-certificates 2>&1)" ||
-    fail "could not install the CA certificates, before Nub ran: $log"
+  log="$(apt-get update 2>&1)" || fail "could not read the package lists, before Nub ran: $log"
+  # The image has no CA certificates either, and Nub brings its own.
+  [ ! -e /etc/ssl/certs/ca-certificates.crt ] || fail "this image has CA certificates"
   runs "a file" "TS-OK v" "$NUB" hello.ts
   runs "a script" RUN-42 "$NUB" run go
   # The first line that links libatomic and is still released. Installing it works,

@@ -97,8 +97,8 @@ pub fn run_curl(curl: &mut Command) -> std::io::Result<ExitStatus> {
 /// wget's own defaults are 15 minutes of silence and 20 attempts.
 pub const WGET_STALL_ARGS: [&str; 4] = ["-T", "60", "-t", "3"];
 
-/// Blocking HTTP client: rustls (no OpenSSL), native roots so corporate MITM CAs
-/// keep working, and `HTTP(S)_PROXY` / `NO_PROXY` honored for free by reqwest.
+/// Blocking HTTP client: the engine's trust (`nub_http`), and `HTTP(S)_PROXY` /
+/// `NO_PROXY` honored for free by reqwest.
 ///
 /// The redirect policy blocks an https→http DOWNGRADE on redirect (N1; mirrors
 /// the engine's `aube-registry` client). reqwest already strips `Authorization`
@@ -119,7 +119,7 @@ fn client() -> Result<reqwest::blocking::Client> {
 }
 
 fn client_with_stall_timeout(stall: Duration) -> Result<reqwest::blocking::Client> {
-    reqwest::blocking::Client::builder()
+    nub_http::blocking_client_builder()
         .user_agent(concat!("nub/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(30))
         .timeout(stall)
