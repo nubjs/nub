@@ -3,6 +3,13 @@
   "scope": "Only the exact flags named here are excused, and only in the listed direction. An `added` entry excuses only its exact `shape`, and a `changed` entry only its exact `from` -> `to`. Any other added, removed or changed flag still fails the job loudly.",
   "whyNotJustRefreshTheSnapshot": "snapshot-check feeds snapshot.nodeVersion straight into setup-node, so absorbing a nightly's flag set would re-pin that deterministic gate to a nightly build. The snapshot stays pinned to a released Node; pre-release deltas live here until they ship.",
   "added": {
+    "--experimental-fileapi": {
+      "shape": "kBoolean, env=0, default=off",
+      "firstSeen": "v28.0.0-nightly20261226f73c63ed5d",
+      "vetted": "2026-12-27",
+      "why": "Node added the FileReader, FileReaderSync and ProgressEvent globals (nodejs/node#67277). Without the flag Node deletes all three at startup. Nub never injects the flag and defines none of these globals.",
+      "removeWhen": "The snapshot moves to a released Node that carries the flag."
+    },
     "--experimental-jsonc": {
       "shape": "kBoolean, env=0, default=off",
       "firstSeen": "v28.0.0-nightly20261214fadd16c20f",
