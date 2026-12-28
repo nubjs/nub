@@ -39,7 +39,14 @@ Add the CLI as a devDependency and call it from a package script:
 }
 ```
 
-Every package manager links `nub` and `nubx` into `node_modules/.bin`. The Nub launcher sets its own executable bit at runtime, so no install script has to run.
+Every package manager links `nub` and `nubx` into `node_modules/.bin`. In pnpm 11 or later, and in Nub, approve the package's install script as you add it:
+
+```bash
+pnpm add -D --allow-build=@nubjs/nub @nubjs/nub
+nub add -D --allow-build=@nubjs/nub @nubjs/nub
+```
+
+Without the approval, the install fails with `Ignored build scripts`. npm, Yarn, and Bun don't need one.
 
 <Callout type="warn">
   Keep development dependencies on for the build. If the platform installs only production dependencies, use the installer or a Dockerfile instead.
