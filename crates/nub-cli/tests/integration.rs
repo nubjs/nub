@@ -2878,6 +2878,138 @@ fn a_compiled_closure_loads_the_installs_its_packages_resolve() {
     }
 }
 
+/// Compile the project `files` and assert that the binary prints what plain Node prints
+/// for the same entry, which is `expected`. The installed packages are gone when it runs.
+#[cfg(feature = "compile")]
+fn assert_compiled_prints_what_node_prints(
+    case: &str,
+    files: &[(&str, &str)],
+    entry: &str,
+    flags: &[&str],
+    expected: &str,
+) {
+    let runtime = compile_test_runtime();
+    let work = unique_test_cache();
+    for (path, text) in files {
+        let path = work.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    let node = scratch::command("node")
+        .arg(entry)
+        .current_dir(&work)
+        .output()
+        .expect("spawn node");
+    assert_eq!(
+        String::from_utf8_lossy(&node.stdout).trim(),
+        expected,
+        "{case}: plain Node disagrees, so the fixture is wrong: {}",
+        String::from_utf8_lossy(&node.stderr)
+    );
+    let artifact = work.join(format!("artifact{}", std::env::consts::EXE_SUFFIX));
+    let compiled = scratch::nub()
+        .args(["compile", "--smol", "--target", &runtime.node_target])
+        .args(flags)
+        .arg("--out")
+        .arg(&artifact)
+        .arg(entry)
+        .current_dir(&work)
+        .env("XDG_CACHE_HOME", work.join("cache"))
+        .env("__NUB_LAUNCHER_TEMPLATE", &runtime.launcher)
+        .output()
+        .expect("spawn nub compile");
+    assert!(
+        compiled.status.success(),
+        "{case}: compile failed: {}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    std::fs::remove_dir_all(work.join("node_modules")).unwrap();
+    let mut run = scratch::command(&artifact);
+    run.current_dir(&work)
+        .env("XDG_CACHE_HOME", work.join("run-cache"));
+    let ran = run_compiled_artifact_command_with_timeout(run, std::time::Duration::from_secs(10));
+    assert_eq!(
+        String::from_utf8_lossy(&ran.stdout).trim(),
+        expected,
+        "{case}\nstderr: {}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// `both` exports a function from `main` and an object holding it from `module`, so the
+/// type says which file was loaded. `umd` is the shape whose `main` a bundle can't hold: it
+/// answers from `module`, and a build that took `main` is refused.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compiled_program_loads_the_file_main_names() {
+    let files = [
+        (
+            "node_modules/both/package.json",
+            r#"{"name":"both","version":"1.0.0","main":"main.js","module":"module.js"}"#,
+        ),
+        ("node_modules/both/main.js", "module.exports = () => 1;\n"),
+        (
+            "node_modules/both/module.js",
+            "export const both = () => 1;\n",
+        ),
+        (
+            "node_modules/both/sub/main.js",
+            "module.exports = 'main';\n",
+        ),
+        (
+            "node_modules/both/sub/module.js",
+            "export default 'module';\n",
+        ),
+        (
+            "node_modules/both/sub/package.json",
+            r#"{"main":"main.js","module":"module.js"}"#,
+        ),
+        (
+            "node_modules/umd/package.json",
+            r#"{"name":"umd","version":"1.0.0","main":"umd/main.js","module":"esm/main.js"}"#,
+        ),
+        (
+            "node_modules/umd/umd/main.js",
+            "(function (factory) {\n  factory(require, exports);\n})(function (require, exports) {\n  \
+             const part = require('./part');\n  exports.format = (text) => part.wrap(text);\n});\n",
+        ),
+        (
+            "node_modules/umd/umd/part.js",
+            "exports.wrap = (text) => `<${text}>`;\n",
+        ),
+        (
+            "node_modules/umd/esm/main.js",
+            "export const format = (text) => `<${text}>`;\n",
+        ),
+        (
+            "node_modules/host/package.json",
+            r#"{"name":"host","version":"1.0.0","main":"index.js","dependencies":{"both":"*","umd":"*"}}"#,
+        ),
+        (
+            "node_modules/host/index.js",
+            "module.exports = () =>\n  [typeof require('both'), require('both/sub'), require('umd').format('b')].join(' ');\n",
+        ),
+        (
+            "app.mjs",
+            "import both from 'both';\nimport { format } from 'umd';\nimport host from 'host';\n\
+             console.log(typeof both, format('a'), host());\n",
+        ),
+    ];
+    for (case, flags) in [
+        ("every package bundled", &[][..]),
+        ("one package as files", &["--unbundled", "host"]),
+    ] {
+        assert_compiled_prints_what_node_prints(
+            case,
+            &files,
+            "app.mjs",
+            flags,
+            "function <a> function main <b>",
+        );
+    }
+}
+
 /// A pino transport is named by a string and resolved by pino at run time, so no
 /// import reaches it and the bundle alone ships without it. The stand-in `pino`
 /// resolves a target the way the real one does, `createRequire(caller)` from the

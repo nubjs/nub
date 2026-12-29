@@ -47,6 +47,7 @@ mod inline;
 mod known_imports;
 mod launcher;
 mod loaders;
+mod main_file;
 mod metafile;
 mod names;
 mod native;
