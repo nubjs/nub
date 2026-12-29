@@ -29,6 +29,7 @@ mod hidden;
 mod ui;
 
 use std::borrow::Cow;
+use std::ffi::OsString;
 use std::fs;
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
@@ -69,7 +70,7 @@ enum InternalMode {
     Licenses,
 }
 
-fn internal_mode(args: &[String], mode: Option<&str>) -> Option<InternalMode> {
+fn internal_mode(args: &[OsString], mode: Option<&str>) -> Option<InternalMode> {
     match mode {
         // The verifier supplies no application arguments. A user running an app
         // with an empty argv never has this internal environment value.
@@ -127,7 +128,7 @@ fn phase_with(f: impl FnOnce() -> String) {
 fn run() -> i32 {
     LAUNCH_T0.get_or_init(std::time::Instant::now);
     phase("process entry");
-    let args: Vec<String> = std::env::args().collect();
+    let args: Vec<OsString> = std::env::args_os().collect();
     match internal_mode(&args, std::env::var(INTERNAL_MODE_ENV).ok().as_deref()) {
         Some(InternalMode::Probe) => {
             // Compile-time self-check: `nub compile` runs this on the produced
@@ -323,7 +324,7 @@ fn launch(view: &PayloadView<'_>, launcher_path: &Path) -> Result<ExitStatus> {
         )
     });
 
-    let user_args: Vec<String> = std::env::args().skip(1).collect();
+    let user_args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let node_options = std::env::var("NODE_OPTIONS").ok();
     // A DISCOVERED Node is intersected with what the binary actually accepts; a
     // MANAGED one takes the version band alone. The probe is what stops an
@@ -3775,14 +3776,10 @@ mod tests {
 
     #[test]
     fn internal_modes_require_the_launcher_control_channel() {
-        let probe = vec!["compiled-app".to_string()];
-        let two_args = vec![
-            "compiled-app".to_string(),
-            "123".to_string(),
-            "3".to_string(),
-        ];
-        let app_args = vec!["compiled-app".to_string(), "__probe".to_string()];
-        let no_args = vec!["compiled-app".to_string()];
+        let probe = ["compiled-app"].map(OsString::from);
+        let two_args = ["compiled-app", "123", "3"].map(OsString::from);
+        let app_args = ["compiled-app", "__probe"].map(OsString::from);
+        let no_args = ["compiled-app"].map(OsString::from);
 
         assert_eq!(internal_mode(&probe, None), None);
         assert_eq!(internal_mode(&two_args, None), None);
@@ -3807,14 +3804,10 @@ mod tests {
     /// embedded notice through the private control channel instead.
     #[test]
     fn licenses_is_never_reserved_as_an_application_argument() {
-        let sole = vec!["compiled-app".to_string(), "--licenses".to_string()];
-        let with_more = vec![
-            "compiled-app".to_string(),
-            "--licenses".to_string(),
-            "extra".to_string(),
-        ];
+        let sole = ["compiled-app", "--licenses"].map(OsString::from);
+        let with_more = ["compiled-app", "--licenses", "extra"].map(OsString::from);
 
-        for argv in [&sole, &with_more] {
+        for argv in [&sole[..], &with_more] {
             for channel in [None, Some("licenses"), Some("probe")] {
                 assert_eq!(
                     internal_mode(argv, channel),
