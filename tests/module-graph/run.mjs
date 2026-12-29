@@ -61,7 +61,7 @@ async function testOn(node) {
 
 if (major >= 24) {
   const options = '--noEmit --strict --target esnext --module nodenext --types node'.split(' ');
-  execFileSync('node', [join(project, 'node_modules', 'typescript', 'lib', 'tsc.js'), ...options, 'types.ts'], { cwd: project, env, stdio: 'inherit' });
+  execFileSync('node', [join(project, 'node_modules', 'typescript', 'lib', 'tsc.js'), ...options, 'types.mts'], { cwd: project, env, stdio: 'inherit' });
   console.log('== index.d.ts: passed');
 }
 

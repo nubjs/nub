@@ -64,8 +64,8 @@ test('names that Node finds in the text of a CommonJS file', async () => {
       import { value } from './hidden.cjs';
       log(always, inDevelopment, value, hidden.value);`,
     'index.cjs': `
-      if (process.env.NOT_SET) module.exports = require('./development.cjs');
-      else module.exports = require('./production.cjs');`,
+      if (!process.env.NOT_SET) module.exports = require('./production.cjs');
+      else module.exports = require('./development.cjs');`,
     'development.cjs': `exports.always = 1; exports.inDevelopment = 2;`,
     'production.cjs': `exports.always = 1;`,
     'hidden.cjs': `Object.defineProperty(exports, 'value', { value: 3 });`,
