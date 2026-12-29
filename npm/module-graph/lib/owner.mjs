@@ -375,8 +375,8 @@ function install() {
       try {
         return claim(args[0], kind) || Reflect.apply(emit, this, [event, ...args]);
       } finally {
-        // V8 still has the context that a timer or a tick threw in, and would give it to the
-        // next connection that anybody's server accepts.
+        // After an error in a `process.nextTick` callback, V8 keeps its context, and would give
+        // it to the next connection that anybody's server accepts.
         if (hasFrames && kind === args[1]) context.enterWith(undefined);
       }
     },
