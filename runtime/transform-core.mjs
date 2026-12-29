@@ -1469,7 +1469,7 @@ function commonJsFacade(url, code, manifest) {
 // file Nub compiles is scanned as compiled, where Node's import of `tsc`'s output scans
 // the `.js` file `tsc` wrote. `stars` adds re-exports the compiler knows of.
 let cjsLexer = null;
-function scannedNames(code, filePath, seen, stars = []) {
+export function scannedNames(code, filePath, seen, stars = []) {
   cjsLexer ??= __require("./cjs-lexer.cjs");
   let scanned = { exports: [], reexports: [] };
   try {

@@ -274,6 +274,55 @@ test('a function the app calls runs in the app\'s context, unless the host kept 
   assert.deepEqual(graph.run(() => [ModuleGraph.current, ofHost(() => ModuleGraph.current)]), [graph, undefined]);
 });
 
+test('the connections a graph\'s server accepts are the graph\'s', async () => {
+  const errors = [];
+  const graph = newGraph({
+    onError: (error) => errors.push(error.message),
+    parentURL: project({
+      'main.mjs': `
+        import http from 'node:http';
+        import net from 'node:net';
+        import { ModuleGraph } from 'node-module-graph';
+
+        export const seen = [];
+        const see = (what) => seen.push([what, ModuleGraph.current]);
+        const listen = (server) => new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
+        export const start = () => Promise.all([
+          listen(net.createServer((socket) => {
+            socket.on('close', () => see('net close'));
+            socket.on('data', () => {
+              see('net data');
+              socket.end();
+              throw new Error('thrown in data');
+            });
+          })),
+          listen(http.createServer((req, res) => res.end('ok')).on('upgrade', (req, socket) => {
+            socket.write('HTTP/1.1 101 Upgraded\\r\\nConnection: upgrade\\r\\nUpgrade: test\\r\\n\\r\\n');
+            socket.on('data', () => see('upgraded data'));
+          })),
+        ]);`,
+    }),
+  });
+  const app = await graph.import('./main.mjs');
+  const [netPort, httpPort] = await graph.run(() => app.start());
+
+  const socket = net.connect(netPort, '127.0.0.1').resume();
+  socket.write('hello');
+  await once(socket, 'close');
+  const upgrade = http.get({ port: httpPort, host: '127.0.0.1', headers: { connection: 'upgrade', upgrade: 'test' } });
+  const [, upgraded] = await once(upgrade, 'upgrade');
+  upgraded.resume().write('hello');
+  await until(() => app.seen.length === 3, 'every handler has run');
+  assert.deepEqual(new Map(app.seen), new Map([['net close', graph], ['net data', graph], ['upgraded data', graph]]));
+  assert.deepEqual(errors, ['thrown in data']);
+
+  const agent = new http.Agent({ keepAlive: true });
+  assert.equal(await get(httpPort, { agent }), 'ok');
+  const [idle] = Object.values(agent.freeSockets).flat();
+  graph.dispose();
+  await Promise.all([once(idle, 'close'), once(upgraded, 'close')]);
+});
+
 test('connections that Node pools for the whole process outlive a graph', async (t) => {
   const connections = new Set();
   const server = http.createServer((req, res) => res.end('ok'));

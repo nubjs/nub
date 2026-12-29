@@ -54,6 +54,11 @@ class Module {
   }
 }
 
+const isObject = (value) => value !== null && (typeof value === 'object' || typeof value === 'function');
+
+/** Properties of a function, or of what a compiler emits, that aren't enumerable. */
+const HIDDEN = new Set(['__esModule', 'length', 'name', 'prototype', 'arguments', 'caller']);
+
 /** CommonJS, JSON, an addon or a builtin: `module.exports`, whose names a run decides. */
 class ValueModule extends Module {
   #load;
@@ -78,22 +83,28 @@ class ValueModule extends Module {
     if (name === 'default') return !this.esDefault || this.exports.default !== undefined;
     if (this.source?.format === 'json') return false;
     if (name === 'module.exports') return nodeMajor >= 23 && this.source?.format === 'commonjs';
-    const { exports } = this;
-    return exports !== null && (typeof exports === 'object' || typeof exports === 'function') && name in exports;
+    const { exports, source } = this;
+    if (isObject(exports) && name in exports) return true;
+    return source !== null && source.format === 'commonjs' && source.declares(name);
   }
 
   read(name) {
     if (name === 'default') return this.esDefault ? this.exports.default : this.exports;
     if (name === 'module.exports') return this.exports;
-    return this.exports[name];
+    return this.exports?.[name];
   }
 
   names() {
     const { exports } = this;
     const names = new Set(['default']);
     if (this.source?.format === 'json') return names;
-    if (exports === null || (typeof exports !== 'object' && typeof exports !== 'function')) return names;
+    if (!isObject(exports)) return names;
     for (const name of Object.keys(exports)) names.add(name);
+    if (this.source?.format === 'commonjs') {
+      for (const name of Object.getOwnPropertyNames(exports)) {
+        if (!names.has(name) && !HIDDEN.has(name) && this.source.declares(name)) names.add(name);
+      }
+    }
     if (this.esDefault) {
       if (!this.has('default')) names.delete('default');
     } else {

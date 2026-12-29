@@ -56,6 +56,23 @@ test('a CommonJS cycle, and a module that throws', async () => {
   }, 'main.cjs');
 });
 
+test('names that Node finds in the text of a CommonJS file', async () => {
+  const log = await same({
+    'main.mjs': `
+      import { always, inDevelopment } from './index.cjs';
+      import * as hidden from './hidden.cjs';
+      import { value } from './hidden.cjs';
+      log(always, inDevelopment, value, hidden.value);`,
+    'index.cjs': `
+      if (process.env.NOT_SET) module.exports = require('./development.cjs');
+      else module.exports = require('./production.cjs');`,
+    'development.cjs': `exports.always = 1; exports.inDevelopment = 2;`,
+    'production.cjs': `exports.always = 1;`,
+    'hidden.cjs': `Object.defineProperty(exports, 'value', { value: 3 });`,
+  });
+  assert.deepEqual(log, [1, undefined, 3, 3]);
+});
+
 test('import() from CommonJS', async () => {
   await same({
     'main.cjs': `

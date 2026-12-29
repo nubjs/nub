@@ -71,6 +71,25 @@ function init(id, type, trigger, resource) {
   }
   if (kind === TIMER ? isShared(resource) : typeof (resource.close ?? resource.stopThread) !== 'function') return;
   scope.owner.opened(type, resource);
+  if (type === 'TCPSERVERWRAP' || type === 'PIPESERVERWRAP') adoptConnections(resource);
+}
+
+// Node makes the connections a server accepts outside of any context, and so their
+// callbacks run without one. Resetting such a handle inside the server's context puts them
+// in it, and calls the hook above with the handle again.
+function adoptConnections(server) {
+  let onconnection;
+  Object.defineProperty(server, 'onconnection', {
+    configurable: true,
+    enumerable: true,
+    get: () => onconnection,
+    set(listener) {
+      onconnection = function (error, connection) {
+        connection?.asyncReset(connection);
+        return Reflect.apply(listener, this, arguments);
+      };
+    },
+  });
 }
 
 function isOver(type, resource) {

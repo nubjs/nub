@@ -40,8 +40,10 @@ const { platformKey } = createRequire(import.meta.url)('../../runtime/loader-pla
 
 cpSync(here, project, { recursive: true });
 writeFileSync(join(project, 'package.json'), '{}');
-const tarballs = [pack(join(repo, 'npm', 'module-graph')), pack(join(repo, 'npm', `runner-${platformKey()}`))];
-run('npm', ['install', '--no-audit', '--no-fund', ...tarballs], project);
+const packages = [pack(join(repo, 'npm', 'module-graph')), pack(join(repo, 'npm', `runner-${platformKey()}`))];
+const [major] = process.versions.node.split('.').map(Number);
+if (major >= 24) packages.push('typescript@7.0.2', '@types/node@26.2.0');
+run('npm', ['install', '--no-audit', '--no-fund', ...packages], project);
 
 const tests = readdirSync(project).filter((name) => name.endsWith('.test.mjs'));
 const nodes = process.argv.length > 2 ? process.argv.slice(2) : [process.execPath];
@@ -55,6 +57,12 @@ async function testOn(node) {
   const [status] = await once(child, 'close');
   console.log(`== Node ${version}: ${status === 0 ? 'passed' : `FAILED (${status})`}\n${output}`);
   return status === 0;
+}
+
+if (major >= 24) {
+  const options = '--noEmit --strict --target esnext --module nodenext --types node'.split(' ');
+  execFileSync('node', [join(project, 'node_modules', 'typescript', 'lib', 'tsc.js'), ...options, 'types.ts'], { cwd: project, env, stdio: 'inherit' });
+  console.log('== index.d.ts: passed');
 }
 
 // Two at a time: more would starve the tests that wait on a clock.

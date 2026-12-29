@@ -46,6 +46,7 @@ class Source {
   #stamp = null;
   #code;
   #compiled = new Map();
+  #declared = null;
 
   constructor(url, type, parentURL) {
     this.url = url;
@@ -109,6 +110,18 @@ class Source {
       // A comment as long as the hashbang, so that columns and lines stay put.
       body: `${code.replace(/^#!/, '//')}\n}`,
     };
+  }
+
+  /**
+   * Whether Node finds an export of this name in the text of a CommonJS file. What it
+   * finds can be imported even where the file never sets it, such as a name that only the
+   * development build of a package has.
+   */
+  declares(name) {
+    if (this.format !== 'commonjs') return false;
+    // Without the brace that closes the function.
+    this.#declared ??= new Set(core.scannedNames(this.#code.body.slice(0, -2), this.path, new Set([this.url])));
+    return this.#declared.has(name);
   }
 
   /** The module's function, given the names and values of the graph's `globals`. */
