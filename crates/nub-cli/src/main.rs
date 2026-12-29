@@ -24,6 +24,7 @@ mod config_fields;
 mod content_mappers;
 mod dynamic_phantom;
 mod env_owner;
+mod gitignore;
 mod init;
 mod install_engine;
 mod jsonc;

@@ -29,7 +29,7 @@
 //! Extraction reuses the SAME oxc 0.140.0 parser nub transpiles with (via
 //! `nub-phantom-core`), so what the scan sees matches what nub actually loads.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -37,6 +37,8 @@ use nub_core::workspace::detect::Project;
 use nub_phantom_core::builtins::is_builtin;
 use nub_phantom_core::extract::extract;
 use nub_phantom_core::specifier::{self, SpecKind};
+
+use crate::gitignore::Gitignore;
 
 /// Bound the first-party walk so the once-per-command pre-run path can't blow up
 /// on a giant repo (under-warning is cheap; a slow start is not). The two counts
@@ -66,7 +68,8 @@ const SOURCE_EXTS: &[&str] = &["js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "t
 
 /// Directory names never descended into: third-party trees and generated output
 /// (whose imports are bundler-resolved, not the project's declared surface). Any
-/// dotfile directory (`.next`, `.git`, `.turbo`, …) is skipped separately.
+/// dotfile directory (`.next`, `.git`, `.turbo`, …) is skipped separately, and so
+/// is what Git ignores.
 const SKIP_DIRS: &[&str] = &["node_modules", "dist", "build", "out", "coverage", "target"];
 
 /// Run the scan for `project` and print one warning per phantom. No-op when the
@@ -167,7 +170,16 @@ fn find_phantoms(
     self_name: &str,
     mut limits: Limits,
 ) -> Result<Vec<(String, String)>, OutOfTime> {
-    let candidates = collect_hard_candidates(root, declared, self_name, &mut limits)?;
+    let undeclared = undeclared_packages(root, declared, self_name);
+    // An isolated tree has only what is declared at its top level, so the run
+    // doesn't pay for a walk that can't find anything.
+    if !undeclared
+        .iter()
+        .any(|name| resolves_as_hoisted_dep(root, name))
+    {
+        return Ok(Vec::new());
+    }
+    let candidates = collect_hard_candidates(root, &undeclared, &mut limits)?;
     // Resolve-gate LAST (it touches the filesystem): keep only undeclared hard
     // imports that are genuinely present as a hoisted dependency.
     let mut phantoms = Vec::new();
@@ -222,9 +234,47 @@ fn declared_surface(manifest: &serde_json::Value) -> BTreeSet<String> {
     set
 }
 
-/// Walk first-party source and aggregate the undeclared, non-builtin, non-self
-/// package names that have at least one HARD (unguarded) reference, each mapped
-/// to an example importing file (relative to `root`) for the warning.
+/// The packages that an import in `root` finds in a `node_modules` although the
+/// project doesn't declare them. Nothing else can be a phantom.
+fn undeclared_packages(
+    root: &Path,
+    declared: &BTreeSet<String>,
+    self_name: &str,
+) -> HashSet<String> {
+    let mut packages = HashSet::new();
+    for modules in root.ancestors().map(|dir| dir.join("node_modules")) {
+        for name in names_in(&modules) {
+            if !name.starts_with('@') {
+                packages.insert(name);
+            } else if name != "@types" {
+                let scoped = names_in(&modules.join(&name));
+                packages.extend(scoped.map(|package| format!("{name}/{package}")));
+            }
+        }
+    }
+    packages.retain(|name| name != self_name && !declared.contains(name));
+    packages
+}
+
+fn names_in(dir: &Path) -> impl Iterator<Item = String> + use<> {
+    let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    let names = entries.filter_map(|entry| entry.file_name().into_string().ok());
+    names.filter(|name| !name.starts_with('.'))
+}
+
+/// Whether a string in `source` could import one of `packages`. In a project that
+/// declares what it uses, this spares nearly every file the parser.
+fn may_import(source: &str, packages: &HashSet<String>) -> bool {
+    source.split(['\'', '"', '`']).any(|text| {
+        let slashes = usize::from(text.starts_with('@'));
+        let end = text.match_indices('/').nth(slashes);
+        packages.contains(end.map_or(text, |(at, _)| &text[..at]))
+    })
+}
+
+/// Walk first-party source and aggregate the `undeclared` packages that have at
+/// least one HARD (unguarded) reference, each mapped to an example importing file
+/// (relative to `root`) for the warning.
 ///
 /// Soft-ness aggregates across the whole project: a package required under a
 /// `try/catch` in one file and imported unguarded in another is hard (a real
@@ -232,8 +282,7 @@ fn declared_surface(manifest: &serde_json::Value) -> BTreeSet<String> {
 /// optional and never surfaces here.
 fn collect_hard_candidates(
     root: &Path,
-    declared: &BTreeSet<String>,
-    self_name: &str,
+    undeclared: &HashSet<String>,
     limits: &mut Limits,
 ) -> Result<BTreeMap<String, String>, OutOfTime> {
     struct Agg {
@@ -243,6 +292,9 @@ fn collect_hard_candidates(
     let mut by_pkg: BTreeMap<String, Agg> = BTreeMap::new();
 
     walk_source(root, limits, &mut |path, source| {
+        if !may_import(source, undeclared) {
+            return;
+        }
         let rel = path
             .strip_prefix(root)
             .unwrap_or(path)
@@ -252,13 +304,9 @@ fn collect_hard_candidates(
             let SpecKind::Bare(name) = specifier::classify(&occ.spec) else {
                 continue;
             };
-            // Constant exclusions — drop before aggregating. Builtin-ness is
-            // judged on the whole specifier: `buffer/` is the npm package.
-            if is_builtin(&occ.spec)
-                || name == self_name
-                || name.starts_with("@types/")
-                || declared.contains(&name)
-            {
+            // Builtin-ness is judged on the whole specifier: `buffer/` is the npm
+            // package.
+            if is_builtin(&occ.spec) || !undeclared.contains(&name) {
                 continue;
             }
             let e = by_pkg.entry(name).or_insert(Agg {
@@ -284,8 +332,8 @@ fn collect_hard_candidates(
 
 /// Walk the source tree under `root`, invoking `visit(path, source)` for each
 /// readable source file, until the tree, the file budget or the entry budget
-/// runs out (`Ok`) or the deadline passes (`Err`). Skips third-party/output dirs
-/// and dotfile dirs; skips files larger than [`MAX_FILE_BYTES`]
+/// runs out (`Ok`) or the deadline passes (`Err`). Skips third-party, output,
+/// Git-ignored and dotfile dirs; skips files larger than [`MAX_FILE_BYTES`]
 /// (generated/minified, not hand-written source).
 ///
 /// Breadth-first, so a deep tree of non-source files spends the entry budget
@@ -296,48 +344,56 @@ fn walk_source(
     limits: &mut Limits,
     visit: &mut dyn FnMut(&Path, &str),
 ) -> Result<(), OutOfTime> {
-    let mut queue = VecDeque::from([root.to_path_buf()]);
-    while let Some(dir) = queue.pop_front() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
+    let mut queue = VecDeque::from([(root.to_path_buf(), Gitignore::above(root))]);
+    while let Some((dir, mut ignored)) = queue.pop_front() {
+        let Ok(listing) = std::fs::read_dir(&dir) else {
             continue;
         };
-        for entry in entries.flatten() {
+        let mut entries = Vec::new();
+        for entry in listing.flatten() {
             if Instant::now() >= limits.deadline {
                 return Err(OutOfTime);
             }
-            if limits.files == 0 || limits.entries == 0 {
+            if limits.entries == 0 {
                 return Ok(());
             }
             limits.entries -= 1;
-            let path = entry.path();
+            entries.push((entry.file_name(), entry));
+        }
+        // A nested `package.json` marks a distinct package (a workspace member, a
+        // nested tool). Its imports are declared in ITS OWN manifest, not the
+        // root's — checking them against the root manifest would false-flag a
+        // member's properly-declared, root-hoisted dep. So the scan is scoped to
+        // ONE package: nub checks a member's phantoms when it runs inside that
+        // member (where `detect_project` roots there).
+        if dir != root && entries.iter().any(|(name, _)| name == "package.json") {
+            continue;
+        }
+        if entries.iter().any(|(name, _)| name == ".gitignore") {
+            ignored = ignored.with_file_in(&dir);
+        }
+        for (name, entry) in entries {
+            if Instant::now() >= limits.deadline {
+                return Err(OutOfTime);
+            }
+            // Do not follow symlinks — they point into node_modules or out of the
+            // project; first-party source is real files.
             let Ok(file_type) = entry.file_type() else {
                 continue;
             };
-            // Do not follow symlinks — they point into node_modules or out of the
-            // project; first-party source is real files.
-            if file_type.is_symlink() {
-                continue;
-            }
+            let path = entry.path();
             if file_type.is_dir() {
-                let name = entry.file_name();
                 let name = name.to_string_lossy();
-                if name.starts_with('.') || SKIP_DIRS.contains(&name.as_ref()) {
-                    continue;
+                let is_skipped = name.starts_with('.') || SKIP_DIRS.contains(&name.as_ref());
+                if !is_skipped && !ignored.leaves_out(&path) {
+                    queue.push_back((path, ignored.clone()));
                 }
-                // A nested `package.json` marks a distinct package (a workspace
-                // member, a nested tool). Its imports are declared in ITS OWN
-                // manifest, not the root's — checking them against the root
-                // manifest would false-flag a member's properly-declared,
-                // root-hoisted dep. So the scan is scoped to ONE package: nub
-                // checks a member's phantoms when it runs inside that member
-                // (where `detect_project` roots there).
-                if path.join("package.json").is_file() {
-                    continue;
-                }
-                queue.push_back(path);
             } else if file_type.is_file() && is_source_file(&path) {
                 if entry.metadata().map(|m| m.len()).unwrap_or(u64::MAX) > MAX_FILE_BYTES {
                     continue;
+                }
+                if limits.files == 0 {
+                    return Ok(());
                 }
                 if let Ok(source) = std::fs::read_to_string(&path) {
                     limits.files -= 1;
@@ -671,6 +727,39 @@ mod tests {
             "require('phantom-dep');",
         )
         .unwrap();
+        assert!(run(&root, r#"{"name":"app"}"#).is_empty());
+    }
+
+    #[test]
+    fn a_tree_with_only_declared_packages_is_not_walked() {
+        let root = tmpdir("isolated");
+        fs::write(root.join("index.js"), "import 'phantom-dep';").unwrap();
+        install_dep(&root, "declared-dep");
+        install_dep(&root, "@scope/declared");
+        install_dep(&root, "@types/node");
+        let declared = BTreeSet::from(["declared-dep", "@scope/declared"].map(String::from));
+        // The walk stops at once, so only a scan without one has an answer.
+        let scan = || {
+            let limits = Limits {
+                deadline: Instant::now(),
+                ..roomy()
+            };
+            find_phantoms(&root, &declared, "app", limits)
+        };
+        assert_eq!(scan().unwrap(), []);
+        install_dep(&root, "phantom-dep");
+        assert!(scan().is_err());
+    }
+
+    #[test]
+    fn what_git_ignores_is_not_scanned() {
+        let root = tmpdir("ignored");
+        install_dep(&root, "phantom-dep");
+        let asset = root.join("cdk.out").join("asset.1");
+        fs::create_dir_all(&asset).unwrap();
+        fs::write(asset.join("index.js"), "require('phantom-dep');").unwrap();
+        assert_eq!(names(&run(&root, r#"{"name":"app"}"#)), ["phantom-dep"]);
+        fs::write(root.join(".gitignore"), "cdk.out/\n").unwrap();
         assert!(run(&root, r#"{"name":"app"}"#).is_empty());
     }
 
