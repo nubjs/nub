@@ -29,6 +29,7 @@ const PACKAGE_FILES = [
   "npm/runner-linux-arm64-musl/package.json",
   "npm/runner-win32-x64/package.json",
   "npm/runner-win32-arm64/package.json",
+  "npm/module-graph/package.json",
 ];
 const VERSION_SURFACES = [
   ...PACKAGE_FILES,

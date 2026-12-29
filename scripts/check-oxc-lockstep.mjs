@@ -80,10 +80,10 @@ if (smRoot && smNative && smRoot !== smNative) {
 // release as the transformer compiled into nub-native — a floating range here
 // would let the helpers drift from the emit that imports them, and the pin
 // doubles as the A12 transpile-cache-key proxy.
-// The standalone runner package declares the same helpers as a real dependency
-// (its emitted code imports them, and a published tarball cannot carry a nested
-// node_modules), so it is held to the same pin.
-for (const manifest of ["package.json", "npm/runner/package.json"]) {
+// The standalone runner and module graph packages declare the same helpers as a real
+// dependency (their emitted code imports them, and a published tarball cannot carry a
+// nested node_modules), so they are held to the same pin.
+for (const manifest of ["package.json", "npm/runner/package.json", "npm/module-graph/package.json"]) {
   const rt = (JSON.parse(read(manifest)).dependencies ?? {})["@oxc-project/runtime"];
   if (!rt) {
     errors.push(`${manifest}: @oxc-project/runtime missing from dependencies`);

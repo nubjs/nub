@@ -1,0 +1,49 @@
+{
+  "name": "node-module-graph",
+  "version": "0.11.9",
+  "private": true,
+  "description": "Run many separate instances of an app in one Node.js process, sharing its compiled code",
+  "license": "MIT",
+  "repository": "https://github.com/nubjs/nub",
+  "bugs": {
+    "url": "https://github.com/nubjs/nub/issues"
+  },
+  "keywords": [
+    "module",
+    "graph",
+    "multi-tenant",
+    "isolation",
+    "esm",
+    "loader"
+  ],
+  "type": "module",
+  "engines": {
+    "node": ">=18.19.0"
+  },
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./index.mjs"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.mjs",
+    "index.d.ts",
+    "lib",
+    "runtime"
+  ],
+  "dependencies": {
+    "@oxc-project/runtime": "0.140.0"
+  },
+  "optionalDependencies": {
+    "@nubjs/runner-darwin-arm64": "0.11.9",
+    "@nubjs/runner-darwin-x64": "0.11.9",
+    "@nubjs/runner-linux-x64": "0.11.9",
+    "@nubjs/runner-linux-x64-musl": "0.11.9",
+    "@nubjs/runner-linux-arm64": "0.11.9",
+    "@nubjs/runner-linux-arm64-musl": "0.11.9",
+    "@nubjs/runner-win32-x64": "0.11.9",
+    "@nubjs/runner-win32-arm64": "0.11.9"
+  }
+}

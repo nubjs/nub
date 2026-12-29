@@ -297,6 +297,13 @@ version-check:
 			const runnerOxc = (runner.dependencies || {})['@oxc-project/runtime']; \
 			if (!runnerOxc) errors.push('npm/runner/package.json: @oxc-project/runtime missing from dependencies'); \
 		} catch { errors.push('missing or unreadable npm/runner/package.json'); } \
+		try { \
+			const graph = JSON.parse(fs.readFileSync('npm/module-graph/package.json', 'utf8')); \
+			if (graph.version !== v) errors.push('npm/module-graph/package.json has ' + graph.version + ', expected ' + v); \
+			for (const [dep, ver] of Object.entries(graph.optionalDependencies || {})) { \
+				if (ver !== v) errors.push('npm/module-graph: ' + dep + ' optionalDependency pinned at ' + ver + ', expected ' + v); \
+			} \
+		} catch { errors.push('missing or unreadable npm/module-graph/package.json'); } \
 		const cargo = fs.readFileSync('Cargo.toml', 'utf8'); \
 		const cm = cargo.match(/^version = \x22([^\x22]*)\x22/m); \
 		if (!cm) errors.push('Cargo.toml: workspace version line not found'); \
