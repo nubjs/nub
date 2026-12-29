@@ -3,10 +3,16 @@ import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { after } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { setFlagsFromString } from 'node:v8';
+import { runInNewContext } from 'node:vm';
 
 import { ModuleGraph } from 'node-module-graph';
 
 export { ModuleGraph };
+
+// The test runner of some Node versions doesn't pass `--expose-gc` on.
+setFlagsFromString('--expose-gc');
+export const gc = runInNewContext('gc');
 
 const here = dirname(fileURLToPath(import.meta.url));
 export const nodeVersion = process.versions.node.split('.').map(Number);

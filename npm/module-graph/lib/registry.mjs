@@ -447,6 +447,7 @@ export class Registry {
   clear() {
     this.#modules.clear();
     this.#cache = { __proto__: null };
+    this.#main = this.#nodeModule = undefined;
   }
 
   instantiate(source) {

@@ -21,7 +21,7 @@ Each instance has its own copy of every module's state. They all share the compi
 
 | One more instance | Memory | Time to start |
 | --- | --- | --- |
-| Process | 71 MB | 430 ms |
+| Process | 70 MB | 430 ms |
 | `ModuleGraph` | 3 MB | 18 ms |
 
 ## Installation
@@ -30,7 +30,7 @@ Each instance has its own copy of every module's state. They all share the compi
 npm install node-module-graph
 ```
 
-It works on Node 18.19 and later, with no flags. TypeScript and JSX files run without a build step.
+It works on Node 18.19 and later, with no flags. TypeScript and JSX files run without a build step. Start Node with `--enable-source-maps` to see their own line numbers in stack traces.
 
 ## Usage
 
@@ -61,7 +61,7 @@ const graph = new ModuleGraph({
 });
 ```
 
-Every module in the graph sees these, packages included. `globalThis` is still shared, and so is anything imported from `node:process`.
+Every module in the graph sees these, including packages. `globalThis` is still shared, and so is anything imported from `node:process`.
 
 ### Calling into an app
 
@@ -110,11 +110,12 @@ Functions you got from the app still work, but `.import()` and `.run()` fail wit
 
 | Closed by `.dispose()` | Left alone |
 | --- | --- |
-| Timers | Files opened with `node:fs` |
-| Servers, sockets, and WebSockets | Pooled `node:http` and `fetch` connections |
-| `fetch` requests | Listeners on `process` and other shared objects |
-| Child processes and workers | `fs.watchFile()` |
-| `fs.watch()` watchers | Servers in a `node:cluster` worker |
+| Timers | Files opened with `node:fs`, except for `FileHandle`s |
+| Servers, sockets, and WebSockets | Idle `node:http` and `fetch` connections, which Node shares |
+| `node:http` and `fetch` requests | Sockets your own server accepted and passed to the app |
+| Child processes and workers | Listeners on objects of yours, or on `process.stdout` |
+| `FileHandle`s and `fs.watch()` watchers | `fs.watchFile()` |
+| Listeners on `process` | |
 | Graphs the app made | |
 
 ### Finding the current graph
@@ -136,7 +137,9 @@ ModuleGraph.current; // => ModuleGraph | undefined
 
 ### Call speed
 
-All instances run the same optimized code. V8 optimizes less when many instances create their own classes, and code that is mostly class methods ran about six times slower with 40 instances. The app in the table above took twice as long per call.
+All instances run the same optimized code. V8 optimizes less when many instances create their own classes, and code that is mostly class methods ran about seven times slower with 40 instances. The app in the table above took twice as long per call.
+
+A bare `node:http` server also answers about 5% fewer requests per second in a graph on Node 26, and 17% fewer on Node 22.
 
 ### ES modules
 

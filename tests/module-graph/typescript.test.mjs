@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 
 import { load, newGraph, project } from './harness.mjs';
 
@@ -69,4 +71,20 @@ test('TypeScript state is per graph', async () => {
   const two = await newGraph({ parentURL }).import('./main.ts');
   one.up();
   assert.deepEqual([one.n, two.n], [1, 0]);
+});
+
+test('stack traces point at the TypeScript source with --enable-source-maps', () => {
+  const parentURL = project({
+    'app.ts': `
+      interface Removed { a: string }
+      enum Kept { A }
+      export const where = (): string => new Error('here').stack!;`,
+    'host.mjs': `
+      import { ModuleGraph } from 'node-module-graph';
+      const app = await new ModuleGraph({ parentURL: import.meta.url }).import('./app.ts');
+      console.log(app.where());`,
+  });
+  const host = fileURLToPath(new URL('host.mjs', parentURL));
+  const { stdout, stderr } = spawnSync(process.execPath, ['--enable-source-maps', host], { encoding: 'utf8' });
+  assert.match(stdout, /app\.ts:4:\d+/, stderr);
 });

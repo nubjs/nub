@@ -4,7 +4,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 
-import { load, ModuleGraph, newGraph, project, sleep } from './harness.mjs';
+import { gc, load, ModuleGraph, newGraph, project, sleep } from './harness.mjs';
 
 const { Script } = vm;
 let compiled = 0;
@@ -75,7 +75,7 @@ test('a file that comes and goes', async () => {
   await newGraph({ parentURL }).import('./main.mjs');
 });
 
-test('a disposed graph is collected', { skip: typeof gc !== 'function' }, async () => {
+test('a disposed graph is collected', async () => {
   const parentURL = project({ 'main.mjs': `export const big = new Array(1000).fill({}); setInterval(() => big, 1000); export const f = () => big;` });
   const refs = [];
   for (let i = 0; i < 20; i++) {

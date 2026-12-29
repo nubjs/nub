@@ -1,14 +1,16 @@
 // What a graph's code opens belongs to the graph, and so do its uncaught errors.
 import assert from 'node:assert/strict';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import dgram from 'node:dgram';
 import { once } from 'node:events';
+import { fstatSync } from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { load, ModuleGraph, newGraph, project, since, sleep, until } from './harness.mjs';
+import { gc, load, ModuleGraph, newGraph, project, since, sleep, until } from './harness.mjs';
 
 /** A host server that never answers, and the sockets open to it. */
 async function silentServer(t) {
@@ -39,8 +41,8 @@ const get = (port, options = {}) =>
   });
 
 /** Run the `host.mjs` of a project in a process of its own. */
-const runHost = (parentURL) =>
-  spawnSync(process.execPath, [fileURLToPath(new URL('host.mjs', parentURL))], { encoding: 'utf8', timeout: 15_000 });
+const runHost = (parentURL, env = process.env) =>
+  spawnSync(process.execPath, [fileURLToPath(new URL('host.mjs', parentURL))], { encoding: 'utf8', timeout: 15_000, env });
 
 const resources = {
   'main.mjs': `
@@ -148,12 +150,29 @@ test('uncaught errors go to the graph they happened in', async (t) => {
   const { port } = await silentServer(t);
   const parentURL = project({
     'main.mjs': `
+      import http from 'node:http';
+      import http2 from 'node:http2';
       import net from 'node:net';
+      import { Worker } from 'node:worker_threads';
       export function fail(name, port) {
-        setTimeout(() => { throw new Error('timer ' + name); });
+        const failing = (what) => () => { throw new Error(what + ' ' + name); };
+        setTimeout(failing('timer'));
         Promise.reject(new Error('promise ' + name));
-        queueMicrotask(() => { throw new Error('microtask ' + name); });
-        net.connect(port, '127.0.0.1').on('connect', () => { throw new Error('socket ' + name); });
+        queueMicrotask(failing('microtask'));
+        net.connect(port, '127.0.0.1').on('connect', failing('socket'));
+        new Worker('', { eval: true }).on('exit', failing('worker'));
+        const upgrading = http.createServer().on('upgrade', failing('upgrade')).listen(0, '127.0.0.1', () => {
+          const headers = { connection: 'upgrade', upgrade: 'test' };
+          http.get({ host: '127.0.0.1', port: upgrading.address().port, headers }).on('error', () => {});
+        });
+        const streaming = http2.createServer((req, res) => {
+          res.write('part', failing('write'));
+          res.stream.on('close', failing('stream'));
+        });
+        streaming.listen(0, '127.0.0.1', () => {
+          const stream = http2.connect('http://127.0.0.1:' + streaming.address().port).request();
+          stream.on('data', () => stream.close());
+        });
       }
       export const failOnCall = () => { throw new Error('call'); };`,
   });
@@ -164,16 +183,51 @@ test('uncaught errors go to the graph they happened in', async (t) => {
   const apps = [await one.import('./main.mjs'), await two.import('./main.mjs')];
   one.run(apps[0].fail, 'one', port);
   two.run(() => apps[1].fail('two', port));
-  await until(() => errors.one.length === 4 && errors.two.length === 4, () => `every error has arrived, of ${JSON.stringify(errors)}`);
+  await until(() => errors.one.length === 8 && errors.two.length === 8, () => `every error has arrived, of ${JSON.stringify(errors)}`);
   for (const name of ['one', 'two']) {
     assert.deepEqual(errors[name].sort(), [
       `uncaughtException: microtask ${name}`,
       `uncaughtException: socket ${name}`,
+      `uncaughtException: stream ${name}`,
       `uncaughtException: timer ${name}`,
+      `uncaughtException: upgrade ${name}`,
+      `uncaughtException: worker ${name}`,
+      `uncaughtException: write ${name}`,
       `unhandledRejection: promise ${name}`,
     ]);
   }
   assert.throws(() => one.run(apps[0].failOnCall), /call/);
+});
+
+test('an error in a graph leaves nothing of the graph in the host\'s code', async (t) => {
+  const inGraph = [];
+  const server = net.createServer((socket) => {
+    inGraph.push(ModuleGraph.current !== undefined);
+    socket.on('data', () => inGraph.push(ModuleGraph.current !== undefined)).pipe(socket);
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => server.close());
+  for (const later of ['setTimeout', 'setImmediate', 'process.nextTick', 'queueMicrotask', 'Promise.reject().catch']) {
+    let failed = false;
+    const graph = newGraph({
+      parentURL: project({ 'main.mjs': `export const fail = () => ${later}(() => { throw new Error(); });` }),
+      onError: () => { failed = true; },
+    });
+    const { fail } = await graph.import('./main.mjs');
+    graph.run(fail);
+    await until(() => failed, `${later} has thrown`);
+    // From another process, so that nothing here sets a context before the connection is in.
+    const client = spawn(process.execPath, ['-e', `
+      const socket = require('net').connect(${server.address().port}, '127.0.0.1', () => socket.write('a'));
+      process.stdin.on('data', () => socket.on('data', () => socket.end()).write('b'));
+      socket.once('data', () => console.log('answered'));`]);
+    await once(client.stdout, 'data');
+    graph.dispose();
+    client.stdin.end('go on');
+    assert.deepEqual(await once(client, 'exit'), [0, null], later);
+    assert.deepEqual(inGraph.splice(0), [false, false, false], later);
+  }
 });
 
 test('an error that no graph takes is the process\'s', () => {
@@ -323,6 +377,127 @@ test('the connections a graph\'s server accepts are the graph\'s', async () => {
   await Promise.all([once(idle, 'close'), once(upgraded, 'close')]);
 });
 
+test('a server in a cluster worker', () => {
+  const parentURL = project({
+    'app.mjs': `
+      import http from 'node:http';
+      const server = http.createServer((req, res) => { res.end('ok'); throw new Error('thrown in a handler'); });
+      export const port = new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));`,
+    'host.mjs': `
+      import cluster from 'node:cluster'; import http from 'node:http'; import { once } from 'node:events';
+      import { ModuleGraph } from 'node-module-graph';
+      if (cluster.isPrimary) {
+        cluster.schedulingPolicy = cluster[process.env.POLICY];
+        cluster.fork();
+      } else {
+        const get = async (port) => {
+          const request = http.get({ port, host: '127.0.0.1', agent: false });
+          try { return (await once(request, 'response'))[0].statusCode; } catch (error) { return error.code; }
+        };
+        const graph = new ModuleGraph({ parentURL: import.meta.url, onError: (error) => console.log(error.message) });
+        const port = await (await graph.import('./app.mjs')).port;
+        console.log(await get(port));
+        graph.dispose();
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        console.log(await get(port));
+        process.exit();
+      }`,
+  });
+  for (const POLICY of ['SCHED_RR', 'SCHED_NONE']) {
+    const { stdout, stderr } = runHost(parentURL, { ...process.env, POLICY });
+    assert.deepEqual(stdout.trim().split('\n'), ['thrown in a handler', '200', 'ECONNREFUSED'], `${POLICY}: ${stderr}`);
+  }
+});
+
+test('DNS queries', async (t) => {
+  const queries = [];
+  const refuse = ([message, { port, address }]) => {
+    message[2] |= 0x80;
+    message[3] = 5;
+    server.send(message, port, address);
+  };
+  const server = dgram.createSocket('udp4', (...query) => queries.push(query));
+  server.bind(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => server.close());
+  const errors = [];
+  const graph = newGraph({
+    onError: (error) => errors.push(error.message),
+    parentURL: project({
+      'main.mjs': `
+        import dns from 'node:dns';
+        export const query = (port, name) => {
+          const resolver = new dns.Resolver();
+          resolver.setServers(['127.0.0.1:' + port]);
+          resolver.resolve4(name, (error) => { throw new Error(name + ' ' + error.code); });
+        };`,
+    }),
+  });
+  const { query } = await graph.import('./main.mjs');
+  graph.run(() => query(server.address().port, 'one.example'));
+  await until(() => queries.length === 1, 'the query arrives');
+  refuse(queries.pop());
+  await until(() => errors.length === 1, 'the callback has thrown');
+  assert.deepEqual(errors, ['one.example EREFUSED']);
+  graph.run(() => query(server.address().port, 'two.example'));
+  await until(() => queries.length === 1, 'the query arrives');
+  graph.dispose();
+  refuse(queries.pop());
+  await sleep(50);
+  assert.equal(errors.length, 1);
+});
+
+test('listeners on process', async () => {
+  const count = () => ['SIGTERM', 'exit'].map((event) => process.listenerCount(event));
+  const before = count();
+  const graph = newGraph({
+    parentURL: project({
+      'main.mjs': `
+        const removed = () => {};
+        process.on('exit', removed).on('SIGTERM', () => {}).once('exit', () => {}).off('exit', removed);
+        export const late = async () => { await null; process.on('exit', () => {}); };`,
+    }),
+  });
+  const { late } = await graph.import('./main.mjs');
+  const mine = () => {};
+  process.on('exit', mine);
+  assert.deepEqual(count(), [before[0] + 1, before[1] + 2]);
+  graph.run(late);
+  graph.dispose();
+  await sleep(5);
+  assert.deepEqual(count(), [before[0], before[1] + 1]);
+  process.off('exit', mine);
+});
+
+test('file handles', async () => {
+  const errors = [];
+  const parent = newGraph();
+  const graph = parent.run(() => newGraph({
+    onError: (error) => errors.push(error),
+    parentURL: project({
+      'main.mjs': `
+        import fs from 'node:fs/promises';
+        const file = await fs.open(new URL(import.meta.url));
+        export const { fd } = file;
+        export let text;
+        export const read = async () => { text = await fs.readFile(new URL(import.meta.url), 'utf8'); };`,
+    }),
+  }));
+  const app = await graph.import('./main.mjs');
+  const { ino } = fstatSync(app.fd);
+  graph.run(app.read);
+  parent.dispose();
+  await until(() => {
+    try {
+      return fstatSync(app.fd).ino !== ino;
+    } catch (error) {
+      return error.code === 'EBADF';
+    }
+  }, 'the file is closed');
+  await until(() => app.text?.includes('import fs'), 'a read that was under way has finished');
+  assert.deepEqual(errors, []);
+});
+
 test('connections that Node pools for the whole process outlive a graph', async (t) => {
   const connections = new Set();
   const server = http.createServer((req, res) => res.end('ok'));
@@ -356,6 +531,158 @@ test('connections that Node pools for the whole process outlive a graph', async 
   assert.equal(connections.size, open);
   assert.equal(await (await fetch(url)).text(), 'ok');
   assert.equal(await get(server.address().port, { agent: http.globalAgent }), 'ok');
+});
+
+test('a request on one of those connections goes with its graph', async (t) => {
+  const { port, sockets } = await silentServer(t);
+  const answering = http.createServer((req, res) => res.write('part')).on('upgrade', (req, socket) => {
+    socket.on('end', () => socket.end()).resume();
+    socket.write('HTTP/1.1 101 Upgraded\r\nConnection: upgrade\r\nUpgrade: test\r\n\r\n');
+  });
+  answering.on('connection', (socket) => {
+    sockets.add(socket);
+    socket.on('close', () => sockets.delete(socket));
+  });
+  answering.listen(0, '127.0.0.1');
+  await once(answering, 'listening');
+  t.after(() => answering.close());
+  const errors = [];
+  const graph = newGraph({
+    onError: (error) => errors.push(error),
+    parentURL: project({
+      'main.mjs': `
+        import http from 'node:http';
+        export const heard = [];
+        const hear = (emitter) => {
+          for (const event of ['response', 'end', 'aborted', 'error', 'close']) emitter.on(event, () => heard.push(event));
+        };
+        const get = (port, headers) => http.get({ port, host: '127.0.0.1', headers });
+        export const start = (silent, answering) => Promise.all([
+          new Promise((resolve) => hear(get(silent).on('socket', (socket) => socket.on('connect', resolve)))),
+          new Promise((resolve) => get(answering).on('response', (res) => { hear(res); res.once('data', resolve); })),
+          new Promise((resolve) => {
+            get(answering, { connection: 'upgrade', upgrade: 'test' }).on('upgrade', (res, socket) => { hear(socket); resolve(); });
+          }),
+        ]);`,
+    }),
+  });
+  const app = await graph.import('./main.mjs');
+  await graph.run(() => app.start(port, answering.address().port));
+  await until(() => sockets.size === 3, 'all are connected');
+  graph.dispose();
+  await until(() => sockets.size === 0, () => `the last ${sockets.size} connections close`);
+  assert.deepEqual(app.heard, []);
+  assert.deepEqual(errors, []);
+});
+
+test('a request handler can dispose of its own graph', async () => {
+  const parentURL = project({
+    'main.mjs': `
+      import http from 'node:http';
+      import { ModuleGraph } from 'node-module-graph';
+      export const after = [];
+      const server = http.createServer((req, res) => {
+        ModuleGraph.current.dispose();
+        res.end('never sent');
+        after.push(req.url);
+      });
+      export const port = new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));`,
+  });
+  for (let i = 0; i < 5; i++) {
+    const { after, port } = await newGraph({ parentURL }).import('./main.mjs');
+    assert.equal(await get(await port), 'ECONNRESET');
+    await sleep(5);
+    assert.deepEqual(after, ['/']);
+  }
+});
+
+test('nothing holds on to a disposed app', async (t) => {
+  const parentURL = project({
+    'big.txt': 'a'.repeat(1_000_000),
+    'main.mjs': `
+      import fs from 'node:fs/promises';
+      import http from 'node:http';
+      import http2 from 'node:http2';
+      import { monitorEventLoopDelay } from 'node:perf_hooks';
+      import { Worker } from 'node:worker_threads';
+
+      class App { big = new Array(1000).fill({}); }
+      const app = new App();
+      const hold = () => app;
+      const host = '127.0.0.1';
+      const listen = (server) => new Promise((resolve) => server.listen(0, host, () => resolve(server.address().port)));
+      const answer = () => listen(http.createServer((req, res) => res.end(app.big && 'ok')));
+      const silence = () => listen(http.createServer(hold));
+      const get = (options) => new Promise((resolve) => http.get({ host, ...options }, (res) => res.resume().on('end', resolve)));
+      const connected = (request) => new Promise((resolve) => request.on('error', hold).on('socket', (socket) => socket.on('connect', resolve)));
+      const upgrade = { connection: 'upgrade', upgrade: 'test' };
+
+      const kinds = {
+        'an idle connection': async () => get({ port: await answer(), agent: new http.Agent({ keepAlive: true }) }),
+        'an idle connection that Node shares': async () => get({ port: await answer() }),
+        'an idle fetch connection': async () => (await fetch('http://127.0.0.1:' + (await answer()))).text(),
+        'a request': async () => connected(http.get({ host, port: await silence(), agent: false }, hold)),
+        'a request on a connection that Node shares': async () => connected(http.get({ host, port: await silence() }, hold)),
+        'an upgraded connection': async () => {
+          const server = http.createServer().on('upgrade', (req, socket) => {
+            socket.on('data', hold).write('HTTP/1.1 101 Upgraded\\r\\nConnection: upgrade\\r\\nUpgrade: test\\r\\n\\r\\n');
+          });
+          const port = await listen(server);
+          await new Promise((resolve) => http.get({ host, port, headers: upgrade }).on('upgrade', (res, socket) => resolve(socket.on('data', hold))));
+        },
+        'an HTTP/2 stream': async () => {
+          const port = await listen(http2.createServer((req, res) => res.write(app.big && 'part')));
+          const stream = http2.connect('http://127.0.0.1:' + port).on('error', hold).request({ ':path': '/' });
+          await new Promise((resolve) => stream.on('data', resolve));
+        },
+        'a file that an HTTP/2 client reads': async () => {
+          const server = http2.createServer().on('stream', (stream) => {
+            stream.on('error', hold).respondWithFile(new URL('./big.txt', import.meta.url));
+          });
+          const stream = http2.connect('http://127.0.0.1:' + (await listen(server))).on('error', hold).request({ ':path': '/' });
+          await new Promise((resolve) => stream.once('data', () => resolve(stream.pause())));
+        },
+        'a worker': () => new Promise((resolve) => {
+          const worker = new Worker('setInterval(() => {}, 1000)', { eval: true });
+          worker.on('message', hold).on('exit', hold).on('online', resolve);
+        }),
+        'a file': async () => { (await fs.open(new URL(import.meta.url))).app = hold; },
+        'an abort timer': () => AbortSignal.timeout(100_000).addEventListener('abort', hold),
+        'listeners on process': () => {
+          process.on('SIGTERM', hold).once('exit', hold);
+          Object.create(process, { env: { value: {} } }).prependListener('exit', hold);
+        },
+        'an event loop monitor': () => {
+          const histogram = monitorEventLoopDelay();
+          histogram.app = hold;
+          histogram.enable();
+        },
+      };
+      export const names = Object.keys(kinds);
+      export const open = async (name) => {
+        await kinds[name]();
+        return new WeakRef(app);
+      };`,
+  });
+  const { names } = await load({ 'main.mjs': `export { names } from '${parentURL}main.mjs';` });
+  for (const name of names) {
+    await t.test(name, async () => {
+      const refs = [];
+      for (let i = 0; i < 6; i++) {
+        const parent = new ModuleGraph();
+        const graph = parent.run(() => new ModuleGraph({ parentURL }));
+        const { open } = await graph.import('./main.mjs');
+        refs.push(await graph.run(() => open(name)));
+        (i % 2 ? parent : graph).dispose();
+      }
+      const alive = () => refs.filter((ref) => ref.deref() !== undefined).length;
+      await until(async () => {
+        await sleep(5);
+        gc();
+        return alive() <= 1;
+      }, () => `${alive()} of ${refs.length} apps are collected`);
+    });
+  }
 });
 
 test('fetch', async (t) => {
@@ -420,7 +747,7 @@ test('the clocks that Node shares between everybody survive the graph that start
   assert.equal(stdout.trim(), 'the date moves', stderr);
 });
 
-test('finished timers and sockets are let go', { skip: typeof gc !== 'function' }, async () => {
+test('finished timers and sockets are let go', async () => {
   const { spin, refs } = await load({
     'main.mjs': `
       export const refs = [];

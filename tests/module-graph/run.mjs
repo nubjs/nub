@@ -50,7 +50,7 @@ const nodes = process.argv.length > 2 ? process.argv.slice(2) : [process.execPat
 /** Run the tests on one Node, and return whether they passed. */
 async function testOn(node) {
   const version = execFileSync(node, ['--version'], { encoding: 'utf8' }).trim();
-  const child = spawn(node, ['--expose-gc', '--test', ...tests], { cwd: project, env });
+  const child = spawn(node, ['--test', ...tests], { cwd: project, env });
   let output = '';
   child.stdout.on('data', (chunk) => (output += chunk));
   child.stderr.on('data', (chunk) => (output += chunk));
