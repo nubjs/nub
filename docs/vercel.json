@@ -2,7 +2,7 @@
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "framework": null,
   "buildCommand": "pnpm run build",
-  "ignoreCommand": "[ -n \"$VERCEL_GIT_PREVIOUS_SHA\" ] && git rev-parse -q --verify \"$VERCEL_GIT_PREVIOUS_SHA^{commit}\" >/dev/null && git diff --quiet \"$VERCEL_GIT_PREVIOUS_SHA\" HEAD -- . ../npm/nub/package.json",
+  "ignoreCommand": "sh ../scripts/skip-vercel-build.sh . ../npm/nub/package.json",
   "outputDirectory": "build/client",
   "cleanUrls": true,
   "trailingSlash": false,
