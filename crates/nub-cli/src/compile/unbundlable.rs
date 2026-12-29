@@ -185,6 +185,10 @@ pub enum Reason {
     /// could not reach. Found from the whole graph rather than from this package, so
     /// [`classify`] never returns it — see `NativeAddons::out_of_reach`.
     OwnInstall(String),
+    /// Bundled code uses it and so does a package that ships as files, or two such
+    /// packages do, and its files are the one copy all of them can load. Found from the
+    /// finished chunks — see `NativeAddons::loaded_twice`.
+    Shared,
     /// Named by the user, not by any rule.
     ///
     /// No detector reaches every package — a pure-JS package handing a worker a
@@ -211,6 +215,10 @@ impl Reason {
             ),
             Reason::OwnInstall(dep) => {
                 format!("it needs its own copy of `{dep}`, which bundled code cannot reach")
+            }
+            Reason::Shared => {
+                "a package that is unbundled uses it too, and both must load the same copy"
+                    .to_string()
             }
             Reason::Forced => "you asked for it with --unbundled".to_string(),
         }
@@ -750,7 +758,7 @@ fn extension(name: &str) -> Option<&str> {
     name.rsplit_once('.').map(|(_, ext)| ext)
 }
 
-fn is_code(name: &str) -> bool {
+pub fn is_code(name: &str) -> bool {
     extension(name).is_some_and(|ext| CODE_EXTENSIONS.iter().any(|c| ext.eq_ignore_ascii_case(c)))
 }
 

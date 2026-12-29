@@ -2143,6 +2143,8 @@ fn a_compiled_closure_loads_the_installs_its_packages_resolve() {
     };
     let uses_foo_transport = "const pino = require(\"pino\");\n\
          module.exports = () => pino({ transport: { target: \"foo\" } }, __filename);\n";
+    let one_object = "module.exports = {};\n";
+    let gives_shared = "module.exports = () => require(\"shared\");\n";
     let calls_foo = "module.exports = () => require(\"foo\")();\n";
     let calls_peer = "module.exports = () => require(\"peer\")();\n";
     let calls_mid = "module.exports = () => require(\"mid\")();\n";
@@ -2748,6 +2750,92 @@ fn a_compiled_closure_loads_the_installs_its_packages_resolve() {
              console.log(b(), a(), top());\n",
             &[],
             Ok("pino-pretty 2.0.0 a 9.0.0 pino-pretty 1.0.0"),
+        ),
+        // One instance per file, as in Node: the object `shared` exports is the same one
+        // wherever it is loaded from.
+        (
+            "a package the program and an unbundled one both use, hoisted",
+            [
+                pkg("node_modules/r", "1.0.0", &["shared"], gives_shared),
+                pkg("node_modules/shared", "1.0.0", &[], one_object),
+            ]
+            .concat(),
+            vec![],
+            "import r from \"r\";\nimport shared from \"shared\";\nconsole.log(r() === shared);\n",
+            &["--unbundled", "r"],
+            Ok("true"),
+        ),
+        (
+            "a package the program and two unbundled ones use, isolated",
+            [
+                pkg(&store("1.0.0", "r"), "1.0.0", &["shared"], gives_shared),
+                pkg(&store("1.0.0", "s"), "1.0.0", &["shared"], gives_shared),
+                pkg(&store("1.0.0", "shared"), "1.0.0", &[], one_object),
+            ]
+            .concat(),
+            [
+                ("node_modules/r", ".store/r@1.0.0/node_modules/r"),
+                ("node_modules/s", ".store/s@1.0.0/node_modules/s"),
+                (
+                    "node_modules/shared",
+                    ".store/shared@1.0.0/node_modules/shared",
+                ),
+                (
+                    "node_modules/.store/r@1.0.0/node_modules/shared",
+                    "../../shared@1.0.0/node_modules/shared",
+                ),
+                (
+                    "node_modules/.store/s@1.0.0/node_modules/shared",
+                    "../../shared@1.0.0/node_modules/shared",
+                ),
+            ]
+            .map(|(at, to)| (at.to_string(), to.to_string()))
+            .to_vec(),
+            "import r from \"r\";\nimport s from \"s\";\nimport shared from \"shared\";\n\
+             console.log(r() === shared, s() === shared);\n",
+            &["--unbundled", "r", "--unbundled", "s"],
+            Ok("true true"),
+        ),
+        (
+            "a package two unbundled ones use, by require and by import",
+            [
+                pkg("node_modules/r", "1.0.0", &["shared"], gives_shared),
+                vec![
+                    (
+                        "node_modules/m/package.json".to_string(),
+                        r#"{"name":"m","type":"module","main":"index.js","dependencies":{"shared":"*"}}"#
+                            .to_string(),
+                    ),
+                    (
+                        "node_modules/m/index.js".to_string(),
+                        "import shared from \"shared\";\nexport default () => shared;\n".to_string(),
+                    ),
+                ],
+                pkg("node_modules/shared", "1.0.0", &[], one_object),
+            ]
+            .concat(),
+            vec![],
+            "import r from \"r\";\nimport m from \"m\";\nconsole.log(r() === m());\n",
+            &["--unbundled", "r", "--unbundled", "m"],
+            Ok("true"),
+        ),
+        // Unbundled by a rule, which goes by the package's name alone: the subpath is
+        // bundled at first, and brings the package's main file with it.
+        (
+            "a subpath of a package that a rule unbundles",
+            [
+                pkg("node_modules/pino-pretty", "1.0.0", &[], one_object),
+                vec![(
+                    "node_modules/pino-pretty/sub.js".to_string(),
+                    "module.exports = () => require(\"./index.js\");\n".to_string(),
+                )],
+            ]
+            .concat(),
+            vec![],
+            "import whole from \"pino-pretty\";\nimport sub from \"pino-pretty/sub.js\";\n\
+             console.log(sub() === whole);\n",
+            &[],
+            Ok("true"),
         ),
         // The author said to keep it bundled, so nothing can serve both.
         (

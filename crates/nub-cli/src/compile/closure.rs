@@ -115,6 +115,8 @@ pub struct VerbatimImport {
 #[derive(Default)]
 pub struct Bundled {
     pub files: Vec<IslandFile>,
+    /// Per bundle, one for `require` and one for `import`, the modules in its chunks.
+    pub modules: Vec<BTreeSet<String>>,
     pub imports: Vec<VerbatimImport>,
 }
 
@@ -262,6 +264,7 @@ pub fn bundle(plan: &Plan, external: Option<&SharedPluginable>, shape: Shape) ->
         if !entries.is_empty() {
             let built = build(&entries, &plan.verbatim, external, esm, shape)?;
             bundled.files.extend(built.files);
+            bundled.modules.extend(built.modules);
             bundled.imports.extend(built.imports);
         }
     }
@@ -287,6 +290,7 @@ fn build(
         .iter()
         .map(|entry| entry.importer.to_string_lossy().into_owned())
         .collect();
+    let written = synthetic.clone();
     let imports: Arc<Mutex<BTreeSet<(String, String, PathBuf)>>> = Arc::default();
     let recorded = Arc::clone(&imports);
     let entries = Arc::new(Entries {
@@ -412,6 +416,7 @@ fn build(
         .lock()
         .map_err(|_| anyhow!("the closure import collector was poisoned"))?;
     let mut bundled = Bundled::default();
+    let mut modules = BTreeSet::new();
     for asset in &output.assets {
         let Output::Chunk(chunk) = asset else {
             continue;
@@ -431,7 +436,16 @@ fn build(
                 });
             }
         }
+        modules.extend(
+            chunk
+                .modules
+                .keys
+                .iter()
+                .filter(|id| !written.contains(id.as_str()))
+                .map(|id| id.as_str().to_string()),
+        );
     }
+    bundled.modules.push(modules);
     Ok(bundled)
 }
 
