@@ -1,7 +1,7 @@
 //! Imports that are not written as a plain `import` or `require` of a fixed name, and
 //! whose files the build can still tell.
 //!
-//! Two forms, both of which Node runs and the bundler leaves alone:
+//! Three forms, all of which Node runs and the bundler leaves alone:
 //!
 //! - `import(`./locales/${lang}.js`)`, and `require` of the same. The folder and the
 //!   extension are fixed, so every file the value can name is on disk now. The call
@@ -10,6 +10,9 @@
 //! - `createRequire(import.meta.url)("./data.json")`, directly or through a variable.
 //!   The name is fixed; only the function calling it is a value. The call becomes a
 //!   plain `require`, which the bundler follows.
+//! - `const load = (name) => import(name)`, when every use of `load` is a call with a
+//!   fixed name. It is written to keep a bundler for browsers away from the import. Each
+//!   call becomes the `import()` it stands for: see [`Wrapper`].
 //!
 //! Rolldown has a transform for the first as a Vite plugin, in a crate it does not
 //! publish. The matching here follows esbuild's: see [`Pattern`].
@@ -34,13 +37,14 @@ use nub_phantom_core::module_syntax::ModuleSyntax;
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     Argument, AssignmentExpression, AssignmentOperator, AssignmentTarget, BindingPattern,
-    CallExpression, Declaration, ExportNamedDeclaration, Expression, IdentifierReference,
-    ImportDeclarationSpecifier, ObjectProperty, ObjectPropertyKind, Program, Statement,
-    VariableDeclarator,
+    CallExpression, Declaration, ExportDefaultDeclaration, ExportDefaultDeclarationKind,
+    ExportNamedDeclaration, Expression, FormalParameters, Function, FunctionBody,
+    IdentifierReference, ImportDeclarationSpecifier, ObjectProperty, ObjectPropertyKind, Program,
+    Statement, VariableDeclarator,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_parser::Parser;
-use oxc_semantic::{Scoping, SemanticBuilder, SymbolId};
+use oxc_semantic::{ScopeFlags, Scoping, SemanticBuilder, SymbolId};
 use oxc_span::{GetSpan, SourceType};
 use rolldown::plugin::{
     HookTransformArgs, HookTransformOutput, HookTransformOutputMap, HookTransformReturn, HookUsage,
@@ -181,7 +185,7 @@ impl Plugin for KnownImports {
             return Ok(None);
         }
         let found = self.find(id, args.code);
-        if found.templates.is_empty() && found.fixed.is_empty() {
+        if found.templates.is_empty() && found.fixed.is_empty() && found.wrappers.is_empty() {
             return Ok(None);
         }
         let mut answers = BTreeMap::new();
@@ -220,6 +224,11 @@ impl Plugin for KnownImports {
         if scope == Scope::Refused && own_source {
             edits.extend(self.leave(args.id, args.code, &found));
         }
+        for wrapper in &found.wrappers {
+            if self.reaches_all(&ctx, args.id, wrapper).await {
+                edits.extend(wrapper.edits());
+            }
+        }
         if edits.is_empty() {
             return Ok(None);
         }
@@ -254,11 +263,11 @@ enum Answer {
     Shipped,
 }
 
-/// The cheap reject: most modules hold neither form, and this pass parses.
+/// The cheap reject: most modules hold none of the forms, and this pass parses.
 fn may_apply(code: &str) -> bool {
     code.contains("createRequire")
-        || (code.contains("./")
-            && (computes_a_name(code, &["require(", "import("]) || hands_on_require(code)))
+        || computes_a_name(code, &["import("])
+        || (code.contains("./") && (computes_a_name(code, &["require("]) || hands_on_require(code)))
 }
 
 /// Whether one of `calls` is given anything but a plain string.
@@ -277,6 +286,192 @@ pub(super) fn hands_on_require(code: &str) -> bool {
                 .trim_start()
                 .starts_with(|next: char| next == '(' || next == '.' || next.is_alphanumeric())
     })
+}
+
+/// A call by a fixed name: where the function's name is written, and what it asks for.
+type Asked = ((u32, u32), String);
+
+/// A function that does nothing but `import()` its one parameter, and is only ever called
+/// with a fixed name.
+///
+/// Every use has to be such a call. One that hands the function on, or passes it a value,
+/// can ask for anything.
+#[derive(Debug)]
+struct Wrapper {
+    /// The `import()` in it, which nothing reaches once the calls are rewritten.
+    import: (u32, u32),
+    calls: Vec<Asked>,
+}
+
+impl Wrapper {
+    fn edits(&self) -> Vec<Edit> {
+        let mut edits = vec![(self.import, "void 0".to_string())];
+        edits.extend(
+            self.calls
+                .iter()
+                .map(|(callee, _)| (*callee, "import".to_string())),
+        );
+        edits
+    }
+}
+
+/// The functions shaped like a [`Wrapper`], by symbol, and the calls to each.
+struct Wrappers<'s> {
+    scoping: &'s Scoping,
+    imports: BTreeMap<SymbolId, (u32, u32)>,
+    exported: BTreeSet<SymbolId>,
+    calls: BTreeMap<SymbolId, Vec<Asked>>,
+}
+
+impl<'s> Wrappers<'s> {
+    fn find(program: &Program<'_>, scoping: &'s Scoping) -> Vec<Wrapper> {
+        let mut found = Self {
+            scoping,
+            imports: BTreeMap::new(),
+            exported: BTreeSet::new(),
+            calls: BTreeMap::new(),
+        };
+        found.visit_program(program);
+        let Self {
+            imports,
+            exported,
+            mut calls,
+            ..
+        } = found;
+        imports
+            .into_iter()
+            .filter(|(symbol, _)| {
+                !exported.contains(symbol)
+                    && !scoping.symbol_is_mutated(*symbol)
+                    && scoping.symbol_redeclarations(*symbol).is_empty()
+            })
+            .filter_map(|(symbol, import)| {
+                let calls = calls.remove(&symbol)?;
+                (calls.len() == scoping.get_resolved_reference_ids(symbol).len())
+                    .then_some(Wrapper { import, calls })
+            })
+            .collect()
+    }
+
+    /// The `import(name)` that is all of a function whose one parameter is `name`.
+    fn import_of(
+        &self,
+        params: &FormalParameters<'_>,
+        result: Option<&Expression<'_>>,
+    ) -> Option<(u32, u32)> {
+        let ([param], None) = (params.items.as_slice(), &params.rest) else {
+            return None;
+        };
+        let (BindingPattern::BindingIdentifier(name), None) = (&param.pattern, &param.initializer)
+        else {
+            return None;
+        };
+        let Expression::ImportExpression(import) = result?.get_inner_expression() else {
+            return None;
+        };
+        let Expression::Identifier(source) = import.source.get_inner_expression() else {
+            return None;
+        };
+        let asked = self.scoping.get_reference(source.reference_id.get()?);
+        (import.options.is_none()
+            && import.phase.is_none()
+            && asked.symbol_id().is_some()
+            && asked.symbol_id() == name.symbol_id.get())
+        .then_some((import.span.start, import.span.end))
+    }
+
+    fn function(&self, function: &Function<'_>) -> Option<(u32, u32)> {
+        if function.generator {
+            return None;
+        }
+        self.import_of(&function.params, only_return(function.body.as_deref()?))
+    }
+
+    fn value(&self, value: &Expression<'_>) -> Option<(u32, u32)> {
+        match value.get_inner_expression() {
+            Expression::FunctionExpression(function) => self.function(function),
+            Expression::ArrowFunctionExpression(arrow) => {
+                let result = arrow.get_expression().or_else(|| only_return(&arrow.body));
+                self.import_of(&arrow.params, result)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// What a body returns, when that is all it does.
+fn only_return<'b, 'a>(body: &'b FunctionBody<'a>) -> Option<&'b Expression<'a>> {
+    match body.statements.as_slice() {
+        [Statement::ReturnStatement(it)] => it.argument.as_ref(),
+        _ => None,
+    }
+}
+
+impl<'a> Visit<'a> for Wrappers<'_> {
+    fn visit_variable_declarator(&mut self, it: &VariableDeclarator<'a>) {
+        if let BindingPattern::BindingIdentifier(id) = &it.id
+            && let Some(symbol) = id.symbol_id.get()
+            && let Some(import) = it.init.as_ref().and_then(|init| self.value(init))
+        {
+            self.imports.insert(symbol, import);
+        }
+        walk::walk_variable_declarator(self, it);
+    }
+
+    fn visit_function(&mut self, it: &Function<'a>, flags: ScopeFlags) {
+        if it.is_declaration()
+            && let Some(symbol) = it.id.as_ref().and_then(|id| id.symbol_id.get())
+            && let Some(import) = self.function(it)
+        {
+            self.imports.insert(symbol, import);
+        }
+        walk::walk_function(self, it, flags);
+    }
+
+    fn visit_export_named_declaration(&mut self, it: &ExportNamedDeclaration<'a>) {
+        match &it.declaration {
+            Some(Declaration::VariableDeclaration(declaration)) => {
+                for declarator in &declaration.declarations {
+                    if let BindingPattern::BindingIdentifier(id) = &declarator.id {
+                        self.exported.extend(id.symbol_id.get());
+                    }
+                }
+            }
+            Some(Declaration::FunctionDeclaration(function)) => {
+                self.exported
+                    .extend(function.id.as_ref().and_then(|id| id.symbol_id.get()));
+            }
+            _ => {}
+        }
+        walk::walk_export_named_declaration(self, it);
+    }
+
+    fn visit_export_default_declaration(&mut self, it: &ExportDefaultDeclaration<'a>) {
+        if let ExportDefaultDeclarationKind::FunctionDeclaration(function) = &it.declaration {
+            self.exported
+                .extend(function.id.as_ref().and_then(|id| id.symbol_id.get()));
+        }
+        walk::walk_export_default_declaration(self, it);
+    }
+
+    fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
+        if !call.optional
+            && call.type_arguments.is_none()
+            && let Expression::Identifier(callee) = &call.callee
+            && let [argument] = call.arguments.as_slice()
+            && let Some(specifier) = argument.as_expression().and_then(static_specifier)
+            && let Some(symbol) = callee
+                .reference_id
+                .get()
+                .and_then(|id| self.scoping.get_reference(id).symbol_id())
+        {
+            self.calls
+                .entry(symbol)
+                .or_default()
+                .push(((callee.span.start, callee.span.end), specifier));
+        }
+        walk::walk_call_expression(self, call);
+    }
 }
 
 /// A relative specifier with at least one value in it, such as `./locales/${lang}.js`.
@@ -563,13 +758,14 @@ struct Binding {
     init: (u32, u32),
     maker: Option<SymbolId>,
     /// Every use, and last the declaration, with the text for its new name.
-    names: Vec<((u32, u32), String)>,
+    names: Vec<Edit>,
 }
 
 #[derive(Debug, Default)]
 struct Found {
     templates: Vec<Template>,
     fixed: Vec<Fixed>,
+    wrappers: Vec<Wrapper>,
     bindings: BTreeMap<SymbolId, Binding>,
     /// Each name the module imports `createRequire` by: where, and how often it is used.
     makers: BTreeMap<SymbolId, ((u32, u32), usize)>,
@@ -797,6 +993,36 @@ impl KnownImports {
         edits
     }
 
+    /// Whether every name a wrapper is called with leads somewhere. A name that doesn't is
+    /// refused as the computed `import()` it is written as.
+    async fn reaches_all(
+        &self,
+        ctx: &SharedTransformPluginContext,
+        importer: &str,
+        wrapper: &Wrapper,
+    ) -> bool {
+        for (_, specifier) in &wrapper.calls {
+            let known = nub_phantom_core::builtins::is_builtin(specifier)
+                || self
+                    .external
+                    .iter()
+                    .any(|package| is_package_specifier(specifier, package));
+            let options = PluginContextResolveOptions {
+                import_kind: ImportKind::DynamicImport,
+                ..Default::default()
+            };
+            if !known
+                && !matches!(
+                    ctx.resolve(specifier, Some(importer), Some(options)).await,
+                    Ok(Ok(_))
+                )
+            {
+                return false;
+            }
+        }
+        true
+    }
+
     fn find(&self, path: &str, source: &str) -> Found {
         let allocator = Allocator::default();
         let source_type = SourceType::from_path(path).unwrap_or_else(|_| SourceType::mjs());
@@ -827,7 +1053,11 @@ impl KnownImports {
             })
             .collect();
         calls.visit_program(program);
+        let kept = calls.imports_kept;
         let mut found = calls.found;
+        if !kept {
+            found.wrappers = Wrappers::find(program, scoping);
+        }
         let slashed = slash_path(Path::new(path));
         found.importer = match slashed.rfind("/node_modules/") {
             Some(at) => slashed[at + 1..].to_string(),

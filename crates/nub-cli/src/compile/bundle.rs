@@ -9543,6 +9543,56 @@ mod tests {
         assert_eq!(actual, expected);
     }
 
+    /// Only what is asked for by a fixed name can be followed, so one use that is not such
+    /// a call keeps the whole function as computed as it looks.
+    #[test]
+    fn a_function_that_only_imports_its_argument_is_followed_from_its_calls() {
+        let project = |source: &str| {
+            bundle_project(
+                "import-wrapper",
+                &[
+                    ("entry.mjs", source),
+                    ("node_modules/acme/package.json", r#"{"name":"acme"}"#),
+                    (
+                        "node_modules/acme/index.js",
+                        "module.exports = 'acme is here';",
+                    ),
+                ],
+            )
+        };
+        for source in [
+            "const load = (name) => import(/* @vite-ignore */ name);\n\
+             console.log(await load('node:os'), await load('acme'));",
+            "var load = async function (name) { return import(name); };\n\
+             console.log(await load('node:os'), await load(`acme`));",
+            "{ function load(name) { return import(name); }\n\
+             load('node:os').then(console.log); load('acme').then(console.log); }\n\
+             { const load = (x) => x; load(process.argv); }",
+        ] {
+            let code = project(source).unwrap_or_else(|err| panic!("{source}\n{err}"));
+            let imports = |name| {
+                ['"', '`']
+                    .iter()
+                    .any(|quote| code.contains(&format!("import({quote}{name}{quote})")))
+            };
+            assert!(
+                code.contains("acme is here") && imports("node:os"),
+                "{source}"
+            );
+        }
+        for source in [
+            "const load = (name) => import(name); load('acme'); load(process.argv[2]);",
+            "const load = (name) => import(name); load('acme'); globalThis.load = load;",
+            "export const load = (name) => import(name); load('acme');",
+            "let load = (name) => import(name); load('acme'); load = null;",
+            "const load = (name) => import(name + '.js'); load('acme');",
+            "const load = (name) => import(name); load('not-installed');",
+        ] {
+            let err = project(source).expect_err(source);
+            assert!(err.contains("could not be resolved"), "{source}\n{err}");
+        }
+    }
+
     /// What is left of `createRequire` decides how the program starts: see
     /// [`has_computed_module_access`].
     #[test]
