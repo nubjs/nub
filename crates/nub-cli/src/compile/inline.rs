@@ -304,12 +304,10 @@ pub fn rewrite(files: AppFiles, inputs: &Inputs<'_>) -> Result<Rewritten> {
                         // Nothing here reads top-level `this` or exports anything;
                         // the bootstrap publishes through `process[Symbol.for(…)]`,
                         // which an arrow body reaches unchanged.
-                        let mut wrapped = b"(()=>{\n".to_vec();
-                        wrapped.append(&mut file.bytes);
-                        wrapped.push(b'\n');
-                        wrapped.extend_from_slice(loader.as_bytes());
-                        wrapped.extend_from_slice(b"\n})();\n");
-                        file.bytes = wrapped;
+                        let bootstrap = std::str::from_utf8(&file.bytes)
+                            .context("the compile bootstrap is not utf-8")?;
+                        let script = format!("(()=>{{\n{bootstrap}\n{loader}\n}})();\n");
+                        file.bytes = without_comments(&script)?.into_bytes();
                         return Ok(file);
                     }
                     let source = String::from_utf8(std::mem::take(&mut file.bytes))
@@ -809,6 +807,29 @@ fn rewrite_chunk(source: &str, name: &str, chunks: &BTreeSet<String>) -> String 
     out
 }
 
+/// `script` without its comments. Node gets it as an argument, and on Windows a whole
+/// command line, the program's own arguments included, has 32,767 characters.
+fn without_comments(script: &str) -> Result<String> {
+    use oxc_allocator::Allocator;
+    use oxc_parser::Parser;
+    use oxc_span::SourceType;
+
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, script, SourceType::cjs()).parse();
+    if parsed.panicked {
+        bail!("the script that starts a program from memory does not parse");
+    }
+    let mut out = String::with_capacity(script.len());
+    let mut kept = 0;
+    for comment in &parsed.program.comments {
+        out.push_str(script[kept..comment.span.start as usize].trim_end());
+        out.push(' ');
+        kept = comment.span.end as usize;
+    }
+    out.push_str(&script[kept..]);
+    Ok(out)
+}
+
 /// The `-e` script's second half, with the entry chunk's name substituted in.
 fn loader_source(entry: &str) -> Result<String> {
     let source = bundle::compile_runtime_file("compile-inline-loader.cjs")?;
@@ -1233,6 +1254,28 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The script and the program's arguments share one command line, which on Windows
+    /// has 32,767 characters.
+    #[test]
+    fn the_script_in_the_command_line_leaves_room_for_the_programs_arguments() {
+        let bootstrap = bundle::compile_runtime_file("compile-bootstrap.cjs")
+            .expect("the compile bootstrap ships in the runtime directory");
+        let name = nub_core::compile::COMPILE_BOOTSTRAP_NAME.to_string();
+        let files = vec![
+            AppFile::plain(name.clone(), bootstrap),
+            AppFile::plain("main.mjs".to_string(), b"console.log(1);\n".to_vec()),
+        ];
+        let Rewritten::Inline(files) = rewrite(files, &sealed("main.mjs")).unwrap() else {
+            panic!("a program of one chunk runs from memory");
+        };
+        let script = files.into_iter().find(|file| file.name == name).unwrap();
+        let script = String::from_utf8(script.bytes).unwrap();
+        // Windows takes a quote inside an argument as `\"`.
+        let length = script.len() + script.matches('"').count();
+        assert!(length < 24_000, "{length} characters");
+        assert!(script.contains("installCompiledSelfStart("), "{script}");
     }
 
     /// The complement, so the exemption above cannot silently widen into "any
