@@ -1261,6 +1261,7 @@ mod tests {
     #[test]
     fn the_script_in_the_command_line_leaves_room_for_the_programs_arguments() {
         let bootstrap = bundle::compile_runtime_file("compile-bootstrap.cjs")
+            .and_then(|bootstrap| bundle::name_node_value_options(&bootstrap))
             .expect("the compile bootstrap ships in the runtime directory");
         let name = nub_core::compile::COMPILE_BOOTSTRAP_NAME.to_string();
         let files = vec![

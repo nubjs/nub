@@ -161,7 +161,11 @@ Code written for Node starts `process.execPath` to run Node. Rollup asks it for 
 | the program's own path from `process.argv[1]`, then any arguments | the program, with those arguments |
 | anything else | the program, with every argument |
 
-Node's own options may come first in the first three. A bare `-p 3000`, a relative path and an option Node does not have stay the program's, because a program may take them itself. A command line that goes through a shell is not read. A limit on how often a program can start itself was not used: it would refuse a daemon that restarts itself, after months, on a start like any other.
+Node's own options may come first in the first three, with their values. A bare `-p 3000`, a relative path and an option Node does not have stay the program's, because a program may take them itself. `--input-type` makes any source after `-e` Node's.
+
+The path of a script alone means Node, also when the program was given that path as an argument, and a program starts itself with `process.argv[1]` first, as it does under Node.
+
+With `shell: true` the arguments still come as a list and are read in the same way, and the paths put in are quoted if they need it. A command line in one string, as `exec` takes it, is not read. A limit on how often a program can start itself was not used: it would refuse a daemon that restarts itself, after months, on a start like any other.
 
 The `process.execArgv` array truthfully exposes the flags passed to the underlying Node, including the version-dependent flags and, when it is preloaded, the private bootstrap. It is runtime plumbing rather than a stable API. Combining the outer `process.execPath` with those underlying Node flags alone is not a plain-Node re-execution recipe.
 
