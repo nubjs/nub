@@ -5,7 +5,8 @@
 //!
 //! - `import(`./locales/${lang}.js`)`, and `require` of the same. The folder and the
 //!   extension are fixed, so every file the value can name is on disk now. The call
-//!   becomes a lookup in a table with one literal import per file.
+//!   becomes a lookup in a table with one literal import per file. A `require` can leave
+//!   the extension out, as in `require("./locales/" + lang)`.
 //! - `createRequire(import.meta.url)("./data.json")`, directly or through a variable.
 //!   The name is fixed; only the function calling it is a value. The call becomes a
 //!   plain `require`, which the bundler follows.
@@ -17,20 +18,25 @@
 //! `createRequire` under a name other than `require`, already build and are resolved
 //! where the program runs. Following them brings files into the bundle that may not
 //! parse or may import something that is not installed. When a build that followed one
-//! fails, [`super::bundle`] runs again with [`Scope::Refused`], which leaves those as
-//! written and keeps to the forms that are refused otherwise.
+//! fails, [`super::bundle`] runs again with a narrower [`Scope`], which leaves those as
+//! written and keeps to the forms that are refused otherwise. An installed package left
+//! that way ships as files: see [`super::own_files`]. The program's own source has nothing
+//! like that behind it, so it is the last to be left, and the build says so: see
+//! [`KnownImports::report`].
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use nub_phantom_core::module_syntax::ModuleSyntax;
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    Argument, BindingPattern, CallExpression, Declaration, ExportNamedDeclaration, Expression,
-    IdentifierReference, ImportDeclarationSpecifier, ObjectProperty, ObjectPropertyKind, Program,
-    Statement, VariableDeclarator,
+    Argument, AssignmentExpression, AssignmentOperator, AssignmentTarget, BindingPattern,
+    CallExpression, Declaration, ExportNamedDeclaration, Expression, IdentifierReference,
+    ImportDeclarationSpecifier, ObjectProperty, ObjectPropertyKind, Program, Statement,
+    VariableDeclarator,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_parser::Parser;
@@ -44,17 +50,31 @@ use rolldown_common::{ImportKind, ModuleType};
 use rolldown_utils::url::clean_url;
 use string_wizard::{Hires, MagicString, SourceMapOptions};
 
+use super::absent::owning_package;
+use super::assets::normalize;
 use super::bundle::{
     argument_is_one_static_string, dynamic_import_allowed, is_package_specifier,
     node_classifies_as_commonjs, slash_path, static_specifier,
 };
 
 /// Which calls to follow. See the module comment.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Scope {
+    #[default]
     All,
-    /// Only what the build refuses when it is left as written.
+    /// In an installed package, only what the build refuses when it is left as written.
+    OwnSource,
+    /// Only that, everywhere.
     Refused,
+}
+
+/// A `require` in the program's own source whose files are known and not in the bundle.
+#[derive(Debug)]
+pub struct Left {
+    line: usize,
+    /// The folder it names a file in.
+    folder: PathBuf,
+    files: Vec<PathBuf>,
 }
 
 /// What a `require` binding made by `createRequire` is renamed to, so that the plain
@@ -64,7 +84,7 @@ pub enum Scope {
 /// that leads nowhere.
 pub(super) const OWN_REQUIRE: &str = "__nubOwnRequire";
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct KnownImports {
     pub scope: Scope,
     /// `--allow-dynamic-import`, which keeps the sites it names as written.
@@ -76,8 +96,60 @@ pub struct KnownImports {
     pub root: PathBuf,
     /// Nub's own runtime, whose `createRequire` calls name files the payload carries.
     pub runtime_dir: Option<PathBuf>,
-    /// Whether a call was followed that would also have built as written.
-    pub followed_optional: AtomicBool,
+    /// Why the last [`Scope`] did not build.
+    pub why: Option<String>,
+    /// Whether a call was followed that would also have built as written: in an installed
+    /// package, and in the program's own source.
+    pub followed_in_packages: AtomicBool,
+    pub followed_in_own_source: AtomicBool,
+    /// Per module of the program's own source.
+    pub left: Mutex<BTreeMap<String, Vec<Left>>>,
+}
+
+impl KnownImports {
+    /// Say which files the program will look for and not find. `shipped` is every module
+    /// in the output, and `included` the files `--include` puts beside it.
+    pub fn report(&self, shipped: &BTreeSet<&str>, included: &BTreeSet<PathBuf>) {
+        let Ok(left) = self.left.lock() else {
+            return;
+        };
+        let relative = |path: &Path| {
+            let path = pathdiff::diff_paths(path, &self.working_dir);
+            path.map(|path| slash_path(&path)).unwrap_or_default()
+        };
+        for (module, sites) in left.iter().filter(|(id, _)| shipped.contains(id.as_str())) {
+            for site in sites {
+                if site.files.iter().all(|file| included.contains(file)) {
+                    continue;
+                }
+                let folder = relative(&site.folder);
+                let mut body: Vec<&str> = self.why.iter().flat_map(|why| why.lines()).collect();
+                let what_now = format!(
+                    "The program looks for them on disk when it runs. Fix that file, or ship the \
+                     folder with --include {folder}."
+                );
+                body.push(&what_now);
+                super::warn(
+                    &format!(
+                        "{}:{} loads files from {folder}, and they can't be bundled",
+                        relative(Path::new(clean_url(module))),
+                        site.line
+                    ),
+                    &body,
+                );
+            }
+        }
+    }
+}
+
+/// The part of a failed build's message that names the file.
+pub fn reason(error: &anyhow::Error) -> String {
+    let message = error.to_string();
+    let lines = message
+        .lines()
+        .skip(1)
+        .take_while(|line| !line.trim().is_empty());
+    lines.take(2).map(str::trim).collect::<Vec<_>>().join("\n")
 }
 
 impl Plugin for KnownImports {
@@ -138,12 +210,26 @@ impl Plugin for KnownImports {
                 answers.insert(call.specifier.clone(), answer);
             }
         }
-        let (edits, optional) = found.edits(args.code, &answers, self.scope);
+        let own_source = owning_package(args.id).is_none();
+        let scope = match self.scope {
+            Scope::OwnSource if own_source => Scope::All,
+            Scope::OwnSource => Scope::Refused,
+            scope => scope,
+        };
+        let (mut edits, optional) = found.edits(args.code, &answers, scope);
+        if scope == Scope::Refused && own_source {
+            edits.extend(self.leave(args.id, args.code, &found));
+        }
         if edits.is_empty() {
             return Ok(None);
         }
         if optional {
-            self.followed_optional.store(true, Ordering::Relaxed);
+            let followed = if own_source {
+                &self.followed_in_own_source
+            } else {
+                &self.followed_in_packages
+            };
+            followed.store(true, Ordering::Relaxed);
         }
         let magic = apply(args.code, edits)?;
         let map = magic.source_map(SourceMapOptions {
@@ -172,10 +258,25 @@ enum Answer {
 fn may_apply(code: &str) -> bool {
     code.contains("createRequire")
         || (code.contains("./")
-            && ["require(", "import("].iter().any(|call| {
-                code.match_indices(call)
-                    .any(|(at, _)| !argument_is_one_static_string(&code[at + call.len()..]))
-            }))
+            && (computes_a_name(code, &["require(", "import("]) || hands_on_require(code)))
+}
+
+/// Whether one of `calls` is given anything but a plain string.
+pub(super) fn computes_a_name(code: &str, calls: &[&str]) -> bool {
+    calls.iter().any(|call| {
+        code.match_indices(call)
+            .any(|(at, _)| !argument_is_one_static_string(&code[at + call.len()..]))
+    })
+}
+
+/// `load = require`, after which a call through `load` is a `require` too.
+pub(super) fn hands_on_require(code: &str) -> bool {
+    code.match_indices("require").any(|(at, name)| {
+        code[..at].trim_end().ends_with('=')
+            && !code[at + name.len()..]
+                .trim_start()
+                .starts_with(|next: char| next == '(' || next == '.' || next.is_alphanumeric())
+    })
 }
 
 /// A relative specifier with at least one value in it, such as `./locales/${lang}.js`.
@@ -185,9 +286,10 @@ fn may_apply(code: &str) -> bool {
 /// - It starts with `./` or `../`. Anything else names a package or an absolute path.
 /// - It names a folder, or the start of a file name, before the first value. `./${x}.js`
 ///   would take in every script beside the module, the module included.
-/// - It ends in a fixed file extension. Without one the folder's other files match too,
-///   and an `import()` needs the extension anyway. `.node` does not count: a folder of
-///   addons is one per platform, and only one of them can ship.
+/// - It ends in a fixed file extension, which an `import()` needs anyway. `.node` does not
+///   count: a folder of addons is one per platform, and only one of them can ship. A
+///   `require` tries the extensions itself, so without one it matches the files it would
+///   try: scripts and `.json`, and folders whose `package.json` names one.
 ///
 /// A value that follows a `/` may hold a `/` of its own, so files in subfolders match.
 /// Leaving them out would build a program that fails on a file that was there. Any other
@@ -197,10 +299,12 @@ fn may_apply(code: &str) -> bool {
 struct Pattern {
     /// The fixed text around the values: always one more entry than there are values.
     text: Vec<String>,
+    /// The extension is left to `require`.
+    bare: bool,
 }
 
 impl Pattern {
-    fn of(expr: &Expression<'_>) -> Option<Self> {
+    fn of(expr: &Expression<'_>, required: bool) -> Option<Self> {
         let mut text = vec![String::new()];
         flatten(expr, &mut text, 32)?;
         let (first, last) = (text.first()?, text.last()?);
@@ -219,11 +323,23 @@ impl Pattern {
         {
             return None;
         }
-        let (_, extension) = last.rsplit('/').next()?.rsplit_once('.')?;
-        (!extension.is_empty()
-            && extension != "node"
-            && extension.bytes().all(|b| b.is_ascii_alphanumeric()))
-        .then_some(Self { text })
+        let extension = last.rsplit('/').next()?.rsplit_once('.');
+        let bare = extension.is_none();
+        match extension {
+            Some((_, extension)) => {
+                !extension.is_empty()
+                    && extension != "node"
+                    && extension.bytes().all(|b| b.is_ascii_alphanumeric())
+            }
+            None => required && !last.ends_with('/'),
+        }
+        .then_some(Self { text, bare })
+    }
+
+    fn folder(&self) -> &str {
+        self.text[0]
+            .rsplit_once('/')
+            .map_or("", |(folder, _)| folder)
     }
 
     fn extension(&self) -> &str {
@@ -231,6 +347,24 @@ impl Pattern {
             .last()
             .and_then(|last| last.rsplit_once('.'))
             .map_or("", |(_, extension)| extension)
+    }
+
+    /// Whether this can evaluate to a name that loads `file`.
+    fn reaches(&self, file: &str) -> bool {
+        if !self.bare {
+            return self.matches(file);
+        }
+        let Some((stem, extension)) = file.rsplit_once('.') else {
+            return false;
+        };
+        if !SCRIPTS_AND_JSON.contains(&extension) {
+            return false;
+        }
+        self.matches(file)
+            || self.matches(stem)
+            || stem
+                .strip_suffix("/index")
+                .is_some_and(|dir| self.matches(dir))
     }
 
     fn matches(&self, name: &str) -> bool {
@@ -257,11 +391,9 @@ impl Pattern {
     /// Every specifier this can evaluate to that names a file beside `importer`.
     fn specifiers(&self, importer: &Path) -> BTreeSet<String> {
         let mut found = BTreeSet::new();
-        let (Some(dir), Some((folder, _))) = (importer.parent(), self.text[0].rsplit_once('/'))
-        else {
-            return found;
-        };
-        self.walk(&dir.join(folder), folder, &mut found);
+        if let Some(dir) = importer.parent() {
+            self.walk(&dir.join(self.folder()), self.folder(), &mut found);
+        }
         found
     }
 
@@ -278,14 +410,36 @@ impl Pattern {
             }
             let at = format!("{at}/{name}");
             if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                if self.bare && self.matches(&at) && main_leads_to_code(&entry.path()) {
+                    found.insert(at.clone());
+                }
                 if self.reaches_subfolders() {
                     self.walk(&entry.path(), &at, found);
                 }
             } else if entry.path().is_file() {
-                found.extend(written_as(&at).into_iter().filter(|at| self.matches(at)));
+                found.extend(written_as(&at).into_iter().filter(|at| self.reaches(at)));
             }
         }
     }
+}
+
+/// Whether `require` of this folder loads what `main` says in its `package.json`. The
+/// `index.js` it falls back to is among [`ENDINGS`].
+fn main_leads_to_code(folder: &Path) -> bool {
+    let main = nub_core::package_json::load::<serde_json::Value>(folder.join("package.json"))
+        .ok()
+        .and_then(|manifest| manifest["main"].as_str().map(|main| folder.join(main)));
+    main.is_some_and(|main| {
+        std::iter::once("")
+            .chain(ENDINGS.iter().copied())
+            .map(|ending| PathBuf::from(format!("{}{ending}", main.display())))
+            .any(|file| {
+                file.is_file()
+                    && file.extension().is_some_and(|extension| {
+                        SCRIPTS_AND_JSON.contains(&extension.to_str().unwrap_or_default())
+                    })
+            })
+    })
 }
 
 /// The names a file answers to. A TypeScript source is imported by the name of the
@@ -311,7 +465,7 @@ fn written_as(file: &str) -> Vec<String> {
 }
 
 /// Split a template or a `+` chain into its fixed text, one value between each two.
-fn flatten(expr: &Expression<'_>, text: &mut Vec<String>, depth: u32) -> Option<()> {
+pub(super) fn flatten(expr: &Expression<'_>, text: &mut Vec<String>, depth: u32) -> Option<()> {
     let depth = depth.checked_sub(1)?;
     match expr.get_inner_expression() {
         Expression::StringLiteral(literal) => text.last_mut()?.push_str(&literal.value),
@@ -366,6 +520,10 @@ struct Template {
     call: (u32, u32),
     argument: (u32, u32),
     files: BTreeSet<String>,
+    /// The part of the name before its last `/` that is fixed.
+    folder: String,
+    /// What the name can leave out. See [`Pattern::bare`].
+    endings: &'static [&'static str],
     /// `None` for an `import()`.
     require: Option<TemplateRequire>,
 }
@@ -373,8 +531,15 @@ struct Template {
 #[derive(Debug)]
 struct TemplateRequire {
     callee: (u32, u32),
+    /// The `require` that CommonJS gives the module.
+    of_the_module: bool,
     through: Through,
 }
+
+const SCRIPTS_AND_JSON: &[&str] = &["js", "cjs", "mjs", "json", "ts", "cts", "mts", "tsx"];
+
+/// What `require` adds to a name that is no file, in its order.
+const ENDINGS: &[&str] = &[".js", ".json", "/index.js", "/index.json"];
 
 /// How a call reaches the module's `require`.
 #[derive(Debug, Clone, Copy, Default)]
@@ -485,13 +650,19 @@ impl Found {
                     format!("{file}:()=>{{return {load}({file})}},")
                 })
                 .collect();
+            let endings: String = template
+                .endings
+                .iter()
+                .map(|ending| format!("??g(n+\"{ending}\")"))
+                .collect();
             // A name spelled another way, such as `./locales/./en.js`, is the same file,
             // so a miss compares both as URLs under a base deep enough for any `..`.
             edits.push((
                 (template.call.0, template.argument.0),
                 format!(
                     "((f,n)=>{{const u=s=>new URL(s,\"file:///\"+\"-/\".repeat(99)).href,\
-                     k=Object.hasOwn(f,n)?n:Object.keys(f).find(k=>u(k)===u(n));\
+                     g=n=>Object.hasOwn(f,n)?n:Object.keys(f).find(k=>u(k)===u(n)),\
+                     k=g(n){endings};\
                      return k?f[k]():{miss}}})({{{table}}},"
                 ),
             ));
@@ -589,6 +760,43 @@ fn js_string(value: &str) -> String {
 }
 
 impl KnownImports {
+    /// Note each `require` that stays as written. In a module that sits in another folder
+    /// than the entry it also has to look from there, where `--include` puts the files, and
+    /// not from the bundle.
+    fn leave(&self, id: &str, source: &str, found: &Found) -> Vec<Edit> {
+        let path = Path::new(clean_url(id));
+        let dir = path.parent().unwrap_or(path);
+        let mut edits = Vec::new();
+        let mut left = Vec::new();
+        for template in &found.templates {
+            let Some(call) = &template.require else {
+                continue;
+            };
+            left.push(Left {
+                line: source[..template.call.0 as usize].matches('\n').count() + 1,
+                folder: normalize(&dir.join(&template.folder)),
+                files: template
+                    .files
+                    .iter()
+                    .map(|file| normalize(&dir.join(file)))
+                    .filter(|file| file.is_file())
+                    .collect(),
+            });
+            if call.of_the_module && dir != self.root {
+                edits.push((
+                    call.callee,
+                    "require(\"node:module\").createRequire(__filename)".to_string(),
+                ));
+            }
+        }
+        if !left.is_empty()
+            && let Ok(mut all) = self.left.lock()
+        {
+            all.insert(id.to_string(), left);
+        }
+        edits
+    }
+
     fn find(&self, path: &str, source: &str) -> Found {
         let allocator = Allocator::default();
         let source_type = SourceType::from_path(path).unwrap_or_else(|_| SourceType::mjs());
@@ -600,12 +808,11 @@ impl KnownImports {
         let semantic = SemanticBuilder::new().build(program).semantic;
         let scoping = semantic.scoping();
 
-        let mut makers = Makers::imported(program, scoping);
+        let mut makers = Makers::imported(program, scoping, path);
         makers.visit_program(program);
         let mut calls = Calls {
             makers,
             path: Path::new(path),
-            commonjs: node_classifies_as_commonjs(path, ModuleSyntax::of(program)),
             imports_kept: dynamic_import_allowed(&self.allow_dynamic, &self.working_dir, path),
             found: Found::default(),
         };
@@ -640,22 +847,31 @@ struct Made {
 }
 
 /// The names a module has for `createRequire`, and the variables it made with it.
-struct Makers<'s> {
+pub(super) struct Makers<'s> {
     scoping: &'s Scoping,
+    /// Node loads the module as CommonJS, so it is given a `require`.
+    commonjs: bool,
     /// Each name for it, and where it is named.
     create_require: BTreeMap<SymbolId, (u32, u32)>,
     module: BTreeSet<SymbolId>,
     /// Each variable: where it is declared, and what it holds.
     made: BTreeMap<SymbolId, Made>,
+    /// Variables that only ever hold the `require` CommonJS gives a module.
+    aliases: BTreeSet<SymbolId>,
+    /// Variables declared with no value.
+    unset: BTreeSet<SymbolId>,
 }
 
 impl<'s> Makers<'s> {
-    fn imported(program: &Program<'_>, scoping: &'s Scoping) -> Self {
+    pub(super) fn imported(program: &Program<'_>, scoping: &'s Scoping, path: &str) -> Self {
         let mut makers = Self {
             scoping,
+            commonjs: node_classifies_as_commonjs(path, ModuleSyntax::of(program)),
             create_require: BTreeMap::new(),
             module: BTreeSet::new(),
             made: BTreeMap::new(),
+            aliases: BTreeSet::new(),
+            unset: BTreeSet::new(),
         };
         for statement in &program.body {
             let Statement::ImportDeclaration(import) = statement else {
@@ -687,7 +903,7 @@ impl<'s> Makers<'s> {
         makers
     }
 
-    fn symbol(&self, id: &IdentifierReference<'_>) -> Option<SymbolId> {
+    pub(super) fn symbol(&self, id: &IdentifierReference<'_>) -> Option<SymbolId> {
         self.scoping
             .get_reference(id.reference_id.get()?)
             .symbol_id()
@@ -724,6 +940,24 @@ impl<'s> Makers<'s> {
         };
         self.symbol(id)
             .filter(|symbol| self.create_require.contains_key(symbol))
+    }
+
+    /// The `require` that CommonJS gives a module, by its own name.
+    fn is_plain_require(&self, expr: &Expression<'_>) -> bool {
+        self.commonjs
+            && matches!(expr.get_inner_expression(), Expression::Identifier(id)
+                if id.name == "require" && self.symbol(id).is_none())
+    }
+
+    /// This module's `require`, by its own name, held in a variable, or made on the spot.
+    pub(super) fn is_require(&self, expr: &Expression<'_>) -> bool {
+        self.is_plain_require(expr)
+            || self.makes_require(expr)
+            || matches!(expr.get_inner_expression(), Expression::Identifier(id)
+            if id.name == OWN_REQUIRE
+                || self.symbol(id).is_some_and(|symbol| {
+                    self.aliases.contains(&symbol) || self.made.contains_key(&symbol)
+                }))
     }
 
     /// `createRequire(<this module's own location>)`.
@@ -798,12 +1032,37 @@ fn is_module_builtin(name: &str) -> bool {
 }
 
 impl<'a> Visit<'a> for Makers<'_> {
+    fn visit_assignment_expression(&mut self, it: &AssignmentExpression<'a>) {
+        if it.operator == AssignmentOperator::Assign
+            && let AssignmentTarget::AssignmentTargetIdentifier(id) = &it.left
+            && let Some(symbol) = self.symbol(id)
+            && self.unset.contains(&symbol)
+            && self.is_plain_require(&it.right)
+            && self
+                .scoping
+                .get_resolved_references(symbol)
+                .filter(|reference| reference.is_write())
+                .count()
+                == 1
+        {
+            self.aliases.insert(symbol);
+        }
+        walk::walk_assignment_expression(self, it);
+    }
+
     fn visit_variable_declarator(&mut self, it: &VariableDeclarator<'a>) {
+        if let (None, BindingPattern::BindingIdentifier(id)) = (&it.init, &it.id) {
+            self.unset.extend(id.symbol_id.get());
+        }
         if let Some(init) = &it.init {
             match &it.id {
                 BindingPattern::BindingIdentifier(id) => {
                     if let Some(symbol) = id.symbol_id.get() {
-                        if self.is_module(init) {
+                        if self.is_plain_require(init) {
+                            if !self.scoping.symbol_is_mutated(symbol) {
+                                self.aliases.insert(symbol);
+                            }
+                        } else if self.is_module(init) {
                             self.module.insert(symbol);
                         } else if self.makes_require(init) {
                             let held = init.span();
@@ -894,7 +1153,6 @@ impl<'a> Visit<'a> for Names<'_, '_> {
 struct Calls<'p, 's> {
     makers: Makers<'s>,
     path: &'p Path,
-    commonjs: bool,
     /// `--allow-dynamic-import` names this module.
     imports_kept: bool,
     found: Found,
@@ -907,14 +1165,19 @@ impl Calls<'_, '_> {
         if call.optional {
             return None;
         }
+        let mut own = false;
         let (variable, scope) = match call.callee.get_inner_expression() {
             Expression::Identifier(id) => {
                 let reference = self.makers.scoping.get_reference(id.reference_id.get()?);
                 match reference.symbol_id() {
-                    None if id.name == "require" && self.commonjs => {
+                    None if self.makers.is_plain_require(&call.callee) => {
                         return Some((Through::default(), true));
                     }
                     None => return None,
+                    Some(symbol) if self.makers.aliases.contains(&symbol) => {
+                        own = true;
+                        (None, reference.scope_id())
+                    }
                     Some(symbol) => {
                         self.found.bindings.get(&symbol)?;
                         (Some(symbol), reference.scope_id())
@@ -942,7 +1205,7 @@ impl Calls<'_, '_> {
         if shadow.is_some_and(|symbol| !self.found.bindings.contains_key(&symbol)) {
             return None;
         }
-        Some((Through { variable, shadow }, false))
+        Some((Through { variable, shadow }, own))
     }
 }
 
@@ -951,7 +1214,7 @@ impl<'a> Visit<'a> for Calls<'_, '_> {
         if let Expression::ImportExpression(import) = expr
             && !self.imports_kept
             && import.phase.is_none()
-            && let Some(pattern) = Pattern::of(&import.source)
+            && let Some(pattern) = Pattern::of(&import.source, false)
             && import
                 .options
                 .as_ref()
@@ -964,6 +1227,8 @@ impl<'a> Visit<'a> for Calls<'_, '_> {
                     call: (import.span.start, import.span.end),
                     argument: (argument.start, argument.end),
                     files,
+                    folder: pattern.folder().to_string(),
+                    endings: &[],
                     require: None,
                 });
             }
@@ -987,7 +1252,7 @@ impl<'a> Visit<'a> for Calls<'_, '_> {
                         through,
                     });
                 }
-            } else if let Some(pattern) = Pattern::of(argument) {
+            } else if let Some(pattern) = Pattern::of(argument, true) {
                 let files = pattern.specifiers(self.path);
                 if !files.is_empty() {
                     let argument = argument.span();
@@ -995,7 +1260,13 @@ impl<'a> Visit<'a> for Calls<'_, '_> {
                         call: (call.span.start, call.span.end),
                         argument: (argument.start, argument.end),
                         files,
-                        require: Some(TemplateRequire { callee, through }),
+                        folder: pattern.folder().to_string(),
+                        endings: if pattern.bare { ENDINGS } else { &[] },
+                        require: Some(TemplateRequire {
+                            callee,
+                            of_the_module: own,
+                            through,
+                        }),
                     });
                 }
             }

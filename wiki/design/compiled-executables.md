@@ -185,7 +185,20 @@ The one false positive was `fontkit`, and closing it is what the scan's reachabi
 
 Three narrowings each removed a package that works fine, and all three are load-bearing. The base expression must be handed to something that BUILDS a path, or `ejs` ejects on the `__filename` token it concatenates into template source it is compiling. A dependency's own `bin/` and `scripts/` are skipped, or `ejs` and `mathjs` eject on a CLI reading its `usage.txt` — which an importing application never loads. And license and notice files are not payload, or one `ThirdPartyNotices.txt` ejects a package that reads nothing.
 
-What it still cannot see is the other half of the list: a package that names a module by a string it computes. `keyv` picking a backend from a connection string, `config` requiring a dependency it never declares, `thread-stream` starting a worker from a path it is handed — none reads a shipped file, so no amount of asset detection reaches them. Those stay curated.
+What it still cannot see is the other half of the list: a package that names another module by a string it computes. `keyv` picking a backend from a connection string, `config` requiring a dependency it never declares, `thread-stream` starting a worker from a path it is handed — none reads a shipped file, so no amount of asset detection reaches them. Those stay curated.
+
+### Modules a package loads by a name it builds
+
+`require("./rules/" + name)` looks beside the module that asks, where a bundle has nothing. A name whose folder is fixed is settled at build time: every file it can load is bundled, and the call becomes a lookup among them (see [[commands/compile-architecture]]).
+
+What is left ships the package as files. That is a name with too little fixed text to tell which files it means, such as `require("./" + name)`, and `require.resolve("./loader")`, which asks for a path rather than for the module. [[crates/nub-cli/src/compile/own_files.rs#own_file|The rule]] needs both of these:
+
+- The name starts with `./` or `../`, in the call itself or in the variable the call uses.
+- It leads to something the package ships, outside any `node_modules`.
+
+A name that starts any other way says nothing about whose file it is. Express calls `require(mod)` with the extension of a view, to find an engine the application chose, and nearly every program that uses Express never gets there. The build stays silent about such a call, because a line about it would appear for programs that work.
+
+The question is asked of the modules that reached the output. A command-line tool that a package ships and the program never imports doesn't count.
 
 ### A dynamic import carrying import attributes
 

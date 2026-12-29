@@ -374,7 +374,7 @@ fn walk_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
 /// Lexical `..`/`.` removal. Not `fs::canonicalize`: a glob's literal prefix may
 /// name a directory that does not exist, and resolving symlinks here would make
 /// the anchor jump outside the project tree the user is describing.
-fn normalize(path: &Path) -> PathBuf {
+pub(super) fn normalize(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for c in path.components() {
         match c {

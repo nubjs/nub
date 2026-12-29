@@ -2975,7 +2975,7 @@ fn assert_compiled_prints_what_node_prints(
     entry: &str,
     flags: &[&str],
     expected: &str,
-) {
+) -> String {
     let runtime = compile_test_runtime();
     let work = unique_test_cache();
     for (path, text) in files {
@@ -3011,7 +3011,7 @@ fn assert_compiled_prints_what_node_prints(
         "{case}: compile failed: {}",
         String::from_utf8_lossy(&compiled.stderr)
     );
-    std::fs::remove_dir_all(work.join("node_modules")).unwrap();
+    let _ = std::fs::remove_dir_all(work.join("node_modules"));
     let mut run = scratch::command(&artifact);
     run.current_dir(&work)
         .env("XDG_CACHE_HOME", work.join("run-cache"));
@@ -3023,6 +3023,7 @@ fn assert_compiled_prints_what_node_prints(
         String::from_utf8_lossy(&ran.stderr)
     );
     let _ = std::fs::remove_dir_all(&work);
+    String::from_utf8_lossy(&compiled.stderr).into_owned()
 }
 
 /// `both` exports a function from `main` and an object holding it from `module`, so the
@@ -3095,6 +3096,115 @@ fn a_compiled_program_loads_the_file_main_names() {
             flags,
             "function <a> function main <b>",
         );
+    }
+}
+
+/// `langs` looks its files up by a name it builds, so the bundler can't follow it and the
+/// package has to ship as files. `views` builds a name that says nothing about whose file it
+/// is, and stays in the bundle.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compiled_package_loads_its_own_files_by_a_name_it_builds() {
+    let langs = "exports.load = (name) => {\n  const file = './lang-' + name;\n  \
+         delete require.cache[require.resolve(file)];\n  return require(file);\n};\n";
+    let files = [
+        (
+            "node_modules/langs/package.json",
+            r#"{"name":"langs","version":"1.0.0","main":"index.js"}"#,
+        ),
+        ("node_modules/langs/index.js", langs),
+        (
+            "node_modules/langs/lang-en.js",
+            "module.exports = 'hello';\n",
+        ),
+        (
+            "node_modules/views/package.json",
+            r#"{"name":"views","version":"1.0.0","main":"index.js"}"#,
+        ),
+        (
+            "node_modules/views/index.js",
+            "module.exports = (engine) => engine ? require(engine) : 'no engine';\n",
+        ),
+        (
+            "node_modules/host/package.json",
+            r#"{"name":"host","version":"1.0.0","main":"index.js","dependencies":{"langs":"*"}}"#,
+        ),
+        (
+            "node_modules/host/index.js",
+            "module.exports = () => require('langs').load('en');\n",
+        ),
+        (
+            "bundled.mjs",
+            "import langs from 'langs';\nimport views from 'views';\n\
+             console.log(langs.load('en'), views());\n",
+        ),
+        (
+            "closure.mjs",
+            "import host from 'host';\nconsole.log(host());\n",
+        ),
+    ];
+    for (entry, flags, expected) in [
+        ("bundled.mjs", &[][..], "hello no engine"),
+        ("closure.mjs", &["--unbundled", "host"], "hello"),
+    ] {
+        assert_compiled_prints_what_node_prints(entry, &files, entry, flags, expected);
+    }
+}
+
+/// One file that can't be bundled, among those a `require` could load, keeps all of them out.
+/// In a package that ships as files instead, and the program's own table is not lost over it.
+/// In the program itself the build says so, and `--include` puts them where the call looks.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compiled_program_is_told_which_files_its_require_will_not_find() {
+    let files = [
+        (
+            "node_modules/dep/package.json",
+            r#"{"name":"dep","version":"1.0.0"}"#,
+        ),
+        (
+            "node_modules/dep/index.js",
+            "module.exports = (name) => require('./parts/' + name);\n",
+        ),
+        ("node_modules/dep/parts/a.js", "module.exports = 'part';\n"),
+        ("node_modules/dep/parts/bad.js", "module.exports = ;\n"),
+        (
+            "src/routes.cjs",
+            "module.exports = (name) => require('./routes/' + name);\n",
+        ),
+        ("src/routes/home.js", "module.exports = 'home';\n"),
+        (
+            "src/core/load.cjs",
+            "\nmodule.exports = (name) => require('../plugins/' + name);\n",
+        ),
+        ("src/plugins/ok.js", "module.exports = 'ok';\n"),
+        (
+            "src/plugins/bad.js",
+            "module.exports = require('not-installed');\n",
+        ),
+        (
+            "src/beside.mjs",
+            "import dep from 'dep';\nimport route from './routes.cjs';\n\
+             console.log(dep('a'), route('home'));\n",
+        ),
+        (
+            "src/unasked.mjs",
+            "import load from './core/load.cjs';\nconsole.log(typeof load);\n",
+        ),
+        (
+            "src/asked.mjs",
+            "import load from './core/load.cjs';\nconsole.log(load('ok'));\n",
+        ),
+    ];
+    let warning = "src/core/load.cjs:2 ";
+    for (entry, flags, expected, warns) in [
+        ("src/beside.mjs", &[][..], "part home", false),
+        ("src/unasked.mjs", &[], "function", true),
+        ("src/asked.mjs", &["--include", "src/plugins"], "ok", false),
+    ] {
+        let said = assert_compiled_prints_what_node_prints(entry, &files, entry, flags, expected);
+        assert_eq!(said.contains(warning), warns, "{entry}: {said}");
+        assert_eq!(said.contains("not-installed"), warns, "{entry}: {said}");
     }
 }
 

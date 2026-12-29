@@ -189,6 +189,9 @@ pub enum Reason {
     /// packages do, and its files are the one copy all of them can load. Found from the
     /// finished chunks — see `NativeAddons::loaded_twice`.
     Shared,
+    /// Loads a file of its own by a path the bundler can't follow. Found in the modules
+    /// that shipped — see [`super::own_files`].
+    OwnFile { code: String, file: String },
     /// Named by the user, not by any rule.
     ///
     /// No detector reaches every package — a pure-JS package handing a worker a
@@ -219,6 +222,9 @@ impl Reason {
             Reason::Shared => {
                 "a package that is unbundled uses it too, and both must load the same copy"
                     .to_string()
+            }
+            Reason::OwnFile { code, file } => {
+                format!("`{code}` looks for `{file}` in its own package when it runs")
             }
             Reason::Forced => "you asked for it with --unbundled".to_string(),
         }
