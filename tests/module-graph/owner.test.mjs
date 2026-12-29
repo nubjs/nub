@@ -525,10 +525,12 @@ test('connections that Node pools for the whole process outlive a graph', async 
   const app = await graph.import('./main.mjs');
   assert.equal(await graph.run(() => app.viaFetch(url)), 'ok');
   assert.equal(await graph.run(() => app.viaAgent(url)), 200);
-  const open = connections.size;
+  // `http.globalAgent` keeps none before Node 19.
+  const pooled = since(19) ? 2 : 1;
+  await until(() => connections.size === pooled, () => `${pooled} of ${connections.size} connections are left`);
   graph.dispose();
   await sleep(50);
-  assert.equal(connections.size, open);
+  assert.equal(connections.size, pooled);
   assert.equal(await (await fetch(url)).text(), 'ok');
   assert.equal(await get(server.address().port, { agent: http.globalAgent }), 'ok');
 });
