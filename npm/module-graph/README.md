@@ -104,7 +104,9 @@ A graph can also be disposed at the end of a block:
 using graph = new ModuleGraph({ parentURL: import.meta.url });
 ```
 
-The app isn't told. None of its `close`, `exit`, or `error` handlers run, so call its own shutdown function first if it has one. Functions you hold keep working, and `.import()` and `.run()` throw `ERR_INVALID_STATE`.
+The app isn't told, and none of its `close`, `exit`, or `error` handlers run. If it has a shutdown function, call that first.
+
+Functions you got from the app still work, but `.import()` and `.run()` fail with `ERR_INVALID_STATE`. This is what gets closed:
 
 | Closed by `.dispose()` | Left alone |
 | --- | --- |
@@ -112,7 +114,7 @@ The app isn't told. None of its `close`, `exit`, or `error` handlers run, so cal
 | Servers, sockets, and WebSockets | Pooled `node:http` and `fetch` connections |
 | `fetch` requests | Listeners on `process` and other shared objects |
 | Child processes and workers | `fs.watchFile()` |
-| `fs.watch()` watchers | |
+| `fs.watch()` watchers | Servers in a `node:cluster` worker |
 | Graphs the app made | |
 
 ### Finding the current graph
@@ -130,7 +132,7 @@ ModuleGraph.current; // => ModuleGraph | undefined
 
 ### Shared state
 
-`globalThis`, built-in modules, and native addons are the same in every graph. An app that patches `Array.prototype` or `node:http` patches it for all of them.
+`globalThis`, built-in modules, and native addons are the same in every graph. An app that patches `Array.prototype` patches it for all of them. Some packages keep their state on `globalThis` too, like Sentry and OpenTelemetry.
 
 ### Call speed
 
@@ -143,4 +145,4 @@ Modules behave as they do in Node, except for a few rare cases:
 - An import that is read before its module has run is `undefined`, where Node throws a `ReferenceError`.
 - Assigning to an import doesn't throw.
 - `import source`, `import defer`, and WebAssembly modules aren't supported.
-- Hooks from other loaders apply when a module is resolved, but not when it is loaded.
+- The `load` hooks of other loaders don't apply.
