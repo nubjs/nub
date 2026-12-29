@@ -733,10 +733,13 @@ fn bundle_once(
             // Not "rolldown init" — a bad `--define` key lands here, and the
             // vendored bundler's name is not a thing the user can act on.
             .map_err(|e| anyhow!("preparing the bundler:\n{}", render_diagnostics(&e)))?;
-        bundler
-            .generate()
-            .await
-            .map_err(|e| anyhow!("the bundler failed:\n{}", render_diagnostics(&e)))
+        bundler.generate().await.map_err(|e| {
+            anyhow!(
+                "the bundler failed:\n{}{}",
+                render_diagnostics(&e),
+                missing_file_hint(&packages_missing_a_file(&e, entry_abs, &opts.unbundled))
+            )
+        })
     });
     // A case-mismatched extension fails inside Rolldown with a diagnostic that
     // names neither loaders nor the flag that fixes it, and a plugin cannot
@@ -6927,6 +6930,61 @@ pub(super) fn render_diagnostics(err: &rolldown_error::BatchedBuildDiagnostic) -
         .join("\n")
 }
 
+/// The packages in `err` that ask for a file they don't have.
+///
+/// Not the package that holds the entry, which has to be bundled, and not one that is
+/// unbundled already.
+fn packages_missing_a_file(
+    err: &rolldown_error::BatchedBuildDiagnostic,
+    entry: &Path,
+    unbundled: &[String],
+) -> BTreeSet<String> {
+    let program = absent::owning_package(&entry.to_string_lossy()).map(|(name, _)| name);
+    err.iter()
+        .filter(|d| matches!(d.kind(), EventKind::UnresolvedImport))
+        .filter_map(|d| {
+            // The importer has no accessor of its own: see `unresolved_importer_is_dependency`.
+            let message = d.to_message_with(&DiagnosticOptions::default());
+            let (_, importer) = message.lines().next()?.rsplit_once(" in ")?;
+            absent::owning_package(importer).map(|(name, _)| name)
+        })
+        .filter(|name| Some(name) != program.as_ref() && !unbundled.contains(name))
+        .collect()
+}
+
+/// A package can name a file it doesn't have and still work: the line is never reached, or
+/// something further up expects it to fail. The bundler takes every line as needed.
+fn missing_file_hint(packages: &BTreeSet<String>) -> String {
+    let names: Vec<&str> = packages.iter().map(String::as_str).collect();
+    let (asks, package, it) = match names.as_slice() {
+        [] => return String::new(),
+        [one] => (
+            format!("{one} asks for a file it doesn't have"),
+            "package",
+            "it",
+        ),
+        [first @ .., last] => (
+            format!(
+                "{} and {last} ask for files they don't have",
+                first.join(", ")
+            ),
+            "packages",
+            "them",
+        ),
+    };
+    let flags: Vec<String> = names
+        .iter()
+        .map(|name| format!("--unbundled {name}"))
+        .collect();
+    format!(
+        "\n\n\x20\x20{asks}. With node that only matters when\n\
+         \x20\x20the program gets to that line. To make it the same here, ship the\n\
+         \x20\x20{package} as installed instead of bundling {it}:\n\n\
+         \x20\x20\x20\x20{}",
+        flags.join(" ")
+    )
+}
+
 /// Whether nothing is installed at all: no `node_modules` above the entry.
 ///
 /// Separate from the Plug'n'Play check, which also finds no `node_modules` but
@@ -12008,6 +12066,33 @@ globalThis.value = read();
             .map_err(|err| err.to_string());
         let _ = std::fs::remove_dir_all(&dir);
         out
+    }
+
+    #[test]
+    fn a_file_missing_from_a_dependency_is_answered_with_unbundled() {
+        let project = |path: &str| {
+            bundle_project(
+                "missing-file",
+                &[
+                    ("entry.mjs", "import 'acme'; import './own.cjs';"),
+                    ("own.cjs", ""),
+                    ("node_modules/acme/package.json", r#"{"name":"acme"}"#),
+                    ("node_modules/acme/index.js", ""),
+                    (path, "if (process.env.ACME_DEV) require('./dev');"),
+                ],
+            )
+        };
+        let err = project("node_modules/acme/index.js").unwrap_err();
+        assert!(
+            err.contains("Could not resolve './dev'") && err.ends_with("\n    --unbundled acme"),
+            "got: {err}"
+        );
+        // The author's own file is theirs to fix.
+        let err = project("own.cjs").unwrap_err();
+        assert!(
+            err.contains("Could not resolve './dev'") && !err.contains("--unbundled"),
+            "got: {err}"
+        );
     }
 
     #[test]
