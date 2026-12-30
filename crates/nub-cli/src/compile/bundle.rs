@@ -3719,8 +3719,10 @@ fn name_the_main_module(path: &str, source: &str, tsconfig: Option<&Path>) -> Op
         return None;
     }
     let syntax = ModuleSyntax::of(&parsed.program);
-    if !node_classifies_as_commonjs(path, syntax)
-        && (syntax.export || !emits_commonjs(path, &parsed.program, tsconfig))
+    // A file with an `export` gets no wrapper, and so no `module` to name.
+    if syntax.export
+        || !(node_classifies_as_commonjs(path, syntax)
+            || emits_commonjs(path, &parsed.program, tsconfig))
     {
         return None;
     }
@@ -4062,12 +4064,15 @@ pub(super) fn node_classifies_as_commonjs(path: &str, syntax: ModuleSyntax) -> b
 }
 
 /// Whether TypeScript compiles a file's `import` and `export` to CommonJS, which is how
-/// `nub <file>` runs it (`tsconfigEmitsCommonJs` in `transform-core.mjs`): a `.ts` or
-/// `.tsx` file whose tsconfig says `"module": "commonjs"`, outside a `"type": "module"`
-/// package, that holds nothing CommonJS can't express. `require`, `module`, `__filename`
-/// and `__dirname` are its own whatever statements it is written in.
+/// `nub <file>` runs it (`moduleFormatWithInfo` in `transform-core.mjs`): a `.cts` file,
+/// and a `.ts` or `.tsx` file whose tsconfig says `"module": "commonjs"`, outside a
+/// `"type": "module"` package. It holds nothing CommonJS can't express. `require`,
+/// `module`, `__filename` and `__dirname` are its own whatever statements it is written in.
 fn emits_commonjs(path: &str, program: &Program<'_>, tsconfig: Option<&Path>) -> bool {
     let file = Path::new(clean_url(path));
+    if file.extension().is_some_and(|ext| ext == "cts") {
+        return !evaluates_as_esm(program);
+    }
     let (Some("ts" | "tsx"), Some(dir)) = (
         file.extension().and_then(|ext| ext.to_str()),
         file.parent().and_then(Path::to_str),
@@ -10579,6 +10584,44 @@ mod tests {
                         "{entry}, {shape}: {printed}"
                     );
                 }
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// With every way of naming another module that `nub <file>` runs there.
+    #[test]
+    fn a_program_starts_from_a_main_file_of_any_kind() {
+        let imports = ("import", "import { x } from './dep.cjs';");
+        let exports = ("export", "export const x = 1;");
+        let requires = ("require", "const { x } = require('./dep.cjs');");
+        let equals = (
+            "import-equals",
+            "import dep = require('./dep.cjs');\nconst x: number = dep.x;",
+        );
+        let any = vec![imports, exports, requires];
+        let cases = [
+            ("js", any.clone()),
+            ("jsx", any.clone()),
+            ("mjs", vec![imports, exports]),
+            ("cjs", vec![requires]),
+            ("ts", any.clone()),
+            ("tsx", any.clone()),
+            ("mts", vec![imports, exports]),
+            ("cts", [any, vec![equals]].concat()),
+        ];
+        let dir = fixture_dir("main-file-kinds");
+        std::fs::write(dir.join("package.json"), "{}").unwrap();
+        std::fs::write(dir.join("dep.cjs"), "exports.x = 1;\n").unwrap();
+        let mut o = opts();
+        o.target_node = host_node_version();
+        for (extension, forms) in cases {
+            for (form, source) in forms {
+                let name = format!("{form}.{extension}");
+                let entry = dir.join(&name);
+                std::fs::write(&entry, format!("{source}\nconsole.log('ran', x);\n")).unwrap();
+                let printed = run_bundled(&entry, &dir.join("out").join(&name), &o);
+                assert_eq!(printed, "ran 1\n", "{name}");
             }
         }
         let _ = std::fs::remove_dir_all(dir);
