@@ -1,0 +1,16 @@
+{
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "chalk": "5.6.2",
+    "commander": "14.0.2",
+    "compression": "1.8.1",
+    "cookie-parser": "1.4.7",
+    "cors": "2.8.5",
+    "express": "5.2.1",
+    "helmet": "8.1.0",
+    "morgan": "1.10.1",
+    "typescript": "6.0.3",
+    "zod": "4.1.13"
+  }
+}

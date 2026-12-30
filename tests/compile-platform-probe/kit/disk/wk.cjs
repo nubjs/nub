@@ -1,0 +1,1 @@
+const cp=require("node:child_process");require("node:worker_threads").parentPort.postMessage(cp.spawnSync(process.execPath,[require("node:path").join(__dirname,"child.cjs"),"wf"],{encoding:"utf8"}).stdout);

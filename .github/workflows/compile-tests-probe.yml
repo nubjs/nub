@@ -1,0 +1,169 @@
+name: Compile tests probe
+
+# The tests, fixtures and start times of `nub compile` on macOS and Windows. It runs on pushes to
+# its own branch only.
+on:
+  push:
+    branches: [compile-tests-everywhere]
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.sha }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  tests:
+    name: Compile tests (${{ matrix.os }}${{ matrix.source && format(', {0}', matrix.source) }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, source: '' }
+          - { os: macos-15, source: '' }
+          # The programs only. `source` can name another commit to take the sources from.
+          - { os: windows-latest, source: branch }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd  # v5.0.1
+        with:
+          persist-credentials: false
+      - name: Use the sources of main
+        if: matrix.source && matrix.source != 'branch'
+        shell: bash
+        env:
+          SOURCE: ${{ matrix.source }}
+        run: |
+          git fetch --depth 1 origin "$SOURCE"
+          git checkout FETCH_HEAD -- crates
+      - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30  # stable # zizmor: ignore[impostor-commit,ref-version-mismatch] dtolnay force-pushes tags; commit verified upstream
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
+        if: runner.os != 'macOS'
+        with:
+          shared-key: ci-test-${{ runner.os }}-compile
+          save-if: false
+          workspaces: |
+            .
+            crates/nub-native
+            crates/nub-launcher
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444  # v5
+        with:
+          node-version: '24'
+      # As in the leg, whose tests find these package managers on PATH.
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320  # v5
+        with:
+          version: 10
+      - name: pinned package managers + socket firewall
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          node scripts/soak/external-tools.mts --install pnpm --install npm
+          node scripts/soak/external-tools.mts --install sfw --shims
+          node scripts/soak/external-tools.mts --print-bin >> "$GITHUB_PATH"
+      - uses: ./setup-node
+        with:
+          cache: 'true'
+          provision-node: 'false'
+          shim: 'false'
+      - run: nub install --frozen-lockfile --node-linker hoisted
+      - name: Build nub-native addon
+        shell: bash
+        run: |
+          (cd crates/nub-native && cargo build)
+          mkdir -p runtime/addons
+          case "$RUNNER_OS" in
+            Windows) cp target/debug/nub_native.dll runtime/addons/nub-native.node ;;
+            macOS) cp target/debug/libnub_native.dylib runtime/addons/nub-native.node ;;
+          esac
+      - name: Point nub run at the vendored busybox (Windows script shell)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: echo "__NUB_BUSYBOX_EXE=$GITHUB_WORKSPACE/vendor/busybox-w32/busybox64u.exe" >> "$GITHUB_ENV"
+      - name: Launcher
+        shell: bash
+        run: |
+          (cd crates/nub-launcher && cargo build --locked)
+          launcher="$GITHUB_WORKSPACE/crates/nub-launcher/target/debug/nub-launcher"
+          if [[ "$RUNNER_OS" == Windows ]]; then launcher="$launcher.exe"; fi
+          echo "__NUB_LAUNCHER_TEMPLATE=$launcher" >> "$GITHUB_ENV"
+      # What CI's leg built before it ran the unit tests, and then what those add.
+      - name: Build the integration tests
+        shell: bash
+        run: cargo test -p nub-cli --features compile --test integration --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/tests.json"
+      - name: Build the unit tests
+        if: '!matrix.source'
+        shell: bash
+        run: cargo test -p nub-cli --features compile --bin nub --no-run --message-format=json-render-diagnostics >> "$RUNNER_TEMP/tests.json"
+      # The programs are started as cargo starts them, but apart from it: the time that each
+      # test takes is an unstable option, and the variable for it would make cargo build again.
+      - name: Unit tests
+        if: '!matrix.source'
+        shell: bash
+        run: |
+          .github/run-compile-tests.sh nub compile:: cli_reference::
+      - name: Integration tests
+        if: always() && !matrix.source
+        shell: bash
+        run: |
+          .github/run-compile-tests.sh integration
+      - name: Programs
+        if: always() && matrix.source
+        shell: bash
+        env:
+          BUILD: build
+          RELEASED: 'no'
+        run: |
+          node .github/compile-programs.mjs "$RUNNER_TEMP\programs" "$BUILD=$GITHUB_WORKSPACE\target\debug\nub.exe"
+
+  # See tests/compile-platform-probe.
+  start:
+    name: Fixtures, child processes and start times (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd  # v5.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30  # stable # zizmor: ignore[impostor-commit,ref-version-mismatch] dtolnay force-pushes tags; commit verified upstream
+      # The cache of ci.yml's compile leg, which has none for macOS.
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
+        if: runner.os == 'Windows'
+        with:
+          shared-key: ci-test-${{ runner.os }}-compile
+          save-if: false
+          workspaces: |
+            .
+            crates/nub-native
+            crates/nub-launcher
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444  # v5
+        with:
+          node-version: '24'
+      - uses: ./setup-node
+        with:
+          cache: 'true'
+          provision-node: 'false'
+          shim: 'false'
+      - run: nub install --frozen-lockfile --node-linker hoisted
+      - name: Probe
+        shell: bash
+        run: |
+          out="$RUNNER_TEMP/probe"
+          if [ "$RUNNER_OS" = Windows ]; then out="$(cygpath -u "$LOCALAPPDATA")/Temp/probe"; fi
+          mkdir -p "$out"
+          bad=0
+          for part in build shapes fixtures kit unpacked time; do
+            tests/compile-platform-probe/probe.sh "$part" || bad=1
+          done
+          exit "$bad"

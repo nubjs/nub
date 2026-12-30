@@ -1,0 +1,1 @@
+{"name":"dep","version":"1.0.0","exports":{"x":"./x.js","import":"./i.mjs","default":"./d.js"}}
