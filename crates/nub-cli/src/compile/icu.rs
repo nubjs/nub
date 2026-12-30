@@ -135,8 +135,25 @@ fn language_of(stem: &str) -> &str {
     stem.split('_').next().unwrap_or(stem)
 }
 
-/// Rewrite the ICU package in `bytes` to hold only `locales` (plus `root` and every
-/// non-locale resource), zero-filling what it vacates.
+/// Languages that take some or all of their text from another's files. ICU keeps these
+/// links partly in its code and partly in the files they lead away from, so a package can't
+/// be asked for them.
+const READS: &[(&str, &str)] = &[
+    ("ars", "ar"),
+    ("hi", "en"),
+    ("in", "id"),
+    ("iw", "he"),
+    ("mo", "ro"),
+    ("nb", "no"),
+    ("nn", "no"),
+    ("sh", "sr"),
+    ("tl", "fil"),
+    ("yue", "zh"),
+];
+
+/// Rewrite the ICU package in `bytes` to hold only `locales`, the languages those read
+/// from, `root` and every non-locale resource, zero-filling what it vacates. A language the
+/// package has no data for is refused.
 ///
 /// `bytes` keeps its length: the package is overwritten in place because it is
 /// referenced by absolute address, and everything after it in the binary must stay
@@ -186,6 +203,26 @@ pub fn trim(bytes: &mut [u8], locales: &[String]) -> Result<TrimReport> {
         bail!("the ICU data package aliases two resources to one offset; refusing to rewrite it");
     }
 
+    for language in locales {
+        let file = format!("{language}.res");
+        if !items
+            .iter()
+            .any(|(name, _)| name.split_once('/').is_some_and(|(_, rel)| rel == file))
+        {
+            bail!("--icu: this Node has no locale data for {language:?}");
+        }
+    }
+    let kept_languages: Vec<&str> = locales
+        .iter()
+        .map(String::as_str)
+        .chain(
+            READS
+                .iter()
+                .filter(|(reader, _)| locales.iter().any(|l| l == reader))
+                .map(|(_, source)| *source),
+        )
+        .collect();
+
     let wanted = |name: &str| -> bool {
         let rel = name.split_once('/').map_or(name, |(_, r)| r);
         let base = rel.rsplit('/').next().unwrap_or(rel);
@@ -193,7 +230,7 @@ pub fn trim(bytes: &mut [u8], locales: &[String]) -> Result<TrimReport> {
         if !is_locale(stem) {
             return true;
         }
-        stem == "root" || locales.iter().any(|l| l == language_of(stem))
+        stem == "root" || kept_languages.contains(&language_of(stem))
     };
 
     // Rebuilt in NAME order, which the TOC requires — ICU binary-searches it.
@@ -398,6 +435,40 @@ mod tests {
                 "icudt78l/zh_Hans_CN.res"
             ]
         );
+    }
+
+    #[test]
+    fn a_language_that_reads_anothers_files_keeps_them() {
+        let names = [
+            "icudt78l/nb.res",
+            "icudt78l/nl.res",
+            "icudt78l/no.res",
+            "icudt78l/root.res",
+            "icudt78l/zz_ZZ.res",
+        ];
+        let mut package = build_package(&names);
+        package.resize(package.len() * 2, 0);
+        trim(&mut package, &["nb".to_string()]).unwrap();
+        assert_eq!(
+            kept_names(&package),
+            ["icudt78l/nb.res", "icudt78l/no.res", "icudt78l/root.res"]
+        );
+    }
+
+    #[test]
+    fn a_language_without_data_is_refused() {
+        // A file in one of ICU's subtrees isn't a language it can format for.
+        let names = [
+            "icudt78l/brkitr/zz.res",
+            "icudt78l/en.res",
+            "icudt78l/root.res",
+        ];
+        let mut package = build_package(&names);
+        let error = trim(&mut package, &["en".to_string(), "zz".to_string()])
+            .err()
+            .expect("zz has no data")
+            .to_string();
+        assert!(error.contains("no locale data for \"zz\""), "{error}");
     }
 
     #[test]

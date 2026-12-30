@@ -95,7 +95,7 @@ pub struct CompileOptions {
     /// `--icu=<locales>`: the languages to keep in the embedded Node's ICU data.
     /// `None` — no flag, or a bare `--icu`, or `--icu=full` — keeps all ~700, which
     /// is the only setting that formats identically to the user's own `node`.
-    /// Ignored under `--smol`, which embeds no Node to trim.
+    /// Refused under `--smol`, which embeds no Node to trim.
     pub icu: Option<Vec<String>>,
     /// `--icon`: a Windows `.ico` to show on the executable. Windows-only because
     /// it is the only target whose format carries the icon in the file itself —

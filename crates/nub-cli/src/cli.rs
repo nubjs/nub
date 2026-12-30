@@ -1202,7 +1202,9 @@ pub enum Command {
         /// the user's own `node`. Written `--icu=<LOCALES>`; bare `--icu` is
         /// `full`. A region is accepted and narrows nothing (`en-US` keeps `en`),
         /// and `root` is always retained. Dropped languages fall back silently,
-        /// so name every one the app formats for. No effect under `--smol`.
+        /// so name every one the app formats for. An executable that unpacks Node
+        /// gets smaller; a plain one keeps its size and compresses better. Can't be
+        /// used with `--smol`.
         #[usage(long, value_name = "LOCALES", require_equals, default_missing = "full")]
         icu: Option<String>,
 
