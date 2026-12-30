@@ -234,7 +234,7 @@ fn own_location(path: &str, source: &str, role: Role, started: &str) -> Option<S
 }
 
 /// Whether a module reads the program's path itself.
-fn names_the_program(source: &str) -> bool {
+pub(super) fn names_the_program(source: &str) -> bool {
     source.contains("argv")
         && [
             "argv[1]",

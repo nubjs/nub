@@ -71,6 +71,7 @@ use string_wizard::{Hires, MagicString, SourceMapOptions};
 use super::names::{ReservedNames, generated_base};
 use super::one_spelling::OneSpelling;
 use super::own_folder::Found;
+use super::own_programs::{Programs, Started, programs};
 use super::program_path::{ProgramPath, Role, Roles};
 use super::unbundlable::Reason;
 use super::{
@@ -4408,7 +4409,15 @@ struct NewUrlEdit {
     /// This URL is the first argument of a `new Worker(…)`, so the file is a
     /// module to BUNDLE, not data to copy.
     worker: bool,
+    /// For an expression that is a path or a URL and not a URL's text, the function to make
+    /// one with: an export of [`PATH_GLOBALS_SOURCE`] and its name in the module.
+    path: Option<(&'static str, &'static str)>,
 }
+
+/// What a `fork` and a `new Worker` are given. The shape that runs from memory finds a
+/// worker by its URL.
+const STARTED_AT: (&str, &str) = ("at", "__nub_started_at__");
+const STARTED_URL_AT: (&str, &str) = ("urlAt", "__nub_started_url_at__");
 
 /// A worker source compile can prove has no file-backed module root into which it
 /// can install the ESM prelude.  We retain the module path rather than a byte
@@ -4488,6 +4497,20 @@ impl NewUrlAssets {
     fn is_own(&self, id: &str) -> bool {
         absent::owning_package(id).is_none()
             && !Path::new(clean_url(id)).starts_with(&self.prelude.runtime_dir)
+    }
+
+    /// The scripts that one of the program's own modules starts by a path. A package that
+    /// does ships as files.
+    fn programs(&self, id: &str, code: &str) -> Programs {
+        if !self.is_own(id) {
+            return Programs::default();
+        }
+        let module = Path::new(clean_url(id));
+        let mut programs = programs(module, code, self.prelude.tsconfig.as_deref());
+        programs
+            .started
+            .retain(|it| self.prelude.role(&it.file.to_string_lossy()) != Role::Entry);
+        programs
     }
 
     /// Whether `specifier` names a file or a worker that this build put beside the chunks.
@@ -4637,11 +4660,17 @@ impl NewUrlAssets {
     /// [`retain_referenced`] drops whatever no chunk ends up naming. Reporting the
     /// collection-time set would name a file the binary does not carry.
     fn module_assets(&self, kept: &BTreeSet<&str>) -> Vec<PathBuf> {
+        let runs = self.workers.lock().map_or_else(
+            |_| BTreeSet::new(),
+            |workers| workers.values().map(|it| it.source.clone()).collect(),
+        );
         self.modules
             .lock()
             .map(|m| {
                 m.iter()
                     .filter(|(payload, _)| kept.contains(payload.as_str()))
+                    // The URL of a worker that was made first and is given to it later.
+                    .filter(|(_, source)| !runs.contains(&canonicalize_for_bundler(source)))
                     .map(|(_, source)| source.clone())
                     .collect()
             })
@@ -4730,6 +4759,24 @@ impl Plugin for NewUrlAssets {
             self.is_own(args.id) && own_shipment::is_secret(Path::new(clean_url(args.id)), source)
         };
         edits.retain(|edit| edit.worker || !is_secret(&edit.source));
+        let programs = if scannable {
+            self.programs(args.id, args.code)
+        } else {
+            Programs::default()
+        };
+        if !programs.started.is_empty() {
+            let within = |edit: &NewUrlEdit, it: &Started| (it.at.0..it.at.1).contains(&edit.start);
+            edits.retain(|edit| !programs.started.iter().any(|it| within(edit, it)));
+            edits.extend(programs.started.into_iter().map(|it| NewUrlEdit {
+                start: it.at.0,
+                end: it.at.1,
+                source: it.file,
+                worker: true,
+                path: Some(if it.fork { STARTED_AT } else { STARTED_URL_AT }),
+            }));
+            edits.sort_by_key(|edit| edit.start);
+        }
+        let splice = (programs.splice, programs.imports);
         // Cloned only when there is an edit to make — this hook runs on every
         // module in the graph, and almost none of them have one.
         let source = (!edits.is_empty()).then(|| args.code.to_string());
@@ -4752,7 +4799,7 @@ impl Plugin for NewUrlAssets {
                 named.push((edit, name));
             }
             Ok(Some(HookTransformOutput {
-                code: Some(rewrite_new_urls(&source, &named)),
+                code: Some(rewrite_new_urls(&source, &named, splice)),
                 // NOT `Omitted`, which means "this transform broke the map":
                 // Rolldown answers that by dropping the module's mapping entirely
                 // and warning on every build. `Null` says the transform does not
@@ -4772,14 +4819,43 @@ impl Plugin for NewUrlAssets {
 /// string literal's CONTENT changes, and a no-substitution template literal that
 /// spanned lines gives those newlines back as ordinary whitespace between
 /// `new URL`'s arguments.
-fn rewrite_new_urls(source: &str, edits: &[(NewUrlEdit, String)]) -> String {
+///
+/// `splice` is where a declaration can go and whether it is an `import`, for what
+/// [`NewUrlEdit::path`] calls.
+fn rewrite_new_urls(source: &str, edits: &[(NewUrlEdit, String)], splice: (usize, bool)) -> String {
     let mut out = String::with_capacity(source.len());
     let mut last = 0usize;
+    let calls: BTreeSet<_> = edits.iter().filter_map(|(edit, _)| edit.path).collect();
+    if !calls.is_empty() {
+        let (at, imports) = splice;
+        let named = |separator: &str| {
+            let named: Vec<_> = calls
+                .iter()
+                .map(|(export, local)| format!("{export}{separator}{local}"))
+                .collect();
+            named.join(", ")
+        };
+        out.push_str(&source[..at]);
+        // The id is raw: an escape in a `require()` reads as a computed specifier.
+        out.push_str(&match imports {
+            true => format!(
+                ";import {{ {} }} from \"{PATH_GLOBALS_ID}\";",
+                named(" as ")
+            ),
+            false => format!(
+                ";const {{ {} }} = require(\"{PATH_GLOBALS_ID}\");",
+                named(": ")
+            ),
+        });
+        last = at;
+    }
     for (edit, name) in edits {
         out.push_str(&source[last..edit.start]);
-        out.push_str(
-            &serde_json::to_string(&format!("./{name}")).expect("an asset name serializes"),
-        );
+        let name = serde_json::to_string(&format!("./{name}")).expect("an asset name serializes");
+        out.push_str(&match edit.path {
+            Some((_, call)) => format!("{call}({name})"),
+            None => name,
+        });
         out.extend(std::iter::repeat_n(
             '\n',
             source[edit.start..edit.end].matches('\n').count(),
@@ -4921,6 +4997,7 @@ fn scan_new_urls(id: &str, source: &str) -> NewUrlScan {
                 end: span.end as usize,
                 source,
                 worker,
+                path: None,
             })
         }
 
@@ -13349,10 +13426,11 @@ console.log('ESM_ENTRY_MARK', path.sep);
                 // A data asset, not a worker entry — the splice preserves line
                 // structure identically either way, which is what this asserts.
                 worker: false,
+                path: None,
             },
             "one-a1b2c3d4.json".to_string(),
         )];
-        let out = rewrite_new_urls(source, &edits);
+        let out = rewrite_new_urls(source, &edits, (0, true));
         assert_eq!(
             out.matches('\n').count(),
             source.matches('\n').count(),

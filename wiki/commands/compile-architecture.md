@@ -284,6 +284,8 @@ Nobody asked for these files, so [[crates/nub-cli/src/compile/own_shipment.rs#Ru
 
 `--include` and `--exclude` decide before any of these. A path that could lead to any file in a folder the program itself is in ships nothing: the build prints one note with the first place that has one, unless the command has an `--include`. A dependency that reads its own files ships unbundled, with the files: see [[design/compiled-executables]].
 
+A script that the program starts by such a path, with `new Worker` from `node:worker_threads` or `fork`, is bundled when it isn't plain JavaScript or imports something that wouldn't be beside it. [[crates/nub-cli/src/compile/own_programs.rs#programs]] leaves a script that asks whether it is the program as it is, because only its own file answers that right.
+
 ## When unpacked files are removed
 
 Content-keyed directories pile up: every rebuild unpacks under a new key. An unpacked directory is removed once no program has started from it for 30 days and no running program holds it.

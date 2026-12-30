@@ -468,7 +468,14 @@ const { Worker: Spawn } = globalThis;
 const Spawn = globalThis.Worker ?? NodeWorker; // every arm is a Worker
 ```
 
-The URL itself is read only where it is written inline, as above. A specifier computed into a variable first is not bundled, and neither is a `data:` or `blob:` URL. Those workers still get the preamble, which the artifact loads ahead of their own entry, but their code runs as written. It is not transpiled, and a file it names has to exist at run time.
+A path from the module's own folder is followed for a `node:worker_threads` worker and for `fork`:
+
+```ts
+new NodeWorker(join(import.meta.dirname, "worker.ts"));
+fork(join(import.meta.dirname, "jobs", "mail.ts"));
+```
+
+A URL handed to a function that starts the worker is not bundled, and neither is a `data:` or `blob:` URL. Those workers still get the preamble, which the artifact loads ahead of their own entry, but their code runs as written. It is not transpiled, and a file it names has to exist at run time.
 
 ```ts
 new Worker("data:text/javascript,postMessage(typeof self)"); // "object"
