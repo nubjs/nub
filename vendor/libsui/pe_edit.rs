@@ -1146,6 +1146,22 @@ impl<'a> Image<'a> {
             required_header_space += 40;
         }
 
+        // libsui: the rewrite ends the validity of an Authenticode signature and moves it, while
+        // the certificate table names it by file offset. An entry left as it was points into the
+        // new resources, and a tool that signs the result takes those bytes for a signature.
+        let mut after_sections = self.image[last_section_end..].to_vec();
+        if let Some(entry) = header_data_directory.get_mut(&CertificateTable) {
+            let signature = std::mem::take(entry);
+            if let Some(start) =
+                (signature.virtual_address as usize).checked_sub(last_section_end)
+            {
+                let end = (start + signature.size as usize).min(after_sections.len());
+                if start < end {
+                    after_sections.drain(start..end);
+                }
+            }
+        }
+
         let available_space = first_section_start - self.directories_offset as usize;
         if required_header_space as usize > available_space {
             return Err(ImageWriteError::NotEnoughSpaceInHeader);
@@ -1207,7 +1223,7 @@ impl<'a> Image<'a> {
             new_image.extend_from_slice(&self.image[first_section_start..last_section_end]);
         }
         new_image.extend_from_slice(&new_section_data);
-        new_image.extend_from_slice(&self.image[last_section_end..]);
+        new_image.extend_from_slice(&after_sections);
 
         self.coff_header = coff_header;
         self.windows_header = windows_header;
