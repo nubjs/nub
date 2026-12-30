@@ -1237,19 +1237,8 @@ mod tests {
     #[test]
     fn an_elf_note_segment_with_a_malformed_alignment_is_refused() {
         let mut elf = fixtures::elf();
-        let ph = elf.len();
-        let note_at = ph + 56;
-        elf[56..58].copy_from_slice(&2u16.to_le_bytes()); // e_phnum
-        elf.resize(note_at, 0);
-        elf[ph..ph + 4].copy_from_slice(&PT_NOTE.to_le_bytes());
-        elf[ph + 8..ph + 16].copy_from_slice(&(note_at as u64).to_le_bytes()); // p_offset
-        elf[ph + 32..ph + 40].copy_from_slice(&16u64.to_le_bytes()); // p_filesz
-        elf[ph + 48..ph + 56].copy_from_slice(&u64::MAX.to_le_bytes()); // p_align
-        // One note: namesz 4 ("SUI\0"), descsz 0, type 0.
-        elf.extend_from_slice(&4u32.to_le_bytes());
-        elf.extend_from_slice(&0u32.to_le_bytes());
-        elf.extend_from_slice(&0u32.to_le_bytes());
-        elf.extend_from_slice(b"SUI\0");
+        let note_header = 64 + 56;
+        elf[note_header + 48..note_header + 56].copy_from_slice(&u64::MAX.to_le_bytes());
         assert!(find_payload(ContainerFormat::Elf, &elf).is_err());
     }
 
@@ -1283,12 +1272,16 @@ mod tests {
             ]
         }
 
-        /// A 64-bit LE ELF executable with one `PT_LOAD` covering the file. Enough
-        /// for libsui's `append`, which only reads the ELF + program headers.
+        /// A 64-bit LE ELF executable with one `PT_LOAD` covering the file and a `.bss`
+        /// behind it, and a `PT_NOTE` with one note. Enough for libsui's `append`, which
+        /// only reads the ELF + program headers.
         pub fn elf() -> Vec<u8> {
             const EHSIZE: usize = 64;
             const PHENTSIZE: usize = 56;
-            let mut e = vec![0u8; EHSIZE + PHENTSIZE];
+            const NOTE: usize = EHSIZE + 2 * PHENTSIZE;
+            let mut e = vec![0u8; NOTE];
+            // namesz 4, descsz 0, type 0, and the name.
+            e.extend_from_slice(b"\x04\0\0\0\0\0\0\0\0\0\0\0GNU\0");
             e[0..4].copy_from_slice(b"\x7fELF");
             e[4] = 2; // ELFCLASS64
             e[5] = 1; // ELFDATA2LSB
@@ -1300,7 +1293,7 @@ mod tests {
             e[32..40].copy_from_slice(&(EHSIZE as u64).to_le_bytes()); // e_phoff
             e[52..54].copy_from_slice(&(EHSIZE as u16).to_le_bytes());
             e[54..56].copy_from_slice(&(PHENTSIZE as u16).to_le_bytes());
-            e[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+            e[56..58].copy_from_slice(&2u16.to_le_bytes()); // e_phnum
 
             let p = EHSIZE;
             e[p..p + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
@@ -1308,10 +1301,17 @@ mod tests {
             e[p + 8..p + 16].copy_from_slice(&0u64.to_le_bytes()); // p_offset
             e[p + 16..p + 24].copy_from_slice(&0x400000u64.to_le_bytes()); // p_vaddr
             e[p + 24..p + 32].copy_from_slice(&0x400000u64.to_le_bytes()); // p_paddr
-            let sz = (EHSIZE + PHENTSIZE) as u64;
+            let sz = e.len() as u64;
             e[p + 32..p + 40].copy_from_slice(&sz.to_le_bytes()); // p_filesz
-            e[p + 40..p + 48].copy_from_slice(&sz.to_le_bytes()); // p_memsz
+            e[p + 40..p + 48].copy_from_slice(&(sz + 0x20).to_le_bytes()); // p_memsz
             e[p + 48..p + 56].copy_from_slice(&0x1000u64.to_le_bytes()); // p_align
+
+            let p = EHSIZE + PHENTSIZE;
+            e[p..p + 4].copy_from_slice(&super::super::PT_NOTE.to_le_bytes());
+            e[p + 8..p + 16].copy_from_slice(&(NOTE as u64).to_le_bytes()); // p_offset
+            e[p + 32..p + 40].copy_from_slice(&16u64.to_le_bytes()); // p_filesz
+            e[p + 40..p + 48].copy_from_slice(&16u64.to_le_bytes()); // p_memsz
+            e[p + 48..p + 56].copy_from_slice(&4u64.to_le_bytes()); // p_align
             e
         }
 
