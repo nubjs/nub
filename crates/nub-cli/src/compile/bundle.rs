@@ -3859,7 +3859,9 @@ fn name_the_main_module(path: &str, source: &str, tsconfig: Option<&Path>) -> Op
 /// is not defined, a top-level `await` nobody waits for, or a `module` that Node would
 /// not have given the file. So the file gets the statement that makes Rolldown answer as
 /// Node does. An empty export binds nothing; `void module;` evaluates to nothing inside
-/// the wrapper Rolldown then gives the file.
+/// the wrapper Rolldown then gives the file. That wrapper has an `exports` only where the
+/// file names `exports` or `module`, and Rolldown writes a `this` outside of the file's
+/// functions as `exports`, so a file with a `this` can need the statement for it as well.
 ///
 /// `root` is a file the compiler starts itself, the program or a worker, whose package
 /// Rolldown is never told.
@@ -3877,11 +3879,13 @@ fn settle_module_kind(
     let extension = Path::new(path).extension().and_then(|ext| ext.to_str());
     let script = matches!(
         extension,
-        None | Some("js" | "jsx" | "ts" | "tsx" | "mjs" | "mts" | "cts")
+        None | Some("js" | "jsx" | "ts" | "tsx" | "mjs" | "mts" | "cjs" | "cts")
     );
-    // Both read `.cjs` as CommonJS. A module that is not a script by its extension is
-    // one Nub wrote (a native addon's shim) or data.
-    if path.starts_with('\0') || extension == Some("cjs") || !(script || root) {
+    // Both read these as CommonJS.
+    let named = matches!(extension, Some("cjs" | "cts")) && !source.contains("this");
+    // A module that is not a script by its extension is one Nub wrote (a native addon's
+    // shim) or data.
+    if path.starts_with('\0') || (named && extension == Some("cjs")) || !(script || root) {
         return None;
     }
     let allocator = Allocator::default();
@@ -3913,11 +3917,13 @@ fn settle_module_kind(
         // What is left of a type-only `import` or `export` after erasure is an empty
         // export, which would outweigh the marker. An `import` that stays does not.
         let erased = blank_type_only_statements(source, &parsed.program);
-        if !unbound.is_empty() || extension == Some("cts") {
+        if !unbound.is_empty() || named {
             return erased;
         }
         let code = erased.as_deref().unwrap_or(source);
-        return Some(format!("{code}\nvoid module;\n"));
+        let own = semantic.scoping().get_root_binding("module".into());
+        let free = own.map_or("module", |_| "exports");
+        return Some(format!("{code}\nvoid {free};\n"));
     }
 
     let package = package_type(path);
@@ -10697,6 +10703,16 @@ mod tests {
             ("", "a.js", true, "true && main();", COMMONJS),
             ("", "a.js", false, "require('fs');", COMMONJS),
             ("", "a.js", false, "globalThis.a = this;", COMMONJS),
+            // The wrapper has an `exports` only with it.
+            ("", "a.cjs", false, "this.a = 1;", COMMONJS),
+            ("module", "a.cts", false, "this.a = 1;", COMMONJS),
+            (
+                "",
+                "a.cjs",
+                true,
+                "const module = {}; this.a = 1;",
+                Some("\nvoid exports;\n"),
+            ),
             ("commonjs", "a.ts", true, "require('fs');", COMMONJS),
             // Rolldown agrees already.
             ("", "a.mjs", false, "console.log(1);", None),
@@ -10712,6 +10728,7 @@ mod tests {
             ("", "a.js", true, "import x from 'x';", None),
             ("", "a.js", true, "export {}; typeof module;", None),
             ("", "a.cjs", true, "require('fs');", None),
+            ("", "a.cjs", false, "this.a = exports.b;", None),
             (
                 "commonjs",
                 "a.ts",
@@ -10978,6 +10995,32 @@ mod tests {
             let ran = run_bundled(&entry, &dir.join("out"), &opts());
             assert_eq!(ran, printed, "{file}");
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_file_can_export_by_its_this() {
+        let dir = fixture_dir("exports-by-this");
+        let by_this = "(function () { this.answer = 42; }).call(this);\n";
+        let own = format!("var module = 'own';\n{by_this}");
+        let entry = dir.join("main.cjs");
+        let main = "this.main = 1;\n\
+                    console.log(require('./a.js'), require('./b.cjs'), require('./c.cts'));\n\
+                    console.log(require('./own.js'), require('./own.cjs'));\n";
+        for (file, source) in [
+            ("a.js", by_this),
+            ("b.cjs", by_this),
+            ("c.cts", by_this),
+            ("own.js", &own),
+            ("own.cjs", &own),
+            ("main.cjs", main),
+        ] {
+            std::fs::write(dir.join(file), source).unwrap();
+        }
+        assert_eq!(
+            run_bundled(&entry, &dir.join("out"), &opts()),
+            "{ answer: 42 } { answer: 42 } { answer: 42 }\n{ answer: 42 } { answer: 42 }\n"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
