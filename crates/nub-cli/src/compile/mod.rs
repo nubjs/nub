@@ -39,6 +39,7 @@ mod assets;
 pub mod bundle;
 mod closure;
 mod code_cache;
+mod entry_script;
 mod external;
 mod http_import;
 mod icu;
@@ -562,6 +563,25 @@ pub fn run(mut opts: CompileOptions) -> Result<i32> {
     } else {
         false
     };
+    // The packaged cache already spares a first start the compiling, which a cache that
+    // the first start writes can't.
+    if !has_code_cache
+        && !inline_app
+        && opts.bundle.sourcemap == bundle::SourcemapMode::None
+        && entry_script::supported(opts.bundle.target_node)
+    {
+        let container = if use_sea {
+            entry_script::Container::SingleExecutable
+        } else {
+            entry_script::Container::Extracted
+        };
+        entry_script::apply(
+            &mut app_files,
+            &layout.bundle_path(&bundled.entry),
+            container,
+            entry_script::MIN_SOURCE_BYTES,
+        );
+    }
     // The directories no file creates. The key below leaves them out: each is named
     // in the text of the chunk that asked for it, so it cannot change alone.
     let app_dirs: Vec<String> = bundled

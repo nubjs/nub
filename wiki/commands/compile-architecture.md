@@ -172,6 +172,22 @@ The cache requires the same Node version, architecture, and V8 flags. Disabled, 
 
 The pack remains compressed in the extracted tree and is decompressed only when seeding a new cache. Builds include it when ESM sources total at least 256 KiB. Bytecode increases the executable and cache sizes in exchange for avoiding repeated compilation; application code is never evaluated during the build.
 
+## Code cache written after a start
+
+A program compiles its code on its first start and keeps the result for the later ones, in Node's own compile cache. It writes 100 ms after the start, or when it ends if that is sooner.
+
+Node alone writes only at the end of a program, and a server that is stopped by a signal has no such end. So the preamble asks Node to write early, once. The 100 ms begin when the program has nothing left to do at once, which is after a server has started to listen. What a program compiles later is written when it ends.
+
+For a large entry that isn't enough. Node takes a module's code cache right after compiling it, before the module has run, so the cache holds what V8 compiled while parsing. Each function that a start calls is compiled again on every start. V8 can give the cache of a `vm.Script` at any time, so [[crates/nub-cli/src/compile/entry_script.rs#split|the build moves the entry's body into one]]:
+
+- The module keeps the chunk's name, its static imports, its exports and its `import.meta`. It passes them to the script, which is one function around the chunk's own text. Lines keep their numbers, and a stack frame names the same URL.
+- An imported binding is read from the module's namespace object at each use, so it stays live and a called function gets no `this`.
+- An `import()` in the script goes through the module, so relative specifiers resolve against the entry and reach the single-executable hooks.
+
+The build never runs the program, so a cross-compiled artifact gains the same as a native one. The script's cache is one more file in Node's directory, whose name carries the Node version, the V8 flags, the architecture and the user. It ends in a checksum, because V8 trusts the bytes it is given and a power loss can leave a file without its content; one that fails the check is ignored and written again. Turning Node's compile cache off, or running under `NODE_V8_COVERAGE`, turns this off too.
+
+A chunk ships as the plain module when the script cannot mean the same thing: it reassigns an export, re-exports another module, calls `eval` directly, reads `arguments` outside a function, or is imported back by a chunk it statically imports. So do entries under 256 KiB, builds with source maps, `--smol` artifacts that carry no files, and targets below Node 22.3. An artifact with a build-time cache keeps that one, because its first start is faster with it.
+
 ## Process identity
 
 The outer artifact remains the application's executable identity even though the process that ends up running is Node.
