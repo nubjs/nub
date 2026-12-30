@@ -755,6 +755,9 @@ impl NativeAddons {
         // buried under a sibling.
         let mut queue: VecDeque<(PathBuf, String, Option<String>)> =
             VecDeque::from([(root.to_path_buf(), seed_at.to_string(), None)]);
+        // Dependencies are found from a package's real path, which on Windows is spelled in
+        // the verbatim form, so the install they are in has to be spelled the same way.
+        let anchor = std::fs::canonicalize(anchor).unwrap_or_else(|_| anchor.to_path_buf());
         let mut seen: BTreeMap<String, PathBuf> = BTreeMap::new();
         // A different package reaching a placement already taken in this walk.
         let mut shadowed: Vec<(String, PathBuf, String)> = Vec::new();
@@ -903,7 +906,7 @@ impl NativeAddons {
                 let Some(next) = resolve_package_root(&identity.join("x"), name) else {
                     continue;
                 };
-                let real_rel = next.strip_prefix(anchor).ok().map(payload_path);
+                let real_rel = next.strip_prefix(&anchor).ok().map(payload_path);
                 let hoisted = self.hoisted.lock().is_ok_and(|hoisted| {
                     std::fs::canonicalize(&next).is_ok_and(|real| hoisted.contains(&real))
                 });
