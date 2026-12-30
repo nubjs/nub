@@ -504,6 +504,10 @@ impl<'a> Visit<'a> for Wrappers<'_> {
 /// value stays within one name. `node_modules`, names starting with a dot, linked
 /// directories and `.d.ts` files never match.
 ///
+/// `path.normalize` and `path.join` around the name of a `require` are read through, as in
+/// `require(path.normalize(`../fonts/${font}.json`))`. The call stays, and what it returns is
+/// looked up, so another function of that name costs files and changes nothing.
+///
 /// Where a package has `exports`, those say which names there are, and no extension is
 /// added to one: see [`Pattern::exported`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -537,7 +541,21 @@ struct Reached {
 impl Pattern {
     fn of(expr: &Expression<'_>, required: bool) -> Option<Self> {
         let mut text = vec![String::new()];
-        flatten(expr, &mut text, 32)?;
+        match expr.get_inner_expression() {
+            Expression::CallExpression(call) if required && is_path_call(&call.callee) => {
+                for (i, part) in call.arguments.iter().enumerate() {
+                    if i > 0 && !text.last()?.ends_with('/') {
+                        text.last_mut()?.push('/');
+                    }
+                    flatten(part.as_expression()?, &mut text, 32)?;
+                }
+                // Without its `./`, the name is one of a package.
+                if let Some(rest) = text[0].strip_prefix("./") {
+                    text[0] = rest.to_string();
+                }
+            }
+            _ => flatten(expr, &mut text, 32)?,
+        }
         let (first, last) = (text.first()?, text.last()?);
         let package = package_of(first)
             .filter(|package| package.len() < first.len())
@@ -837,6 +855,10 @@ fn flatten(expr: &Expression<'_>, text: &mut Vec<String>, depth: u32) -> Option<
         }
     }
     Some(())
+}
+
+fn is_path_call(callee: &Expression<'_>) -> bool {
+    matches!(super::own_path::called(callee), Some("normalize" | "join"))
 }
 
 fn starts_with_text(expr: &Expression<'_>, depth: u32) -> bool {

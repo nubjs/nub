@@ -9917,6 +9917,49 @@ mod tests {
     }
 
     #[test]
+    fn a_computed_name_is_followed_through_path_normalize_and_join() {
+        let Some((expected, actual)) = run_source_and_bundle(
+            "template-normalized",
+            &[
+                (
+                    "entry.mjs",
+                    r#"import { font, part, posix, plain } from "fonts";
+                    console.log(font("block"), part("a"), posix("a.js"), plain("a"));"#,
+                ),
+                (
+                    "node_modules/fonts/package.json",
+                    r#"{ "main": "lib/get.js" }"#,
+                ),
+                (
+                    "node_modules/fonts/lib/get.js",
+                    r#"const path = require("path");
+                    const tried = (ask) => (name) => { try { return ask(name); } catch (e) { return e.code; } };
+                    exports.font = tried((name) => require(path.normalize(`../fonts/${name}.json`)).name);
+                    exports.part = tried((name) => require(path.join("..", "parts", name)));
+                    exports.posix = tried((name) => require(path.posix.join("../parts/", name)));
+                    exports.plain = tried((name) => require(path.join("./parts", name)));"#,
+                ),
+                (
+                    "node_modules/fonts/fonts/block.json",
+                    r#"{ "name": "block" }"#,
+                ),
+                ("node_modules/fonts/parts/a.js", "module.exports = 'a';"),
+                (
+                    "node_modules/fonts/lib/parts/a.js",
+                    "module.exports = 'not this';",
+                ),
+            ],
+        ) else {
+            return;
+        };
+        assert_eq!(
+            expected, "block a a MODULE_NOT_FOUND\n",
+            "the fixture itself, under Node"
+        );
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
     fn a_fixed_name_is_followed_through_create_require() {
         let Some((expected, actual)) = run_source_and_bundle(
             "create-require",
