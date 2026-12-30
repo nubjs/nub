@@ -69,7 +69,7 @@ use string_wizard::{Hires, MagicString, SourceMapOptions};
 
 use super::names::{ReservedNames, generated_base};
 use super::program_path::{ProgramPath, Role, Roles};
-use super::{absent, known_imports, loaders, metafile, native, native_layout};
+use super::{absent, known_imports, loaders, main_file, metafile, native, native_layout};
 use nub_core::compile::{NameRules, is_safe_relative_name_for};
 
 /// Where the source map goes. `Linked` and `External` both emit a real `.map`;
@@ -559,15 +559,7 @@ fn bundle_once(
                     )
                     .collect(),
             ),
-            // `module` BEFORE `main`, inverting Rolldown's node-platform default
-            // (`["main", "module"]`) to Rollup's order. A legacy dual package
-            // with no `exports` map points `main` at a UMD build whose factory
-            // takes `require` as a PARAMETER; those `require()` calls are
-            // ordinary function calls no bundler can rewrite, so they survive
-            // into the artifact and throw MODULE_NOT_FOUND against the extracted
-            // app dir. `module` is by definition the ESM build and has none.
-            // `exports` still outranks both, so this only moves legacy packages.
-            main_fields: Some(vec!["module".to_string(), "main".to_string()]),
+            main_fields: main_file::fields(),
             ..Default::default()
         }),
         transform: Some(jsx_override(entry_abs, opts.tsconfig.as_deref())),
@@ -696,8 +688,11 @@ fn bundle_once(
     if let Some(plugin) = &native_plugin {
         plugins.push(Arc::clone(plugin) as SharedPluginable);
     }
-    // Behind every other resolver, so it is asked only about what none of them claimed.
-    plugins.push(Arc::clone(&absent_plugin) as SharedPluginable);
+    // Behind every other resolver, so these are asked only about what none of them claimed.
+    plugins.extend([
+        Arc::new(main_file::MainFile::default()) as SharedPluginable,
+        Arc::clone(&absent_plugin) as SharedPluginable,
+    ]);
     // Last, and observation-only: it never rewrites a module, so where it sits
     // among the transforms decides only whether the source length it records is
     // the authored text or the rewritten one. Last means what the bundler parsed.
@@ -6178,6 +6173,16 @@ impl Plugin for DynamicImportScan {
 #[cfg(test)]
 fn scan_unresolvable(id: &str, source: &str) -> Vec<DynamicSite> {
     scan_unresolvable_with_rewrites(id, source).sites
+}
+
+/// Whether `source` loads a module through a `require` that one of its functions takes as
+/// a parameter, which is what this build would refuse it for.
+pub(super) fn requires_through_a_parameter(id: &str, source: &str) -> bool {
+    scan_unresolvable_with_rewrites(id, source)
+        .marks
+        .iter()
+        .flatten()
+        .any(|mark| !mark.module_require)
 }
 
 /// The unresolved sites plus the dynamic `import()` arguments Rolldown must not

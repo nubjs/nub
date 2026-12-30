@@ -663,7 +663,7 @@ error  1 import could not be resolved at build time:
   the package's ESM build, or alias the specifier to it with --alias.
 ```
 
-Nub resolves a package's `module` field ahead of `main`, so a dual package reaches its ESM build and never hits this. A UMD-only package needs `--alias` pointed at an ESM entry. Guarded probes are left alone — a `require()` whose specifier is a variable is nearly always an optional loader inside a `try`/`catch`, and failing on those would break builds that work.
+When such a package also has a `module` field, Nub bundles that file instead and nothing is refused. A UMD-only package needs `--alias` pointed at an ESM entry. Guarded probes are left alone — a `require()` whose specifier is a variable is nearly always an optional loader inside a `try`/`catch`, and failing on those would break builds that work.
 
 A local `require` returned by `createRequire()` is another ordinary function binding, so the compiler cannot follow relative calls through it. Replace a relative `createRequire()` call with a static import. Generated native-addon loaders use a narrower recognized pattern and are handled automatically.
 

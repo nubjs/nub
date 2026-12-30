@@ -367,10 +367,7 @@ fn build(
             },
         )))),
         resolve: Some(ResolveOptions {
-            // `module` before `main`, matching the main bundle: a legacy dual
-            // package's `main` is a UMD build whose factory takes `require` as a
-            // parameter, and those calls survive into the output.
-            main_fields: Some(vec!["module".to_string(), "main".to_string()]),
+            main_fields: super::main_file::fields(),
             ..Default::default()
         }),
         ..Default::default()
@@ -381,6 +378,7 @@ fn build(
         .chain([
             entries as SharedPluginable,
             Arc::new(super::names::ReservedNames) as SharedPluginable,
+            Arc::new(super::main_file::MainFile::default()) as SharedPluginable,
         ])
         .collect();
     let rt = tokio::runtime::Builder::new_multi_thread()
