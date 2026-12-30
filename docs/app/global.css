@@ -176,7 +176,7 @@
 #nd-page .dk-code-tabs {
   --dk-plate: var(--nub-code-background);
   --dk-plate-bar: color-mix(in srgb, var(--nub-code-foreground) 5%, var(--nub-code-background));
-  --dk-tick: var(--color-fd-muted-foreground);
+  --dk-tick: color-mix(in srgb, var(--color-fd-muted-foreground) 55%, var(--color-fd-background));
   color: var(--nub-code-foreground);
 }
 
