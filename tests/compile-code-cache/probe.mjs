@@ -107,7 +107,7 @@ fs.writeFileSync(extraFile, "not in the payload");
 fs.rmSync(unused);
 run("published-cache-reuse");
 assert.equal(fs.existsSync(extraFile), expectWarmReuse, "warm reuse rescanned or replaced the published tree");
-assert.equal(fs.existsSync(unused), !expectWarmReuse, "warm reuse repaired an unrelated missing file");
+assert.equal(fs.readFileSync(unused, "utf8"), "unused embedded asset", "a warm start left a missing file missing");
 
 fs.rmSync(marker);
 run("missing-marker-repair");
