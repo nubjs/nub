@@ -46,11 +46,11 @@ use oxc_ast::ast::{BinaryExpression, BinaryOperator, Expression, NewExpression, 
 use oxc_span::SourceType;
 use rolldown::plugin::__inner::SharedPluginable;
 use rolldown::plugin::{
-    HookAddonArgs, HookInjectionOutputReturn, HookLoadArgs, HookLoadOutput, HookLoadReturn,
-    HookRenderChunkArgs, HookRenderChunkOutput, HookRenderChunkReturn, HookResolveIdArgs,
-    HookResolveIdOutput, HookResolveIdReturn, HookTransformArgs, HookTransformOutput,
-    HookTransformOutputMap, HookTransformReturn, HookUsage, Plugin, PluginContext,
-    PluginContextResolveOptions, SharedLoadPluginContext, SharedTransformPluginContext,
+    HookLoadArgs, HookLoadOutput, HookLoadReturn, HookRenderChunkArgs, HookRenderChunkOutput,
+    HookRenderChunkReturn, HookResolveIdArgs, HookResolveIdOutput, HookResolveIdReturn,
+    HookTransformArgs, HookTransformOutput, HookTransformOutputMap, HookTransformReturn, HookUsage,
+    Plugin, PluginContext, PluginContextResolveOptions, SharedLoadPluginContext,
+    SharedTransformPluginContext,
 };
 use rolldown::{BundlerBuilder, BundlerOptions, InputItem};
 use rolldown_common::bundler_options::{BundlerTransformOptions, Either, JsxOptions};
@@ -2181,31 +2181,7 @@ const COMPILE_UTIL_RATE_ID: &str = "\0nub:compile-util-rate";
 const COMPILE_COMMONJS_LOADER: &str = "__nubCjsRequire";
 const COMPILE_COMMONJS_REQUIRE_MARKER: &str = "var __nubRequireCache; function __nubRequire() { return (__nubRequireCache ??= process[Symbol.for(\"nub.compile.bootstrap\")].createRequire(import.meta.url)); } function __nubCjsRequire(id) { return __nubRequire()(id); }";
 
-/// Give a chunk the CommonJS loader only when Node and Rolldown agree on CommonJS.
-///
-/// Rolldown's scanner lets CommonJS `module`/`exports` markers outweigh even an
-/// `.mjs` suffix; Node does not. Trusting `input_format` alone would therefore
-/// hand authored ESM a `require` and silently make code run where plain Node
-/// throws. The scanner result is still the first gate because only a module
-/// Rolldown will wrap gets the loader bound as its `require`.
-fn is_node_commonjs_module(module: &rolldown_common::ModuleInfo) -> bool {
-    if !module.input_format.is_commonjs() {
-        return false;
-    }
-    if absent::is_generated(module.id.as_str()) {
-        return true;
-    }
-    let id = clean_url(module.id.as_str());
-    match Path::new(id).extension().and_then(|ext| ext.to_str()) {
-        Some("cjs" | "cts") => true,
-        Some("mjs" | "mts") => false,
-        // Rolldown has settled whether it will emit a CommonJS wrapper. Node's
-        // explicit extension/package classification is the remaining gate.
-        _ => package_type(id) != PackageType::Module,
-    }
-}
-
-/// The loader intro for a chunk that carries a CommonJS module. The bootstrap
+/// The loader of a chunk that carries a CommonJS module. The bootstrap
 /// record has already installed the private builtin registry before any chunk
 /// evaluates, and the loader serves the `require` calls Rolldown intentionally
 /// leaves in a wrapped module: builtins, externals, and calls it cannot analyze.
@@ -2220,17 +2196,17 @@ fn is_node_commonjs_module(module: &rolldown_common::ModuleInfo) -> bool {
 ///
 /// The properties are attached in body order, so a cycle that reaches
 /// `require.resolve` before this chunk's body runs still sees it missing. That
-/// window is far narrower than the one this closes: the intro is the chunk's
+/// window is far narrower than the one this closes: this is the chunk's
 /// first statement, and reaching a property means calling into the loader
 /// earlier than the loader's own chunk starts.
-fn compile_commonjs_require_intro() -> String {
+fn compile_commonjs_loader() -> String {
     let loader = COMPILE_COMMONJS_LOADER;
     format!(
-        "{COMPILE_COMMONJS_REQUIRE_MARKER}\n\
-         {loader}.resolve = (id, options) => __nubRequire().resolve(id, options);\n\
-         Object.defineProperty({loader}, \"cache\", {{ get: () => __nubRequire().cache }});\n\
-         Object.defineProperty({loader}, \"main\", {{ get: () => process.mainModule }});\n\
-         Object.defineProperty({loader}, \"extensions\", {{ get: () => __nubRequire().extensions }});\n"
+        "{COMPILE_COMMONJS_REQUIRE_MARKER} \
+         {loader}.resolve = (id, options) => __nubRequire().resolve(id, options); \
+         Object.defineProperty({loader}, \"cache\", {{ get: () => __nubRequire().cache }}); \
+         Object.defineProperty({loader}, \"main\", {{ get: () => process.mainModule }}); \
+         Object.defineProperty({loader}, \"extensions\", {{ get: () => __nubRequire().extensions }}); "
     )
 }
 
@@ -2336,7 +2312,7 @@ fn names_a_wrapper(callee: &str, wrappers: &[&str]) -> bool {
 /// It is applied ONLY to async wrappers. A synchronous initializer must finish
 /// synchronously — its callers do not await it — so routing one through a promise
 /// would let them run before it had.
-const COMPILE_CYCLE_INIT_HELPER: &str = "function __nubCycleInit(state, run) { if (state.s === 2) return state.p; if (state.s === 1) return; state.s = 1; var p = run(); p.then(() => { state.s = 2 }, () => { state.s = 2 }); return state.p = p; }\n";
+const COMPILE_CYCLE_INIT_HELPER: &str = "function __nubCycleInit(state, run) { if (state.s === 2) return state.p; if (state.s === 1) return; state.s = 1; var p = run(); p.then(() => { state.s = 2 }, () => { state.s = 2 }); return state.p = p; } ";
 
 /// Rewrite every top-level Rolldown module wrapper in one chunk. Returns `None`
 /// when the chunk has none, so an untouched chunk keeps its original bytes.
@@ -2361,6 +2337,7 @@ fn hoist_module_wrappers(code: &str) -> Result<Option<String>> {
     let mut magic = MagicString::new(code.to_owned());
     let mut rewrote = false;
     let mut needs_cycle_helper = false;
+    let mut needs_loader = false;
     for statement in &parsed.program.body {
         let Statement::VariableDeclaration(decl) = statement else {
             continue;
@@ -2385,6 +2362,7 @@ fn hoist_module_wrappers(code: &str) -> Result<Option<String>> {
         let name = name.name.as_str();
         let lazy = format!("__nub_lazy_{name}");
         let bind_require = if names_a_wrapper(&callee.name, &ROLLDOWN_COMMONJS_WRAPPERS) {
+            needs_loader = true;
             format!("const require = {COMPILE_COMMONJS_LOADER}; ")
         } else {
             String::new()
@@ -2431,8 +2409,14 @@ fn hoist_module_wrappers(code: &str) -> Result<Option<String>> {
             })?;
         rewrote = true;
     }
-    if needs_cycle_helper {
-        magic.prepend(COMPILE_CYCLE_INIT_HELPER.to_string());
+    let helpers = [
+        needs_loader.then(compile_commonjs_loader),
+        needs_cycle_helper.then(|| COMPILE_CYCLE_INIT_HELPER.to_string()),
+    ];
+    // In front of a statement, on its line: the chunk's source map goes by lines.
+    if let Some(first) = parsed.program.body.first() {
+        let helpers: String = helpers.into_iter().flatten().collect();
+        magic.prepend_right(oxc_span::GetSpan::span(first).start, helpers);
     }
     Ok(rewrote.then(|| magic.to_string()))
 }
@@ -3277,11 +3261,7 @@ impl Plugin for CompilePreamble {
     }
 
     fn register_hook_usage(&self) -> HookUsage {
-        HookUsage::ResolveId
-            | HookUsage::Load
-            | HookUsage::Transform
-            | HookUsage::Intro
-            | HookUsage::RenderChunk
+        HookUsage::ResolveId | HookUsage::Load | HookUsage::Transform | HookUsage::RenderChunk
     }
 
     /// See [`hoist_module_wrappers`] and [`rename_regions`]. No source map is returned:
@@ -3312,25 +3292,6 @@ impl Plugin for CompilePreamble {
                 map: HookTransformOutputMap::Omitted,
             }))
         }
-    }
-
-    fn intro(
-        &self,
-        ctx: &PluginContext,
-        args: &HookAddonArgs,
-    ) -> impl Future<Output = HookInjectionOutputReturn> + Send {
-        let module_ids = args
-            .chunk
-            .module_ids
-            .iter()
-            .map(|id| id.as_str().to_string())
-            .collect::<Vec<_>>();
-        let commonjs = module_ids.iter().any(|id| {
-            ctx.get_module_info(id.as_str())
-                .is_some_and(|module| is_node_commonjs_module(&module))
-        });
-        let intro = commonjs.then(compile_commonjs_require_intro);
-        async move { Ok(intro) }
     }
 
     fn resolve_id(
@@ -10512,32 +10473,32 @@ mod tests {
                 "the path globals module must fetch {builtin} from the bootstrap registry: {PATH_GLOBALS_SOURCE}"
             );
         }
-        let intro = compile_commonjs_require_intro();
+        let loader = compile_commonjs_loader();
         assert!(
-            intro.starts_with(COMPILE_COMMONJS_REQUIRE_MARKER),
-            "the CommonJS chunk must open with the bootstrap-backed loader: {intro}"
+            loader.starts_with(COMPILE_COMMONJS_REQUIRE_MARKER),
+            "the CommonJS loader must be the bootstrap-backed loader: {loader}"
         );
         assert!(
-            !intro.contains("node:module") && !intro.contains("__nubCompileCommonjs"),
-            "the CommonJS loader must be a fixed bootstrap-backed binding: {intro}"
+            !loader.contains("node:module") && !loader.contains("__nubCompileCommonjs"),
+            "the CommonJS loader must be a fixed bootstrap-backed binding: {loader}"
         );
         // The loader has to survive a cycle re-entering this chunk before its
-        // body runs, which a `const` cannot — see `compile_commonjs_require_intro`.
+        // body runs, which a `const` cannot — see `compile_commonjs_loader`.
         // And it is never `require` itself: that name is bound per wrapper.
         let declaration = format!("function {COMPILE_COMMONJS_LOADER}(id)");
         assert!(
-            intro.contains(&declaration) && !intro.contains("const __nub"),
-            "the loader must be a hoisted function declaration: {intro}"
+            loader.contains(&declaration) && !loader.contains("const __nub"),
+            "the loader must be a hoisted function declaration: {loader}"
         );
-        let (declares_require, _) = require_scope(&intro);
+        let (declares_require, _) = require_scope(&loader);
         assert!(
             !declares_require,
-            "the intro must not declare `require` in chunk scope: {intro}"
+            "the loader must not declare `require` in chunk scope: {loader}"
         );
         for property in ["resolve", "cache", "main", "extensions"] {
             assert!(
-                intro.contains(property),
-                "the loader must carry require.{property}: {intro}"
+                loader.contains(property),
+                "the loader must carry require.{property}: {loader}"
             );
         }
     }
@@ -11503,6 +11464,41 @@ mod tests {
         );
     }
 
+    /// The JSON file is the only CommonJS its chunk has, and a scan of it finds none.
+    #[test]
+    fn a_chunk_whose_only_commonjs_is_a_json_file_has_the_loader() {
+        let dir = fixture_dir("json-chunk");
+        for (file, source) in [
+            ("package.json", r#"{"type":"module"}"#),
+            (
+                "main.js",
+                "console.log((await import('./reads.js')).value);\n",
+            ),
+            (
+                "reads.js",
+                "import { createRequire } from 'node:module';\n\
+                 export const { value } = createRequire(import.meta.url)('./data.json');\n",
+            ),
+            ("data.json", r#"{"value":"read"}"#),
+        ] {
+            std::fs::write(dir.join(file), source).unwrap();
+        }
+        assert_eq!(
+            run_bundled(&dir.join("main.js"), &dir.join("out"), &opts()),
+            "read\n"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn what_a_chunk_is_given_moves_none_of_its_lines() {
+        let chunk = "import 'node:fs';\nvar init_a = __esmMin((async () => {}));\n\
+                     var require_b = __commonJSMin(((exports) => {}));\nlast();\n";
+        let hoisted = hoist_module_wrappers(chunk).unwrap().unwrap();
+        assert!(hoisted.contains("__nubCycleInit(") && hoisted.contains(COMPILE_COMMONJS_LOADER));
+        assert_eq!(hoisted.lines().nth(3), Some("last();"), "{hoisted}");
+    }
+
     #[test]
     fn an_async_module_cycle_is_guarded_against_re_entry() {
         // Every member of this cycle has a real top-level await, which is what
@@ -12367,7 +12363,7 @@ mod tests {
         );
         assert!(
             commonjs_code.contains("require(\"node:path\")"),
-            "the builtin require must remain bound by the chunk intro:\n{commonjs_code}"
+            "the builtin require must remain bound by the chunk's loader:\n{commonjs_code}"
         );
         assert!(
             commonjs_code.contains("local"),
