@@ -1644,14 +1644,9 @@ fn resolved_build_rows(
     rows.push((
         "app",
         match facts.app_delivery {
-            AppDelivery::Inline => vec![
-                ("run from the executable".to_string(), Ink::Plain),
-                ("  nothing is written to disk".to_string(), Ink::Muted),
-            ],
-            // Deliberately not "nothing is written to disk": a single-executable
-            // artifact unpacks nothing, but it still writes Node's compile cache,
-            // exactly as `node app.js` does. Claiming otherwise would be the one
-            // sentence in this block a reader could act on and be wrong about.
+            // Not that nothing is written to disk: the launcher keeps a Node it downloads
+            // there, and what it finds out about the ones on the machine.
+            AppDelivery::Inline => vec![("run from the executable".to_string(), Ink::Plain)],
             AppDelivery::Sea => vec![
                 ("run from the executable".to_string(), Ink::Plain),
                 ("  a single-executable application".to_string(), Ink::Muted),
@@ -2106,7 +2101,7 @@ enum AppDelivery {
     /// one for an embedding build, the inline one for `--smol` — and from the
     /// Node version gate, which is neither.
     Extracted(&'static str),
-    /// Served from the executable's own bytes as `data:` URLs, writing nothing.
+    /// Served from the executable's own bytes as `data:` URLs.
     Inline,
     /// Served out of a Node single-executable blob.
     Sea,
@@ -6043,7 +6038,7 @@ mod tests {
                 "output=acme  3.4 MB  (app 2.5 MB · launcher 851 KB · signature 27 KB)".to_string(),
                 "runtime=Node >=22 <23, not embedded  (--target)".to_string(),
                 format!("platform={}", host.triple()),
-                "app=run from the executable  nothing is written to disk".to_string(),
+                "app=run from the executable".to_string(),
             ]
         );
     }
