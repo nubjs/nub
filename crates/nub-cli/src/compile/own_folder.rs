@@ -548,6 +548,11 @@ mod tests {
                 "1 file the program names by path, 3 B:\n  src/words.txt  3 B",
             ),
             (
+                "readFileSync(join(module.path, 'words.txt')); readdirSync(join(dirname(module.filename), 'text'));\n\
+                 log(__filename)",
+                "2 files the program names by path, 4 B:\n  src/text/  1 file, 1 B\n  src/words.txt  3 B",
+            ),
+            (
                 "require(join(__dirname, '../jobs/pad'))",
                 "1 file the program names by path, 18 B:\n  jobs/pad.js  18 B",
             ),

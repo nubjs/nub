@@ -69,6 +69,7 @@ use sha2::{Digest, Sha256};
 use string_wizard::{Hires, MagicString, SourceMapOptions};
 
 use super::module_parent::ModuleParent;
+use super::module_place::ModulePlace;
 use super::names::{ReservedNames, generated_base};
 use super::one_spelling::OneSpelling;
 use super::own_folder::Found;
@@ -777,6 +778,8 @@ fn bundle_once(
         plugins.push(Arc::clone(plugin) as SharedPluginable);
     }
     plugins.extend([
+        // Ahead of everything that asks for `__filename`.
+        Arc::new(ModulePlace) as SharedPluginable,
         // Ahead of the scan, which refuses the forms this turns into plain imports.
         Arc::clone(known) as SharedPluginable,
         Arc::clone(&scan) as SharedPluginable,
@@ -11049,7 +11052,10 @@ mod tests {
         .unwrap();
         std::fs::write(
             dir.join("lib/asks.cjs"),
-            "console.log('cjs', !module.parent);\n",
+            "console.log('cjs', !module.parent);\n\
+             console.log('cjs', module.filename !== __filename);\n\
+             console.log('cjs', module?.filename === process.argv[1]);\n\
+             console.log('cjs', module.path !== __dirname);\n",
         )
         .unwrap();
         // This `import` is a `require` once TypeScript has compiled the file.

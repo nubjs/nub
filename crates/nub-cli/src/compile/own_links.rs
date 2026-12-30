@@ -70,7 +70,14 @@ impl<'m> Links<'m> {
 
     /// The cheap reject: most modules know no path, and reading one parses it.
     pub fn may_have_paths(&self, source: &str) -> bool {
-        let own = ["__dirname", "__filename", "import.meta", NITRO_META];
+        let own = [
+            "__dirname",
+            "__filename",
+            "import.meta",
+            "module.filename",
+            "module.path",
+            NITRO_META,
+        ];
         own.iter().any(|own| source.contains(own))
             || self.exports.keys().any(|module| {
                 let stem = |path: &Path| path.file_stem()?.to_str().map(str::to_string);

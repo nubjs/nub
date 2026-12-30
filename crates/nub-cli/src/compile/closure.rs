@@ -398,6 +398,7 @@ fn build(
         .cloned()
         .chain([
             entries as SharedPluginable,
+            Arc::new(super::module_place::ModulePlace) as SharedPluginable,
             Arc::new(super::names::ReservedNames) as SharedPluginable,
             Arc::new(super::main_file::MainFile::default()) as SharedPluginable,
         ])
