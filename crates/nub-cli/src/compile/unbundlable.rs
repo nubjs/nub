@@ -35,11 +35,14 @@
 //! tree-shaking; under-firing ships a binary that fails at runtime, so each rule is
 //! kept narrow enough to name what it saw.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 use std::path::Path;
 
+use nub_phantom_core::builtins::{is_builtin, is_host_provided};
 use serde_json::Value;
+
+use super::closure::{is_bare, package_of};
 
 /// Packages whose whole purpose is locating a native addon at runtime. Depending
 /// on one is a declaration that this package's real entry point is a `.node` file
@@ -192,6 +195,9 @@ pub enum Reason {
     /// Loads a file of its own by a path the bundler can't follow. Found in the modules
     /// that shipped — see [`super::own_files`].
     OwnFile { code: String, file: String },
+    /// An optional peer of this bundled package, which loads it by a name it is given.
+    /// Found from the finished chunks — see `NativeAddons::picked_by_name`.
+    PickedByName(String),
     /// Named by the user, not by any rule.
     ///
     /// No detector reaches every package — a pure-JS package handing a worker a
@@ -225,6 +231,9 @@ impl Reason {
             }
             Reason::OwnFile { code, file } => {
                 format!("`{code}` looks for `{file}` in its own package when it runs")
+            }
+            Reason::PickedByName(package) => {
+                format!("`{package}` picks it by name when it runs")
             }
             Reason::Forced => "you asked for it with --unbundled".to_string(),
         }
@@ -639,6 +648,74 @@ pub fn loadable_code(root: &Path) -> Option<Vec<String>> {
     let mut code = Vec::new();
     collect(root, root, 0, &mut 0, &mut code, &mut None)?;
     Some(code)
+}
+
+/// The packages that an `import`, a `require` or a `require.resolve` names in the code
+/// that an import of the package at `root`, or of one of its `subpaths`, loads.
+///
+/// Of those only the ones `wanted` says yes to, which is asked before a file is parsed
+/// because most name nothing new.
+pub fn named_packages(
+    root: &Path,
+    manifest: &Value,
+    subpaths: &BTreeSet<String>,
+    wanted: impl Fn(&str) -> bool,
+) -> BTreeSet<String> {
+    let Some(code) = loadable_code(root) else {
+        return BTreeSet::new();
+    };
+    let mut files: BTreeSet<String> = reached(root, &published(manifest), ".", &code)
+        .unwrap_or(code)
+        .into_iter()
+        .collect();
+    for subpath in subpaths {
+        files.extend(code_behind(root, subpath).unwrap_or_default());
+    }
+    let mut asked: BTreeMap<String, bool> = BTreeMap::new();
+    let mut named = BTreeSet::new();
+    for file in files {
+        let Some(text) = read_code(root, &file) else {
+            continue;
+        };
+        let new: BTreeSet<&str> = loaded_packages(&text)
+            .filter(|name| {
+                !named.contains(*name)
+                    && *asked
+                        .entry(name.to_string())
+                        .or_insert_with(|| wanted(name))
+            })
+            .collect();
+        if !new.is_empty() {
+            named.extend(
+                nub_phantom_core::extract::extract(&file, &text)
+                    .iter()
+                    .map(|found| package_of(&found.spec))
+                    .filter(|name| new.contains(name))
+                    .map(str::to_string),
+            );
+        }
+    }
+    named
+}
+
+/// The package named by each quoted string that follows `require(`, `resolve(`, `import(`,
+/// `import` or `from`.
+fn loaded_packages(text: &str) -> impl Iterator<Item = &str> {
+    text.match_indices(['"', '\'', '`'])
+        .filter_map(|(at, quote)| {
+            let before = text[..at].trim_end();
+            let (before, words) = match before.strip_suffix('(') {
+                Some(before) => (before.trim_end(), &["require", "resolve", "import"][..]),
+                None => (before, &["import", "from"][..]),
+            };
+            if !words.iter().any(|word| before.ends_with(word)) {
+                return None;
+            }
+            let rest = &text[at + 1..];
+            let specifier = &rest[..rest.find(quote)?];
+            (is_bare(specifier) && !is_builtin(specifier) && !is_host_provided(specifier))
+                .then(|| package_of(specifier))
+        })
 }
 
 /// The code an import of `subpath` loads that [`loadable_code`] leaves out: the file
@@ -1355,6 +1432,39 @@ mod tests {
                 "{label}: {body}"
             );
         }
+    }
+
+    /// What only looks like a load, or stands in a file an import never reaches, names
+    /// nothing. `electron` is the program that would run the code, not a package it loads.
+    #[test]
+    fn a_package_counts_as_named_by_the_code_an_import_loads() {
+        let root = tree(
+            "named",
+            &[
+                (
+                    "index.js",
+                    "// require('comment')\n\
+                     require('plain/deep'); const at = require.resolve('@scope/resolved');\n\
+                     try { require('./lib/optional') } catch {}\n\
+                     (function (require) { require('parameter') })(load);\n\
+                     require('fs'); require('electron'); load('string');\n",
+                ),
+                (
+                    "lib/optional.js",
+                    "module.exports = import('.generated/client/default');\n",
+                ),
+                ("scripts/build.js", "require('build-tool');\n"),
+            ],
+        );
+        let manifest = json!({ "main": "index.js" });
+        let named = |wanted: &dyn Fn(&str) -> bool| {
+            Vec::from_iter(named_packages(&root, &manifest, &BTreeSet::new(), wanted))
+        };
+        assert_eq!(
+            named(&|_| true),
+            [".generated/client", "@scope/resolved", "plain"]
+        );
+        assert_eq!(named(&|name| name == "plain"), ["plain"]);
     }
 
     /// Paperwork is not payload.

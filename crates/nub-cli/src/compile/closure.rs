@@ -144,9 +144,26 @@ pub fn boundary_specifiers(
     Some(found)
 }
 
+/// Whether a specifier names something in `node_modules`: not a path, a URL, a `#` import
+/// or, on the same test as a URL, a Windows drive letter.
+pub fn is_bare(specifier: &str) -> bool {
+    !specifier.is_empty()
+        && !matches!(specifier, "." | "..")
+        && !["./", "../", ".\\", "..\\", "/", "\\", "#"]
+            .iter()
+            .any(|start| specifier.starts_with(start))
+        && !specifier.contains([':', '\0'])
+}
+
+/// How many segments the name of a package has that starts like this. `.prisma/client`,
+/// the client Prisma generates into `node_modules`, has two, as a scoped package does.
+pub fn name_segments(name: &str) -> usize {
+    if name.starts_with(['@', '.']) { 2 } else { 1 }
+}
+
 /// The package a bare specifier names: `@noble/hashes/sha2` -> `@noble/hashes`.
 pub fn package_of(specifier: &str) -> &str {
-    let segments = if specifier.starts_with('@') { 2 } else { 1 };
+    let segments = name_segments(specifier);
     let mut end = 0;
     for _ in 0..segments {
         match specifier[end..].find('/') {
@@ -1151,13 +1168,8 @@ fn skip_regex(bytes: &[u8], i: usize) -> usize {
 
 /// Record a specifier, refusing one whose name cannot be read off its text.
 fn take(specifier: &str, required: bool, out: &mut BTreeMap<String, Uses>) -> Option<()> {
-    // Bare specifiers only. A relative or absolute path is the package's own file
-    // and travels with it, and a `node:`/`data:`/`file:` URL — plus, on the same
-    // test, a Windows drive letter — names nothing in `node_modules`.
-    if !specifier.is_empty()
-        && !specifier.starts_with(['.', '/', '\\', '#'])
-        && !specifier.contains(':')
-    {
+    // Bare specifiers only. A path is the package's own file and travels with it.
+    if is_bare(specifier) {
         // Escapes are not decoded here, so the text of one is not the name
         // Node resolves.
         if specifier.contains('\\') {

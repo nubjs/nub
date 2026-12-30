@@ -80,6 +80,15 @@ Nothing is relocated, flattened, or rewritten for a package that stays. That is 
 
 Node's ordinary resolution does the rest.
 
+### What travels with a package that ships as files
+
+Its code looks for other packages when it runs, by the names it holds, so whatever it can load has to be in the binary too. [[crates/nub-cli/src/compile/native.rs#NativeAddons#walk_closure|The walk]] takes a package along when it is installed and one of these names it:
+
+- The manifest, in `dependencies`, `optionalDependencies`, `peerDependencies` or `peerDependenciesMeta`. knex and sequelize list their database drivers only in the last one.
+- The code an import can reach, in an `import`, a `require` or a `require.resolve` with a literal name. `@prisma/client` loads the client it generated into `node_modules/.prisma/client` that way, and no manifest mentions it.
+
+A bundled package needs neither, because the bundler follows its imports. The exception is one that is told which package to load: sequelize calls `require(moduleName)` with the driver of the chosen database. When its own code holds the name of an optional peer that is installed and nowhere in the binary, [[crates/nub-cli/src/compile/native.rs#NativeAddons#picked_by_name|the peer ships as files]]. The list alone doesn't count: typeorm lists `ts-node`, which a project installs for its build, and never loads it. Ordinary dependencies are not counted there: one that no code names is mostly one the package stopped using, and Express, which also has such a `require`, would lose its single-file executable over it.
+
 ### Two install shapes, one of which cannot be copied verbatim
 
 That holds exactly as written for a flat `node_modules`, where every package already sits somewhere its dependents reach by walking up.
@@ -191,7 +200,7 @@ What it still cannot see is the other half of the list: a package that names ano
 
 `require("./rules/" + name)` looks beside the module that asks, where a bundle has nothing. A name whose folder is fixed is settled at build time: every file it can load is bundled, and the call becomes a lookup among them (see [[commands/compile-architecture]]).
 
-What is left ships the package as files. That is a name with too little fixed text to tell which files it means, such as `require("./" + name)`, and `require.resolve("./loader")`, which asks for a path rather than for the module. [[crates/nub-cli/src/compile/own_files.rs#own_file|The rule]] needs both of these:
+What is left ships the package as files. That is a name with too little fixed text to tell which files it means, such as `require("./" + name)`, and `require.resolve("./loader")`, which asks for a path rather than for the module. [[crates/nub-cli/src/compile/own_files.rs#looks|The rule]] needs both of these:
 
 - The name starts with `./` or `../`, in the call itself or in the variable the call uses.
 - It leads to something the package ships, outside any `node_modules`.

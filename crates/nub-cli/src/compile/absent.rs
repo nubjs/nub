@@ -160,20 +160,7 @@ fn js_string(text: &str) -> String {
 
 /// The package a bare specifier names. `None` for a path, a `#import` or a URL.
 pub fn package_of(specifier: &str) -> Option<&str> {
-    if specifier.is_empty()
-        || specifier.starts_with(['.', '/', '\\', '#', '\0'])
-        || specifier.contains(':')
-    {
-        return None;
-    }
-    let mut slashes = specifier.match_indices('/').map(|(at, _)| at);
-    let end = if specifier.starts_with('@') {
-        slashes.next()?;
-        slashes.next()
-    } else {
-        slashes.next()
-    };
-    Some(&specifier[..end.unwrap_or(specifier.len())])
+    super::closure::is_bare(specifier).then(|| super::closure::package_of(specifier))
 }
 
 /// The name and root directory of the package `module` belongs to, when it sits under a
@@ -186,7 +173,7 @@ pub fn owning_package(module: &str) -> Option<(String, PathBuf)> {
         .rposition(|part| part.as_os_str() == "node_modules")?;
     let mut name = parts.get(at + 1)?.as_os_str().to_str()?.to_string();
     let mut end = at + 2;
-    if name.starts_with('@') {
+    if super::closure::name_segments(&name) == 2 {
         name = format!("{name}/{}", parts.get(at + 2)?.as_os_str().to_str()?);
         end += 1;
     }
