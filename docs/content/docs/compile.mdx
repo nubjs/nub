@@ -168,6 +168,12 @@ process.arch              // the --platform target's architecture
 process.env.NODE_ENV      // "production"
 ```
 
+Packages therefore take their production path, whatever `NODE_ENV` is when the program starts. To build the development path:
+
+```bash
+nub compile app.ts --define 'process.env.NODE_ENV="development"'
+```
+
 Baking the target's platform in means a cross-compiled branch is eliminated rather than shipped:
 
 ```ts
