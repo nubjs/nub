@@ -36,7 +36,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Result, bail};
 use nub_core::compile::{TargetArch, TargetOs, TargetPlatform};
@@ -526,6 +526,8 @@ pub struct NativeAddons {
     external_edges: Mutex<BTreeSet<(String, String, PathBuf)>>,
     /// The subpaths this bundle names of each package it left out, by real directory.
     reached_subpaths: Mutex<BTreeMap<PathBuf, BTreeSet<String>>>,
+    /// Per installed package, what [`Self::cannot_bundle`] found.
+    judged: Mutex<BTreeMap<PathBuf, Arc<OnceLock<Option<Reason>>>>>,
 }
 
 impl NativeAddons {
@@ -556,7 +558,20 @@ impl NativeAddons {
             own_files: Arc::default(),
             external_edges: Mutex::new(BTreeSet::new()),
             reached_subpaths: Mutex::new(BTreeMap::new()),
+            judged: Mutex::default(),
         }
+    }
+
+    /// Why the package installed at `root` can't be bundled. Kept, because the answer takes
+    /// reading the package, and every import of it asks.
+    fn cannot_bundle(&self, root: &Path, manifest: &serde_json::Value) -> Option<Reason> {
+        let judged = match self.judged.lock() {
+            Ok(mut all) => Arc::clone(all.entry(root.to_path_buf()).or_default()),
+            Err(_) => Arc::default(),
+        };
+        judged
+            .get_or_init(|| crate::compile::unbundlable::classify(root, manifest))
+            .clone()
     }
 
     /// The plugin that watches what bundled modules look for. See [`super::own_files`].
@@ -1371,7 +1386,7 @@ impl NativeAddons {
             }
             Reason::Forced
         } else {
-            match crate::compile::unbundlable::classify(&root, &manifest) {
+            match self.cannot_bundle(&root, &manifest) {
                 Some(reason) => reason,
                 None => return false,
             }
@@ -1622,7 +1637,7 @@ impl NativeAddons {
         };
         code.is_empty()
             || builds_its_own_require(dir, &code)
-            || crate::compile::unbundlable::classify(dir, manifest).is_some()
+            || self.cannot_bundle(dir, manifest).is_some()
     }
 
     /// `--unbundled` names that shipped nothing: nothing in the build reached
