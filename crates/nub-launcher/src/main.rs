@@ -215,16 +215,12 @@ fn launch(view: &PayloadView<'_>, launcher_path: &Path) -> Result<ExitStatus> {
     // What this program runs from, kept from other programs' cleanups until it ends.
     let mut in_use = Vec::new();
     let ((node_path, version, origin), base, app_dir) = match inline_discovered {
-        Some((node_path, node_version)) => {
+        Some(found) => {
             phase("ARM: inline payload + discovered Node — no cache resolved");
             // No first-run notice: nothing is being unpacked or downloaded. The
             // notice exists to explain a multi-second silent startup, and this path
             // has none.
-            (
-                (node_path, node_version, NodeOrigin::Discovered),
-                None,
-                None,
-            )
+            (found, None, None)
         }
         None => {
             let cache_use = cache_use_for(
@@ -253,14 +249,10 @@ fn launch(view: &PayloadView<'_>, launcher_path: &Path) -> Result<ExitStatus> {
             let notice = FirstRun::new(view.manifest.install_message.as_deref());
 
             let (mut node, mut app_dir) = match (external_smol, resolved.warm) {
-                (Some((node_path, version)), Some(CacheWarm::AppOnly)) => (
-                    (node_path, version, NodeOrigin::Discovered),
-                    Some(app_cache_dir(&base, &view.manifest)),
-                ),
-                (Some((node_path, version)), None) => (
-                    (node_path, version, NodeOrigin::Discovered),
-                    ensure_app_unless_inline(view, &base)?,
-                ),
+                (Some(found), Some(CacheWarm::AppOnly)) => {
+                    (found, Some(app_cache_dir(&base, &view.manifest)))
+                }
+                (Some(found), None) => (found, ensure_app_unless_inline(view, &base)?),
                 (None, Some(CacheWarm::Managed(warm))) => {
                     phase("ARM: warm managed (fast path)");
                     let version = view
@@ -336,7 +328,9 @@ fn launch(view: &PayloadView<'_>, launcher_path: &Path) -> Result<ExitStatus> {
     // (path, version, mtime), so even the discovered path pays the probe once.
     let accepted = match origin {
         NodeOrigin::Managed => None,
-        NodeOrigin::Discovered => discovery::accepted_env_flags(&node_path, &version),
+        NodeOrigin::Discovered | NodeOrigin::Shim => {
+            discovery::accepted_env_flags(&node_path, &version)
+        }
     };
     phase("  flags: accepted_env_flags");
     let mut inject = flags::compute_inject_flags(
@@ -378,7 +372,7 @@ fn launch(view: &PayloadView<'_>, launcher_path: &Path) -> Result<ExitStatus> {
     } else {
         let argv_probe_path = match origin {
             NodeOrigin::Managed => None,
-            NodeOrigin::Discovered => Some(node_path.as_path()),
+            NodeOrigin::Discovered | NodeOrigin::Shim => Some(node_path.as_path()),
         };
         (
             flags::argv_inject_flags(argv_probe_path, &version, &[]),
@@ -392,13 +386,12 @@ fn launch(view: &PayloadView<'_>, launcher_path: &Path) -> Result<ExitStatus> {
     if let Some((_, bootstrap)) = &extracted {
         configure_compiled_bootstrap(&mut cmd, &view.manifest, bootstrap);
     }
-    // argv0 fidelity: process.argv0 / process.title report "node", matching
-    // nub-core's spawn path. The compile preamble separately restores execPath
-    // to this outer artifact.
+    // `process.argv0` and `process.title`, which no script can set back: the compile
+    // preamble restores `execPath` and `argv[0]`. Windows has no such channel.
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        cmd.arg0("node");
+        cmd.arg0(name_for_node(origin, std::env::args_os().next()));
     }
     // The flags a compiled artifact was always going to run with, kept in one list
     // so the inline shape can publish them: under `-e` Node fills `process.execArgv`
@@ -1396,6 +1389,18 @@ enum NodeOrigin {
     /// directory name or a `--version` call, and which experimental flags it still
     /// accepts is not predictable from that version.
     Discovered,
+    /// As above, where the path found is a version manager's shim that starts the Node.
+    Shim,
+}
+
+/// The name Node is started by: the one this program was `called` by, as for any
+/// executable. A program with several names asks for it, and `ps` shows it. A shim reads
+/// its own name to know which tool it stands for.
+#[cfg(unix)]
+fn name_for_node(origin: NodeOrigin, called: Option<OsString>) -> OsString {
+    called
+        .filter(|_| origin != NodeOrigin::Shim)
+        .unwrap_or_else(|| "node".into())
 }
 
 /// The exact payload state cache resolution verified. An external smol Node only
@@ -1577,9 +1582,9 @@ fn acquire_smol_node(
             return Ok((path, ver, NodeOrigin::Discovered));
         }
         for (path, _) in candidates {
-            if let Some(actual) = probe_node_version(&probes, &path) {
+            if let Some((actual, origin)) = probe_node_version(&probes, &path) {
                 if smol_candidate_matches(&actual, &target) {
-                    return Ok((path, actual, NodeOrigin::Discovered));
+                    return Ok((path, actual, origin));
                 }
             }
         }
@@ -1711,7 +1716,7 @@ fn smol_target(m: &Manifest) -> Result<SmolTarget> {
 ///
 /// A dishonestly-named directory therefore costs one extra probe and is skipped, as
 /// before — it can never be accepted unverified, which is the property that matters.
-fn discover_external_smol_node(m: &Manifest) -> Result<Option<(PathBuf, NodeVersion)>> {
+fn discover_external_smol_node(m: &Manifest) -> Result<Option<(PathBuf, NodeVersion, NodeOrigin)>> {
     let target = smol_target(m)?;
     let mut ranked: Vec<(PathBuf, NodeVersion)> = Vec::new();
     let roots = version_manager_dirs();
@@ -1732,8 +1737,8 @@ fn discover_external_smol_node(m: &Manifest) -> Result<Option<(PathBuf, NodeVers
     let probes = cache::ProbeStore::resolve();
     phase("  smol: probe store resolved");
     let verified = ranked.into_iter().find_map(|(path, _)| {
-        let actual = probe_node_version(&probes, &path)?;
-        smol_candidate_matches(&actual, &target).then_some((path, actual))
+        let (actual, origin) = probe_node_version(&probes, &path)?;
+        smol_candidate_matches(&actual, &target).then_some((path, actual, origin))
     });
     Ok(verified.or_else(|| probe_path_node(&probes, &target)))
 }
@@ -2054,14 +2059,15 @@ fn select_path_node(
 fn probe_path_node(
     probes: &cache::ProbeStore,
     target: &SmolTarget,
-) -> Option<(PathBuf, NodeVersion)> {
+) -> Option<(PathBuf, NodeVersion, NodeOrigin)> {
     let path = which_on_path(node_exe_name())?;
-    let ver = probe_node_version(probes, &path)?;
-    select_path_node((path, ver), target)
+    let (version, origin) = probe_node_version(probes, &path)?;
+    let (path, version) = select_path_node((path, version), target)?;
+    Some((path, version, origin))
 }
 
-/// The version of the Node at `path`, from a remembered verdict when one applies
-/// and an exec otherwise. Logs which of the two happened under
+/// The version of the Node at `path` and whether that path is a shim, from a remembered
+/// verdict when one applies and an exec otherwise. Logs which of the two happened under
 /// `__NUB_LAUNCHER_TIMING`; an exec is a full `node` process spawn (~28 ms), so on a
 /// COLD probe cache the exec count is the whole story for smol start-up.
 ///
@@ -2081,13 +2087,16 @@ fn probe_path_node(
 ///
 /// A stale or untrusted entry simply means another exec, so every failure path here
 /// is the slow answer rather than a wrong one.
-fn probe_node_version(probes: &cache::ProbeStore, path: &Path) -> Option<NodeVersion> {
+fn probe_node_version(
+    probes: &cache::ProbeStore,
+    path: &Path,
+) -> Option<(NodeVersion, NodeOrigin)> {
     let stamp = node_binary_stamp(path);
     if let Some(stamp) = &stamp {
         if let Some(version) = probes.read_node_version(path, stamp) {
             if let Ok(parsed) = version.parse() {
                 phase_with(|| format!("  probe cache HIT: {}", path.display()));
-                return Some(parsed);
+                return Some((parsed, NodeOrigin::Discovered));
             }
         }
     }
@@ -2098,7 +2107,12 @@ fn probe_node_version(probes: &cache::ProbeStore, path: &Path) -> Option<NodeVer
     if let Some(stamp) = stamp.as_ref().filter(|_| direct) {
         cache::write_node_version(path, stamp, &version.to_string());
     }
-    Some(version)
+    let origin = if direct {
+        NodeOrigin::Discovered
+    } else {
+        NodeOrigin::Shim
+    };
+    Some((version, origin))
 }
 
 /// Identity of the binary this verdict describes, so a replaced Node is re-probed.
@@ -3452,7 +3466,7 @@ mod tests {
         let (owned, candidates) = best_node_in(dir, target, triple);
         owned.or_else(|| {
             candidates.into_iter().find_map(|(path, _)| {
-                let actual = probe_node_version(&cache::ProbeStore::resolve(), &path)?;
+                let (actual, _) = probe_node_version(&cache::ProbeStore::resolve(), &path)?;
                 smol_candidate_matches(&actual, target).then_some((path, actual))
             })
         })
@@ -5014,6 +5028,20 @@ mod tests {
         );
         assert_eq!(probe_node_version_inner(&shim), Some((version, false)));
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn node_gets_the_programs_name_and_a_shim_its_own() {
+        let called = || Some(OsString::from("./tool"));
+        for (origin, called, want) in [
+            (NodeOrigin::Managed, called(), "./tool"),
+            (NodeOrigin::Discovered, called(), "./tool"),
+            (NodeOrigin::Shim, called(), "node"),
+            (NodeOrigin::Managed, None, "node"),
+        ] {
+            assert_eq!(name_for_node(origin, called), want, "{origin:?}");
+        }
     }
 
     #[cfg(unix)]

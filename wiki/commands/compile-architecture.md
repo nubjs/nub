@@ -144,13 +144,13 @@ For a launcher artifact that process is the launcher's own after `exec` on Unix,
 | `process.execPath` | outer compiled executable | the artifact, natively |
 | `process.argv[0]` | outer compiled executable | the artifact, natively |
 | `process.argv[1]` | extracted bundled entry | the artifact |
-| `process.argv0` | underlying Node argv0 | the artifact as invoked |
-| initial `process.title` | underlying Node process title | the artifact as invoked |
+| `process.argv0` | the artifact as invoked | the artifact as invoked |
+| initial `process.title` | the artifact as invoked | the artifact as invoked |
 | `process.execArgv` | actual underlying Node CLI flags | the blob's `execArgv` |
 
 A module that asks whether it is the program compares its own location with `process.argv[1]`, and bundling would answer wrongly in both containers: a chunk of a single-executable artifact is at a virtual path, and an extracted entry's chunk holds other modules too. So where a module can make that comparison, the entry reports the program's path as its `import.meta.url`, `import.meta.filename` or `__filename`, and another module in the program's own chunk reports a file of its own name beside it. An `import.meta.url` that a file is resolved against, `import.meta.dirname` and `__dirname` keep the chunk's place. `require.main === module` and `import.meta.main` are answered at build time. A CommonJS entry is also `process.mainModule`, with the `id` and `filename` Node gives it, for a program or a dependency that reads `require.main`.
 
-In a launcher artifact the compile preamble rewrites `process.execPath` and `process.argv[0]`, while `process.argv0` and the initial process title retain Node's native values. A single-executable artifact needs no rewrite of those: Node's native values already name the artifact, because it is the Node. Node leaves `process.argv[1]` as the command was typed, so the loader makes it the artifact's path.
+In a launcher artifact the compile preamble rewrites `process.execPath` and `process.argv[0]`. No script can set `process.argv0`, so the launcher starts Node by the name it was itself started by, which `ps` shows too. A program installed under several names tells them apart by it. Two cases keep another name: Windows, where a process can't be given one and both values are the path of `node.exe`, and a version manager's shim that a `--smol` artifact found on `PATH`. The shim reads its name to know which tool to run, so it gets `node`. A single-executable artifact needs no rewrite of those: Node's native values already name the artifact, because it is the Node. Node leaves `process.argv[1]` as the command was typed, so the loader makes it the artifact's path.
 
 Code written for Node starts `process.execPath` to run Node. Rollup asks it for a report with `-p` on Windows, and `update-notifier` starts its check script in the background a day after the first run. The program in Node's place would repeat the call in its own copy, and that one in the next, without end. `child_process.spawn`, `spawnSync`, `execFile` and `execFileSync` therefore read the arguments when a program names its own executable:
 
