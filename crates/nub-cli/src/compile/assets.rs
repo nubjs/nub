@@ -55,6 +55,8 @@ pub struct Layout {
     /// prefix, so the prefix IS the observable form of where the anchor landed.
     pub entry_prefix: String,
     pub assets: Vec<Asset>,
+    /// The `package.json` at the top of the app dir, unless an asset takes that place.
+    pub manifest: Vec<u8>,
 }
 
 impl Layout {
@@ -96,6 +98,7 @@ impl Layout {
                 .into_iter()
                 .map(|(rel, source)| Asset { source, rel })
                 .collect(),
+            manifest: self.manifest.clone(),
         })
     }
 }
@@ -214,7 +217,31 @@ pub fn plan(
             .into_iter()
             .map(|(rel, source)| Asset { source, rel })
             .collect(),
+        manifest: manifest(entry_dir),
     })
+}
+
+/// The program's own manifest: the nearest one, as Node looks for it.
+pub fn own_manifest(entry_dir: &Path) -> Option<(PathBuf, serde_json::Value)> {
+    let mut manifests = entry_dir.ancestors().map(|dir| dir.join("package.json"));
+    manifests.find_map(|path| {
+        let manifest = nub_core::package_json::load(&path).ok()?;
+        Some((path, manifest))
+    })
+}
+
+/// What a program finds when it looks for its own `package.json`. Only the fields a program
+/// prints about itself: the others can name private packages and paths, and whoever runs
+/// the program can read this file.
+fn manifest(entry_dir: &Path) -> Vec<u8> {
+    let (_, own) = own_manifest(entry_dir).unwrap_or_default();
+    let mut manifest = serde_json::Map::from_iter([("private".to_string(), true.into())]);
+    for field in ["name", "version", "description"] {
+        if let Some(value) = own.get(field).filter(|value| value.is_string()) {
+            manifest.insert(field.to_string(), value.clone());
+        }
+    }
+    format!("{}\n", serde_json::Value::Object(manifest)).into_bytes()
 }
 
 /// One `--include`/`--exclude` token, split into the literal directory it walks
@@ -532,6 +559,30 @@ mod tests {
         assert_eq!(plan.entry_prefix, "");
         assert_eq!(plan.bundle_path("main.js"), "main.js");
         assert!(plan.assets.is_empty());
+    }
+
+    #[test]
+    fn the_programs_manifest_says_who_it_is_and_nothing_else() {
+        let d = fixture("manifest");
+        let written = |text: &str| -> serde_json::Value {
+            fs::write(d.join("package.json"), text).unwrap();
+            let layout = plan(&d.join("src"), &d, &[], &[]).unwrap();
+            serde_json::from_slice(&layout.manifest).unwrap()
+        };
+        let own = serde_json::json!({
+            "private": true, "name": "tool", "version": "1.2.3", "description": "A tool",
+        });
+        assert_eq!(
+            written(
+                r#"{"name":"tool","version":"1.2.3","description":"A tool","type":"module",
+                    "dependencies":{"@acme/secret":"file:../secret"}}"#
+            ),
+            own
+        );
+        assert_eq!(
+            written(r#"{"version":1}"#),
+            serde_json::json!({ "private": true })
+        );
     }
 
     #[test]
