@@ -1180,6 +1180,10 @@ fn bundle_once(
                 tsconfig: opts.tsconfig.as_deref(),
                 flags: &opts.flags,
                 names: opts.module_mirror.rules,
+                oclif: planned_native
+                    .files
+                    .iter()
+                    .any(|file| file.name.starts_with("node_modules/@oclif/core/")),
             });
             if !found.files().is_empty() {
                 return Ok(Bundled::Names(found));

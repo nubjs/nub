@@ -747,6 +747,15 @@ A path or a `file:` URL loads what it does with `node`. A package name finds wha
 
 This takes Node 22.15 or newer, other than 23.0 through 23.4. The build fails for an older one.
 
+The commands of an [oclif](https://oclif.io) program load this way. The build names the flags that ship them:
+
+```console wide
+$ nub compile bin/run.js
+nub 0.11.9 · compiling bin/run.js → run
+note: @oclif/core finds commands through package.json and loads them from files that aren't in the program.
+  To add them: --include=package.json --include=commands
+```
+
 An installed package can also name one that isn't installed, such as a database driver it loads when you pick it. That import fails when the program gets to it, as it does with `node`. The build lists it:
 
 ```console wide
