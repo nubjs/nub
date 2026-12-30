@@ -386,6 +386,20 @@ pub fn configure_bootstrap_worker_scope(bootstrap: &[u8], traced: &[String]) -> 
     Ok(filled.into_bytes())
 }
 
+/// Give the bootstrap Node's options that take a value. It reads the command line of a
+/// program that starts its own executable, and has to find the script in it.
+pub fn name_node_value_options(bootstrap: &[u8]) -> Result<Vec<u8>> {
+    const NEEDLE: &str = "const valueOptions = [];";
+    let text = std::str::from_utf8(bootstrap).context("the compile bootstrap is not utf-8")?;
+    if text.matches(NEEDLE).count() != 1 {
+        bail!("the compile bootstrap no longer declares the list of Node's value options");
+    }
+    let options = serde_json::to_string(nub_core::node::argv::VALUE_OPTIONS)?;
+    Ok(text
+        .replacen(NEEDLE, &format!("const valueOptions = {options};"), 1)
+        .into_bytes())
+}
+
 fn bundle_inner(
     entry_abs: &Path,
     opts: &BundleOptions,
@@ -2768,6 +2782,7 @@ impl CompilePreamble {
                 bootstrap.display()
             )
         })?;
+        let bootstrap_bytes = name_node_value_options(&bootstrap_bytes)?;
         let mut prelude = Self::from_source(entry, runtime_dir, source);
         prelude.eager = eager;
         prelude.util_rate_facade = !util_rate_native(target_node);

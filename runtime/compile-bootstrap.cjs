@@ -341,62 +341,24 @@ function withCompiledIdentity(options, compiledExecPath) {
 // program's own, and start it.
 //
 // Counting the starts instead would refuse a daemon that restarts itself, on a day nobody
-// can predict (nub-core's nesting.rs weighed the same). A command line that goes through a
-// shell is not read.
+// can predict (nub-core's nesting.rs weighed the same). A command line in one string, as
+// `exec` takes it, is not read.
 function installCompiledSelfStart(childProcess, realNodeExecPath, getBuiltin) {
-  const { isAbsolute } = getBuiltin("node:path");
-
-  const isNodeScript = (file) => {
-    if (/\.[cm]?js$/.test(file)) return true;
-    const fs = getBuiltin("node:fs");
-    let fd;
-    try {
-      fd = fs.openSync(file, "r");
-      const start = Buffer.alloc(64);
-      fs.readSync(fd, start, 0, start.length, 0);
-      return /^#!.*\bnode\b/.test(start.toString("latin1"));
-    } catch {
-      return false;
-    } finally {
-      if (fd !== undefined) fs.closeSync(fd);
-    }
-  };
-
-  // The index of the script in a Node command line, -1 for one without a script, and
-  // undefined for arguments that may be the program's own.
-  const readNodeArguments = (args) => {
-    let index = 0;
-    for (; typeof args[index] === "string" && args[index].startsWith("-"); index++) {
-      const arg = args[index];
-      const [name] = arg.split("=", 1);
-      if (/^(?:-e|-p|-pe|--eval|--print)$/.test(name)) {
-        // A program may have a `-p <port>` or `-e <environment>` too.
-        const source = String(name === arg ? args[index + 1] : arg.slice(name.length));
-        return /[\w$\])]\(|\bprocess\./.test(source) ? -1 : undefined;
-      }
-      if (name === "--v8-options") return -1;
-      if (
-        !name.startsWith("--") ||
-        !(process.allowedNodeEnvironmentFlags.has(name) || /^--expose[-_]gc$/.test(name))
-      ) {
-        return undefined;
-      }
-      if (/^--(?:require|import|loader|experimental-loader|conditions)$/.test(arg)) index++;
-    }
-    const file = args[index];
-    if (typeof file !== "string" || !isAbsolute(file)) return undefined;
-    return file === process.argv[1] || isNodeScript(file) ? index : undefined;
-  };
-
   const redirect = (call) => {
     const [command, args, options] = call;
     if (command !== process.execPath || command === realNodeExecPath || !Array.isArray(args)) {
       return call;
     }
-    const script = readNodeArguments(args);
+    const script = readNodeArguments(args, getBuiltin);
     if (script === undefined) return call;
+    // For a shell, Node joins the words as they are. The caller could quote only its own.
+    const word = (text) => {
+      if (!options?.shell || /^[\w./:\\=-]*$/.test(text)) return text;
+      if (process.platform === "win32") return `"${text}"`;
+      return `'${text.replaceAll("'", "'\\''")}'`;
+    };
     if (script === -1 || args[script] !== process.argv[1]) {
-      return [realNodeExecPath, ...call.slice(1)];
+      return [word(realNodeExecPath), ...call.slice(1)];
     }
     if (script === 0) return [command, args.slice(1), ...call.slice(2)];
     // Node flags for the program itself, which only its Node can take. A program that runs
@@ -405,8 +367,8 @@ function installCompiledSelfStart(childProcess, realNodeExecPath, getBuiltin) {
     const own = process.execArgv.filter((flag) => flag !== requireArg);
     const flags = args.slice(0, script).filter((flag) => flag !== requireArg && !own.includes(flag));
     return [
-      realNodeExecPath,
-      [requireArg, ...own, ...flags, ...args.slice(script)],
+      word(realNodeExecPath),
+      [...[requireArg, ...own].map(word), ...flags, ...args.slice(script)],
       ...(typeof options === "object" ? [withCompiledIdentity(options, command)] : [options]),
       ...call.slice(3),
     ];
@@ -426,4 +388,55 @@ function installCompiledSelfStart(childProcess, realNodeExecPath, getBuiltin) {
       });
     }
   }
+}
+
+// The index of the script in a Node command line, -1 for one without a script, and
+// undefined for arguments that may be the program's own.
+function readNodeArguments(args, getBuiltin) {
+  // Node's options with a value, which may be the next argument. `nub compile` fills them in.
+  const valueOptions = [];
+
+  const isNodeScript = (file) => {
+    if (/\.[cm]?js$/.test(file)) return true;
+    const fs = getBuiltin("node:fs");
+    let fd;
+    try {
+      // To open a named pipe is to wait for its other end.
+      if (!fs.statSync(file).isFile()) return false;
+      fd = fs.openSync(file, "r");
+      const start = Buffer.alloc(64);
+      fs.readSync(fd, start, 0, start.length, 0);
+      return /^#!.*\bnode\b/.test(start.toString("latin1"));
+    } catch {
+      return false;
+    } finally {
+      if (fd !== undefined) fs.closeSync(fd);
+    }
+  };
+
+  let index = 0;
+  let sourceIsNodes = false;
+  for (; typeof args[index] === "string" && args[index].startsWith("-"); index++) {
+    const arg = args[index];
+    const [typed] = arg.split("=", 1);
+    const name = typed.replaceAll("_", "-");
+    if (/^(?:-e|-p|-pe|--eval|--print)$/.test(name)) {
+      // A program may have a `-p <port>` or `-e <environment>` too.
+      const source = String(typed === arg ? args[index + 1] : arg.slice(name.length));
+      return sourceIsNodes || /[\w$\])]\(|\bprocess\./.test(source) ? -1 : undefined;
+    }
+    if (name === "--v8-options") return -1;
+    if (
+      !(name.startsWith("--") || name === "-r") ||
+      !(process.allowedNodeEnvironmentFlags.has(name) || name === "--expose-gc")
+    ) {
+      return undefined;
+    }
+    // Says what the source after `-e` is, and nothing else.
+    if (name === "--input-type") sourceIsNodes = true;
+    if (typed === arg && valueOptions.includes(name)) index++;
+  }
+  const file = args[index];
+  if (typeof file !== "string" || !getBuiltin("node:path").isAbsolute(file)) return undefined;
+  return file === process.argv[1] || isNodeScript(file) ? index : undefined;
 }

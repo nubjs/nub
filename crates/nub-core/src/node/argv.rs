@@ -16,7 +16,7 @@ use super::spawn::{node_options_token, option_name, parse_node_options};
 /// arguments; the cost is a mode flag after it going unrewritten, which Node contains
 /// by itself from 26.13.
 // @lat: [[research/node-flag-arity#Node flag arity — the exhaustive value-accepting set, for file-tier subject resolution#4. The exhaustive value-accepting set]]
-const VALUE_OPTIONS: &[&str] = &[
+pub const VALUE_OPTIONS: &[&str] = &[
     "-C",
     "-e",
     "-p",
