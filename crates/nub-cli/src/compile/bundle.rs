@@ -68,6 +68,7 @@ use sha2::{Digest, Sha256};
 use string_wizard::{Hires, MagicString, SourceMapOptions};
 
 use super::names::{ReservedNames, generated_base};
+use super::one_spelling::OneSpelling;
 use super::program_path::{ProgramPath, Role, Roles};
 use super::unbundlable::Reason;
 use super::{
@@ -739,6 +740,9 @@ fn bundle_once(
         Arc::new(main_file::MainFile::default()) as SharedPluginable,
         Arc::clone(&absent_plugin) as SharedPluginable,
     ]);
+    if cfg!(windows) {
+        plugins.push(Arc::new(OneSpelling::default()) as SharedPluginable);
+    }
     // Last, and observation-only: it never rewrites a module, so where it sits
     // among the transforms decides only whether the source length it records is
     // the authored text or the rewritten one. Last means what the bundler parsed.
