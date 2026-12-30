@@ -266,13 +266,10 @@ fn elf_note(blob: &[u8]) -> Vec<u8> {
 /// names into different containers, and only this one flips a fuse. What they do
 /// share is the rule that every decision dispatches on the TARGET.
 ///
-/// The Mach-O leg keeps the input's `LC_CODE_SIGNATURE`, which is the one thing
-/// that makes darwin-x64 work at all. The template here is a RELEASE-SIGNED Node
-/// rather than nub's own unsigned launcher, and stripping that signature first —
-/// which is what libsui's x86_64 path does by default — makes the later `codesign`
-/// fail with `main executable failed strict validation` and puts the section
-/// somewhere the runtime cannot find it. Measured both ways on Node 26.7.0; the
-/// stripped one is caught by [`verify_artifact`] rather than shipped.
+/// The template here is a RELEASE-SIGNED Node, and a changed one needs a new signature. The
+/// Mach-O leg writes that in the place of the old one, without `codesign`: taking the old
+/// one off first makes `codesign` refuse the darwin-x64 file afterwards, with `main
+/// executable failed strict validation`.
 ///
 /// This is also the whole of why `node --build-sea` cannot produce a working
 /// darwin-x64 SEA and nub can. LIEF, which that tool and postject use, grows
@@ -296,7 +293,7 @@ pub fn inject(
 
     let mut file = fs::File::create(out).with_context(|| format!("creating {}", out.display()))?;
     match target.format() {
-        ContainerFormat::MachO => libsui::Macho::from_keeping_signature(image)
+        ContainerFormat::MachO => libsui::Macho::from(image)
             .map_err(|e| anyhow!("parsing the target's Node as Mach-O: {e:?}"))?
             .write_section_in_segment(MACHO_SEGMENT, MACHO_SECTION, blob.to_vec())
             .map_err(|e| anyhow!("injecting the single-executable blob: {e:?}"))?

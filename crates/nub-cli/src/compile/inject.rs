@@ -25,11 +25,10 @@ use nub_core::compile::{ContainerFormat, TargetArch, TargetPlatform};
 ///
 /// Signing policy is per format and lives here because it is inseparable from
 /// the write: Mach-O is ad-hoc signed (arm64 refuses to execute an unsigned
-/// image, and Gatekeeper rejects an invalid one) — arm64 by libsui's pure-Rust
-/// signer, x86_64 by `codesign` on a staged temp file — while ELF and PE are
-/// never signed, an unsigned ELF being normal and Authenticode deliberately out
-/// of scope (an unsigned PE runs; SmartScreen may warn). Both Mach-O legs pin
-/// the same CodeDirectory identifier, so the artifact is byte-reproducible.
+/// image, and Gatekeeper rejects an invalid one) by libsui's pure-Rust signer,
+/// which gives the same bytes on every host, while ELF and PE are never signed,
+/// an unsigned ELF being normal and Authenticode deliberately out of scope (an
+/// unsigned PE runs; SmartScreen may warn).
 pub fn inject(
     target: &TargetPlatform,
     template: &[u8],

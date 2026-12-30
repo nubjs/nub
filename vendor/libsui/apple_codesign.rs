@@ -26,7 +26,9 @@ use sha2::{Digest, Sha256};
 use zerocopy::byteorder::big_endian;
 use zerocopy::{AsBytes, FromBytes, FromZeroes};
 
-use crate::{Error, Header64, SegmentCommand64, LC_CODE_SIGNATURE, LC_SEGMENT_64};
+use crate::{
+    first_content_offset, Error, Header64, SegmentCommand64, LC_CODE_SIGNATURE, LC_SEGMENT_64,
+};
 use core::mem::size_of;
 
 #[derive(Debug, Clone, FromBytes, FromZeroes, AsBytes)]
@@ -102,13 +104,12 @@ const CS_EXECSEG_MAIN_BINARY: u64 = 0x1; // executable segment denotes main bina
 /// The CodeDirectory identifier every ad-hoc signature this crate produces
 /// carries, on both macOS architectures. A CONSTANT, because the identifier is
 /// part of the signed image: anything derived from the file name or the signing
-/// process makes two builds of one input differ. `crate::codesign_adhoc` passes
-/// it to `codesign -i` for the same reason.
-pub(crate) const ADHOC_IDENTIFIER: &str = "a.out";
+/// process makes two builds of one input differ.
+const ADHOC_IDENTIFIER: &str = "a.out";
 
 impl MachoSigner {
-    pub fn new(obj: Vec<u8>) -> Result<Self, Error> {
-        let header = Header64::read_from_prefix(&obj)
+    pub fn new(mut obj: Vec<u8>) -> Result<Self, Error> {
+        let mut header = Header64::read_from_prefix(&obj)
             .ok_or(Error::InvalidObject("Invalid Mach-O header"))?;
 
         let mut offset = size_of::<Header64>();
@@ -157,18 +158,28 @@ impl MachoSigner {
             offset += cmdsize as usize;
         }
 
-        // `sign` writes the signature at `sig_off` and then truncates the image
-        // to `sig_off + sz`. Without an LC_CODE_SIGNATURE both offsets stay 0,
-        // so that truncate would discard the entire binary instead of signing
-        // it — the failure would be a zero-length "signed" artifact rather than
-        // an error. Apple's linker emits the command for every arm64 image and
-        // `write_section` has already shifted its `dataoff` by the time this
-        // runs, so this guards a hand-made or signature-stripped input, not a
-        // path the compiler reaches.
+        // Apple's linker signs what it makes for arm64 and leaves the rest alone, so an image
+        // for x86_64 can have no command yet that says where the signature is.
         if cs_cmd_off == 0 {
-            return Err(Error::InvalidObject(
-                "Mach-O has no LC_CODE_SIGNATURE load command to sign into",
-            ));
+            let cmdsize = size_of::<LinkeditDataCommand>();
+            if offset + cmdsize > first_content_offset(&obj)? {
+                return Err(Error::InvalidObject(
+                    "the Mach-O header has no room for a code signature",
+                ));
+            }
+            cs_cmd_off = offset;
+            sig_off = obj.len().next_multiple_of(16);
+            obj.resize(sig_off, 0);
+            let command = LinkeditDataCommand {
+                cmd: LC_CODE_SIGNATURE,
+                cmdsize: cmdsize as u32,
+                dataoff: sig_off as u32,
+                datasize: 0,
+            };
+            obj[offset..offset + cmdsize].copy_from_slice(command.as_bytes());
+            header.ncmds += 1;
+            header.sizeofcmds += cmdsize as u32;
+            obj[..size_of::<Header64>()].copy_from_slice(header.as_bytes());
         }
 
         Ok(Self {

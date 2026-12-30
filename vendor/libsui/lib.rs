@@ -601,8 +601,6 @@ const LC_DYLD_CHAINED_FIXUPS: u32 = 0x80000034;
 const LC_FUNCTION_VARIANTS: u32 = 0x37;
 const LC_FUNCTION_VARIANT_FIXUPS: u32 = 0x38;
 
-const CPU_TYPE_ARM_64: i32 = 0x0100000c;
-
 fn align(size: u64, base: u64) -> u64 {
     let over = size % base;
     if over == 0 {
@@ -652,142 +650,39 @@ fn name16(name: &str) -> Result<[u8; 16], Error> {
     Ok(out)
 }
 
-/// Ad-hoc sign `data` by staging it at `tmp_path` and handing that file to
-/// Apple's `codesign`, returning the signed bytes. This is the x86_64 leg of
-/// [`Macho::build_and_sign`]; arm64 is signed in-process instead.
-///
-/// `-i` is load-bearing, not cosmetic. Without it `codesign` derives the
-/// CodeDirectory identifier from the staged file's BASENAME, and that name
-/// carries the compiling process's PID — so two compiles of an unchanged tree
-/// produced artifacts differing in exactly the ASCII digits of that PID, and a
-/// reproducible build was impossible. `ADHOC_IDENTIFIER` is what the arm64
-/// signer writes, so both macOS legs now agree on one stable value.
-///
-/// A missing or failing `codesign` leaves `data` unsigned rather than failing
-/// the build: an unsigned x86_64 image still executes.
-#[cfg(target_vendor = "apple")]
-fn codesign_adhoc(data: &[u8], tmp_path: &std::path::Path) -> Result<Vec<u8>, Error> {
-    if let Some(parent) = tmp_path.parent() {
-        std::fs::create_dir_all(parent)?;
+/// Where in the file the first section or segment behind the load commands begins.
+pub(crate) fn first_content_offset(image: &[u8]) -> Result<usize, Error> {
+    let header =
+        Header64::read_from_prefix(image).ok_or(Error::InvalidObject("Failed to read header"))?;
+    let mut first = image.len();
+    let mut offset = size_of::<Header64>();
+    for _ in 0..header.ncmds {
+        let command = image.get(offset..).unwrap_or_default();
+        let segment = SegmentCommand64::read_from_prefix(command)
+            .filter(|segment| segment.cmd == LC_SEGMENT_64);
+        if let Some(segment) = segment {
+            let sections = (0..segment.nsects as usize).filter_map(|index| {
+                let at = size_of::<SegmentCommand64>() + index * size_of::<Section64>();
+                Section64::read_from_prefix(command.get(at..)?)
+                    .map(|section| section.offset as usize)
+            });
+            // The first segment holds the header itself, and what is only in memory has no
+            // place in the file.
+            let begins = sections.chain([segment.fileoff as usize]);
+            first = begins.filter(|&begin| begin > 0).fold(first, usize::min);
+        }
+        let size = command
+            .get(4..8)
+            .ok_or(Error::InvalidObject("Failed to read command size"))?;
+        offset += u32::from_le_bytes(size.try_into().unwrap()) as usize;
     }
-    std::fs::write(tmp_path, data)?;
-
-    match std::process::Command::new("codesign")
-        .arg("-s")
-        .arg("-")
-        // Replace whatever signature the input already carried. Without it
-        // `codesign` REFUSES a signed input ("is already signed") and this
-        // function's warn-and-continue policy leaves the STALE signature in place
-        // — a binary that runs but reports `invalid signature (code or signature
-        // have been modified)`, measured on a darwin-x64 Node with its release
-        // signature kept. Harmless on an unsigned input, which is what the
-        // launcher template is, so one spelling serves both callers.
-        .arg("--force")
-        .arg("-i")
-        .arg(apple_codesign::ADHOC_IDENTIFIER)
-        .arg(tmp_path)
-        .output()
-    {
-        Ok(output) => {
-            if !output.status.success() {
-                eprintln!(
-                    "Warning: Failed to adhoc codesign binary: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            // codesign not found, skip it
-        }
-        Err(e) => {
-            std::fs::remove_file(tmp_path).ok();
-            return Err(e.into());
-        }
-    }
-
-    let signed = std::fs::read(tmp_path)?;
-    std::fs::remove_file(tmp_path).ok();
-    Ok(signed)
+    Ok(first)
 }
 
 impl Macho {
     pub fn from(obj: Vec<u8>) -> Result<Self, Error> {
-        Self::parse(obj, true)
-    }
-
-    /// Parse without dropping an existing `LC_CODE_SIGNATURE`.
-    ///
-    /// [`from`](Self::from) hands an x86_64 image to `codesign --remove-signature`
-    /// before touching it. That is harmless for an UNSIGNED input — which is what
-    /// nub's own launcher template is — and it destroys a signed one: measured on
-    /// the official darwin-x64 `node`, stripping its release signature first makes
-    /// the later `codesign` fail with `main executable failed strict validation`
-    /// and leaves the written section somewhere the runtime's own lookup cannot
-    /// find it.
-    ///
-    /// Nothing has to come off. The writer shifts the signature's `dataoff` along
-    /// with the rest of `__LINKEDIT`, and `codesign --force` replaces the blob
-    /// afterwards — which is exactly what the arm64 path has always done. The
-    /// pre-strip also only runs on a macOS host, so a Linux or Windows host has
-    /// always taken this path for a darwin-x64 target.
-    pub fn from_keeping_signature(obj: Vec<u8>) -> Result<Self, Error> {
-        Self::parse(obj, false)
-    }
-
-    fn parse(obj: Vec<u8>, strip_existing_signature: bool) -> Result<Self, Error> {
         let header = Header64::read_from_prefix(&obj)
             .ok_or(Error::InvalidObject("Failed to read header"))?;
-
-        // Atomically strip code signature first for intel binaries.
-        #[cfg(target_vendor = "apple")]
-        let obj = if strip_existing_signature && header.cputype != CPU_TYPE_ARM_64 {
-            use std::io::Write;
-
-            let tmp_dir = std::env::temp_dir();
-            std::fs::create_dir_all(&tmp_dir)?;
-            let tmp_path = tmp_dir.join(format!("sui_tmp_{}", std::process::id()));
-
-            let mut tmp_file = std::fs::File::create(&tmp_path)?;
-            tmp_file.write_all(&obj)?;
-            drop(tmp_file);
-
-            match std::process::Command::new("codesign")
-                .arg("--remove-signature")
-                .arg(&tmp_path)
-                .output()
-            {
-                Ok(output) => {
-                    if !output.status.success() {
-                        // If codesign fails, just use the original binary
-                        eprintln!(
-                            "Warning: Failed to remove code signature: {}",
-                            String::from_utf8_lossy(&output.stderr)
-                        );
-                        std::fs::remove_file(&tmp_path).ok();
-                        obj
-                    } else {
-                        // Read the stripped binary
-                        let stripped = std::fs::read(&tmp_path)?;
-                        std::fs::remove_file(&tmp_path).ok();
-                        stripped
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    // codesign not found, skip it
-                    std::fs::remove_file(&tmp_path).ok();
-                    obj
-                }
-                Err(e) => {
-                    std::fs::remove_file(&tmp_path).ok();
-                    return Err(e.into());
-                }
-            }
-        } else {
-            obj
-        };
-        // The pre-strip is the only reader of this, and it is macOS-only.
-        #[cfg(not(target_vendor = "apple"))]
-        let _ = strip_existing_signature;
 
         let mut commands: Vec<(u32, u32, usize)> = Vec::with_capacity(header.ncmds as usize);
 
@@ -1088,31 +983,14 @@ impl Macho {
         Ok(())
     }
 
-    pub fn build_and_sign<W: Write>(self, mut writer: W) -> Result<(), Error> {
-        if self.header.cputype == CPU_TYPE_ARM_64 {
-            let mut data = Vec::new();
-            self.build(&mut data)?;
-            let codesign = apple_codesign::MachoSigner::new(data)?;
-            codesign.sign(writer)
-        } else {
-            // For Intel binaries, build to a temporary file and run adhoc codesign
-            #[cfg(target_vendor = "apple")]
-            {
-                let mut data = Vec::new();
-                self.build(&mut data)?;
-                let tmp_path =
-                    std::env::temp_dir().join(format!("sui_sign_{}", std::process::id()));
-                writer.write_all(&codesign_adhoc(&data, &tmp_path)?)?;
-                Ok(())
-            }
-
-            #[cfg(not(target_vendor = "apple"))]
-            {
-                // On non-macOS, just build directly without codesign
-                self.build(&mut writer)?;
-                Ok(())
-            }
-        }
+    /// Build the file and sign it ad hoc.
+    ///
+    /// The signer is part of this crate, so an image gets the same signature on every host
+    /// that it is built on. One it had before, as each Node has, no longer matches.
+    pub fn build_and_sign<W: Write>(self, writer: W) -> Result<(), Error> {
+        let mut data = Vec::new();
+        self.build(&mut data)?;
+        apple_codesign::MachoSigner::new(data)?.sign(writer)
     }
 }
 
@@ -1728,44 +1606,150 @@ pub mod utils {
 mod tests {
     use super::*;
 
-    // Two compiles of one tree stage the x86_64 image at `sui_sign_<pid>`, so the
-    // staged file's NAME is the only per-run input `codesign` sees. Signing
-    // identical bytes under two names must therefore yield identical bytes.
-    //
-    // The input is a signature-stripped copy of the test binary — an arm64 image
-    // on an arm64 host, which is fine: `codesign_adhoc` never parses what it
-    // signs, and the arch dispatch it serves lives in `build_and_sign`.
-    #[cfg(target_vendor = "apple")]
+    const CPU_TYPE_ARM_64: i32 = 0x0100000c;
+    const CPU_TYPE_X86_64: i32 = 0x01000007;
+    const CODE: [u8; 64] = [0xC3; 64];
+
+    /// An image with the given load commands of 16 bytes each, then `room` free bytes, its
+    /// code and its `__LINKEDIT`, which ends with the signature.
+    fn image(cputype: i32, commands: &[u32], room: usize) -> Vec<u8> {
+        let sizeofcmds =
+            2 * size_of::<SegmentCommand64>() + size_of::<Section64>() + 16 * commands.len();
+        let code = size_of::<Header64>() + sizeofcmds + room;
+        let linkedit = code + CODE.len();
+        let segment = |segname, vmaddr, fileoff: usize, filesize: usize, nsects| SegmentCommand64 {
+            cmd: LC_SEGMENT_64,
+            cmdsize: (size_of::<SegmentCommand64>() + nsects * size_of::<Section64>()) as u32,
+            segname,
+            vmaddr,
+            vmsize: 0x4000,
+            fileoff: fileoff as u64,
+            filesize: filesize as u64,
+            maxprot: 5,
+            initprot: 5,
+            nsects: nsects as u32,
+            flags: 0,
+        };
+        let header = Header64 {
+            magic: 0xfeedfacf,
+            cputype,
+            cpusubtype: 0,
+            filetype: 2,
+            ncmds: 2 + commands.len() as u32,
+            sizeofcmds: sizeofcmds as u32,
+            flags: 0,
+            reserved: 0,
+        };
+        let text = segment(name16("__TEXT").unwrap(), 0, 0, linkedit, 1);
+        let section = Section64 {
+            sectname: name16("__text").unwrap(),
+            segname: text.segname,
+            offset: code as u32,
+            size: CODE.len() as u64,
+            ..Section64::new_zeroed()
+        };
+        let mut image = [header.as_bytes(), text.as_bytes(), section.as_bytes()].concat();
+        let linkedit_name = name16("__LINKEDIT").unwrap();
+        image.extend(segment(linkedit_name, 0x4000, linkedit, 32, 0).as_bytes());
+        for &cmd in commands {
+            let dataoff = linkedit as u32 + if cmd == LC_CODE_SIGNATURE { 16 } else { 0 };
+            image.extend([cmd, 16, dataoff, 16].map(u32::to_le_bytes).concat());
+        }
+        image.resize(code, 0);
+        image.extend(CODE);
+        image.extend([0xAB; 32]);
+        image
+    }
+
+    fn add_blob(image: Vec<u8>) -> Result<Vec<u8>, Error> {
+        let mut out = Vec::new();
+        Macho::from(image)?
+            .write_section("__test", vec![7; 5000])?
+            .build_and_sign(&mut out)?;
+        Ok(out)
+    }
+
+    /// The load commands of an image, each with its place in the file.
+    fn commands_of(image: &[u8]) -> Vec<(u32, usize)> {
+        let mut at = size_of::<Header64>();
+        (0..u32_at(image, 16))
+            .map(|_| {
+                let command = (u32_at(image, at), at);
+                at += u32_at(image, at + 4) as usize;
+                command
+            })
+            .collect()
+    }
+
+    fn u32_at(bytes: &[u8], at: usize) -> u32 {
+        u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
+    }
+
+    // The host has no part in it: an image for an Intel Mac that was built on Linux kept the
+    // signature of the Node it came from, which matched nothing in it any more.
     #[test]
-    fn adhoc_signature_is_independent_of_the_staged_file_name() {
-        let dir = std::env::temp_dir().join(format!("sui_sign_test_{}", std::process::id()));
+    fn an_image_is_signed_whether_it_had_a_signature_or_not() {
+        use sha2::Digest;
+
+        let signed: &[u32] = &[LC_CODE_SIGNATURE];
+        for (cputype, commands) in [
+            (CPU_TYPE_ARM_64, signed),
+            (CPU_TYPE_X86_64, signed),
+            (CPU_TYPE_X86_64, &[]),
+        ] {
+            let image = add_blob(image(cputype, commands, 256)).unwrap();
+            let commands = commands_of(&image);
+            let places = |wanted: u32| {
+                let found = commands.iter().filter(move |(cmd, _)| *cmd == wanted);
+                found.map(|(_, at)| *at).collect::<Vec<_>>()
+            };
+            let [command] = places(LC_CODE_SIGNATURE)[..] else {
+                panic!("one command names the signature: {commands:x?}");
+            };
+            let start = u32_at(&image, command + 8) as usize;
+            let end = start + u32_at(&image, command + 12) as usize;
+            assert_eq!(end, image.len(), "the signature is the end of the file");
+            let linkedit = &image[*places(LC_SEGMENT_64).last().unwrap()..];
+            let linkedit = SegmentCommand64::read_from_prefix(linkedit).unwrap();
+            assert_eq!((linkedit.fileoff + linkedit.filesize) as usize, end);
+
+            // One blob, whose code directory has a hash of every page before the signature.
+            let directory = &image[start + 20..];
+            let field = |at: usize| u32::from_be_bytes(directory[at..at + 4].try_into().unwrap());
+            assert_eq!((field(0), field(32)), (0xfade0c02, start as u32));
+            let hashes = directory[field(16) as usize..].chunks(32);
+            let pages = image[..start].chunks(4096);
+            assert_eq!(field(28) as usize, pages.len());
+            for (page, hash) in pages.zip(hashes) {
+                assert_eq!(sha2::Sha256::digest(page).as_slice(), hash);
+            }
+        }
+    }
+
+    // The same with Apple's own check, on what its linker makes: that signs for arm64 only.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn codesign_finds_the_signature_valid() {
+        use std::process::Command;
+
+        let dir = std::env::temp_dir().join(format!("sui_codesign_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-
-        let input = dir.join("input");
-        std::fs::copy(std::env::current_exe().unwrap(), &input).unwrap();
-        // `codesign` refuses to sign an already-signed image, and the production
-        // x86_64 path is handed one `Macho::from` has already stripped.
-        let stripped = std::process::Command::new("codesign")
-            .arg("--remove-signature")
-            .arg(&input)
-            .status()
-            .unwrap();
-        assert!(stripped.success(), "could not strip the test input");
-        let data = std::fs::read(&input).unwrap();
-
-        let a = codesign_adhoc(&data, &dir.join("sui_sign_11111")).unwrap();
-        let b = codesign_adhoc(&data, &dir.join("sui_sign_22222")).unwrap();
+        let source = dir.join("main.c");
+        std::fs::write(&source, "int main(void) { return 0; }").unwrap();
+        for arch in ["arm64", "x86_64"] {
+            let linked = dir.join(format!("linked-{arch}"));
+            let mut cc = Command::new("cc");
+            cc.args(["-arch", arch, "-Wl,-headerpad,0x1000", "-o"]);
+            assert!(cc.args([&linked, &source]).status().unwrap().success());
+            let signed = dir.join(arch);
+            std::fs::write(&signed, add_blob(std::fs::read(&linked).unwrap()).unwrap()).unwrap();
+            let mut codesign = Command::new("codesign");
+            codesign.args(["--verify", "--strict"]).arg(&signed);
+            let checked = codesign.output().unwrap();
+            let said = String::from_utf8_lossy(&checked.stderr);
+            assert!(checked.status.success(), "{arch}: {said}");
+        }
         std::fs::remove_dir_all(&dir).ok();
-
-        // Positive control: a failing or absent `codesign` returns the input
-        // untouched, and the equality below would then hold for the wrong reason.
-        // Compared with `assert!` rather than `assert_ne!`/`assert_eq!` so a
-        // failure does not dump two multi-megabyte images into the output.
-        assert!(a != data, "codesign did not sign the staged image");
-        assert!(
-            a == b,
-            "the ad-hoc signature depends on the staged file's name"
-        );
     }
 
     // Build a minimal arm64 Mach-O containing __TEXT, __LINKEDIT, and the
