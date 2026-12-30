@@ -34,3 +34,8 @@ tests/compile-augmentation/fixtures/**  text eol=lf
 # PowerShell 5.1 reads a BOM-less script in the ANSI codepage and is happiest with
 # CRLF; keep this probe byte-identical on every checkout.
 tests/compile-hide-console/*.ps1 text eol=crlf
+
+# Nub embeds these scripts, and the releases for Windows are built there. With the
+# same bytes on every platform, a test on Linux says what a Windows build does.
+crates/nub-cli/src/compile/*.cjs  text eol=lf
+crates/nub-cli/src/compile/*.mjs  text eol=lf

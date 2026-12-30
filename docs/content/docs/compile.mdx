@@ -31,7 +31,7 @@ nub compile app.ts --smol    # tiny: finds or provisions Node at first run
 
 A `--smol` binary first looks in Nub's Node store, version-manager installations, and `PATH`. It provisions Node only when none satisfies its target.
 
-A default binary unpacks nothing. A program that needs real files at run time is packed differently, for example one with a native addon, an unbundled package or an `--include`d file: its Node is compressed inside the binary, which is then about 29 MB, and unpacked on the first run. Matching binaries share that copy.
+A default binary unpacks nothing. It only keeps its compiled code in `~/.cache/nub`, which makes later starts faster, and does without where it can't write. A program that needs real files at run time is packed differently, for example one with a native addon, an unbundled package or an `--include`d file: its Node is compressed inside the binary, which is then about 29 MB, and unpacked on the first run. Matching binaries share that copy.
 
 Large extracted programs built for the host platform on Node 24 or later also carry precompiled ESM bytecode. This increases executable and cache sizes to reduce repeated compilation. Node validates the bytecode before use and falls back to source when it cannot use the cache. Compilation does not run application code.
 

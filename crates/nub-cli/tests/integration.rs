@@ -526,6 +526,79 @@ fn a_single_executable_starts_child_processes() {
     }
 }
 
+/// Node writes its code cache when a program ends by itself, and a server is stopped by a
+/// signal. Two files are expected: the entry's, which holds the functions the start ran, and
+/// the one Node keeps for the module beside it.
+#[cfg(feature = "compile")]
+#[test]
+fn a_program_that_never_ends_by_itself_saves_its_code_cache() {
+    fn files(directory: &Path) -> Vec<String> {
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(directory).into_iter().flatten().flatten() {
+            if entry.path().is_dir() {
+                found.extend(files(&entry.path()));
+            } else {
+                found.push(entry.file_name().to_string_lossy().into_owned());
+            }
+        }
+        found
+    }
+
+    let runtime = compile_test_runtime();
+    if !sea_container_is_available(&runtime.node_target) {
+        return;
+    }
+    let work = unique_test_cache();
+    let cache = work.join("cache");
+    let artifact = work.join(format!("server{}", std::env::consts::EXE_SUFFIX));
+    std::fs::create_dir_all(&cache).expect("create the work dir");
+    // Only a large entry gets a cache of its own.
+    let page = "a page ".repeat(50_000);
+    let source = format!(
+        "const page = {page:?};\nsetInterval(() => console.log(page), 1e8);\n\
+         globalThis.setTimeout = () => 1;\n"
+    );
+    std::fs::write(work.join("server.mjs"), source).expect("write the program");
+    let compiled = scratch::nub()
+        .args(["compile", "--target", &runtime.node_target, "--out"])
+        .arg(&artifact)
+        .arg("server.mjs")
+        .current_dir(&work)
+        .env("__NUB_LAUNCHER_TEMPLATE", &runtime.launcher)
+        .output()
+        .expect("spawn nub compile");
+    assert!(
+        compiled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+
+    let mut server = scratch::command(&artifact)
+        .env("XDG_CACHE_HOME", &cache)
+        .spawn()
+        .expect("start the program");
+    let since = std::time::Instant::now();
+    let is_done = |name: &str| !name.contains('.');
+    let (mut own, mut nodes) = (false, false);
+    while !(own && nodes) && since.elapsed() < std::time::Duration::from_secs(20) {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let found = files(&cache);
+        own = found
+            .iter()
+            .any(|name| name.starts_with("nub-") && is_done(name));
+        nodes = found
+            .iter()
+            .any(|name| !name.starts_with("nub-") && is_done(name));
+    }
+    // A program that fails writes them too, on its way out.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let running = server.try_wait().expect("ask for the program").is_none();
+    let _ = server.kill();
+    let _ = server.wait();
+    assert!(running, "the program ended by itself");
+    assert!(own && nodes, "found only {:?}", files(&cache));
+}
+
 /// A statically traced `new Worker(...)` runs inside the single-executable
 /// container, on both spellings that reach the constructor.
 ///
