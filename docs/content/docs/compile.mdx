@@ -565,6 +565,12 @@ An option that takes a value needs an equals sign — a bare word after a space 
 
 Three sets of options reach the binary, and they are additive: the ones Nub injects for the target Node version, then yours, then whatever `NODE_OPTIONS` the person running the binary sets. Where they disagree, the later wins.
 
+A file named by an option such as `--env-file` or `--import` is read when the program starts, from the folder it runs in. A program with such an option unpacks Node on its first run.
+
+```console
+$ nub compile app.ts --node-options "--env-file-if-exists=.env"
+```
+
 Flags are not checked against the target's Node while building — a `--platform` you are cross-compiling for is not on this machine to ask — so a flag that Node rejects fails when the binary starts rather than when it is built.
 
 ## `--install-message`

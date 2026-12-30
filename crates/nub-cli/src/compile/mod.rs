@@ -136,6 +136,7 @@ pub fn run(mut opts: CompileOptions) -> Result<i32> {
     if !entry_path.is_file() {
         bail!("entry file not found: {}", opts.entry);
     }
+    let node_flags = node_flags(&opts)?;
 
     // Refused rather than ignored, matching `--icon` and `--metadata`: `--smol`
     // embeds no Node, so there is no ICU data to trim and the artifact would run on
@@ -405,12 +406,15 @@ pub fn run(mut opts: CompileOptions) -> Result<i32> {
     // those, a payload that needs real filesystem paths (`--external`, a surviving
     // computed `import()`, `--include`d files, a native addon, a module that opens its
     // own file, a linked source map) still extracts, and the eligibility pass that
-    // decides is the one the inline shape already uses.
+    // decides is the one the inline shape already uses. So does a program with a stored
+    // option that a single executable doesn't honour: see `needs_a_started_node`.
     let sea_capable = !opts.smol && sea::supports_blob_exec_argv(&gate_version);
-    let sea_decline = if sea_capable {
-        inline::classify(&app_files, &no_extract_inputs, inline::Mode::Sea)?.err()
-    } else {
+    let sea_decline = if !sea_capable {
         None
+    } else if node_flags.iter().any(|flag| needs_a_started_node(flag)) {
+        Some(inline::Decline::NodeOption)
+    } else {
+        inline::classify(&app_files, &no_extract_inputs, inline::Mode::Sea)?.err()
     };
     let use_sea = sea_capable && sea_decline.is_none();
 
@@ -690,7 +694,7 @@ pub fn run(mut opts: CompileOptions) -> Result<i32> {
         app_dirs,
         minify: opts.bundle.minify,
         install_message: Some(install_message(&opts)),
-        node_flags: node_flags(&opts)?,
+        node_flags,
         // Sealed only when Node can parse no module the bundler did not. Two
         // channels can hand runtime Node a file it never saw: the shim plan
         // (`--external` packages, surviving computed `import()`) and ANY
@@ -2272,6 +2276,28 @@ fn node_flags(opts: &CompileOptions) -> Result<Vec<String>> {
         }
     }
     Ok(flags)
+}
+
+/// Whether only a Node started as usual honours this stored option. A single executable
+/// ignores `--import` and `--loader`, and reads an env file without setting its variables.
+/// The others act on the start that checks a build: they read a file that only the folder
+/// the program runs in has, or wait for a debugger.
+fn needs_a_started_node(option: &str) -> bool {
+    let name = option.split('=').next().unwrap_or(option).replace('_', "-");
+    matches!(
+        name.as_str(),
+        "--config-file"
+            | "--env-file"
+            | "--env-file-if-exists"
+            | "--experimental-config-file"
+            | "--experimental-default-config-file"
+            | "--experimental-loader"
+            | "--import"
+            | "--inspect-brk"
+            | "--inspect-wait"
+            | "--loader"
+            | "--require"
+    )
 }
 
 /// The first-run text to bake into the artifact. Always Some at the manifest:
