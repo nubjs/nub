@@ -31,6 +31,24 @@ fn unique_test_cache() -> PathBuf {
     scratch::dir().join(N.fetch_add(1, Ordering::Relaxed).to_string())
 }
 
+/// A link to a directory, as an isolated install makes one: a junction, which needs no
+/// privilege and holds a full path.
+#[cfg(all(windows, feature = "compile"))]
+fn link_dir(target: &str, link: &Path) {
+    use std::os::windows::process::CommandExt;
+    let full = |path: &Path| std::path::absolute(path).unwrap().display().to_string();
+    let target = full(&link.parent().unwrap().join(target));
+    let made = scratch::command("cmd")
+        .raw_arg(format!("/c mklink /J \"{}\" \"{target}\"", full(link)))
+        .output()
+        .expect("spawn cmd");
+    assert!(
+        made.status.success(),
+        "mklink: {}",
+        String::from_utf8_lossy(&made.stderr)
+    );
+}
+
 fn run_nub_with_env(fixture: &str, file: &str, env: &[(&str, &str)]) -> (String, String, i32) {
     let fixture_path = fixtures_dir().join(fixture);
     let mut cmd = scratch::nub();
@@ -3098,8 +3116,20 @@ fn assert_compiled_prints_what_node_prints(
     flags: &[&str],
     expected: &str,
 ) -> String {
+    assert_compiled_in(&unique_test_cache(), case, files, entry, flags, expected)
+}
+
+/// [`assert_compiled_prints_what_node_prints`], in a folder of the caller's.
+#[cfg(feature = "compile")]
+fn assert_compiled_in(
+    work: &Path,
+    case: &str,
+    files: &[(&str, &str)],
+    entry: &str,
+    flags: &[&str],
+    expected: &str,
+) -> String {
     let runtime = compile_test_runtime();
-    let work = unique_test_cache();
     for (path, text) in files {
         let path = work.join(path);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -3107,7 +3137,7 @@ fn assert_compiled_prints_what_node_prints(
     }
     let node = scratch::command("node")
         .arg(entry)
-        .current_dir(&work)
+        .current_dir(work)
         .output()
         .expect("spawn node");
     assert_eq!(
@@ -3123,7 +3153,7 @@ fn assert_compiled_prints_what_node_prints(
         .arg("--out")
         .arg(&artifact)
         .arg(entry)
-        .current_dir(&work)
+        .current_dir(work)
         .env("XDG_CACHE_HOME", work.join("cache"))
         .env("__NUB_LAUNCHER_TEMPLATE", &runtime.launcher)
         .output()
@@ -3135,7 +3165,7 @@ fn assert_compiled_prints_what_node_prints(
     );
     let _ = std::fs::remove_dir_all(work.join("node_modules"));
     let mut run = scratch::command(&artifact);
-    run.current_dir(&work)
+    run.current_dir(work)
         .env("XDG_CACHE_HOME", work.join("run-cache"));
     let ran = run_compiled_artifact_command_with_timeout(run, std::time::Duration::from_secs(10));
     assert_eq!(
@@ -3144,8 +3174,47 @@ fn assert_compiled_prints_what_node_prints(
         "{case}\nstderr: {}",
         String::from_utf8_lossy(&ran.stderr)
     );
-    let _ = std::fs::remove_dir_all(&work);
+    let _ = std::fs::remove_dir_all(work);
     String::from_utf8_lossy(&compiled.stderr).into_owned()
+}
+
+/// A shell can stand in a folder by another spelling than the folder's own, and an install
+/// made there puts that spelling into its links. `state` is reached both through the link
+/// to `lib` and beside it, and must be one module, as it is for Node.
+#[cfg(all(windows, feature = "compile"))]
+#[test]
+fn a_project_is_one_program_however_its_folder_is_spelled() {
+    let work = PathBuf::from(unique_test_cache().to_str().unwrap().to_lowercase());
+    std::fs::create_dir_all(work.join("node_modules")).unwrap();
+    link_dir("../packages/lib", &work.join("node_modules/lib"));
+    assert_compiled_in(
+        &work,
+        "a workspace entered in lower case",
+        &[
+            (
+                "node_modules/state/package.json",
+                r#"{"name":"state","version":"1.0.0","main":"index.js"}"#,
+            ),
+            ("node_modules/state/index.js", "module.exports = {};\n"),
+            (
+                "packages/lib/package.json",
+                r#"{"name":"lib","version":"1.0.0","type":"module","exports":{".":"./index.js","./setup":"./setup.js"},"sideEffects":["./setup.js"]}"#,
+            ),
+            (
+                "packages/lib/index.js",
+                "import state from \"state\";\nexport default state;\n",
+            ),
+            ("packages/lib/setup.js", "globalThis.ready = true;\n"),
+            (
+                "app.mjs",
+                "import \"lib/setup\";\nimport lib from \"lib\";\nimport state from \"state\";\n\
+                 console.log(lib === state, globalThis.ready);\n",
+            ),
+        ],
+        "app.mjs",
+        &[],
+        "true true",
+    );
 }
 
 /// `both` exports a function from `main` and an object holding it from `module`, so the

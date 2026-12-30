@@ -401,6 +401,10 @@ fn build(
             Arc::new(super::names::ReservedNames) as SharedPluginable,
             Arc::new(super::main_file::MainFile::default()) as SharedPluginable,
         ])
+        .chain(
+            cfg!(windows)
+                .then(|| Arc::new(super::one_spelling::OneSpelling::default()) as SharedPluginable),
+        )
         .collect();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
