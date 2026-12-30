@@ -442,7 +442,7 @@ fn known_imports_plugin(
     Arc::new(known_imports::KnownImports {
         scope,
         allow_dynamic: opts.allow_dynamic_import.clone(),
-        working_dir: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+        working_dir: working_dir(),
         external: opts.external.clone(),
         root: canonicalize_for_bundler(entry_abs.parent().unwrap_or(Path::new("."))),
         runtime_dir: compile_runtime_dir()
@@ -592,7 +592,7 @@ fn bundle_once(
         ..Default::default()
     };
 
-    let working_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let working_dir = working_dir();
     let guards = absent::Guards::default();
     let scan = Arc::new(DynamicImportScan {
         guards: Arc::clone(&guards),
@@ -900,7 +900,7 @@ fn bundle_once(
     // asset can still be dropped entirely.
     let mut report = opts
         .metafile
-        .then(|| metafile::Report::new(std::env::current_dir().ok()));
+        .then(|| metafile::Report::new(Some(working_dir.clone())));
     // Rolldown marks an emitted worker chunk `is_entry` exactly like the program's
     // own, so the filenames are the only thing telling them apart here.
     let worker_names = new_urls.worker_names();
@@ -3036,6 +3036,12 @@ pub(super) fn canonicalize(path: &Path) -> std::io::Result<PathBuf> {
 /// [`canonicalize`], or the path as it is when it can't be read.
 pub(super) fn canonicalize_for_bundler(path: &Path) -> PathBuf {
     canonicalize(path).unwrap_or_else(|_| strip_verbatim_prefix(path.to_path_buf(), cfg!(windows)))
+}
+
+/// The folder that nub was started in, as the module ids of the files below it spell it.
+/// Windows can hand over a short name for it, `C:\Users\RUNNER~1`, or `c:` for `C:`.
+fn working_dir() -> PathBuf {
+    canonicalize_for_bundler(&std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
 }
 
 /// The only code generated for a root.  Both imports are static and
