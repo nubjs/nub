@@ -173,46 +173,5 @@
   };
 
   const entryUrl = urlFor(ENTRY);
-  // The promise has to be OBSERVED, because Node decides two things by watching
-  // its own entry module's evaluation and this import is not that: an entry ending
-  // in an unsettled top-level await exits 0 rather than 13, and a throwing entry
-  // under `--unhandled-rejections=warn` exits 0 rather than 1. Both measured
-  // against the same file run through `nub`.
-  // Both raised from `exit`, and the line written rather than emitted, for the
-  // reasons the single-executable loader spells out: `beforeExit` can run any
-  // number of times so it proves nothing, `process.emitWarning` cannot write from
-  // `exit`, and `process.noProcessWarnings` is the parsed option Node's own copy
-  // of this diagnostic is gated on.
-  const warningsEnabled = !process.noProcessWarnings;
-
-  let settled = false;
-  const unsettled = () => {
-    if (settled || process.exitCode !== undefined) return;
-    process.exitCode = 13;
-    if (warningsEnabled) {
-      fs.writeSync(2, `Warning: Detected unsettled top-level await at ${ROOT}${ENTRY}\n`);
-    }
-  };
-  const done = () => {
-    settled = true;
-    process.off("exit", unsettled);
-  };
-  process.on("exit", unsettled);
-  import(entryUrl).then(
-    () => {
-      done();
-    },
-    (error) => {
-      done();
-      // Reported as an uncaught exception, never an unhandled rejection, through
-      // the throwing diagnostics_channel subscriber the single-executable loader
-      // explains — so the header names the line that threw rather than this one.
-      const channel = Symbol("nub.compile.entry-failure");
-      const dc = boot.getBuiltin("node:diagnostics_channel");
-      dc.subscribe(channel, () => {
-        throw error;
-      });
-      dc.channel(channel).publish();
-    },
-  );
+  watchEntry(import(entryUrl), `${ROOT}${ENTRY}`, boot.getBuiltin);
 })();
