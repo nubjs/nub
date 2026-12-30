@@ -19,9 +19,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use nub_core::compile::NameRules;
+use rayon::prelude::*;
 
 use super::assets::Flags;
 use super::bundle::{line_col, slash_path, snippet};
+use super::own_links::Links;
 use super::own_path::Named;
 use super::own_shipment::{Held, Rules, Shipment, Verdict, imports_what_is_not_shipped};
 use super::own_uses::{How, Use, uses};
@@ -56,22 +58,37 @@ struct Search {
 }
 
 pub fn find(program: &Program<'_>) -> Found {
-    let mut own: BTreeMap<&Path, String> = BTreeMap::new();
-    for module in program.modules {
-        let path = Path::new(module);
-        if path.is_absolute()
+    let is_own = |module: &&&str| {
+        let path = Path::new(**module);
+        path.is_absolute()
             && super::absent::owning_package(module).is_none()
             && !program.runtime_dir.is_some_and(|dir| path.starts_with(dir))
-            && let Ok(source) = std::fs::read_to_string(path)
-        {
-            own.insert(path, source);
-        }
-    }
+    };
+    let own = program
+        .modules
+        .par_iter()
+        .filter(is_own)
+        .filter_map(|module| {
+            let source = std::fs::read_to_string(module).ok()?;
+            Some((PathBuf::from(module), source))
+        });
+    let own: BTreeMap<PathBuf, String> = own.collect();
+    let links = Links::read(&own, program.tsconfig);
     let mut used: Vec<(&Path, Use)> = Vec::new();
-    for (module, source) in &own {
-        let uses = uses(module, source, program.tsconfig);
-        used.extend(uses.into_iter().map(|it| (*module, it)));
+    let mut taken = BTreeSet::new();
+    let read = own.par_iter().filter(|it| links.may_have_paths(it.1));
+    let read: Vec<_> = read
+        .map(|(module, source)| (module, uses(module, source, &links)))
+        .collect();
+    for (module, found) in read {
+        used.extend(found.uses.into_iter().map(|it| (module.as_path(), it)));
+        taken.extend(found.taken);
     }
+    // What another module does with an exported path is known when that is followed.
+    used.retain(|(module, it)| {
+        let export = it.exported.as_ref();
+        export.is_none_or(|name| !taken.contains(&(module.to_path_buf(), name.clone())))
+    });
     let written = used.iter().filter(|(_, it)| it.how == How::Written);
     let written: BTreeSet<Named> = written.map(|(_, it)| it.named.clone()).collect();
     let needed: BTreeSet<&PathBuf> = used
@@ -821,6 +838,90 @@ mod tests {
             let said = project.says("serve(join(__dirname, '../public'))", &[], &[]);
             assert!(said.contains("can hold a secret: public/c.txt."), "{said}");
         }
+    }
+
+    #[test]
+    fn a_path_is_followed_to_the_modules_that_import_it() {
+        let nitro = "globalThis._importMeta_={url:import.meta.url,env:process.env};";
+        let dir = "export const dir = dirname(fileURLToPath(import.meta.url));";
+        for (paths, uses, shipped) in [
+            // As SvelteKit's Node adapter writes it.
+            (
+                format!("{dir} export const base = '';"),
+                "import { dir, base } from '../lib/paths.mjs'; serve(`${dir}/client${base}`)",
+                "lib/client",
+            ),
+            // As Nitro does.
+            (
+                nitro.to_string(),
+                "const assets = { a: { path: './client/a.txt' } };\n\
+                 readFile(resolve(dirname(fileURLToPath(globalThis._importMeta_.url)), assets[id].path))",
+                "lib/client/a.txt",
+            ),
+            (
+                dir.to_string(),
+                "import { dir as lib } from '../lib/paths.mjs'; readdir(join(lib, 'client'))",
+                "lib/client",
+            ),
+            // Known from its use, not from its export.
+            (
+                "const f = join(import.meta.dirname, '../src/config.json'); export { f as file };"
+                    .to_string(),
+                "import { file } from '../lib/paths.mjs'; if (existsSync(file)) readFile(file)",
+                "",
+            ),
+            (
+                "export const data = join(import.meta.dirname, 'client');".to_string(),
+                "import { data } from '../lib/paths.mjs'; writeFile(join(data, name), x)",
+                "",
+            ),
+            (
+                "export const file = join(import.meta.dirname, '../src/config.json');".to_string(),
+                "import { file as at } from '../lib/paths.mjs'; if (existsSync(at)) readFile(at)",
+                "",
+            ),
+            // Nothing that is followed uses it.
+            (
+                "export default join(import.meta.dirname, 'client');".to_string(),
+                "import at from '../lib/paths.mjs'; serve(at)",
+                "lib/client",
+            ),
+            (
+                "export const data = join(import.meta.dirname, 'client');".to_string(),
+                "import * as at from '../lib/paths.mjs'; serve(at.data)",
+                "lib/client",
+            ),
+            (
+                "export const data = join(import.meta.dirname, 'client');".to_string(),
+                "import '../lib/paths.mjs'",
+                "lib/client",
+            ),
+        ] {
+            let project = Project::new(&[
+                ("lib/client/a.txt", "x"),
+                ("lib/paths.mjs", &paths),
+                ("src/config.json", "{}"),
+                ("src/main.mjs", uses),
+            ]);
+            let found = project.found(&["lib/paths.mjs", "src/main.mjs"], &Flags::default());
+            let names = found.ship.iter().map(|it| it.named.path.clone());
+            let expected = Vec::from_iter((!shipped.is_empty()).then(|| project.path(shipped)));
+            assert_eq!(names.collect::<Vec<_>>(), expected, "{paths} {uses}");
+        }
+
+        // Through another module.
+        let project = Project::new(&[
+            ("lib/client/a.txt", "x"),
+            ("lib/index.ts", "export { dir } from './paths';"),
+            ("lib/paths.ts", dir),
+            (
+                "src/main.mjs",
+                "import { dir } from '../lib/index.js'; serve(`${dir}/client`)",
+            ),
+        ]);
+        let modules = ["lib/index.ts", "lib/paths.ts", "src/main.mjs"];
+        let found = project.found(&modules, &Flags::default());
+        assert_eq!(found.files().len(), 1);
     }
 
     /// What a framework builds is a package of its own, in the project's.
