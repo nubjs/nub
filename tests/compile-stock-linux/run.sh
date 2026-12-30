@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # A program with the current Node inside, on images as their distributions publish them.
 #
-# Node links libatomic there, and most images lack it.
+# Node links libatomic there, and most images lack it. Containers can also have read-only
+# files, where a program that unpacks its Node finds no folder for it.
 #
 # Usage: run.sh <nub> <nub-launcher>
 set -euo pipefail
@@ -31,7 +32,7 @@ has() {
 }
 
 WITHOUT=debian:stable-slim WITH=node:26-slim
-OWN='"library":"/cache/nub/' SYSTEM='"library":"/usr/lib/'
+OWN='"memory":false,"library":"/cache/nub/' SYSTEM='"memory":false,"library":"/usr/lib/'
 NAME="stock-linux-$$"
 CACHE=(-v "$NAME:/cache" -e XDG_CACHE_HOME=/cache)
 trap 'docker volume rm "$NAME" > /dev/null; docker rmi -f "$NAME" > /dev/null 2>&1' EXIT
@@ -39,6 +40,19 @@ trap 'docker volume rm "$NAME" > /dev/null; docker rmi -f "$NAME" > /dev/null 2>
 has "an image without libatomic" "$OWN" "${CACHE[@]}" "$WITHOUT" /app
 has "an image with it, and the same cache" "$SYSTEM" "${CACHE[@]}" "$WITH" /app
 has "the first image again" "$OWN" "${CACHE[@]}" "$WITHOUT" /app
+has "no folder for Node" '"memory":true,"library":"/usr/lib/' --read-only "$WITH" /app
+has "a /tmp without programs" '"memory":true,"library":"/usr/lib/' --read-only --tmpfs /tmp "$WITH" /app
+has "a /tmp too small for Node" '"memory":true,"library":"/usr/lib/' --read-only --tmpfs /tmp:exec,size=64m "$WITH" /app
+
+# Where memory doesn't do either, the program says so, and what does.
+for case in "memory limit:-m 200m $WITH" "no libatomic.so.1:$WITHOUT"; do
+  # shellcheck disable=SC2086
+  out="$(docker run --rm --read-only -v "$WORK/app:/app:ro" ${case#*:} /app 2>&1)" && { echo "FAIL: ran with ${case#*:}"; exit 1; }
+  case "$out" in
+    *"${case%%:*}"*"while building the image"*"--target 24"*) echo "ok: the message with ${case#*:}" ;;
+    *) printf 'FAIL: the message with %s\n%s\n' "${case#*:}" "$out"; exit 1 ;;
+  esac
+done
 
 # A program that gives up root's rights stays one file, which every user can read.
 "$NUB" compile "$HERE/drop-root.mjs" --target 26 --out drop-root 2>&1 | tee build.txt
