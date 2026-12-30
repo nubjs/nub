@@ -31,22 +31,28 @@ fn unique_test_cache() -> PathBuf {
     scratch::dir().join(N.fetch_add(1, Ordering::Relaxed).to_string())
 }
 
-/// A link to a directory, as an isolated install makes one: a junction, which needs no
-/// privilege and holds a full path.
-#[cfg(all(windows, feature = "compile"))]
+/// A link to a directory, as an isolated install makes one: a symlink whose `target` starts
+/// from the link's own folder, or on Windows a junction, which needs no privilege and holds
+/// a full path.
+#[cfg(feature = "compile")]
 fn link_dir(target: &str, link: &Path) {
-    use std::os::windows::process::CommandExt;
-    let full = |path: &Path| std::path::absolute(path).unwrap().display().to_string();
-    let target = full(&link.parent().unwrap().join(target));
-    let made = scratch::command("cmd")
-        .raw_arg(format!("/c mklink /J \"{}\" \"{target}\"", full(link)))
-        .output()
-        .expect("spawn cmd");
-    assert!(
-        made.status.success(),
-        "mklink: {}",
-        String::from_utf8_lossy(&made.stderr)
-    );
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).expect("make a symlink");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let full = |path: &Path| std::path::absolute(path).unwrap().display().to_string();
+        let target = full(&link.parent().unwrap().join(target));
+        let made = scratch::command("cmd")
+            .raw_arg(format!("/c mklink /J \"{}\" \"{target}\"", full(link)))
+            .output()
+            .expect("spawn cmd");
+        assert!(
+            made.status.success(),
+            "mklink: {}",
+            String::from_utf8_lossy(&made.stderr)
+        );
+    }
 }
 
 fn run_nub_with_env(fixture: &str, file: &str, env: &[(&str, &str)]) -> (String, String, i32) {
@@ -1252,7 +1258,7 @@ fn compile_resolves_commonjs_requires_of_esm() {
 /// package is a symlink into `.store/`, and its dependencies are reachable only
 /// from its real directory. A CommonJS host and an ESM host, because each format
 /// is a separate bundle.
-#[cfg(all(feature = "compile", unix))]
+#[cfg(feature = "compile")]
 #[test]
 fn an_unbundled_packages_dependencies_are_bundled_with_their_exports_intact() {
     let runtime = compile_test_runtime();
@@ -1306,18 +1312,16 @@ fn an_unbundled_packages_dependencies_are_bundled_with_their_exports_intact() {
         if isolated {
             for (host, dep) in [("cjs-host", "tree"), ("esm-host", "hooks")] {
                 let store = format!(".store/{host}@1.0.0/node_modules");
-                std::os::unix::fs::symlink(format!("{store}/{host}"), modules.join(host)).unwrap();
-                std::os::unix::fs::symlink(
-                    format!("../../{dep}@1.0.0/node_modules/{dep}"),
-                    modules.join(format!("{store}/{dep}")),
-                )
-                .unwrap();
+                link_dir(&format!("{store}/{host}"), &modules.join(host));
+                link_dir(
+                    &format!("../../{dep}@1.0.0/node_modules/{dep}"),
+                    &modules.join(format!("{store}/{dep}")),
+                );
             }
-            std::os::unix::fs::symlink(
+            link_dir(
                 "../../leaf@1.0.0/node_modules/leaf",
-                modules.join(".store/tree@1.0.0/node_modules/leaf"),
-            )
-            .unwrap();
+                &modules.join(".store/tree@1.0.0/node_modules/leaf"),
+            );
         }
         let entry = work.join("app.mjs");
         std::fs::write(
@@ -1361,7 +1365,7 @@ fn an_unbundled_packages_dependencies_are_bundled_with_their_exports_intact() {
                 if path.is_dir() {
                     dirs.push(path);
                 } else {
-                    shipped.push(path.to_string_lossy().into_owned());
+                    shipped.push(path.to_string_lossy().replace('\\', "/"));
                 }
             }
         }
@@ -1722,10 +1726,10 @@ fn an_unbundled_flag_covers_the_subpaths_of_its_package() {
 
 /// The files of one installed package. A dependency spelled `peer:<name>` goes in
 /// `peerDependencies`, and an empty body returns the package's name and version.
-#[cfg(all(feature = "compile", unix))]
+#[cfg(feature = "compile")]
 type FixtureTree = Vec<(String, String)>;
 
-#[cfg(all(feature = "compile", unix))]
+#[cfg(feature = "compile")]
 fn fixture_package(at: &str, version: &str, deps: &[&str], body: &str) -> FixtureTree {
     let name = at.rsplit_once("node_modules/").map_or(at, |(_, name)| name);
     let field = |peer: bool| {
@@ -1753,7 +1757,7 @@ fn fixture_package(at: &str, version: &str, deps: &[&str], body: &str) -> Fixtur
         (format!("{at}/index.js"), body),
     ]
 }
-#[cfg(all(feature = "compile", unix))]
+#[cfg(feature = "compile")]
 fn fixture_store(version: &str, name: &str) -> String {
     format!("node_modules/.store/{name}@{version}/node_modules/{name}")
 }
@@ -1762,7 +1766,7 @@ fn fixture_store(version: &str, name: &str) -> String {
 /// deployment tree with the source tree gone, and each plugin says which copy it is.
 /// A copy installed at build time must not travel: it is the one the program would
 /// silently run instead of the deployment's.
-#[cfg(all(feature = "compile", unix))]
+#[cfg(feature = "compile")]
 #[test]
 fn an_external_answers_from_the_launch_tree_wherever_its_importer_ships() {
     let pkg = fixture_package;
@@ -2150,7 +2154,7 @@ fn an_external_answers_from_the_launch_tree_wherever_its_importer_ships() {
         for (path, target) in links {
             let path = source.join(path);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::os::unix::fs::symlink(target, path).unwrap();
+            link_dir(target, &path);
         }
         let entry_path = source.join(cwd).join(entry_at);
         std::fs::create_dir_all(entry_path.parent().unwrap()).unwrap();
@@ -2204,7 +2208,7 @@ fn an_external_answers_from_the_launch_tree_wherever_its_importer_ships() {
                 let text = std::fs::read(&path).unwrap_or_default();
                 let text = String::from_utf8_lossy(&text);
                 assert!(
-                    !path.to_string_lossy().contains("/plugin/")
+                    !path.iter().any(|part| part == "plugin")
                         && !text.contains("plugin from build time"),
                     "{case}: a copy of the plugin shipped at {}",
                     path.display()
@@ -2215,13 +2219,15 @@ fn an_external_answers_from_the_launch_tree_wherever_its_importer_ships() {
                     .file_name()
                     .is_some_and(|name| name == "__nub_external.mjs")
                 {
-                    let machine = scratch::dir().to_string_lossy().into_owned();
+                    // By the name of its last folder, which no spelling of the path changes.
+                    let machine = scratch::dir();
+                    let machine = machine.file_name().unwrap().to_string_lossy();
                     assert!(
-                        !text.contains(&machine),
+                        !text.contains(&*machine),
                         "{case}: the hook names {machine}, a path on the building machine"
                     );
                     assert!(
-                        !text.contains("store/v1"),
+                        !text.replace(r"\\", "/").contains("store/v1"),
                         "{case}: the hook names a store outside the project"
                     );
                 }
@@ -2263,7 +2269,7 @@ fn an_external_answers_from_the_launch_tree_wherever_its_importer_ships() {
 /// Node confirms the expected line before the compiler gets a say. The refusals are
 /// layouts that cannot serve both callers, where the alternative is a binary that loads
 /// the wrong one without a word.
-#[cfg(all(feature = "compile", unix))]
+#[cfg(feature = "compile")]
 #[test]
 fn a_compiled_closure_loads_the_installs_its_packages_resolve() {
     let (pkg, store) = (fixture_package, fixture_store);
@@ -3042,7 +3048,7 @@ fn a_compiled_closure_loads_the_installs_its_packages_resolve() {
         for (path, target) in links {
             let path = work.join(path);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::os::unix::fs::symlink(target, path).unwrap();
+            link_dir(&target, &path);
         }
         let source = work.join("app.mjs");
         std::fs::write(&source, entry).unwrap();

@@ -10467,7 +10467,7 @@ mod tests {
         let imports = "import { fileURLToPath, pathToFileURL } from 'node:url';\n\
                        import { realpathSync } from 'node:fs';\n";
         let is_main = "const isMain = (at) => fileURLToPath(at) === process.argv[1];";
-        let checks = [
+        let mut checks = vec![
             "import.meta.url === pathToFileURL(process.argv[1]).href",
             "fileURLToPath(import.meta.url) === realpathSync(process.argv[1])",
             "import.meta.filename === process.argv[1]",
@@ -10477,7 +10477,11 @@ mod tests {
             "import.meta.main && import.meta.filename === process.argv[1]",
             "isMain(import.meta.url)",
         ];
-        let dir = std::fs::canonicalize(fixture_dir("program-path")).unwrap();
+        // A Windows path is not the end of its URL, so Node says no to these two there.
+        if cfg!(windows) {
+            checks.retain(|check| !check.contains("file://") && !check.contains("pathname"));
+        }
+        let dir = canonicalize(&fixture_dir("program-path")).unwrap();
         std::fs::write(dir.join("package.json"), "{}").unwrap();
         std::fs::create_dir_all(dir.join("lib")).unwrap();
         let ask = |mark: &str| -> String {
