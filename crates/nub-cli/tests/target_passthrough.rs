@@ -159,6 +159,68 @@ fn run_and_exec_keep_post_target_dashdash_like_pnpm() {
     }
 }
 
+/// A file name can hold any bytes, so `nub app.js *` types arguments that aren't UTF-8. What
+/// Node shows a program has replacement characters, so this reads the process's own line.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_argument_that_is_not_utf8_reaches_the_program_byte_for_byte() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let dir = scratch::dir().join("nub-ttph-bytes");
+    let bin = dir.join("node_modules/.bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let show = "const line = require('fs').readFileSync('/proc/self/cmdline');\n\
+        console.log(line.subarray(line.lastIndexOf(0, -2) + 1, -1).toString('hex'));\n";
+    std::fs::write(dir.join("show.js"), show).unwrap();
+    let script = format!("#!/usr/bin/env node\n{show}");
+    nub_core::test_support::write_executable(&bin.join("show"), &script);
+    std::fs::write(
+        dir.join("package.json"),
+        r#"{ "scripts": { "show": "node show.js" } }"#,
+    )
+    .unwrap();
+    let odd = std::ffi::OsStr::from_bytes(b"it's \xff");
+    // `nubx` is Nub by another name.
+    let nubx = dir.join("nubx");
+    std::os::unix::fs::symlink(scratch::nub_binary(), &nubx).unwrap();
+    let run = |program: &Path, line: &[&str]| {
+        scratch::command(program)
+            .args(line)
+            .arg(odd)
+            .current_dir(&dir)
+            .output()
+            .expect("spawn nub")
+    };
+    let nub = scratch::nub_binary();
+    for (program, line) in [
+        (&nub, &["show.js"][..]),
+        (&nub, &["--node", "show.js"]),
+        (&nub, &["run", "show"]),
+        (&nub, &["-s", "run", "show"]),
+        (&nub, &["exec", "show"]),
+        (&nub, &["dlx", "show"]),
+        (&nubx, &["show"]),
+    ] {
+        let out = run(program, line);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(
+            stdout.lines().last(),
+            Some("6974277320ff"),
+            "{program:?} {line:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // Nub refuses one of its own: with a replacement character it names another package or path.
+    for line in [&["add"][..], &["--cwd"], &["--env-file"]] {
+        let out = run(&nub, line);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{line:?}: {stderr}");
+        assert!(stderr.contains("is not valid UTF-8"), "{line:?}: {stderr}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The target boundary is resolved correctly before the passthrough suffix
 /// begins — consumed/`=`-joined runner flags and value flags whose value looks
 /// like the target don't shift where forwarding starts.

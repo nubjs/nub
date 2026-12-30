@@ -1,7 +1,23 @@
 //! Node's own command-line grammar, as far as nub reads a user's Node argv: where
 //! Node's options end and the entry begins, and the mode spellings nub hands on.
 
+use std::ffi::{OsStr, OsString};
+
 use super::spawn::{node_options_token, option_name, parse_node_options};
+
+/// A word of a command line. An argument for a program stays an `OsString`, as it was typed.
+pub trait Arg: Clone + From<String> + AsRef<OsStr> {}
+
+impl<T: Clone + From<String> + AsRef<OsStr>> Arg for T {}
+
+/// The words of a command line for nub to read. One that isn't UTF-8 has replacement
+/// characters, as in Node's `process.argv`, so what a program gets is never made of these.
+pub fn text(words: &[impl AsRef<OsStr>]) -> Vec<String> {
+    words
+        .iter()
+        .map(|word| word.as_ref().to_string_lossy().into_owned())
+        .collect()
+}
 
 /// Every Node option that takes a value, under each name Node accepts for it, so a
 /// separate value is never mistaken for the entry. The union of each release's own
@@ -158,15 +174,16 @@ pub fn leading_options(args: &[String]) -> &[String] {
 /// skips the tests instead. Rewritten here, where every Node nub launches gets its
 /// argv, the mode stays out of every child on every release, and the launched process
 /// runs in the mode it would have.
-pub fn child_safe_modes(args: &[String]) -> Vec<String> {
-    let end = options_end(args);
+pub fn child_safe_modes(args: &[OsString]) -> Vec<OsString> {
+    let read = text(args);
+    let end = options_end(&read);
     let mut out = args.to_vec();
     let mut at = 0;
     while at < end {
-        if let Some(spelling) = filtered_spelling(&args[at]) {
-            out[at] = spelling;
+        if let Some(spelling) = filtered_spelling(&read[at]) {
+            out[at] = spelling.into();
         }
-        at += option_width(args, at);
+        at += option_width(&read, at);
     }
     out
 }
@@ -298,6 +315,10 @@ mod tests {
         tokens.iter().map(|token| token.to_string()).collect()
     }
 
+    fn typed(tokens: &[&str]) -> Vec<OsString> {
+        tokens.iter().map(OsString::from).collect()
+    }
+
     #[test]
     fn valued_mode_flags_among_nodes_options_are_spelled_bare() {
         let rewrites = [
@@ -320,7 +341,7 @@ mod tests {
             ),
         ];
         for (input, want) in rewrites {
-            assert_eq!(child_safe_modes(&argv(input)), argv(want), "{input:?}");
+            assert_eq!(child_safe_modes(&typed(input)), typed(want), "{input:?}");
         }
     }
 
@@ -334,7 +355,7 @@ mod tests {
             // Other options that merely start the same way, and the negations.
             &["--test-only=1", "--watch-path=src", "--no-test=1", "a.js"][..],
         ] {
-            assert_eq!(child_safe_modes(&argv(input)), argv(input), "{input:?}");
+            assert_eq!(child_safe_modes(&typed(input)), typed(input), "{input:?}");
         }
     }
 

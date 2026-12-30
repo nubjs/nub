@@ -11,6 +11,7 @@
 
 use std::path::Path;
 
+use nub_core::node::argv::{Arg, text};
 use usage_rs::argv::{Command, Flag};
 
 use crate::cli::{Cli, GROUPS, SUBCOMMANDS};
@@ -101,15 +102,16 @@ fn is_command(word: &str) -> bool {
     SUBCOMMANDS.contains(&word) || lookup_verb(word).is_some()
 }
 
-/// `args` with the command ahead of the options written before it, or `None` for
+/// `words` with the command ahead of the options written before it, or `None` for
 /// a line that stays as it is: it starts with its command, has none, or is Node's.
-pub(crate) fn command_first(args: &[String]) -> Option<Vec<String>> {
+pub(crate) fn command_first<A: Arg>(words: &[A]) -> Option<Vec<A>> {
+    let args = text(words);
     if !args.first()?.starts_with('-') {
         return None;
     }
     let mut readings = (1..args.len())
         .filter(|&at| is_command(&args[at]))
-        .filter_map(|at| lead_with(args, at));
+        .filter_map(|at| lead_with(words, &args, at));
     let first = readings.next()?;
     // `--workspace` takes a value for `run` and none for `add`, so in `--workspace
     // add run build` both words can be the command. `add` is the value there.
@@ -125,10 +127,8 @@ pub(crate) fn script_place(args: &[String]) -> Option<ScriptPlace> {
     let (at, reading) = (1..args.len())
         .filter(|&at| !args[at].starts_with('-'))
         .find_map(|at| {
-            Some((
-                at,
-                lead_with(&[&args[..at], &run, &args[at..]].concat(), at)?,
-            ))
+            let line = [&args[..at], &run, &args[at..]].concat();
+            Some((at, lead_with(&line, &line, at)?))
         })?;
     let name = &args[at];
     let path = Path::new(name);
@@ -156,17 +156,17 @@ pub(crate) struct ScriptPlace {
     pub(crate) dir: String,
 }
 
-struct Reading {
+struct Reading<A> {
     /// The command first, or `None` when the line stays as it is.
-    line: Option<Vec<String>>,
+    line: Option<Vec<A>>,
     cwd: Option<String>,
     /// Whether the command lacks one of the options.
     unknown: bool,
 }
 
-/// `args` read with the word at `at` as the command. `None` when it can't be: a
-/// word before it is no option, or it is the value of one.
-fn lead_with(args: &[String], at: usize) -> Option<Reading> {
+/// `words`, whose text is `args`, read with the word at `at` as the command. `None` when it
+/// can't be: a word before it is no option, or it is the value of one.
+fn lead_with<A: Arg>(words: &[A], args: &[String], at: usize) -> Option<Reading<A>> {
     let (flags, end) = scope(args, at);
     // The options the scan reads stay ahead, in between the ones that move.
     let (mut ahead, mut moved) = (Vec::new(), Vec::new());
@@ -190,9 +190,12 @@ fn lead_with(args: &[String], at: usize) -> Option<Reading> {
             return None;
         }
         if matches!(name, "-C" | "--dir") {
-            let dir = value.unwrap_or(&args[i + 1]);
-            ahead.extend(["--cwd".to_string(), dir.to_string()]);
-            (cwd, has_dir) = (Some(dir), true);
+            let typed = match value {
+                Some(dir) => dir.to_string().into(),
+                None => words[i + 1].clone(),
+            };
+            ahead.extend(["--cwd".to_string().into(), typed]);
+            (cwd, has_dir) = (value.or(Some(&args[i + 1])), true);
             i += if value.is_some() { 1 } else { 2 };
             continue;
         }
@@ -215,7 +218,7 @@ fn lead_with(args: &[String], at: usize) -> Option<Reading> {
             if option == OwnOption::Cwd {
                 cwd = value.or(Some(&args[end - 1]));
             }
-            ahead.extend_from_slice(&args[i..end]);
+            ahead.extend_from_slice(&words[i..end]);
             i = end;
             continue;
         }
@@ -232,7 +235,7 @@ fn lead_with(args: &[String], at: usize) -> Option<Reading> {
         {
             width = 2;
         }
-        moved.extend_from_slice(&args[i..i + width]);
+        moved.extend_from_slice(&words[i..i + width]);
         i += width;
     }
     if i > at {
@@ -246,7 +249,7 @@ fn lead_with(args: &[String], at: usize) -> Option<Reading> {
         names_a_file(&path) || (path.is_dir() && args[..at].iter().any(|word| word == "--test"))
     };
     let stays = (moved.is_empty() && !has_dir) || (unknown && node_runs_it());
-    let line = (!stays).then(|| [&ahead, &args[at..end], &moved, &args[end..]].concat());
+    let line = (!stays).then(|| [&ahead, &words[at..end], &moved, &words[end..]].concat());
     let cwd = cwd.map(str::to_string);
     Some(Reading { line, cwd, unknown })
 }

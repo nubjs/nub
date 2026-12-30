@@ -1,4 +1,5 @@
 use super::dlx::{self, DlxArgs};
+use std::ffi::OsString;
 
 #[derive(Debug, usage_rs::Args)]
 // Same contract as dlx: every positional after <TEMPLATE> is forwarded
@@ -18,7 +19,7 @@ pub struct CreateArgs {
     /// The first positional is the template; the rest are forwarded
     /// verbatim to `create-<template>`.
     #[usage(arg, name = "TEMPLATE", double_dash = "automatic")]
-    pub params: Vec<String>,
+    pub params: Vec<OsString>,
     #[usage(flatten)]
     pub network: crate::cli_args::NetworkArgs,
 }
@@ -35,16 +36,20 @@ pub async fn run(args: CreateArgs) -> miette::Result<Option<i32>> {
     // Bare `aube create` or `aube create --help` / `-h` prints aube's
     // help for the subcommand. Once a template is present, any further
     // flags (including `--help`) belong to the scaffold binary.
-    let first = params.first().map(String::as_str);
-    if matches!(first, None | Some("--help" | "-h")) {
+    let asks_for_help = params
+        .first()
+        .is_none_or(|word| word == "--help" || word == "-h");
+    if asks_for_help {
         crate::print_subcommand_help("create")?;
         return Ok(None);
     }
 
     let (template, rest) = params.split_first().expect("checked non-empty above");
-    let create_package = convert_to_create_name(template);
+    let template = template
+        .to_str()
+        .ok_or_else(|| miette::miette!("create: '{}' is not valid UTF-8", template.display()))?;
     let mut dlx_params = Vec::with_capacity(rest.len() + 1);
-    dlx_params.push(create_package);
+    dlx_params.push(convert_to_create_name(template).into());
     dlx_params.extend(rest.iter().cloned());
     dlx::run(DlxArgs {
         params: dlx_params,

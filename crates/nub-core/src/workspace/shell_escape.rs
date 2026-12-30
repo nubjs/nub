@@ -13,7 +13,7 @@
 //! The npm algorithm is stable (identical across the npm in `.repos/node` and
 //! npm 11.9.0). Do not "improve" it — divergence is the bug.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 
 /// POSIX `sh -c` single-argument escape. An argument with no shell-special
 /// character is returned unchanged (so plain words and `--flags` are untouched);
@@ -160,21 +160,43 @@ fn caret_escape(s: &str) -> String {
 /// (issue #146). With no args the body is returned unchanged.
 ///
 /// `is_cmd` says that the shell is Windows' `cmd`, and `path` is the script's `PATH`.
-pub fn splice_args(body: &str, args: &[String], is_cmd: bool, path: &OsStr) -> String {
+pub fn splice_args(body: &str, args: &[OsString], is_cmd: bool, path: &OsStr) -> OsString {
+    let mut full = OsString::from(body);
     if args.is_empty() {
-        return body.to_string();
+        return full;
     }
     let double_escape = is_cmd && starts_batch_file(body, path);
-    let mut full = body.to_string();
     for arg in args {
-        full.push(' ');
-        if is_cmd {
-            full.push_str(&cmd(arg, double_escape));
-        } else {
-            full.push_str(&sh(arg));
+        full.push(" ");
+        #[cfg(unix)]
+        if !is_cmd && arg.to_str().is_none() {
+            full.push(sh_bytes(arg));
+            continue;
         }
+        let arg = arg.to_string_lossy();
+        full.push(if is_cmd {
+            cmd(&arg, double_escape)
+        } else {
+            sh(&arg)
+        });
     }
     full
+}
+
+/// [`sh`] for an argument that isn't UTF-8, which the shell hands on byte for byte.
+#[cfg(unix)]
+fn sh_bytes(arg: &OsStr) -> OsString {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+    let mut quoted = vec![b'\''];
+    for &byte in arg.as_bytes() {
+        match byte {
+            b'\'' => quoted.extend(br"'\''"),
+            _ => quoted.push(byte),
+        }
+    }
+    quoted.push(b'\'');
+    OsString::from_vec(quoted)
 }
 
 /// A command for somebody to copy into their own shell: `program`, and each of `args` as
@@ -326,7 +348,7 @@ mod tests {
     fn splice_args_matches_the_executed_command() {
         // No args → the body is returned verbatim (the common `nub run build` case).
         let splice = |body: &str, args: &[&str], is_cmd| {
-            let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+            let args: Vec<OsString> = args.iter().map(OsString::from).collect();
             splice_args(body, &args, is_cmd, OsStr::new(""))
         };
         assert_eq!(splice("jest --ci", &[], false), "jest --ci");
@@ -339,5 +361,18 @@ mod tests {
         // A cmd.exe shell selects caret/quote escaping instead.
         assert_eq!(splice("jest", &["a b"], true), "jest ^\"a^ b^\"");
         assert_eq!(splice("jest.cmd", &["a&b"], true), "jest.cmd a^^^&b");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_argument_that_is_not_utf8_reaches_the_shell_byte_for_byte() {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let arg = OsString::from_vec(b"it's\xff $x".to_vec());
+        let line = splice_args("echo", &[arg], false, OsStr::new(""));
+        assert_eq!(line.as_bytes(), b"echo 'it'\\''s\xff $x'");
+        // `cmd` has no such quotes, so an argument it can only get as text is escaped as text.
+        let arg = OsString::from_vec(b"a\xff&b".to_vec());
+        let line = splice_args("echo", &[arg], true, OsStr::new(""));
+        assert_eq!(line, "echo a\u{fffd}^&b");
     }
 }

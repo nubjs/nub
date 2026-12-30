@@ -117,6 +117,7 @@
 //!   stable `ERR_AUBE_OUTDATED_LOCKFILE` diagnostic code; the old message
 //!   substring backstop is gone.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -128,6 +129,7 @@ use aube::diagnostic::IntoDiagnostic as _;
 use aube_lockfile::LockfileKind;
 use aube_workspace::selector::EffectiveFilter;
 use miette::{WrapErr as _, miette};
+use nub_core::node::argv::{Arg, text};
 
 use super::min_release_age::{AgeGateFlags, HiddenAgeGateFlags, ResolveAgeFlags};
 use super::platform_flags::{HiddenPlatformFlags, PlatformFlags};
@@ -157,8 +159,7 @@ pub(crate) fn run_verb(
         "unlink" => run_unlink(typed, args),
         "approve-builds" => run_approve_builds(typed, args),
         "ignored-builds" => run_ignored_builds(typed, args),
-        "dlx" => run_dlx(typed, args),
-        "create" => run_create(typed, args),
+        "dlx" | "create" => run_tool(spec, typed, args),
         "patch" => run_patch(typed, args),
         "patch-commit" => run_patch_commit(typed, args),
         "patch-remove" => run_patch_remove(typed, args),
@@ -998,7 +999,8 @@ fn dlx_separate_value_flags() -> &'static [String] {
 /// the fetched tool's and forwards verbatim — the three-position rule
 /// `split_subcommand_argv` already applies to `nubx`, this command's other
 /// spelling.
-fn take_dlx_node_flag(args: &[String]) -> (bool, Vec<String>) {
+fn take_dlx_node_flag<A: Arg>(words: &[A]) -> (bool, Vec<A>) {
+    let args = text(words);
     let mut compat = false;
     let mut kept = Vec::with_capacity(args.len());
     let mut i = 0;
@@ -1012,18 +1014,27 @@ fn take_dlx_node_flag(args: &[String]) -> (bool, Vec<String>) {
         if !arg.starts_with('-') || arg == "--" {
             break;
         }
-        kept.push(arg.clone());
+        kept.push(words[i].clone());
         i += 1;
         if dlx_separate_value_flags().contains(arg) && i < args.len() {
-            kept.push(args[i].clone());
+            kept.push(words[i].clone());
             i += 1;
         }
     }
-    kept.extend(args[i..].iter().cloned());
+    kept.extend(words[i..].iter().cloned());
     (compat, kept)
 }
 
-fn run_dlx(typed: &str, args: &[String]) -> Result<i32> {
+/// The verbs whose arguments go to a program ([`super::VerbSpec::runs_a_tool`]).
+pub(crate) fn run_tool(spec: &VerbSpec, typed: &str, args: &[impl Arg]) -> Result<i32> {
+    match spec.canonical {
+        "dlx" => run_dlx(typed, args),
+        "create" => run_create(typed, args),
+        other => unreachable!("`{other}` starts no program"),
+    }
+}
+
+fn run_dlx(typed: &str, args: &[impl Arg]) -> Result<i32> {
     // `nub --node dlx <tool>` and `nub dlx --node <tool>` both land here as
     // `--node` in the flag region: `leading::command_first` moves an
     // option written before the verb to just after it.
@@ -1034,7 +1045,7 @@ fn run_dlx(typed: &str, args: &[String]) -> Result<i32> {
     // help. Render nub's own (the same surface we just parsed), rewritten.
     if verb.package.is_empty()
         && matches!(
-            verb.params.first().map(String::as_str),
+            text(&verb.params).first().map(String::as_str),
             None | Some("--help" | "-h")
         )
     {
@@ -1087,7 +1098,7 @@ fn run_dlx(typed: &str, args: &[String]) -> Result<i32> {
 /// run-grant that activates if the name is later (maliciously) published.
 pub fn run_dlx_for_nubx(
     bin: &str,
-    args: &[String],
+    args: &[OsString],
     flags: &crate::cli::NubxDlxFlags,
     compat_mode: bool,
 ) -> Result<(i32, bool)> {
@@ -1123,11 +1134,11 @@ pub fn run_dlx_for_nubx(
 /// they stay at their safe defaults — matching `npx <tool> [args]`.
 fn nubx_dlx_args(
     bin: &str,
-    args: &[String],
+    args: &[OsString],
     flags: &crate::cli::NubxDlxFlags,
 ) -> aube::commands::dlx::DlxArgs {
     let mut params = Vec::with_capacity(args.len() + 1);
-    params.push(bin.to_string());
+    params.push(OsString::from(bin));
     params.extend(args.iter().cloned());
     aube::commands::dlx::DlxArgs {
         params,
@@ -1140,7 +1151,7 @@ fn nubx_dlx_args(
     }
 }
 
-fn run_create(typed: &str, args: &[String]) -> Result<i32> {
+fn run_create(typed: &str, args: &[impl Arg]) -> Result<i32> {
     let (globals, verb) = parse_or_return!(CreateCli, typed, args);
     // Bare `nub create` / leading `--help`: the engine's internal help path
     // prints aube's own CLI help (CreateArgs collapses the template into a
@@ -1148,7 +1159,7 @@ fn run_create(typed: &str, args: &[String]) -> Result<i32> {
     // settles it). Render nub's own surface instead, rewritten — same shape
     // as dlx.
     if matches!(
-        verb.params.first().map(String::as_str),
+        text(&verb.params).first().map(String::as_str),
         None | Some("--help" | "-h")
     ) {
         println!("{}", CreateCli::long_help(&format!("nub {typed}")));

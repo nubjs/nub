@@ -1,6 +1,7 @@
 use super::ensure_installed_in;
 use crate::diagnostic::IntoDiagnostic;
 use miette::{Context, miette};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Default, usage_rs::Args)]
@@ -325,7 +326,7 @@ pub(crate) async fn exec_bin_with_env(
     cwd: &Path,
     bin_path: &Path,
     bin: &str,
-    args: &[String],
+    args: &[impl AsRef<OsStr>],
     shell_mode: bool,
     child_env: &std::collections::BTreeMap<String, String>,
 ) -> miette::Result<Option<i32>> {
@@ -362,7 +363,7 @@ async fn exec_bin_with_node_args_and_env(
     cwd: &Path,
     bin_path: &Path,
     bin: &str,
-    args: &[String],
+    args: &[impl AsRef<OsStr>],
     node_args: &[String],
     shell_mode: bool,
     child_env: &std::collections::BTreeMap<String, String>,
@@ -409,7 +410,7 @@ pub(crate) async fn exec_bin_terminal_with_env(
     cwd: &Path,
     bin_path: &Path,
     bin: &str,
-    args: &[String],
+    args: &[impl AsRef<OsStr>],
     shell_mode: bool,
     child_env: &std::collections::BTreeMap<String, String>,
 ) -> miette::Result<Option<i32>> {
@@ -469,7 +470,7 @@ pub(crate) fn build_bin_command(
     cwd: &Path,
     bin_path: &Path,
     bin: &str,
-    args: &[String],
+    args: &[impl AsRef<OsStr>],
     node_args: &[String],
     shell_mode: bool,
     child_env: &std::collections::BTreeMap<String, String>,
@@ -479,7 +480,10 @@ pub(crate) fn build_bin_command(
             cmd
         } else if shell_mode {
             let line = std::iter::once(aube_scripts::shell_quote_arg(bin))
-                .chain(args.iter().map(|arg| aube_scripts::shell_quote_arg(arg)))
+                .chain(
+                    args.iter()
+                        .map(|arg| aube_scripts::shell_quote_arg(&arg.as_ref().to_string_lossy())),
+                )
                 .collect::<Vec<_>>()
                 .join(" ");
             aube_scripts::spawn_shell(&line)
@@ -546,7 +550,7 @@ pub(crate) async fn exec_bin_status_with_node_args(
 /// generated-shim behavior.
 fn resolved_bin_command(
     bin_path: &Path,
-    args: &[String],
+    args: &[impl AsRef<OsStr>],
     node_args: &[String],
 ) -> Option<tokio::process::Command> {
     let target = resolve_bin_target(bin_path);
@@ -936,7 +940,7 @@ mod tests {
         let shim = tmp.path().join("tool");
         std::fs::write(&shim, "#!/bin/sh\n# aube-bin-shim v1 target=pkg/bin.js\n").unwrap();
 
-        assert!(resolved_bin_command(&shim, &[], &[]).is_none());
+        assert!(resolved_bin_command(&shim, &[""; 0], &[]).is_none());
     }
 
     #[test]

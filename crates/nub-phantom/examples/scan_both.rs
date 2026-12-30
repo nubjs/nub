@@ -28,7 +28,7 @@ fn index_of(root: &Path) -> io::Result<Vec<(String, PathBuf)>> {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let root = std::env::args().nth(1).expect("usage: scan_both <dir>");
+    let root = std::env::args_os().nth(1).expect("usage: scan_both <dir>");
     let root = Path::new(&root);
     let extracted = nub_phantom_scan::scan_extracted(root);
     let indexed = nub_phantom_scan::scan_index(&index_of(root)?);
