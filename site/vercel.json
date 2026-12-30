@@ -1,0 +1,4 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "ignoreCommand": "sh ../scripts/skip-vercel-build.sh . ../docs/content ../npm/nub/package.json"
+}
