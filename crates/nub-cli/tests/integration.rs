@@ -3208,6 +3208,76 @@ fn a_compiled_program_is_told_which_files_its_require_will_not_find() {
     }
 }
 
+/// `host` ships unbundled. It lists `driver` only as an optional peer, and doesn't list the
+/// client that was generated for it at all. `orm` is bundled, in the program or for `host`,
+/// and is told which driver to load, so nothing in the source leads to it.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compiled_program_holds_what_its_packages_load_without_a_dependency_on_it() {
+    let files = [
+        (
+            "node_modules/host/package.json",
+            r#"{"name":"host","version":"1.0.0","main":"index.js","dependencies":{"orm":"*"},"peerDependenciesMeta":{"driver":{"optional":true}}}"#,
+        ),
+        (
+            "node_modules/host/index.js",
+            "exports.load = () => require('driver');\n\
+             exports.client = () => require('.host/client/default');\n\
+             exports.orm = () => require('orm')('default');\n",
+        ),
+        (
+            "node_modules/.host/client/package.json",
+            r#"{"name":".host/client","main":"default.js"}"#,
+        ),
+        (
+            "node_modules/.host/client/default.js",
+            "module.exports = 'generated';\n",
+        ),
+        (
+            "node_modules/orm/package.json",
+            r#"{"name":"orm","version":"1.0.0","main":"index.js","peerDependenciesMeta":{"driver":{"optional":true}}}"#,
+        ),
+        (
+            "node_modules/orm/index.js",
+            "const drivers = { default: 'driver' };\n\
+             module.exports = (name) => require(drivers[name]);\n",
+        ),
+        (
+            "node_modules/driver/package.json",
+            r#"{"name":"driver","version":"1.0.0","main":"index.js"}"#,
+        ),
+        (
+            "node_modules/driver/index.js",
+            "module.exports = 'driver';\n",
+        ),
+        (
+            "peer.mjs",
+            "import host from 'host';\nconsole.log(host.load());\n",
+        ),
+        (
+            "generated.mjs",
+            "import host from 'host';\nconsole.log(host.client());\n",
+        ),
+        (
+            "picked.mjs",
+            "import orm from 'orm';\nconsole.log(orm('default'));\n",
+        ),
+        (
+            "picked-for-host.mjs",
+            "import host from 'host';\nconsole.log(host.orm());\n",
+        ),
+    ];
+    let host = &["--unbundled", "host"][..];
+    for (entry, flags, expected) in [
+        ("peer.mjs", host, "driver"),
+        ("generated.mjs", host, "generated"),
+        ("picked.mjs", &[][..], "driver"),
+        ("picked-for-host.mjs", host, "driver"),
+    ] {
+        assert_compiled_prints_what_node_prints(entry, &files, entry, flags, expected);
+    }
+}
+
 /// A pino transport is named by a string and resolved by pino at run time, so no
 /// import reaches it and the bundle alone ships without it. The stand-in `pino`
 /// resolves a target the way the real one does, `createRequire(caller)` from the

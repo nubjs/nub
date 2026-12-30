@@ -8,7 +8,8 @@
 //! Only a path that says it is the package's own counts: it starts with `./` or `../`, in
 //! the call or in the variable the call uses, and leads to something the package ships.
 //! A name that can be anything is mostly a plugin loader the program never uses, such as
-//! the one Express has for view engines.
+//! the one Express has for view engines. It is noted all the same, for a package that lists
+//! what it could load that way: see `NativeAddons::picked_by_name`.
 //!
 //! Asked of the modules that reached the output, after the bundle is made: see
 //! `NativeAddons::plan_survivors`.
@@ -45,6 +46,8 @@ use super::unbundlable::Reason;
 pub struct OwnFiles {
     /// Per module, what it looks for, relative to its package.
     found: Mutex<BTreeMap<String, String>>,
+    /// The modules that `require` a name their source doesn't tell.
+    by_name: Mutex<BTreeSet<String>>,
 }
 
 impl OwnFiles {
@@ -69,6 +72,31 @@ impl OwnFiles {
             })
             .collect()
     }
+
+    /// The packages with a module in `shipped` that loads another by a name that can be
+    /// anything: name and real directory, with all of their modules in `shipped`.
+    pub fn loading_by_name<'m>(
+        &self,
+        shipped: impl Iterator<Item = &'m str> + Clone,
+    ) -> BTreeMap<(String, PathBuf), Vec<&'m str>> {
+        let mut packages = BTreeMap::new();
+        let Ok(by_name) = self.by_name.lock() else {
+            return packages;
+        };
+        for module in shipped.clone().filter(|module| by_name.contains(*module)) {
+            packages.extend(owning_package(module).map(|package| (package, Vec::new())));
+        }
+        if !packages.is_empty() {
+            for module in shipped {
+                if let Some(package) = owning_package(module)
+                    && let Some(modules) = packages.get_mut(&package)
+                {
+                    modules.push(module);
+                }
+            }
+        }
+        packages
+    }
 }
 
 impl Plugin for OwnFiles {
@@ -90,27 +118,65 @@ impl Plugin for OwnFiles {
             ModuleType::Js | ModuleType::Jsx | ModuleType::Ts | ModuleType::Tsx
         ) && may_apply(args.code)
             && let Some((_, root)) = owning_package(args.id)
-            && let Some(file) = own_file(&root, Path::new(clean_url(args.id)), args.code)
-            && let Ok(mut found) = self.found.lock()
+            && let Some(looks) = looks(&root, Path::new(clean_url(args.id)), args.code)
+            && let (Ok(mut found), Ok(mut by_name)) = (self.found.lock(), self.by_name.lock())
         {
-            found.insert(args.id.to_string(), file);
+            found.extend(looks.own_file.map(|file| (args.id.to_string(), file)));
+            by_name.extend(looks.by_name.then(|| args.id.to_string()));
         }
         Ok(None)
     }
 }
 
-/// The cheap reject: most modules hold none of these, and this pass parses.
-fn may_apply(code: &str) -> bool {
-    code.contains("./")
-        && (code.contains(".resolve(")
-            || code.contains("createRequire")
-            || computes_a_name(code, &["require("])
-            || hands_on_require(code))
+/// Whether `source` holds `name` as a value, which it can hand to a `require` that takes
+/// any. The name in a plain `require` or `import` is no such value: the bundler follows it.
+pub fn holds_as_a_value(module: &Path, source: &str, name: &str) -> bool {
+    struct Values<'n> {
+        name: &'n str,
+        found: bool,
+    }
+    impl<'a> Visit<'a> for Values<'_> {
+        fn visit_expression(&mut self, it: &Expression<'a>) {
+            match it {
+                Expression::ImportExpression(_) => {}
+                Expression::CallExpression(call)
+                    if call
+                        .common_js_require()
+                        .is_some_and(|required| required.value == self.name) => {}
+                _ => {
+                    self.found |= static_specifier(it).is_some_and(|value| value == self.name);
+                    walk::walk_expression(self, it);
+                }
+            }
+        }
+    }
+    if !source.contains(name) {
+        return false;
+    }
+    let allocator = Allocator::default();
+    let source_type = SourceType::from_path(module).unwrap_or_else(|_| SourceType::mjs());
+    let mut values = Values { name, found: false };
+    values.visit_program(&Parser::new(&allocator, source, source_type).parse().program);
+    values.found
 }
 
-/// The first thing in its own package that `module` loads by a path the bundler leaves
-/// alone, relative to `package`.
-fn own_file(package: &Path, module: &Path, source: &str) -> Option<String> {
+/// The cheap reject: most modules hold none of these, and this pass parses.
+fn may_apply(code: &str) -> bool {
+    computes_a_name(code, &["require("])
+        || hands_on_require(code)
+        || (code.contains("./") && (code.contains(".resolve(") || code.contains("createRequire")))
+}
+
+/// What a module loads that the bundler leaves alone.
+#[derive(Default)]
+struct Looks {
+    /// The first thing in its own package, relative to that.
+    own_file: Option<String>,
+    /// Something whose name can be anything.
+    by_name: bool,
+}
+
+fn looks(package: &Path, module: &Path, source: &str) -> Option<Looks> {
     let allocator = Allocator::default();
     let source_type = SourceType::from_path(module).unwrap_or_else(|_| SourceType::mjs());
     let parsed = Parser::new(&allocator, source, source_type).parse();
@@ -129,10 +195,10 @@ fn own_file(package: &Path, module: &Path, source: &str) -> Option<String> {
         starts,
         package,
         dir: module.parent()?,
-        found: None,
+        looks: Looks::default(),
     };
     calls.visit_program(&parsed.program);
-    calls.found
+    Some(calls.looks)
 }
 
 /// The fixed text a name starts with, and whether that is all of it.
@@ -193,25 +259,32 @@ struct Calls<'p, 'm, 's> {
     starts: Starts<'m, 's>,
     package: &'p Path,
     dir: &'p Path,
-    found: Option<String>,
+    looks: Looks,
+}
+
+/// What one call loads or looks up without the bundler following it.
+enum Asks {
+    Relative(Start),
+    AnyName,
 }
 
 impl Calls<'_, '_, '_> {
-    /// The relative name this call loads or looks up without the bundler following it.
-    fn asks_for(&self, call: &CallExpression<'_>) -> Option<Start> {
+    fn asks_for(&self, call: &CallExpression<'_>) -> Option<Asks> {
         let [argument] = call.arguments.as_slice() else {
             return None;
         };
         let name = Argument::as_expression(argument)?;
         let makers = self.starts.makers;
-        let asks = match call.callee.get_inner_expression() {
+        let start = || self.starts.of(name).map(Asks::Relative);
+        match call.callee.get_inner_expression() {
             Expression::StaticMemberExpression(member) if member.property.name == "resolve" => {
-                matches!(&member.object, Expression::MetaProperty(meta) if meta.meta.name == "import")
-                    || makers.is_require(&member.object)
+                let resolves = matches!(&member.object, Expression::MetaProperty(meta) if meta.meta.name == "import")
+                    || makers.is_require(&member.object);
+                resolves.then(start).flatten()
             }
-            callee => static_specifier(name).is_none() && makers.is_require(callee),
-        };
-        if asks { self.starts.of(name) } else { None }
+            callee => (static_specifier(name).is_none() && makers.is_require(callee))
+                .then(|| start().unwrap_or(Asks::AnyName)),
+        }
     }
 
     /// What `start` leads to, when the package ships it.
@@ -245,16 +318,33 @@ impl Calls<'_, '_, '_> {
 
 impl<'a> Visit<'a> for Calls<'_, '_, '_> {
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
-        if self.found.is_none() {
-            self.found = self.asks_for(call).and_then(|start| self.shipped(start));
-            walk::walk_call_expression(self, call);
+        match self.asks_for(call) {
+            Some(Asks::Relative(start)) if self.looks.own_file.is_none() => {
+                self.looks.own_file = self.shipped(start);
+            }
+            Some(Asks::AnyName) => self.looks.by_name = true,
+            _ => {}
         }
+        walk::walk_call_expression(self, call);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_is_a_value_unless_a_plain_require_or_import_has_it() {
+        let holds = |source: &str| holds_as_a_value(Path::new("index.js"), source, "driver");
+        assert!(holds("load('driver')"));
+        assert!(holds("const drivers = { a: `driver` }"));
+        assert!(!holds("load('driver-x')"));
+        assert!(!holds(
+            "try { require('driver') } catch { import('driver') }"
+        ));
+        assert!(!holds("import driver from 'driver'; driver()"));
+        assert!(!holds("// needs 'driver'"));
+    }
 
     #[test]
     fn a_name_counts_when_it_leads_to_a_file_of_the_package() {
@@ -292,11 +382,8 @@ mod tests {
             ("((require) => require('./' + name))(load)", None),
             ("path.resolve('./loader.js')", None),
         ] {
-            assert_eq!(
-                own_file(&package, &package.join("lib/index.js"), source).as_deref(),
-                expected,
-                "{source}"
-            );
+            let looks = looks(&package, &package.join("lib/index.js"), source).unwrap();
+            assert_eq!(looks.own_file.as_deref(), expected, "{source}");
         }
     }
 }

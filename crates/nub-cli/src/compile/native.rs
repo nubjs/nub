@@ -608,15 +608,15 @@ impl NativeAddons {
         };
         let seed_at = at
             .unwrap_or_else(|| flattened_root(root_rel).unwrap_or_else(|| payload_path(root_rel)));
-        let mut walk = self.walk_closure(root, anchor, &seed_at, caller, false)?;
-        // A bundled package is placed as if its code had moved, so a closure that
-        // ships as files after all needs walking again: each member now looks up its
-        // dependencies from its own directory.
         let reached = self
             .reached_subpaths
             .lock()
             .map(|reached| reached.clone())
             .unwrap_or_default();
+        let mut walk = self.walk_closure(root, anchor, &seed_at, caller, &reached, false)?;
+        // A bundled package is placed as if its code had moved, so a closure that
+        // ships as files after all needs walking again: each member now looks up its
+        // dependencies from its own directory.
         if !plan_closure(
             &walk.members,
             &self.forced_bundled,
@@ -624,7 +624,7 @@ impl NativeAddons {
             closure,
             payload,
         )? {
-            walk = self.walk_closure(root, anchor, &seed_at, caller, true)?;
+            walk = self.walk_closure(root, anchor, &seed_at, caller, &reached, true)?;
         }
         let Walk {
             members,
@@ -736,6 +736,7 @@ impl NativeAddons {
         anchor: &Path,
         seed_at: &str,
         caller: &str,
+        reached: &BTreeMap<PathBuf, BTreeSet<String>>,
         all_files: bool,
     ) -> Result<Walk> {
         // Each entry is a package's real directory paired with where it lands in
@@ -774,6 +775,7 @@ impl NativeAddons {
         let mut saw_addon = false;
         let mut unloadable: Option<PathBuf> = None;
         let mut members: Vec<Member> = Vec::new();
+        let none = BTreeSet::new();
         while let Some((dir, rel, dependent)) = queue.pop_front() {
             // Keyed on the REAL directory: an isolated store reaches one package
             // through several symlinks, so the paths differ while the package does
@@ -852,7 +854,7 @@ impl NativeAddons {
                 all_files || dependent.is_none() || self.closure_member_ejects(&dir, &manifest);
             members.push(Member {
                 dir: dir.clone(),
-                real: identity,
+                real: identity.clone(),
                 rel: rel.clone(),
                 name: manifest
                     .get("name")
@@ -883,38 +885,34 @@ impl NativeAddons {
             // like any other require. Left out, the package ships and fails at
             // run time on a module the manifest named.
             //
-            // Nothing needs to consult peerDependenciesMeta.optional: an optional
-            // peer that was not installed simply does not resolve, and one that
-            // was is indistinguishable from a required peer at run time.
-            for field in ["dependencies", "optionalDependencies", "peerDependencies"] {
-                let Some(deps) = manifest.get(field).and_then(|v| v.as_object()) else {
+            // An optional peer that was not installed simply does not resolve, and one
+            // that was is indistinguishable from a required peer at run time.
+            //
+            // Resolved from the package's REAL directory. Under an isolated install a
+            // dependency lives beside its dependent inside `.store/`, which is
+            // unreachable by walking up from the symlink the dependent was found through.
+            let mut names = declared(&manifest);
+            if verbatim {
+                let subpaths = reached.get(&identity).unwrap_or(&none);
+                names.extend(undeclared(&identity, &manifest, subpaths));
+            }
+            for name in &names {
+                if self.is_external(name) {
+                    continue;
+                }
+                let Some(next) = resolve_package_root(&identity.join("x"), name) else {
                     continue;
                 };
-                for name in deps.keys() {
-                    if self.is_external(name) {
-                        continue;
-                    }
-                    // Resolved from the package's REAL directory. Under an
-                    // isolated install a dependency lives beside its dependent
-                    // inside `.store/`, which is unreachable by walking up from
-                    // the symlink the dependent was found through.
-                    let Some(next) = std::fs::canonicalize(&dir)
-                        .ok()
-                        .and_then(|real| resolve_package_root(&real.join("x"), name))
-                    else {
-                        continue;
-                    };
-                    let real_rel = next.strip_prefix(anchor).ok().map(payload_path);
-                    let hoisted = self.hoisted.lock().is_ok_and(|hoisted| {
-                        std::fs::canonicalize(&next).is_ok_and(|real| hoisted.contains(&real))
-                    });
-                    let at = if hoisted {
-                        format!("node_modules/{name}")
-                    } else {
-                        placement_for(&context, real_rel.as_deref(), name)
-                    };
-                    queue.push_back((next, at, Some(context.clone())));
-                }
+                let real_rel = next.strip_prefix(anchor).ok().map(payload_path);
+                let hoisted = self.hoisted.lock().is_ok_and(|hoisted| {
+                    std::fs::canonicalize(&next).is_ok_and(|real| hoisted.contains(&real))
+                });
+                let at = if hoisted {
+                    format!("node_modules/{name}")
+                } else {
+                    placement_for(&context, real_rel.as_deref(), name)
+                };
+                queue.push_back((next, at, Some(context.clone())));
             }
         }
         Ok(Walk {
@@ -1182,6 +1180,15 @@ impl NativeAddons {
             .map_err(|_| anyhow::anyhow!("the native-addon seed collector was poisoned"))?
             .clone();
         let mut summaries = BTreeSet::new();
+        let peers = self.picked_by_name(in_bundle.iter().copied());
+        if let Ok(mut unbundled) = self.unbundled.lock() {
+            let held: Vec<PathBuf> = unbundled.keys().map(|root| real_path(root)).collect();
+            for (root, summary) in peers {
+                if !held.contains(&real_path(&root)) {
+                    unbundled.insert(root, summary);
+                }
+            }
+        }
         let selected = Selected {
             roots: self
                 .unbundled
@@ -1204,7 +1211,9 @@ impl NativeAddons {
         let (mut payload, closure_files) = loop {
             let (payload, bundled) = self.plan_closures(&selected, entry, external, shape)?;
             let stranded = payload.stranded_by(&bundled.imports);
-            let look = self.look_beside(bundled.modules.iter().flatten().map(String::as_str));
+            let in_closures = || bundled.modules.iter().flatten().map(String::as_str);
+            let look = self.look_beside(in_closures());
+            let peers = self.picked_by_name(in_closures());
             let twice = self.loaded_twice(in_bundle, &bundled.modules, &payload);
             let shared: BTreeMap<PathBuf, Reason> = twice
                 .iter()
@@ -1224,7 +1233,8 @@ impl NativeAddons {
                     .keys()
                     .chain(twice.keys())
                     .chain(look.keys())
-                    .cloned(),
+                    .cloned()
+                    .chain(peers.keys().map(|root| real_path(root))),
             );
             hoisted.extend(payload.spread_out());
             if known.len() + hoisted.len() == before {
@@ -1307,7 +1317,7 @@ impl NativeAddons {
     /// Only bare specifiers: a relative or absolute request is the application's
     /// own file, and an already-resolved id has no package name to look up.
     fn classify_bare_specifier(&self, specifier: &str, importer: Option<&str>) -> bool {
-        if specifier.starts_with('.') || specifier.starts_with('/') || specifier.contains('\0') {
+        if !super::closure::is_bare(specifier) {
             return false;
         }
         let Some(importer) = importer else {
@@ -1503,6 +1513,59 @@ impl NativeAddons {
             .collect()
     }
 
+    /// The optional peers that bundled `modules` load through a `require` that can be given
+    /// any name, as sequelize loads the driver of the database it is told to use. Each by
+    /// the directory it is found in, with its line for the build's output.
+    ///
+    /// Only optional peers. A package lists one to say that it uses it when it is there,
+    /// and an ordinary dependency no code names is mostly one that is no longer used. And
+    /// only one whose name the package's own code holds: typeorm lists `ts-node`, which is
+    /// installed for the build, and never loads it.
+    fn picked_by_name<'m>(
+        &self,
+        modules: impl Iterator<Item = &'m str> + Clone,
+    ) -> BTreeMap<PathBuf, String> {
+        let mut picked = BTreeMap::new();
+        for ((package, dir), own) in self.own_files.loading_by_name(modules.clone()) {
+            let manifest = read_package_json(&dir).unwrap_or_default();
+            let Some(peers) = manifest["peerDependenciesMeta"].as_object() else {
+                continue;
+            };
+            for (name, peer) in peers {
+                if peer["optional"] != true
+                    || self.is_external(name)
+                    || super::bundle::flagged(&self.forced_bundled, name).is_some()
+                {
+                    continue;
+                }
+                let Some(root) = resolve_package_root(&real_path(&dir).join("x"), name) else {
+                    continue;
+                };
+                let names_it = own.iter().map(|id| Path::new(clean_url(id))).any(|module| {
+                    std::fs::read_to_string(module).is_ok_and(|source| {
+                        super::own_files::holds_as_a_value(module, &source, name)
+                    })
+                });
+                if !names_it {
+                    continue;
+                }
+                let real = real_path(&root);
+                let holds_code = super::unbundlable::loadable_code(&real)
+                    .is_none_or(|code| !code.is_empty())
+                    || first_addon(&real).is_some();
+                let bundled = modules
+                    .clone()
+                    .filter_map(super::absent::owning_package)
+                    .any(|(owner, at)| owner == *name && real_path(&at) == real);
+                if holds_code && !bundled {
+                    let reason = Reason::PickedByName(package.clone()).describe();
+                    picked.insert(root, format!("{name} — {reason}"));
+                }
+            }
+        }
+        picked
+    }
+
     /// Whether a package reached INSIDE an eject closure has to ship verbatim too.
     ///
     /// The same rules that ejected the root, plus two the root can never trip. A
@@ -1538,7 +1601,10 @@ impl NativeAddons {
         }) {
             return true;
         }
-        if first_addon(dir).is_some() {
+        // Node reads no `exports` for a name that starts with a dot, so no stub can stand
+        // in for `.prisma/client`.
+        let installed = super::absent::owning_package(&dir.join("x").to_string_lossy());
+        if installed.is_some_and(|(name, _)| name.starts_with('.')) || first_addon(dir).is_some() {
             return true;
         }
         let Some(code) = crate::compile::unbundlable::loadable_code(dir) else {
@@ -1675,8 +1741,46 @@ struct Selected {
     reached: BTreeSet<String>,
 }
 
+/// `path` with its links resolved, or as it is when it can't be read.
+fn real_path(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
 fn read_package_json(package: &Path) -> Option<serde_json::Value> {
     nub_core::package_json::load(package.join("package.json")).ok()
+}
+
+/// The packages a manifest says its own loads, installed or not. An optional peer can be
+/// in `peerDependenciesMeta` alone: knex and sequelize list their database drivers there.
+fn declared(manifest: &serde_json::Value) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for field in [
+        "dependencies",
+        "optionalDependencies",
+        "peerDependencies",
+        "peerDependenciesMeta",
+    ] {
+        if let Some(listed) = manifest.get(field).and_then(|listed| listed.as_object()) {
+            names.extend(listed.keys().cloned());
+        }
+    }
+    names
+}
+
+/// The installed packages that the code of the one at `dir` names and its manifest does
+/// not. Prisma's client loads the client it generated, `.prisma/client`, that way.
+/// `subpaths` are the files of it that something outside imports.
+fn undeclared(
+    dir: &Path,
+    manifest: &serde_json::Value,
+    subpaths: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let declared = declared(manifest);
+    super::unbundlable::named_packages(dir, manifest, subpaths, |name| {
+        manifest["name"] != name
+            && !declared.iter().any(|declared| declared == name)
+            && resolve_package_root(&dir.join("x"), name).is_some()
+    })
 }
 
 /// The package a module belongs to: the nearest directory whose manifest has a name,
@@ -1735,12 +1839,8 @@ fn same_instance(a: &Path, b: &Path) -> bool {
         if left != right || !same_files(&a, &b) {
             return false;
         }
-        let mut names = BTreeSet::new();
-        for field in ["dependencies", "optionalDependencies", "peerDependencies"] {
-            if let Some(deps) = left.get(field).and_then(|deps| deps.as_object()) {
-                names.extend(deps.keys().cloned());
-            }
-        }
+        let mut names = declared(&left);
+        names.extend(undeclared(&a, &left, &BTreeSet::new()));
         names.iter().all(|name| {
             let from = |dir: &Path| resolve_package_root(&dir.join("x"), name);
             match (from(&a), from(&b)) {
