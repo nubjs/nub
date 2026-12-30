@@ -57,6 +57,7 @@ const RESOLVER_DEPENDENCIES: &[&str] = &[
     "node-pre-gyp",
     "@mapbox/node-pre-gyp",
     "prebuild-install",
+    "require-addon",
     "node-addon-api",
     "nan",
 ];
@@ -1030,9 +1031,17 @@ mod tests {
             "scripts": { "install": "node-gyp rebuild" },
         });
         let isolated_vm = json!({ "name": "isolated-vm", "gypfile": true });
+        let sodium_native = json!({
+            "name": "sodium-native",
+            "dependencies": { "require-addon": "^1.1.0" },
+        });
 
         assert!(matches!(
             classify(&bare(), &bcrypt),
+            Some(Reason::ResolverDependency(_))
+        ));
+        assert!(matches!(
+            classify(&bare(), &sodium_native),
             Some(Reason::ResolverDependency(_))
         ));
         assert_eq!(classify(&bare(), &sharp), Some(Reason::NapiPlatformFan(3)));

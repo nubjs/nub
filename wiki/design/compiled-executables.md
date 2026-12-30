@@ -119,7 +119,7 @@ Nub asks a cheaper question. A package that calls one of those resolvers **decla
 
 | signal | what it means |
 | --- | --- |
-| depends on `node-gyp-build`, `bindings`, `node-pre-gyp`, `@mapbox/node-pre-gyp`, `prebuild-install`, `node-addon-api`, or `nan` | the package locates or compiles native code |
+| depends on `node-gyp-build`, `bindings`, `node-pre-gyp`, `@mapbox/node-pre-gyp`, `prebuild-install`, `require-addon`, `node-addon-api`, or `nan` | the package locates or compiles native code |
 | two or more optional dependencies named after itself plus a platform | a napi-rs package with per-platform binaries |
 | `gypfile`, a `binary` block, or an install-phase script | the package builds a native artifact on install |
 
