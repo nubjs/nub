@@ -26,6 +26,7 @@
 
 mod cache;
 mod hidden;
+mod on_disk;
 mod ui;
 
 use std::borrow::Cow;
@@ -37,6 +38,7 @@ use std::process::{Command, ExitStatus};
 
 use anyhow::{Context, Result, anyhow, bail};
 use nub_core::compile::{self, AppFile, Manifest, PayloadView, Shape, is_safe_relative_name};
+use nub_core::install_lock;
 use nub_core::kept;
 use nub_core::node::{
     discovery, flags, spawn,
@@ -236,7 +238,7 @@ fn launch(view: &PayloadView<'_>, launcher_path: &Path) -> Result<ExitStatus> {
             // half of that probe.
             let resolved = cache::resolve(cache_use, &|dir: &Path| {
                 if external_smol.is_some() {
-                    app_cache_is_ready(view, &app_cache_dir(dir, &view.manifest))
+                    app_is_usable(view, &app_cache_dir(dir, &view.manifest))
                         .then_some(CacheWarm::AppOnly)
                 } else {
                     verify_warm_cache(view, dir).map(CacheWarm::Managed)
@@ -812,12 +814,12 @@ fn verify_warm_cache(view: &PayloadView<'_>, dir: &Path) -> Option<VerifiedWarmC
     }
     // An inline payload has no app directory to verify — its chunks never leave the
     // executable — so the embedded Node is the whole warm check.
-    if !m.inline_app && !app_cache_is_ready(view, &app_dir) {
+    if !m.inline_app && !app_is_usable(view, &app_dir) {
         return None;
     }
 
     let node_dir = node_cache_dir(dir, m);
-    let node_path = if embedded_node_cache_is_ready(m, &node_dir) {
+    let node_path = if embedded_node_is_usable(m, &node_dir) {
         phase("  warm: node cache READY");
         node_dir.join(node_exe_name())
     } else if path_entry_exists(&node_dir) {
@@ -886,6 +888,48 @@ fn embedded_node_cache_is_ready(manifest: &Manifest, cache_dir: &Path) -> bool {
     saw_node && saw_marker
 }
 
+/// [`embedded_node_cache_is_ready`], and no power cut damaged it.
+fn embedded_node_is_usable(manifest: &Manifest, cache_dir: &Path) -> bool {
+    embedded_node_cache_is_ready(manifest, cache_dir)
+        && has_survived(cache_dir, || {
+            let mut hasher = blake3::Hasher::new();
+            let whole = fs::File::open(cache_dir.join(node_exe_name()))
+                .and_then(|node| hasher.update_reader(node).map(drop))
+                .is_ok_and(|()| hasher.finalize().to_hex().as_str() == manifest.node_blake3);
+            if !whole {
+                let _ = fs::remove_file(cache_dir.join(CACHE_COMPLETE_MARKER));
+            }
+            whole
+        })
+}
+
+/// [`app_cache_is_ready`], and no power cut damaged it.
+fn app_is_usable(view: &PayloadView<'_>, cache_dir: &Path) -> bool {
+    app_cache_is_ready(view, cache_dir)
+        && has_survived(cache_dir, || {
+            damaged_app_files(view, cache_dir, true).is_some_and(|files| files.is_empty())
+        })
+}
+
+/// Whether the files in `cache_dir`, which look right without being read, also have their
+/// content. `is_whole` reads them, and is asked only if they may never have reached the disk.
+fn has_survived(cache_dir: &Path, is_whole: impl Fn() -> bool) -> bool {
+    if !on_disk::is_doubtful(cache_dir) {
+        return true;
+    }
+    // One start reads them, and those that wait for it need not.
+    let _lock = lock_cache_publication(cache_dir).ok();
+    if !on_disk::is_doubtful(cache_dir) {
+        return true;
+    }
+    let whole = is_whole();
+    phase_with(|| format!("  read again after a restart: whole = {whole}"));
+    if whole {
+        on_disk::settle(cache_dir);
+    }
+    whole
+}
+
 /// What a staged app file is validated against before publication. Recorded
 /// lengths avoid decompressing the payload a second time for this check.
 enum Extracted<'a> {
@@ -904,7 +948,7 @@ enum Extracted<'a> {
 /// has other dates.
 fn app_cache_is_ready(view: &PayloadView<'_>, cache_dir: &Path) -> bool {
     let dirs = &view.manifest.app_dirs;
-    let ready = damaged_app_files(view, cache_dir).is_some_and(|files| files.is_empty())
+    let ready = damaged_app_files(view, cache_dir, false).is_some_and(|files| files.is_empty())
         && dirs.iter().all(|dir| cache_dir.join(dir).is_dir());
     if !ready {
         phase("  app_cache: NOT READY");
@@ -912,11 +956,13 @@ fn app_cache_is_ready(view: &PayloadView<'_>, cache_dir: &Path) -> bool {
     ready
 }
 
-/// The files of the app at `cache_dir` that have to be written again. `None` where the
-/// directory can't be trusted or was never complete.
+/// The files of the app at `cache_dir` that have to be written again, going by their
+/// content too if `read` says so. `None` where the directory can't be trusted or was never
+/// complete.
 fn damaged_app_files<'v, 'p>(
     view: &'v PayloadView<'p>,
     cache_dir: &Path,
+    read: bool,
 ) -> Option<Vec<&'v AppFile<&'p [u8]>>> {
     if !cache_artifact_directory_is_trusted(cache_dir) || !completion_marker_is_ready(cache_dir) {
         return None;
@@ -938,12 +984,25 @@ fn damaged_app_files<'v, 'p>(
         }
     };
 
+    let mut decoder = match read {
+        true => new_app_decoder(&view.manifest).ok()?,
+        false => None,
+    };
+    let unpacked_at = on_disk::unpacked_at(cache_dir);
+    let mut has_other_content = |file: &AppFile<&[u8]>| {
+        let path = cache_dir.join(&file.name);
+        // A data file that its program wrote to since has content of its own.
+        let is_own = || !app_file_is_code(file) && on_disk::changed_at(&path) > unpacked_at;
+        !app_bytes(&view.manifest, file, decoder.as_mut())
+            .is_ok_and(|bytes| regular_file_matches_bytes(&path, &bytes))
+            && !is_own()
+    };
+
     let fits = app_files_fit(&view.app_files, cache_dir)?;
-    let damaged = view
-        .app_files
-        .iter()
-        .zip(fits)
-        .filter(|(file, fits)| !fits || is_untrusted(file));
+    let damaged =
+        view.app_files.iter().zip(fits).filter(|(file, fits)| {
+            !fits || is_untrusted(file) || (read && has_other_content(file))
+        });
     Some(damaged.map(|(file, _)| file).collect())
 }
 
@@ -1533,9 +1592,8 @@ fn acquire_embedded_node(
     let node_cache = node_cache_dir(base, m);
     let node_bin = node_cache.join(node_exe_name());
 
-    // Warm: this exact embedded Node was fully extracted, published, and still
-    // hashes to the immutable manifest value.
-    if embedded_node_cache_is_ready(m, &node_cache) {
+    // Warm: this exact embedded Node was fully extracted and published.
+    if embedded_node_is_usable(m, &node_cache) {
         return Ok(node_bin);
     }
 
@@ -1550,12 +1608,16 @@ fn acquire_embedded_node(
         }
     }
 
-    // Cold: decompress the embedded blob into the cache, then publish a fully
-    // synced staging tree behind a completion marker.
+    // Cold: decompress the embedded blob into the cache, then publish the staging
+    // tree behind a completion marker.
     if view.node_blob.is_empty() {
         bail!("embed-shape payload is missing its Node blob");
     }
     notice.announce();
+    let _turn = turn_to_unpack(&node_cache, || embedded_node_cache_is_ready(m, &node_cache))?;
+    if embedded_node_is_usable(m, &node_cache) {
+        return Ok(node_bin);
+    }
     let tmp = base.join(unpacked::staging_name(unpacked::COMPILED_NODES));
     let _ = fs::remove_dir_all(&tmp);
     create_staging_dir(&tmp)?;
@@ -1574,10 +1636,8 @@ fn acquire_embedded_node(
         .inspect_err(discard)?;
     phase("      node: decompressed + written");
     set_executable(&tmp_bin).inspect_err(discard)?;
-    kept::sync_file(&tmp_bin).inspect_err(discard)?;
-    phase("      node: chmod + fsync");
 
-    publish_cache_dir(&tmp, &node_cache, |dir| {
+    publish_cache_dir(&tmp, &node_cache, Flush::Noted, |dir| {
         embedded_node_cache_is_ready(m, dir)
     })?;
     phase("      node: published");
@@ -2339,7 +2399,13 @@ fn provision_smol_node(version: &NodeVersion, base: &Path, notice: &FirstRun) ->
             extracted.display()
         );
     }
-    publish_cache_dir(&extracted, &final_dir, smol_node_cache_is_ready).inspect_err(|_| {
+    publish_cache_dir(
+        &extracted,
+        &final_dir,
+        Flush::First,
+        smol_node_cache_is_ready,
+    )
+    .inspect_err(|_| {
         let _ = fs::remove_dir_all(&work);
     })?;
     let _ = fs::remove_dir_all(&work);
@@ -2516,7 +2582,11 @@ fn smol_mirror_base() -> String {
 /// an interrupted one is replaced through the same staged publication as the embedded Node.
 fn ensure_app(view: &PayloadView<'_>, base: &Path) -> Result<PathBuf> {
     let app_dir = app_cache_dir(base, &view.manifest);
-    if app_cache_is_ready(view, &app_dir) || restore_app_files(view, base, &app_dir)? {
+    if app_is_usable(view, &app_dir) {
+        return Ok(app_dir);
+    }
+    let _turn = turn_to_unpack(&app_dir, || app_cache_is_ready(view, &app_dir))?;
+    if app_is_usable(view, &app_dir) || restore_app_files(view, base, &app_dir)? {
         return Ok(app_dir);
     }
 
@@ -2533,7 +2603,9 @@ fn ensure_app(view: &PayloadView<'_>, base: &Path) -> Result<PathBuf> {
         .inspect_err(|_| {
             let _ = fs::remove_dir_all(&tmp);
         })?;
-    publish_cache_dir(&tmp, &app_dir, |dir| app_cache_is_ready(view, dir))?;
+    publish_cache_dir(&tmp, &app_dir, Flush::Noted, |dir| {
+        app_cache_is_ready(view, dir)
+    })?;
     Ok(app_dir)
 }
 
@@ -2547,17 +2619,23 @@ fn restore_app_files(view: &PayloadView<'_>, base: &Path, app_dir: &Path) -> Res
         return Ok(false);
     }
     let _lock = lock_cache_publication(app_dir)?;
-    let Some(damaged) = damaged_app_files(view, app_dir) else {
+    let is_doubtful = on_disk::is_doubtful(app_dir);
+    let Some(damaged) = damaged_app_files(view, app_dir, is_doubtful) else {
         return Ok(false);
     };
     phase_with(|| format!("  writing {} files again", damaged.len()));
 
     let tmp = base.join(unpacked::staging_name(unpacked::COMPILED_APPS));
     create_staging_dir(&tmp)?;
+    // They are written out first. A note with a new date would also cover what the program
+    // wrote before now.
     let restored = extract_app_files(view, damaged.iter().copied(), &tmp)
         .and_then(|()| kept::sync_tree(&tmp))
         .and_then(|()| move_app_files(view, &damaged, &tmp, app_dir));
     let _ = fs::remove_dir_all(&tmp);
+    if is_doubtful && matches!(restored, Ok(true)) {
+        on_disk::settle(app_dir);
+    }
     restored
 }
 
@@ -2587,6 +2665,17 @@ fn move_app_files(
         })?;
     }
     Ok(true)
+}
+
+/// Wait while another start unpacks what belongs at `cache_dir`. A machine that starts a
+/// program many times at once needs it unpacked only once.
+fn turn_to_unpack(cache_dir: &Path, unpacked: impl Fn() -> bool) -> Result<Option<fs::File>> {
+    let (Some(parent), Some(key)) = (cache_dir.parent(), cache_dir.file_name()) else {
+        bail!("cache path has no parent: {}", cache_dir.display());
+    };
+    ensure_trusted_cache_parent(parent)?;
+    let key = key.to_string_lossy();
+    Ok(install_lock::unpack_turn(parent, &key, unpacked))
 }
 
 /// Write `files` of the payload into the staging directory `tmp`.
@@ -2641,10 +2730,6 @@ fn extract_app_files<'v, 'p: 'v>(
         write_file(&dest, &bytes)?;
         split.lap(mark, |s| &mut s.write);
         if file.executable {
-            // Mode only. `seal_cache_dir`'s sweep covers this file's data AND its
-            // metadata before the publish rename, so syncing here would put the
-            // write-time fsync back on exactly the payload this change exists for:
-            // a native island or an `--include`d tree, where the executables are.
             set_app_file_executable(&dest)?;
         }
     }
@@ -2767,11 +2852,7 @@ fn new_app_decoder(manifest: &Manifest) -> Result<Option<zstd::bulk::Decompresso
         .context("creating the payload decompressor")
 }
 
-/// Write one extracted file. Durability is `seal_cache_dir`'s job, not this one's:
-/// fsyncing here forces a flush while the write is still hot, which serializes
-/// every file against the disk and dominates a many-file payload — a `--include`d
-/// directory or a native island. The end-of-tree sweep gives the same guarantee
-/// for practically nothing, because the OS has already flushed by then.
+/// Write one extracted file. When it has to reach the disk is `publish_cache_dir`'s to say.
 fn write_file(dest: &Path, data: &[u8]) -> Result<()> {
     let mut file =
         create_private_file(dest).with_context(|| format!("creating {}", dest.display()))?;
@@ -2864,21 +2945,22 @@ fn create_private_file(path: &Path) -> std::io::Result<fs::File> {
     Ok(file)
 }
 
-/// Write the completion marker LAST, then sync every staged file and directory
-/// before the tree becomes visible at its final cache key. This is the durability
-/// barrier, and it is where the syncing belongs: by the time it runs the OS has
-/// already flushed the data, so each fsync finds nothing dirty and the whole sweep
-/// costs about as much as no fsync at all. Syncing at WRITE time instead forces a
-/// flush while the write is hot and serializes every file against the disk.
+/// Write the completion marker, once everything else is in the staged tree.
 fn seal_cache_dir(tmp: &Path) -> Result<()> {
     let marker = tmp.join(CACHE_COMPLETE_MARKER);
     create_private_file(&marker)
-        .and_then(|file| file.sync_all())
-        .with_context(|| format!("recording completion at {}", marker.display()))?;
-    phase("    seal: marker written");
-    let out = kept::sync_tree(tmp);
-    phase("    seal: tree synced");
-    out
+        .map(drop)
+        .with_context(|| format!("recording completion at {}", marker.display()))
+}
+
+/// How a published tree is kept from being trusted after a power cut that damaged it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Flush {
+    /// It is written out before it gets its name, because others start from it who know
+    /// nothing of a note.
+    First,
+    /// Nobody waits for the disk. A note says when to look again (see [`on_disk`]).
+    Noted,
 }
 
 /// Seal, content-validate, and atomically publish a staged cache tree. A valid
@@ -2892,13 +2974,22 @@ fn seal_cache_dir(tmp: &Path) -> Result<()> {
 /// loser could recursively delete that complete winner. Advisory file locks are
 /// released by the OS if a launcher crashes, so they serialize publication
 /// without leaving a stale lock behind.
-fn publish_cache_dir<F>(tmp: &Path, dest: &Path, is_complete: F) -> Result<()>
+fn publish_cache_dir<F>(tmp: &Path, dest: &Path, flush: Flush, is_complete: F) -> Result<()>
 where
     F: Fn(&Path) -> bool,
 {
-    seal_cache_dir(tmp).inspect_err(|_| {
-        let _ = fs::remove_dir_all(tmp);
-    })?;
+    let boot = match flush {
+        Flush::Noted if !on_disk::memory_is_short() => on_disk::current_boot(),
+        _ => None,
+    };
+    seal_cache_dir(tmp)
+        .and_then(|()| match boot {
+            Some(_) => Ok(()),
+            None => kept::sync_tree(tmp),
+        })
+        .inspect_err(|_| {
+            let _ = fs::remove_dir_all(tmp);
+        })?;
     phase("   publish: sealed");
     if !is_complete(tmp) {
         let _ = fs::remove_dir_all(tmp);
@@ -2923,6 +3014,14 @@ where
     if is_complete(dest) {
         let _ = fs::remove_dir_all(tmp);
         return Ok(());
+    }
+
+    if let Some(boot) = &boot
+        && on_disk::note(dest, boot).is_err()
+    {
+        kept::sync_tree(tmp).inspect_err(|_| {
+            let _ = fs::remove_dir_all(tmp);
+        })?;
     }
 
     let install = |e: std::io::Error| {
@@ -2976,7 +3075,9 @@ where
     // cannot make an unmarked tree look ready. Best effort keeps the launcher
     // portable while making the normal Unix crash-consistency path durable.
     #[cfg(unix)]
-    let _ = kept::sync_folder(parent);
+    if boot.is_none() {
+        let _ = kept::sync_folder(parent);
+    }
     Ok(())
 }
 
@@ -3205,11 +3306,7 @@ fn decompress_to_file(compressed: &[u8], dest: &Path) -> Result<()> {
     std::io::copy(&mut decoder, &mut out)
         .with_context(|| format!("decompressing Node into {}", dest.display()))?;
     out.flush()
-        .with_context(|| format!("writing {}", dest.display()))?;
-    out.get_ref()
-        .sync_all()
-        .with_context(|| format!("flushing {} to disk", dest.display()))?;
-    Ok(())
+        .with_context(|| format!("writing {}", dest.display()))
 }
 
 #[cfg(unix)]
@@ -4321,8 +4418,10 @@ mod tests {
         write_file(&staged.join(compile::COMPILE_BOOTSTRAP_NAME), b"bootstrap").unwrap();
 
         // The entry exists, but nested/data.json doesn't.
-        let error =
-            publish_cache_dir(&staged, &dest, |dir| app_cache_is_ready(&view, dir)).unwrap_err();
+        let error = publish_cache_dir(&staged, &dest, Flush::Noted, |dir| {
+            app_cache_is_ready(&view, dir)
+        })
+        .unwrap_err();
         assert!(error.to_string().contains("staged cache failed integrity"));
         assert!(!dest.exists(), "an incomplete tree must never be published");
         assert!(!staged.exists());
@@ -4364,6 +4463,125 @@ mod tests {
         assert_eq!(fs::read(&data).unwrap(), br#"{"ok":true}"#);
         assert!(log.exists());
         assert!(app_cache_is_ready(&view, &app_dir));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// No start waits for the disk, so the first one after a restart reads everything once.
+    #[test]
+    fn a_restart_has_what_was_unpacked_read_once() {
+        let base = fresh_cache_dir("restart");
+        let node_blob = zstd::encode_all(&b"node"[..], 1).unwrap();
+        let mut view = PayloadView {
+            node_blob: &node_blob,
+            ..test_view()
+        };
+        view.manifest.node_version = "99.99.99".to_string();
+        view.manifest.node_blake3 = blake3::hash(b"node").to_hex().to_string();
+        let app = app_cache_dir(&base, &view.manifest);
+        let node = node_cache_dir(&base, &view.manifest);
+        let unpack = || {
+            acquire_embedded_node(&view, &base, &FirstRun::new(None)).unwrap();
+            ensure_app(&view, &base).unwrap();
+        };
+        let (data, log) = (app.join("nested/data.json"), app.join("log.txt"));
+        let assert_whole = |label: &Path| {
+            assert_eq!(fs::read(app.join("main.js")).unwrap(), b"app", "{label:?}");
+            let node = fs::read(node.join(node_exe_name())).unwrap();
+            assert_eq!(node, b"node", "{label:?}");
+            // What the program wrote is not compared with what was unpacked.
+            assert_eq!(fs::read(&data).unwrap(), b"[]", "{label:?}");
+            assert!(log.exists(), "{label:?}");
+        };
+        let restart = || {
+            for dir in [&app, &node] {
+                let _ = fs::remove_dir_all(dir);
+            }
+            unpack();
+            // The clock that dates files stands still for some milliseconds.
+            std::thread::sleep(Duration::from_millis(20));
+            fs::write(&data, b"[]").unwrap();
+            fs::write(&log, b"started").unwrap();
+            assert!(verify_warm_cache(&view, &base).is_some());
+            for dir in [&app, &node] {
+                on_disk::restart(dir);
+            }
+        };
+
+        for damaged in [app.join("main.js"), node.join(node_exe_name())] {
+            restart();
+            let length = fs::metadata(&damaged).unwrap().len() as usize;
+            fs::write(&damaged, vec![0; length]).unwrap();
+            assert!(verify_warm_cache(&view, &base).is_none(), "{damaged:?}");
+            unpack();
+            assert_whole(&damaged);
+        }
+
+        restart();
+        assert!(verify_warm_cache(&view, &base).is_some());
+        assert_whole(&app);
+        for dir in [&app, &node] {
+            assert!(on_disk::unpacked_at(dir).is_none(), "it is on the disk now");
+        }
+
+        // One that nobody wrote to since is.
+        restart();
+        let note = unpacked::note_path(&app);
+        let note = fs::File::options().write(true).open(note).unwrap();
+        note.set_modified(std::time::SystemTime::now() + Duration::from_secs(1))
+            .unwrap();
+        unpack();
+        assert_eq!(fs::read(&data).unwrap(), br#"{"ok":true}"#);
+        assert!(log.exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// An image is built on one computer and started on others, often without a writable
+    /// disk. Its files were copied, so there is nothing to look for in them.
+    #[cfg(unix)]
+    #[test]
+    fn a_copied_cache_is_not_read_again_and_a_read_only_one_still_starts() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = fresh_cache_dir("copied");
+        let view = test_view();
+        let app = ensure_app(&view, &base).unwrap();
+        let parent = app.parent().unwrap();
+        let note = unpacked::note_path(&app);
+
+        on_disk::restart(&app);
+        assert!(on_disk::is_doubtful(&app));
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o555)).unwrap();
+        assert!(app_is_usable(&view, &app));
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o755)).unwrap();
+
+        ensure_app(&view, &base).unwrap();
+        fs::remove_dir_all(&app).unwrap();
+        ensure_app(&view, &base).unwrap();
+        on_disk::restart(&app);
+        let copy = note.with_extension("copy");
+        fs::copy(&note, &copy).unwrap();
+        fs::rename(&copy, &note).unwrap();
+        assert!(!on_disk::is_doubtful(&app));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_start_waits_for_the_one_that_is_unpacking() {
+        let base = fresh_cache_dir("unpack-turn");
+        let view = test_view();
+        let app = app_cache_dir(&base, &view.manifest);
+        let turn = turn_to_unpack(&app, || false).unwrap();
+        assert!(turn.is_some());
+        std::thread::scope(|scope| {
+            let start = scope.spawn(|| ensure_app(&view, &base).unwrap());
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(!app.exists(), "it waits");
+            materialize_test_app(&view, &base);
+            write_file(&app.join("first"), b"").unwrap();
+            start.join().unwrap();
+        });
+        drop(turn);
+        assert!(app.join("first").exists(), "it unpacked its own");
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -4737,7 +4955,7 @@ mod tests {
         create_staging_dir(&dest).unwrap();
         write_file(&dest.join("node"), b"interrupted").unwrap();
 
-        publish_cache_dir(&tmp, &dest, |dir| {
+        publish_cache_dir(&tmp, &dest, Flush::Noted, |dir| {
             marked_test_artifact_is_ready(dir, &dir.join("node"))
         })
         .unwrap();
@@ -4757,7 +4975,7 @@ mod tests {
         write_file(&dest.join("node"), b"winner").unwrap();
         seal_cache_dir(&dest).unwrap();
 
-        publish_cache_dir(&tmp, &dest, |dir| {
+        publish_cache_dir(&tmp, &dest, Flush::Noted, |dir| {
             marked_test_artifact_is_ready(dir, &dir.join("node"))
         })
         .unwrap();
@@ -4797,7 +5015,7 @@ mod tests {
             let start = Arc::clone(&start);
             std::thread::spawn(move || {
                 start.wait();
-                publish_cache_dir(&tmp, &dest, |dir| {
+                publish_cache_dir(&tmp, &dest, Flush::Noted, |dir| {
                     marked_test_artifact_is_ready(dir, &dir.join("node"))
                 })
             })
@@ -4867,7 +5085,7 @@ mod tests {
         set_executable(&staged_node).unwrap();
         let dest = store.join("22.15.0");
 
-        publish_cache_dir(&staged, &dest, smol_node_cache_is_ready).unwrap();
+        publish_cache_dir(&staged, &dest, Flush::First, smol_node_cache_is_ready).unwrap();
         assert!(completion_marker_is_ready(&dest));
         assert!(smol_node_cache_is_ready(&dest));
         fs::write(node_in_version_dir(&dest), b"").unwrap();
@@ -4896,7 +5114,7 @@ mod tests {
         std::thread::scope(|scope| {
             let launch = scope.spawn(|| provision_smol_node(&version, &base, &FirstRun::new(None)));
             std::thread::sleep(Duration::from_millis(500));
-            publish_cache_dir(&staged, &dest, smol_node_cache_is_ready).unwrap();
+            publish_cache_dir(&staged, &dest, Flush::First, smol_node_cache_is_ready).unwrap();
             drop(turn);
             let node = launch.join().unwrap().expect("the waited-for install");
             assert_eq!(node, node_in_version_dir(&dest));
@@ -4954,7 +5172,7 @@ mod tests {
         cache::create_shared_test_directory(&parent).unwrap();
         let dest = parent.join("dest");
 
-        let error = publish_cache_dir(&tmp, &dest, |dir| {
+        let error = publish_cache_dir(&tmp, &dest, Flush::Noted, |dir| {
             marked_test_artifact_is_ready(dir, &dir.join("node"))
         })
         .unwrap_err();
@@ -4980,7 +5198,7 @@ mod tests {
         let dest = base.join("dest");
         write_everyone_writable_test_file(&base.join("dest.nub-publish.lock"), b"");
 
-        let error = publish_cache_dir(&tmp, &dest, |dir| {
+        let error = publish_cache_dir(&tmp, &dest, Flush::Noted, |dir| {
             marked_test_artifact_is_ready(dir, &dir.join("node"))
         })
         .unwrap_err();
