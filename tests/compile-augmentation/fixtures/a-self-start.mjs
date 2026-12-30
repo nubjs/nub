@@ -22,9 +22,13 @@ const start = (args, options) => String(spawnSync(node, args, options).stdout).t
 if (process.env.MARK === "hands a pipe to a copy") {
   console.log(start([...itself, input], marked("1")));
 } else if (process.env.MARK === "runs its input") {
-  console.log(`runs ${start([input], marked("1"))}`);
+  console.log(`runs ${start([`${input}.cjs`], marked("1"))}`);
+} else if (process.env.MARK === "goes by the name of Node") {
+  // The Node that this name finds on `PATH` can't run an executable.
+  const named = (...args) => String(spawnSync(process.argv0, args, marked("1")).stdout).trim();
+  console.log(`${named(`${input}.cjs`)} ${named(process.argv[1], "again")}`);
 } else if (process.env.MARK === "uses a shell") {
-  console.log(start([input, "shell"], { ...text, shell: true }));
+  console.log(start([`${input}.cjs`, "shell"], { ...text, shell: true }));
 } else if (process.env.MARK) {
   console.log(`program(${process.argv.slice(2).map((arg) => basename(arg))})`);
 } else {
@@ -32,8 +36,11 @@ if (process.env.MARK === "hands a pipe to a copy") {
   const dir = mkdtempSync(join(tmpdir(), "nub-self-start-"));
   const script = join(dir, "check.cjs");
   const hook = join(dir, "hook.cjs");
+  const there = { ...text, cwd: dir };
   writeFileSync(script, "console.log(`script(${process.argv.slice(2)}${globalThis.hook ?? ''})`)");
   writeFileSync(hook, "globalThis.hook = ' after its hook';");
+  writeFileSync(join(dir, "typed.ts"), "console.log(`typed(${process.argv.slice(2) as any})`)");
+  writeFileSync(join(dir, "tool"), "#!/usr/bin/env node\nconsole.log('tool()')");
   if (process.platform !== "win32") spawnSync("mkfifo", [join(dir, "pipe")]);
   // An artifact that unpacks its Node into this one has a path to quote.
   const cache = join(dir, "a cache");
@@ -51,8 +58,16 @@ if (process.env.MARK === "hands a pipe to a copy") {
     flag: (await promisify(execFile)(node, ["--no-warnings", script, "later"])).stdout,
     value: start(["--title", "x", "-r", hook, script], text),
     missing: spawnSync(node, [join(dir, "missing.js")], text).status,
-    shell: start([...itself, "check.cjs"], shell),
-    runner: start([...itself, "check.cjs"], marked("runs its input", dir)),
+    named: start([...itself, "check"], {
+      ...marked("goes by the name of Node", dir),
+      argv0: "node",
+    }),
+    types: start(["typed.ts", "x"], there),
+    path: start(["./tool"], there),
+    // A word may be the program's own command, whatever files there are.
+    word: start([...itself, "tool"], there),
+    shell: start([...itself, "check"], shell),
+    runner: start([...itself, "check"], marked("runs its input", dir)),
     itself: start([process.argv[1], "again"], text),
     // Nobody writes to the pipe, so a copy that opens it is there until the timeout.
     pipe: start([...itself, "pipe"], marked("hands a pipe to a copy", dir)),

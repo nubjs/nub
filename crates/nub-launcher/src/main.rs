@@ -435,7 +435,9 @@ fn launch(view: &PayloadView<'_>, launcher_path: &Path) -> Result<ExitStatus> {
             // a program argument that looks like a flag (`--port 3000`) aborts
             // startup with `node: bad option`.
             cmd.arg("-e").arg(inline_bootstrap_source(view)?);
-            cmd.arg("--");
+            // First what a script would find there, its own path. Node also looks: it makes
+            // a cluster worker only of a process that has one.
+            cmd.arg("--").arg(launcher_path);
             cmd.args(&user_args);
             cmd.env(COMPILED_EXEC_ARGV_ENV, serde_execargv(&execargv));
         }
@@ -535,8 +537,8 @@ fn launch(view: &PayloadView<'_>, launcher_path: &Path) -> Result<ExitStatus> {
 /// The `-e` script for an inline payload: the compiled bootstrap plus the loader
 /// `nub compile` appended to it, stored UNCOMPRESSED in the payload for exactly
 /// this reason — the launcher would otherwise need a brotli decoder, and it is a
-/// deliberately minimal binary. Roughly 13 KB, against a `getconf ARG_MAX` of 1 MB
-/// on macOS and Windows' 32,767-character command line.
+/// deliberately minimal binary. `nub compile` leaves the comments out, which keeps it
+/// inside Windows' 32,767-character command line.
 fn inline_bootstrap_source(view: &PayloadView<'_>) -> Result<String> {
     let file = view
         .app_files
@@ -713,6 +715,8 @@ fn configure_compiled_process_identity(cmd: &mut Command, launcher_path: &Path) 
     // reasoning as the identity var above: a private channel is set by its owner,
     // never inherited from whatever launched us.
     cmd.env_remove(INTERNAL_MODE_ENV);
+    // What a program without a launcher tells a process that stands in for Node.
+    cmd.env_remove("__NUB_COMPILED_NODE");
 }
 
 /// The compiled launcher gives Node its entry before every user argument, so

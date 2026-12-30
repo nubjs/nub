@@ -217,11 +217,6 @@ pub struct BundleResult {
     /// regions — so the bootstrap has nothing left to do BEFORE the ESM graph and
     /// the preamble may publish the record itself (`Manifest::standalone_preamble`).
     pub bootstrap_optional: bool,
-    /// Whether an application module can compute a module specifier, so no pass
-    /// that reads the emitted chunks can know what it resolves. Read by
-    /// `compile::inline::classify` under `Mode::Sea`, which otherwise decides its
-    /// fork decline by scanning those chunks.
-    pub app_computes_module_specifier: bool,
     /// Computed `import()` sites `--allow-dynamic-import` let through. Zero
     /// unless the flag is set; the build would otherwise have failed. This is
     /// what decides whether the artifact needs a runtime resolve hook at all.
@@ -249,6 +244,9 @@ pub struct BundleResult {
     /// Whether an application module (or native island) can name `Worker`, so the
     /// artifact needs the preamble-only chunk [`bundle_worker_scope`] builds.
     pub uses_worker: bool,
+    /// Whether a bundled module hands its own file or directory to something that
+    /// looks for it on disk. See [`opens_its_own_path`].
+    pub opens_its_own_path: bool,
     /// The `--metafile` report, serialized. `None` unless
     /// [`BundleOptions::metafile`] asked for one.
     pub metafile: Option<metafile::Metafile>,
@@ -1110,7 +1108,6 @@ fn bundle_once(
         support_files: prelude.support_files().collect(),
         root_support_files: prelude.root_support_files().collect(),
         bootstrap_optional: prelude.bootstrap_optional(),
-        app_computes_module_specifier: prelude.app_computes_module_specifier(),
         native_files,
         dynamic_import_sites,
         native_addons,
@@ -1119,6 +1116,17 @@ fn bundle_once(
         shipped_sources,
         worker_roots: new_urls.worker_roots(),
         uses_worker: prelude.app_uses_worker.load(AtomicOrdering::Relaxed),
+        opens_its_own_path: output.assets.iter().any(|asset| match asset {
+            Output::Chunk(chunk) => {
+                let openers = prelude.own_path_openers.lock().expect("no plugin panics");
+                chunk
+                    .modules
+                    .keys
+                    .iter()
+                    .any(|id| openers.contains(id.as_str()))
+            }
+            Output::Asset(_) => false,
+        }),
         metafile,
     })
 }
@@ -2539,15 +2547,11 @@ struct CompilePreamble {
     /// See [`strip_unused_bootstrap_regions`].
     app_uses_child_process: AtomicBool,
     app_uses_worker: AtomicBool,
-    /// Whether an APP module can COMPUTE a module specifier, which is the one
-    /// thing that defeats reading the emitted chunks for what they name. Set from
-    /// the same scan and on the same modules, kept apart from the flags above
-    /// because it is read for a different decision — see
-    /// [`Self::app_computes_module_specifier`].
-    app_computes_module_specifier: AtomicBool,
     /// Whether the bootstrap keeps the `node:http` import from loading `fetch`. See
     /// [`super::http_import`].
     skips_fetch: AtomicBool,
+    /// Modules [`opens_its_own_path`] caught, bundled or not: tree shaking comes later.
+    own_path_openers: Mutex<BTreeSet<String>>,
     /// Whether the emitted chunk is shaped for a complete V8 code cache — see
     /// [`finish_eager_startup`]. Decided by the target Node, never by the host.
     eager: bool,
@@ -2739,7 +2743,7 @@ fn has_computed_module_access(code: &str) -> bool {
 /// `child_process`), so a scan over the FINISHED chunks matches on every payload —
 /// verified against a bare `console.log("hello")`, which carries all four markers —
 /// and would strip nothing, ever.
-fn strip_unused_bootstrap_regions(
+pub(super) fn strip_unused_bootstrap_regions(
     source: &[u8],
     uses_child_process: bool,
     uses_worker: bool,
@@ -2809,7 +2813,7 @@ impl CompilePreamble {
             app_uses_child_process: AtomicBool::new(false),
             app_uses_worker: AtomicBool::new(false),
             skips_fetch: AtomicBool::new(false),
-            app_computes_module_specifier: AtomicBool::new(false),
+            own_path_openers: Mutex::default(),
             eager: false,
             util_rate_facade: true,
             tsconfig: None,
@@ -2853,14 +2857,16 @@ impl CompilePreamble {
         if id.starts_with('\0') || Path::new(clean_url(id)).starts_with(&self.runtime_dir) {
             return;
         }
+        if opens_its_own_path(clean_url(id), code) {
+            let mut openers = self.own_path_openers.lock().expect("no plugin panics");
+            openers.insert(id.to_string());
+        }
         // A module that can COMPUTE a specifier defeats substring matching outright,
         // so it counts as using everything. See [`has_computed_module_access`].
         if has_computed_module_access(code) {
             self.app_uses_child_process
                 .store(true, AtomicOrdering::Relaxed);
             self.app_uses_worker.store(true, AtomicOrdering::Relaxed);
-            self.app_computes_module_specifier
-                .store(true, AtomicOrdering::Relaxed);
             return;
         }
         if code.contains("child_process") || code.contains("cluster") {
@@ -2893,21 +2899,6 @@ impl CompilePreamble {
         ]
         .iter()
         .any(|used| used.load(AtomicOrdering::Relaxed))
-    }
-
-    /// Whether any application module could name a builtin this compiler cannot
-    /// see — a `createRequire`, a `getBuiltinModule`, a `process.binding`, or a
-    /// `require()`/`import()` whose argument is not one static string.
-    ///
-    /// The escape hatch for every pass that decides something by reading what the
-    /// emitted chunks NAME. Read for the single-executable container's fork
-    /// decline, which is otherwise an AST scan and would be blind to exactly these
-    /// shapes. Deliberately not the `app_uses_*` flags: those over-detect on the
-    /// bare words `cluster` and `Worker` on purpose, because their consequence is
-    /// keeping an eager load, and a decline is a much more expensive answer.
-    fn app_computes_module_specifier(&self) -> bool {
-        self.app_computes_module_specifier
-            .load(AtomicOrdering::Relaxed)
     }
 
     /// Collected AFTER the graph is walked, which is what makes the strip possible:
@@ -3895,6 +3886,103 @@ fn top_level_member_assignment_roots<'a>(
             root(assign.left.as_member_expression()?.object())
         })
         .collect()
+}
+
+/// Whether a module opens the file it is, or the directory it is in: `fs.watch(__filename)`,
+/// `process.chdir(__dirname)`, `spawn("git", args, { cwd: __dirname })`.
+///
+/// A payload that unpacks nothing has neither on disk, and Node reports the directory of a
+/// child it cannot start in as a missing command. A path BUILT from one of them names a file
+/// the payload either ships, and so unpacks, or lacks in every shape. By name rather than by
+/// binding, because `const __dirname = dirname(fileURLToPath(import.meta.url))` is how an ES
+/// module gets one.
+fn opens_its_own_path(path: &str, source: &str) -> bool {
+    use oxc_allocator::Allocator;
+    use oxc_ast::ast::{CallExpression, ObjectProperty};
+    use oxc_ast_visit::{Visit, walk};
+    use oxc_parser::Parser;
+    use oxc_span::SourceType;
+
+    const OPENS: [&str; 18] = [
+        "access",
+        "chdir",
+        "copyFile",
+        "cp",
+        "createReadStream",
+        "exists",
+        "lstat",
+        "open",
+        "openAsBlob",
+        "opendir",
+        "readFile",
+        "readdir",
+        "realpath",
+        "stat",
+        "statfs",
+        "unwatchFile",
+        "watch",
+        "watchFile",
+    ];
+
+    fn called<'a>(call: &'a CallExpression<'_>) -> Option<&'a str> {
+        match &call.callee {
+            Expression::Identifier(name) => Some(name.name.as_str()),
+            callee => Some(callee.as_member_expression()?.static_property_name()?),
+        }
+    }
+
+    fn is_own_path(expression: &Expression<'_>) -> bool {
+        match expression {
+            Expression::Identifier(name) => {
+                matches!(name.name.as_str(), "__filename" | "__dirname")
+            }
+            Expression::StaticMemberExpression(member) => {
+                matches!(member.object, Expression::MetaProperty(_))
+                    && matches!(
+                        member.property.name.as_str(),
+                        "filename" | "dirname" | "url"
+                    )
+            }
+            Expression::CallExpression(call) => {
+                matches!(called(call), Some("fileURLToPath" | "dirname"))
+                    && call.arguments.first().is_some_and(opens)
+            }
+            _ => false,
+        }
+    }
+
+    fn opens(argument: &oxc_ast::ast::Argument<'_>) -> bool {
+        argument.as_expression().is_some_and(is_own_path)
+    }
+
+    struct Scan(bool);
+    impl<'a> Visit<'a> for Scan {
+        fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
+            let opener = called(it)
+                .map(|name| name.strip_suffix("Sync").unwrap_or(name))
+                .is_some_and(|name| OPENS.contains(&name));
+            self.0 |= opener && it.arguments.first().is_some_and(opens);
+            walk::walk_call_expression(self, it);
+        }
+
+        fn visit_object_property(&mut self, it: &ObjectProperty<'a>) {
+            self.0 |= it.key.is_specific_static_name("cwd") && is_own_path(&it.value);
+            walk::walk_object_property(self, it);
+        }
+    }
+
+    if !["__filename", "__dirname", "import.meta"]
+        .iter()
+        .any(|name| source.contains(name))
+    {
+        return false;
+    }
+    let allocator = Allocator::default();
+    let source_type = SourceType::from_path(path).unwrap_or_else(|_| SourceType::mjs());
+    let parsed = Parser::new(&allocator, source, source_type).parse();
+    let mut scan = Scan(false);
+    scan.visit_program(&parsed.program);
+    scan.0
 }
 
 fn is_unbound_global(
@@ -9866,6 +9954,29 @@ mod tests {
                 rewrite_main_checks("/tmp/entry.cjs", shadowed, true, None).is_none(),
                 "a shadowed computed guard must retain its authored semantics: {shadowed}"
             );
+        }
+    }
+
+    #[test]
+    fn a_module_that_opens_its_own_path_is_told_from_one_that_builds_on_it() {
+        for source in [
+            "fs.watch(__filename, () => {});",
+            "process.chdir(__dirname);",
+            "execSync('git status', { cwd: __dirname });",
+            "spawn('git', [], { stdio: 'pipe', cwd: import.meta.dirname });",
+            "readFileSync(fileURLToPath(import.meta.url), 'utf8');",
+            "fs.promises.readdir(path.dirname(url.fileURLToPath(import.meta.url)));",
+        ] {
+            assert!(opens_its_own_path("/app/a.mjs", source), "{source}");
+        }
+        for source in [
+            "fs.readFileSync(path.join(__dirname, 'package.json'));",
+            "createRequire(import.meta.url)('./a.cjs');",
+            "fork(__filename);",
+            "const at = () => __filename;",
+            "exec('git status', { cwd: process.cwd() });",
+        ] {
+            assert!(!opens_its_own_path("/app/a.mjs", source), "{source}");
         }
     }
 

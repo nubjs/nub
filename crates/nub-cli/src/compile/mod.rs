@@ -378,6 +378,7 @@ pub fn run(mut opts: CompileOptions) -> Result<i32> {
     // `data:` URL. See `compile::inline`.
     let no_extract_inputs = inline::Inputs {
         sealed_module_graph,
+        opens_its_own_path: bundled.opens_its_own_path,
         worker_roots: bundled.worker_roots.len(),
         worker_wrappers: worker_wrappers.len() + usize::from(worker_scope.is_some()),
         // The mode, not whether one was asked for. The single-executable container
@@ -386,7 +387,6 @@ pub fn run(mut opts: CompileOptions) -> Result<i32> {
         // `linked` is out of reach for both.
         sourcemap: opts.bundle.sourcemap,
         embeds_node: !opts.smol,
-        computes_module_specifier: bundled.app_computes_module_specifier,
         entry: &entry_name,
     };
     // WHICH CONTAINER: a Node single-executable application, or nub's launcher
@@ -407,8 +407,8 @@ pub fn run(mut opts: CompileOptions) -> Result<i32> {
     // (`sea::supports_blob_exec_argv`), and `--smol` embeds no Node — a SEA IS a
     // Node, so a shape whose whole point is not carrying one cannot be one. Beyond
     // those, a payload that needs real filesystem paths (`--external`, a surviving
-    // computed `import()`, `--include`d files, a native addon, a traced worker
-    // chunk, a linked source map) still extracts, and the eligibility pass that
+    // computed `import()`, `--include`d files, a native addon, a module that opens its
+    // own file, a linked source map) still extracts, and the eligibility pass that
     // decides is the one the inline shape already uses.
     let sea_capable = !opts.smol && sea::supports_blob_exec_argv(&gate_version);
     let sea_decline = if sea_capable {
@@ -6027,7 +6027,6 @@ mod tests {
             support_files: Vec::new(),
             root_support_files: Vec::new(),
             bootstrap_optional: false,
-            app_computes_module_specifier: false,
             dynamic_import_sites: 0,
             native_addons: Vec::new(),
             external_imports: Vec::new(),
@@ -6035,6 +6034,7 @@ mod tests {
             module_dirs: Default::default(),
             worker_roots: Vec::new(),
             uses_worker: false,
+            opens_its_own_path: false,
             metafile: None,
         };
         let layout = assets::Layout {
@@ -6107,7 +6107,6 @@ mod tests {
             support_files: Vec::new(),
             root_support_files: Vec::new(),
             bootstrap_optional: false,
-            app_computes_module_specifier: false,
             dynamic_import_sites: 0,
             native_addons: Vec::new(),
             external_imports: Vec::new(),
@@ -6115,6 +6114,7 @@ mod tests {
             module_dirs: Default::default(),
             worker_roots: Vec::new(),
             uses_worker: false,
+            opens_its_own_path: false,
             metafile: None,
         };
         let layout = assets::Layout {
@@ -6164,7 +6164,6 @@ mod tests {
                 bytes: b"require('module');".to_vec(),
             }],
             bootstrap_optional: false,
-            app_computes_module_specifier: false,
             dynamic_import_sites: 0,
             native_addons: Vec::new(),
             external_imports: Vec::new(),
@@ -6172,6 +6171,7 @@ mod tests {
             module_dirs: Default::default(),
             worker_roots: Vec::new(),
             uses_worker: false,
+            opens_its_own_path: false,
             metafile: None,
         };
         let files = assemble_app(
@@ -6238,7 +6238,6 @@ mod tests {
                 bytes: Vec::new(),
             }],
             bootstrap_optional: false,
-            app_computes_module_specifier: false,
             dynamic_import_sites: 0,
             native_addons: Vec::new(),
             external_imports: Vec::new(),
@@ -6246,6 +6245,7 @@ mod tests {
             module_dirs: Default::default(),
             worker_roots: Vec::new(),
             uses_worker: false,
+            opens_its_own_path: false,
             metafile: None,
         };
 
@@ -6284,7 +6284,6 @@ mod tests {
             support_files: Vec::new(),
             root_support_files: Vec::new(),
             bootstrap_optional: false,
-            app_computes_module_specifier: false,
             dynamic_import_sites: 0,
             native_addons: Vec::new(),
             external_imports: Vec::new(),
@@ -6295,6 +6294,7 @@ mod tests {
                 chunk: "worker-a-code.mjs".into(),
             }],
             uses_worker: false,
+            opens_its_own_path: false,
             metafile: None,
         };
         let wrappers = external::worker_wrappers(&bundled.worker_roots, true, "").unwrap();
@@ -6337,7 +6337,6 @@ mod tests {
                 support_files: Vec::new(),
                 root_support_files: Vec::new(),
                 bootstrap_optional: false,
-                app_computes_module_specifier: false,
                 dynamic_import_sites: 0,
                 native_addons: Vec::new(),
                 external_imports: Vec::new(),
@@ -6345,6 +6344,7 @@ mod tests {
                 module_dirs: Default::default(),
                 worker_roots: Vec::new(),
                 uses_worker: false,
+                opens_its_own_path: false,
                 metafile: None,
             },
             assets::Layout {

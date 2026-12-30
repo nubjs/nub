@@ -1,4 +1,4 @@
-// The three Worker constructors that turn a parent's flags into an explicit
+// The Worker constructors that turn a parent's flags into an explicit
 // `execArgv` drop the flags Node refuses there by matching Node's report against
 // the list. Each file carries its own copy of the parser, so each is driven here
 // with the refusals the running Node actually produces.
@@ -98,7 +98,7 @@ void describe("the global Worker under a parent started with --title demo", () =
   });
 });
 
-for (const file of ["compile-bootstrap.cjs", "compile-sea-loader.cjs", "worker-polyfill.mjs"]) {
+for (const file of ["compile-bootstrap.cjs", "worker-polyfill.mjs"]) {
   const parse = await parserIn(file);
   void describe(file, () => {
 
