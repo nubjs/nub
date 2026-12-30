@@ -1352,7 +1352,8 @@ jobs:
           export __NUB_LAUNCHER_TEMPLATE="$launcher"
           cargo test -p nub-cli --features compile --test integration -- --exact \
             compile_artifact_process_bootstrap_topology a_compiled_program_keeps_its_files_while_it_runs \
-            a_transport_named_only_as_a_string_ships_with_the_binary
+            a_transport_named_only_as_a_string_ships_with_the_binary \
+            a_compiled_program_holds_what_its_packages_load_without_a_dependency_on_it
           compiler="$GITHUB_WORKSPACE/target/debug/nub"
           if [[ "$RUNNER_OS" == "Windows" ]]; then compiler="$compiler.exe"; fi
           node tests/compile-code-cache/probe.mjs \

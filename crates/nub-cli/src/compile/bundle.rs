@@ -2997,17 +2997,20 @@ pub fn strip_verbatim_prefix(path: PathBuf, windows: bool) -> PathBuf {
     }
 }
 
-/// Canonicalize a path that will reach Rolldown as a module specifier.
+/// `std::fs::canonicalize`, spelled as Rolldown spells its module ids.
 ///
-/// `fs::canonicalize` returns the verbatim spelling on Windows, and Rolldown
-/// cannot resolve one: every Windows compile died with
-/// `Could not resolve '\\?\C:\...' in \0nub:compile-root`. The ordinary spelling
-/// denotes the same file and both Rolldown and Node accept it, so strip the
-/// prefix at the point the path stops being a filesystem handle and becomes a
-/// specifier.
+/// `std::fs::canonicalize` answers in the verbatim form on Windows, `\\?\C:\app`, which is
+/// a third thing everywhere else: `Path` finds it neither equal to nor below `C:\app`,
+/// Rolldown resolves no module by it, and `clean_url` cuts a module id at the `?`. So
+/// every real path that is compared, stripped or named here comes from this. Files past
+/// `MAX_PATH` still open, since `std::fs` adds the prefix to a long path itself.
+pub(super) fn canonicalize(path: &Path) -> std::io::Result<PathBuf> {
+    std::fs::canonicalize(path).map(|real| strip_verbatim_prefix(real, cfg!(windows)))
+}
+
+/// [`canonicalize`], or the path as it is when it can't be read.
 pub(super) fn canonicalize_for_bundler(path: &Path) -> PathBuf {
-    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    strip_verbatim_prefix(canonical, cfg!(windows))
+    canonicalize(path).unwrap_or_else(|_| strip_verbatim_prefix(path.to_path_buf(), cfg!(windows)))
 }
 
 /// The only code generated for a root.  Both imports are static and
@@ -9833,6 +9836,23 @@ mod tests {
         assert_eq!(strip_verbatim_prefix(plain.clone(), true), plain);
         // Off Windows the prefix is not a prefix at all, so nothing is stripped.
         assert_eq!(strip_verbatim_prefix(drive.clone(), false), drive);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_real_path_is_spelled_like_a_module_id_however_long_it_is() {
+        let base = canonicalize(&fixture_dir("long-real-path")).unwrap();
+        let package = base
+            .join("d".repeat(200))
+            .join("node_modules")
+            .join("e".repeat(200));
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(package.join("package.json"), "{}").unwrap();
+        let real = canonicalize(&package).unwrap();
+        assert_eq!(real, package);
+        assert!(!real.to_string_lossy().contains('?'), "{}", real.display());
+        assert_eq!(std::fs::read(real.join("package.json")).unwrap(), b"{}");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

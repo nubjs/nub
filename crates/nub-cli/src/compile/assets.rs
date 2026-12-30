@@ -333,7 +333,7 @@ fn resolve(path: &Path) -> PathBuf {
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
     let mut probe = normalized.as_path();
     loop {
-        if let Ok(real) = probe.canonicalize() {
+        if let Ok(real) = super::bundle::canonicalize(probe) {
             let mut out = real;
             out.extend(tail.iter().rev());
             return out;
@@ -449,7 +449,7 @@ mod tests {
         fs::write(d.join("assets/img/tmp.png"), "png").unwrap();
         // Normalized so `strip_prefix` lines up with the normalized include roots
         // on macOS, where temp_dir() is itself a symlink (/var → /private/var).
-        fs::canonicalize(&d).unwrap()
+        super::super::bundle::canonicalize(&d).unwrap()
     }
 
     #[test]
