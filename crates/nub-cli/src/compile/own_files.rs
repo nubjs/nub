@@ -5,6 +5,8 @@
 //! Node the file is beside the module that asks, and a bundle has nothing there. So the
 //! package ships as files, where the path leads to what it does under Node.
 //!
+//! Also `require("./parts")` in a function that is given its `require`, as in a UMD file.
+//!
 //! Only a path that says it is the package's own counts, and only when it leads to
 //! something the package ships. A name that can be anything is mostly a plugin loader the
 //! program never uses, such as the one Express has for view engines. It is noted all the
@@ -196,10 +198,19 @@ pub fn holds_as_a_value(module: &Path, source: &str, name: &str) -> bool {
 fn may_apply(code: &str) -> bool {
     computes_a_name(code, &["require("])
         || hands_on_require(code)
+        || (code.contains("./") && is_among_the_given(code, "require"))
         || (code.contains("./") && (code.contains(".resolve(") || code.contains("createRequire")))
         || ["__dirname", "__filename", "import.meta", "package.json"]
             .iter()
             .any(|own| code.contains(own))
+}
+
+/// Whether a call or a function in `code` has `name` in its parentheses.
+fn is_among_the_given(code: &str, name: &str) -> bool {
+    code.match_indices(name).any(|(at, _)| {
+        code[..at].trim_end().ends_with(['(', ','])
+            && code[at + name.len()..].trim_start().starts_with([',', ')'])
+    })
 }
 
 /// What a module loads that the bundler leaves alone.
@@ -332,8 +343,10 @@ impl Calls<'_, '_, '_> {
             Expression::StaticMemberExpression(member) if member.property.name == "resolve"
                 && (makers.is_require(&member.object)
                     || matches!(&member.object, Expression::MetaProperty(meta) if meta.meta.name == "import")));
-        let requires = static_specifier(argument).is_none() && makers.is_require(callee);
-        if arguments.len() == 1 && (resolves || requires) {
+        let fixed = static_specifier(argument).is_some();
+        let requires = !fixed && makers.is_require(callee);
+        let given = fixed && makers.is_given_require(callee);
+        if arguments.len() == 1 && (resolves || requires || given) {
             let own = known
                 .into_iter()
                 .filter_map(|known| match known.is_placed() {
@@ -540,6 +553,13 @@ mod tests {
             ("path.join(process.cwd(), 'data')", None),
             ("path.resolve(__dirname, '/', '../data')", None),
             ("path.join(__dirname, '../node_modules/x')", None),
+            (
+                "(function (make) { make(require, exports); })(\
+                 function (require, exports) { exports.load = require('./loader'); });",
+                Some("lib/loader.js"),
+            ),
+            ("define(function (require) { require('./missing'); })", None),
+            ("define(function (require) { require('loader'); })", None),
             // What a bundler follows, or what is not there.
             ("require('./loader')", None),
             ("require.resolve('./missing')", None),

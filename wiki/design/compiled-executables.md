@@ -196,7 +196,7 @@ What it still cannot see is the other half of the list: a package that names ano
 
 `require("./rules/" + name)` looks beside the module that asks, where a bundle has nothing. A name whose folder is fixed is settled at build time: every file it can load is bundled, and the call becomes a lookup among them (see [[commands/compile-architecture]]).
 
-What is left ships the package as files. That is a name with too little fixed text to tell which files it means, such as `require("./" + name)`, and `require.resolve("./loader")`, which asks for a path rather than for the module. [[crates/nub-cli/src/compile/own_files.rs#looks|The rule]] needs both of these:
+What is left ships the package as files. That is a name with too little fixed text to tell which files it means, such as `require("./" + name)`, and `require.resolve("./loader")`, which asks for a path rather than for the module. A UMD file is a third: it gives a function its `require`, and a `require("./part")` in there is a plain call to the bundler. [[crates/nub-cli/src/compile/own_files.rs#looks|The rule]] needs both of these:
 
 - The name starts with `./` or `../`, in the call itself or in the variable the call uses.
 - It leads to something the package ships, outside any `node_modules`.
