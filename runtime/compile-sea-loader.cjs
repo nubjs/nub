@@ -35,7 +35,6 @@
   const boot = process[Symbol.for("nub.compile.bootstrap")];
   const sea = boot.getBuiltin("node:sea");
   const Module = boot.getBuiltin("node:module");
-  const fs = boot.getBuiltin("node:fs");
 
   const ENTRY = "__NUB_SEA_ENTRY__";
   // Every payload file the module loader may be asked for, by payload name.
@@ -585,77 +584,6 @@
     shim.filename = ROOT + "__nub_sea_entry";
     shim.paths = [];
     shim._compile(`module.exports = import(${JSON.stringify(url)});`, shim.filename);
-
-    // The promise has to be OBSERVED, because Node decides two things by watching
-    // its own entry module's evaluation and this import is not that. Measured
-    // against `nub app.mjs` on the same file: an entry ending in an unsettled
-    // top-level await exited 0 rather than 13, and a throwing entry under
-    // `--unhandled-rejections=warn` exited 0 rather than 1.
-    // Both the exit code and the diagnostic are raised from `exit`, because that is
-    // the ONLY point at which an entry can be called unsettled. `beforeExit` runs
-    // again every time a listener schedules work, so no number of rounds is a proof
-    // — and this loader's listener would necessarily run before the application's,
-    // which is where an entry awaiting something resolved from `beforeExit` gets
-    // settled. Measured, both shapes: an entry resolved on the first such round and
-    // one resolved on the second each exit 0 in silence.
-    //
-    // The line is therefore written to fd 2 rather than emitted. `process.emitWarning`
-    // queues its write behind a tick, so one emitted from an `exit` listener is
-    // composed and dropped; a synchronous write is also exactly what Node does for
-    // this same diagnostic in `ModuleWrap::…`.
-    //
-    // Node gates its copy on `env()->options()->warnings`, which is the parsed
-    // `--no-warnings` and nothing else — `process.noProcessWarnings` is a read-only
-    // alias of exactly that option (`pre_execution.js::addReadOnlyProcessAlias`),
-    // present since Node 10 and so below every version either shape supports.
-    //
-    // Reading the option rather than anything downstream of it is what makes this
-    // right in the two places a proxy is not. `NODE_NO_WARNINGS=1` removes Node's
-    // own `warning` listener but does NOT suppress this diagnostic — measured, the
-    // control still prints it — so listener state answers a different question; and
-    // a `--require` preload can add a listener of its own before either loader runs.
-    const warningsEnabled = !process.noProcessWarnings;
-
-    let settled = false;
-    const unsettled = () => {
-      if (settled || process.exitCode !== undefined) return;
-      process.exitCode = 13;
-      if (warningsEnabled) {
-        fs.writeSync(2, `Warning: Detected unsettled top-level await at ${url}\n`);
-      }
-    };
-    const done = () => {
-      settled = true;
-      process.off("exit", unsettled);
-    };
-    process.on("exit", unsettled);
-    shim.exports.then(
-      () => {
-        done();
-      },
-      (error) => {
-        done();
-        // A failed ESM ENTRY is an uncaught exception in Node and not an unhandled
-        // rejection — so it must fail the process whatever `--unhandled-rejections`
-        // says, never reach an `unhandledRejection` listener, and still reach an
-        // `uncaughtException` handler the application installed.
-        //
-        // Raised through a throwing diagnostics_channel subscriber because that is
-        // the one public route into Node's `triggerUncaughtException`, which is
-        // what Node's own entry runner calls. It builds the report from the
-        // ERROR, so the header names the line that threw. A `throw` from here
-        // builds it from the throw site instead, and every compiled program's
-        // uncaught error printed this loader's line as its location. Measured on
-        // 22.23, 24.8 and 26.13. Node's runner passes `fromPromise`, which this
-        // route cannot, so a handler's `origin` reads `uncaughtException` where
-        // `nub <file>` reads `unhandledRejection`.
-        const channel = Symbol("nub.compile.entry-failure");
-        const dc = boot.getBuiltin("node:diagnostics_channel");
-        dc.subscribe(channel, () => {
-          throw error;
-        });
-        dc.channel(channel).publish();
-      },
-    );
+    watchEntry(shim.exports, url, boot.getBuiltin);
   }
 })();

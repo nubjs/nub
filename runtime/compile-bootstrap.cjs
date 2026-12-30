@@ -137,6 +137,69 @@ if (!validExisting) {
   }
 }
 
+// Node watches the evaluation of its own main module, and a program that a loader imports
+// isn't that. Unwatched, one that ends in an unsettled top-level await exits 0 rather than
+// 13, and one that throws under `--unhandled-rejections=warn` exits 0 rather than 1.
+//
+// `exit` is the only point at which an entry can be called unsettled. `beforeExit` runs
+// again every time a listener schedules work, so no number of rounds is a proof, and a
+// listener of the program's own can settle the entry there.
+function watchEntry(entry, url, getBuiltin) {
+  // The parsed `--no-warnings`, which is all that Node goes by. `NODE_NO_WARNINGS=1` only
+  // removes its `warning` listener, and a `--require` preload can add one.
+  const warningsEnabled = !process.noProcessWarnings;
+  let settled = false;
+  const unsettled = () => {
+    if (settled || process.exitCode || exitWasCalled()) return;
+    process.exitCode = 13;
+    // Not a warning event: one emitted from an `exit` listener is written a tick later,
+    // which never comes.
+    if (warningsEnabled) {
+      getBuiltin("node:fs").writeSync(
+        2,
+        `Warning: Detected unsettled top-level await at ${url}\n`,
+      );
+    }
+  };
+  const done = () => {
+    settled = true;
+    process.off("exit", unsettled);
+  };
+  process.on("exit", unsettled);
+  entry.then(done, (error) => {
+    done();
+    throwUncaught(error, getBuiltin);
+  });
+}
+
+// Whether the program called `process.exit()`, which runs the `exit` listeners itself. Node
+// looks at the entry only when a process ends without that.
+function exitWasCalled() {
+  const { stackTraceLimit } = Error;
+  Error.stackTraceLimit = Infinity;
+  const { stack } = new Error();
+  Error.stackTraceLimit = stackTraceLimit;
+  return String(stack).includes("node:internal/process/per_thread");
+}
+
+// A failed entry is an uncaught exception in Node and not an unhandled rejection: it fails
+// the process whatever `--unhandled-rejections` says, and reaches an `uncaughtException`
+// handler and no `unhandledRejection` one.
+//
+// A diagnostics_channel subscriber that throws is the one public route into Node's
+// `triggerUncaughtException`, which its own entry runner calls. It builds the report from
+// the error, so the header names the line that threw. A `throw` from here would name this
+// one. Node's runner passes `fromPromise`, which this route cannot, so a handler's `origin`
+// reads `uncaughtException` where `nub <file>` reads `unhandledRejection`.
+function throwUncaught(error, getBuiltin) {
+  const channel = Symbol("nub.compile.entry-failure");
+  const dc = getBuiltin("node:diagnostics_channel");
+  dc.subscribe(channel, () => {
+    throw error;
+  });
+  dc.channel(channel).publish();
+}
+
 // An import of a builtin makes Node read every property of it, once, to fill the import's
 // names. Three of `node:http`'s are getters that load Node's whole `fetch` client: 28 ms on
 // a machine where `require("node:http")` takes 3 (nodejs/node#59686). So the next read finds
