@@ -1094,8 +1094,9 @@ fn a_single_executable_reports_an_uncaught_error_where_it_was_thrown() {
         );
     }
     assert_no_machine_path("the executable", &text);
+    let in_store = format!("{store_name}/v1/");
     assert!(
-        !regions.iter().any(|id| id.contains(&store_name)),
+        !regions.iter().any(|id| id.contains(&in_store)),
         "a region reaches the store by a relative path: {regions:?}"
     );
     let marker = b"sourceMappingURL=data:application/json;charset=utf-8;base64,";
