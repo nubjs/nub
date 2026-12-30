@@ -184,6 +184,8 @@ For a large entry that isn't enough. Node takes a module's code cache right afte
 - An imported binding is read from the module's namespace object at each use, so it stays live and a called function gets no `this`.
 - An `import()` in the script goes through the module, so relative specifiers resolve against the entry and reach the single-executable hooks.
 
+A single-executable artifact keeps all of this under `$XDG_CACHE_HOME/nub`, else `~/.cache/nub`. Started without a home, as some services are, it keeps nothing, where Node by itself would use a folder under the temporary directory.
+
 The build never runs the program, so a cross-compiled artifact gains the same as a native one. The script's cache is one more file in Node's directory, whose name carries the Node version, the V8 flags, the architecture and the user. It ends in a checksum, because V8 trusts the bytes it is given and a power loss can leave a file without its content; one that fails the check is ignored and written again. Turning Node's compile cache off, or running under `NODE_V8_COVERAGE`, turns this off too.
 
 A chunk ships as the plain module when the script cannot mean the same thing: it reassigns an export, re-exports another module, calls `eval` directly, reads `arguments` outside a function, or is imported back by a chunk it statically imports. So do entries under 256 KiB, builds with source maps, `--smol` artifacts that carry no files, and targets below Node 22.3. An artifact with a build-time cache keeps that one, because its first start is faster with it.
