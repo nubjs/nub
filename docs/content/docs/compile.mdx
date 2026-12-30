@@ -661,6 +661,22 @@ The build fails by default because deferring it moves the same crash to the mach
 
 When the offending import is inside a dependency you cannot edit, take the whole package out of the bundle with [`--external`](#--external). Its source is never read, so its unanalyzable imports never enter the build — at the cost of that package having to exist on the machine you ship to.
 
+A dependency can also ask for a file of its own that was never published, often one it only uses in development. Nub names the flag that ships the package as installed, where a missing file matters only when it is asked for:
+
+```console wide
+$ nub compile server.js
+nub 0.11.9 · compiling server.js → server
+error  the bundler failed:
+  node_modules/next/dist/server/next.js:220:44
+    Could not resolve './dev/next-dev-server' in node_modules/next/dist/server/next.js
+
+  next asks for a file it doesn't have. With node that only matters when
+  the program gets to that line. To make it the same here, ship the
+  package as installed instead of bundling it:
+
+    --unbundled next
+```
+
 When the specifier genuinely cannot be a literal — a plugin loader importing a path the user supplies — [`--allow-dynamic-import`](#--allow-dynamic-import) keeps the import and resolves it when the binary runs.
 
 A `require()` the bundler cannot rewrite fails the same way. The usual source is a package whose `main` is a UMD build: the factory takes `require` as a parameter, so the calls inside are ordinary function calls that survive into the bundle and resolve against the extracted app directory at runtime.
