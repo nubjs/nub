@@ -83,7 +83,7 @@ use super::unbundlable::{ImportSite, Reason};
 use super::uri_checks::UriChecks;
 use super::{
     absent, assets, known_imports, loaders, main_file, metafile, native, native_layout, own_folder,
-    own_path, own_shipment,
+    own_path, own_shipment, unbundlable,
 };
 use nub_core::compile::{NameRules, is_safe_relative_name_for};
 
@@ -499,9 +499,16 @@ fn bundle_inner(
     run: Run<'_>,
 ) -> Result<Bundled> {
     use known_imports::Scope;
+    let mut moved = moved.clone();
+    if opts.native_target.is_some()
+        && let Some(package) = EntryPackage::of(entry_abs)
+        && let Some(reason) = package.declared(opts)
+    {
+        moved.entry(package.dir).or_insert(reason);
+    }
     let build = |scope, why: Option<&anyhow::Error>| {
         let known = known_imports_plugin(entry_abs, opts, scope, why);
-        let built = bundle_once(entry_abs, opts, launch_root, moved, run, &known);
+        let built = bundle_once(entry_abs, opts, launch_root, &moved, run, &known);
         (built, known)
     };
     // See `known_imports`: what it follows beyond the refused forms builds as written.
@@ -727,6 +734,18 @@ fn bundle_once(
             prelude.runtime_dir.clone(),
         ))
     });
+    let holder = EntryPackage::of(entry_abs);
+    let start = holder.as_ref().zip(native_plugin.as_ref());
+    let start = start.and_then(|(package, addons)| {
+        let reason = moved.get(&package.dir)?;
+        addons.start(&package.dir, &package.name, &package.entry, reason)
+    });
+    if let Some(file) = &start {
+        prelude
+            .start
+            .set(file.clone())
+            .expect("one bundle has one entry");
+    }
     let external_plugin = launch_root
         .filter(|_| !opts.external.is_empty())
         .map(|root| {
@@ -762,15 +781,18 @@ fn bundle_once(
             {
                 let scan = Arc::clone(&scan);
                 let flags = package_flags.clone();
-                let guarded = supports_resolve_hooks(opts.target_node);
                 Box::new(move |modules| {
-                    if !guarded {
-                        return BTreeMap::new();
-                    }
                     let sites = scan.sites.lock().map(|sites| sites.clone());
                     computed_imports(&sites.unwrap_or_default(), modules, &flags)
                 })
             },
+            holder
+                .as_ref()
+                .filter(|package| {
+                    start.is_none() && flagged(&opts.bundled, &package.name).is_none()
+                })
+                .map(|package| package.dir.clone()),
+            supports_resolve_hooks(opts.target_node),
         ))
     });
     // Ahead of whatever else looks at a finished chunk, since it can end the run.
@@ -1174,6 +1196,32 @@ fn bundle_once(
     } else {
         BTreeSet::new()
     };
+    // The bundle saw only the part of the entry's package that its first file imports.
+    let unseen = start.is_some()
+        && planned_native.files.iter().any(|file| {
+            let code = file.name.ends_with(".js")
+                || file.name.ends_with(".cjs")
+                || file.name.ends_with(".mjs");
+            code && std::str::from_utf8(&file.bytes).is_ok_and(|source| {
+                known_imports::computes_a_name(source, &["import("])
+                    && has_computed_import(Path::new(&file.name), source)
+            })
+        });
+    if unseen
+        && !supports_resolve_hooks(opts.target_node)
+        && let (Some(package), Some(node)) = (&holder, opts.target_node)
+        && moved.get(&package.dir) != Some(&Reason::Forced)
+    {
+        let version = node_version(node);
+        bail!(
+            "{} has to ship as installed, and works out the name of a module it imports.\n\
+             \x20\x20That takes module.registerHooks in the binary's Node, and this build targets\n\
+             \x20\x20Node {version}, which does not have it.\n\
+             \x20\x20{}.",
+            package.name,
+            super::external::newer_target(&version)
+        );
+    }
     // Before anything is reported: after a failure the bundle can run again, and only the
     // one that is kept may speak.
     if let Some(plugin) = &native_plugin {
@@ -1194,7 +1242,7 @@ fn bundle_once(
     if !deferred.is_empty() {
         warn_deferred_imports(&deferred);
     }
-    let computed_in_packages = report_computed_imports(moved);
+    let computed_in_packages = report_computed_imports(moved) || unseen;
     planned_native.warn_dropped();
     let native_files = planned_native.files;
     let native_addons = planned_native.summaries;
@@ -2711,6 +2759,8 @@ struct CompilePreamble {
     /// Virtual root id → the user-authored source it imports.  `BTreeMap` keeps
     /// the generated wrapper ids and test output deterministic.
     roots: Mutex<BTreeMap<String, PathBuf>>,
+    /// The file, beside the bundle, that the program starts from when its package ships.
+    start: OnceLock<String>,
     /// The public runtime directory found from the running Nub binary. In a
     /// release this is the embedded-runtime extraction cache, never Cargo's
     /// source checkout; in development it is the live `runtime/` directory.
@@ -2996,6 +3046,7 @@ impl CompilePreamble {
         let entry = canonicalize_for_bundler(entry);
         Self {
             roots: Mutex::new(BTreeMap::from([(COMPILE_ROOT_ID.to_string(), entry)])),
+            start: OnceLock::new(),
             runtime_dir,
             source,
             private_importers: Arc::new(Mutex::new(BTreeSet::from([
@@ -3143,6 +3194,9 @@ impl CompilePreamble {
 
     fn root_source(&self, id: &str) -> Option<String> {
         let source = self.roots.lock().ok()?.get(id)?.clone();
+        if let Some(file) = self.start.get().filter(|_| id == COMPILE_ROOT_ID) {
+            return Some(compile_start_source(file));
+        }
         Some(compile_root_source(&source, id == COMPILE_ROOT_ID))
     }
 
@@ -3238,6 +3292,58 @@ fn compile_root_source(source: &Path, program: bool) -> String {
         )
     } else {
         format!("import {prelude};\nimport {source};\n")
+    }
+}
+
+/// The root of a program whose entry ships in its package, at `file` beside the bundle.
+///
+/// Node's own start of a program does the rest: it decides what the file is, and makes it
+/// `require.main` or the module whose `import.meta.main` is true.
+fn compile_start_source(file: &str) -> String {
+    let prelude = serde_json::to_string(COMPILE_PREAMBLE_ID).expect("a virtual id serializes");
+    let file = serde_json::to_string(&format!("./{file}")).expect("a path serializes");
+    format!(
+        "import {prelude};\nimport Module from \"node:module\";\n\
+         import {{ fileURLToPath }} from \"node:url\";\n\
+         const file = {file};\n\
+         process.argv[1] = fileURLToPath(new URL(file, import.meta.url));\nModule.runMain();\n"
+    )
+}
+
+/// The installed package that holds a program's entry, as for a tool compiled straight from
+/// `node_modules`.
+struct EntryPackage {
+    name: String,
+    /// Its real directory.
+    dir: PathBuf,
+    entry: PathBuf,
+}
+
+impl EntryPackage {
+    /// `None` for an entry that is nobody's package, and for one that Node can't start from
+    /// `node_modules`, where it takes no types off.
+    fn of(entry: &Path) -> Option<Self> {
+        let entry = canonicalize(entry).ok()?;
+        let (name, dir) = absent::owning_package(entry.to_str()?)?;
+        let ending = entry.extension().map(|ending| ending.to_str());
+        matches!(ending, None | Some(Some("js" | "cjs" | "mjs"))).then_some(Self {
+            name,
+            dir,
+            entry,
+        })
+    }
+
+    /// Why it can't be bundled, as far as its manifest and the flags say.
+    fn declared(&self, opts: &BundleOptions) -> Option<Reason> {
+        if flagged(&opts.unbundled, &self.name).is_some() {
+            return Some(Reason::Forced);
+        }
+        if flagged(&opts.bundled, &self.name).is_some() || !supports_resolve_hooks(opts.target_node)
+        {
+            return None;
+        }
+        let manifest = nub_core::package_json::load(self.dir.join("package.json")).ok()?;
+        unbundlable::declared(&manifest)
     }
 }
 

@@ -3686,6 +3686,156 @@ fn a_compiled_package_imports_by_a_name_it_works_out() {
     }
 }
 
+/// A tool compiled from `node_modules` ships as installed when it needs files that a bundle
+/// doesn't have, and then runs as it does under Node: as the main module, from its own file.
+/// Each of these needs one in another way. `plain` needs none and stays a bundle.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compiled_tool_from_node_modules_finds_what_it_ships() {
+    const SHOW: &str = "const { basename } = require('node:path');\n\
+        exports.show = (main, file, ...more) => console.log(main, basename(process.argv[1]) === basename(file), ...more);\n";
+    let manifest =
+        |name: &str, more: &str| format!(r#"{{"name":"{name}","version":"3.2.1"{more}}}"#);
+    let deps = r#","dependencies":{"show":"*"}"#;
+    let tool = |bin: &'static str, body: &'static str, more: Vec<(&'static str, &'static str)>| {
+        (bin, body, more)
+    };
+    let cases = [
+        (
+            tool(
+                "plain/bin/cli.js",
+                "#!/usr/bin/env node\nrequire('show').show(require.main === module, process.argv[1]);\n",
+                vec![],
+            ),
+            deps,
+            "true true",
+            false,
+        ),
+        (
+            tool(
+                "config/bin/cli.js",
+                "#!/usr/bin/env node\nimport(require('node:url').pathToFileURL(process.cwd() + '/config.mjs').href).then((config) =>\n  \
+                 require('show').show(require.main === module, __filename, config.default, require('../package.json').version));\n",
+                vec![],
+            ),
+            deps,
+            "true true config 3.2.1",
+            true,
+        ),
+        (
+            tool(
+                "module/bin/cli.mjs",
+                "import { readFileSync } from 'node:fs';\nimport { show } from 'show';\n\
+                 const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));\n\
+                 const text = readFileSync(new URL('../text/' + version + '.txt', import.meta.url), 'utf8');\n\
+                 show(import.meta.main, import.meta.filename, text);\n",
+                vec![("module/text/3.2.1.txt", "text")],
+            ),
+            deps,
+            "true true text",
+            true,
+        ),
+        (
+            tool(
+                "hidden/bin/cli.cjs",
+                "const load = new Function('name', 'return import(name)');\n\
+                 load('../lib/late.mjs').then(({ late }) => require('show').show(require.main === module, __filename, late));\n",
+                vec![("hidden/lib/late.mjs", "export const late = 'late';\n")],
+            ),
+            deps,
+            "true true late",
+            true,
+        ),
+        (
+            tool(
+                "table/bin/cli.js",
+                "require('../lib/main.js');\n",
+                vec![
+                    (
+                        "table/lib/main.js",
+                        "const { readFileSync } = require('node:fs');\nconst { dirname, join } = require('node:path');\n\
+                         const own = () => __filename;\nconst libs = new Map([['es5', 'lib.es5.txt']]);\n\
+                         const text = readFileSync(join(dirname(own()), libs.get('es5')), 'utf8');\n\
+                         require('show').show(require.main.children.length > 0, 'cli.js', text);\n",
+                    ),
+                    ("table/lib/lib.es5.txt", "es5"),
+                ],
+            ),
+            deps,
+            "true true es5",
+            true,
+        ),
+        (
+            tool(
+                "guard/bin/cli.js",
+                "require('late').start('../lib/main.js');\n",
+                vec![
+                    (
+                        "guard/lib/main.js",
+                        "exports.run = (main) => require('show').show(main, 'cli.js', require('../package.json').name);\n",
+                    ),
+                    ("late/package.json", r#"{"name":"late","version":"1.0.0"}"#),
+                    (
+                        "late/index.js",
+                        "const { dirname, join } = require('node:path');\n\
+                         exports.start = (file) => {\n  const at = join(dirname(require.main.filename), file);\n  \
+                         import(require('node:url').pathToFileURL(at).href).then(({ default: main }) => main.run(true));\n};\n",
+                    ),
+                ],
+            ),
+            r#","dependencies":{"show":"*","late":"*"}"#,
+            "true true guard",
+            true,
+        ),
+        (
+            tool(
+                "native/bin/cli.js",
+                "const { existsSync } = require('node:fs');\n\
+                 require('show').show(require.main === module, __filename, existsSync(require('node:path').join(__dirname, 'cli.js')));\n",
+                vec![],
+            ),
+            r#","gypfile":true,"dependencies":{"show":"*"}"#,
+            "true true true",
+            true,
+        ),
+    ];
+    for ((bin, body, more), fields, expected, ships) in cases {
+        let name = bin.split('/').next().unwrap();
+        let at = |path: &str| format!("node_modules/{path}");
+        let mut files = vec![
+            (at(&format!("{name}/package.json")), manifest(name, fields)),
+            (at(bin), body.to_string()),
+            (at("show/package.json"), manifest("show", "")),
+            (at("show/index.js"), SHOW.to_string()),
+            (
+                "config.mjs".to_string(),
+                "export default 'config';\n".to_string(),
+            ),
+        ];
+        files.extend(
+            more.into_iter()
+                .map(|(path, text)| (at(path), text.to_string())),
+        );
+        let files: Vec<(&str, &str)> = files.iter().map(|(a, b)| (&**a, &**b)).collect();
+        // One that stays a bundle and one that ships, with a Node in them.
+        let embeds = ["plain", "config"].contains(&name);
+        for flags in [&["--smol"][..], &[]]
+            .into_iter()
+            .take(1 + usize::from(embeds))
+        {
+            let said = assert_compiled_in(
+                &unique_test_cache(),
+                &format!("{name} {flags:?}"),
+                &files,
+                &at(bin),
+                flags,
+                expected,
+            );
+            assert_eq!(said.contains(&format!("  {name} — ")), ships, "{said}");
+        }
+    }
+}
+
 /// `langs` looks its files up by a name it builds, so the bundler can't follow it and the
 /// package has to ship as files. `views` builds a name that says nothing about whose file it
 /// is, and stays in the bundle. `umd` names its file, to a `require` it is handed, and

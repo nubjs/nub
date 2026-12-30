@@ -211,6 +211,21 @@ For a `require`, a name that starts any other way says nothing about whose file 
 
 The question is asked of the modules that reached the output. A command-line tool that a package ships and the program never imports doesn't count.
 
+### A tool compiled from `node_modules`
+
+`nub compile node_modules/tool/bin/cli.js` makes an executable of an installed tool. The tool is bundled like any program, and has to work as one: it reads the version from its own `package.json`, or asks whether it was the file that was started.
+
+When a rule here says that its package has to ship as files, the bundle holds nothing but the start. [[crates/nub-cli/src/compile/bundle.rs#compile_start_source]] sets `process.argv[1]` to the tool's file in the payload and hands over to `Module.runMain()`, so `require.main`, `__dirname` and the manifest beside the file are what they are under Node.
+
+Two more things ship a package that holds the entry. They would say too little about any other:
+
+- A file lies beside one of its modules, and that module holds the file's name and asks where it is itself. TypeScript picks the libraries it loads from a table that way.
+- It uses a package that works out what it imports. That one can look for the tool, from the file that was started.
+
+A tool with a TypeScript entry is bundled in any case, since Node takes no types off in `node_modules`.
+
+An `import()` can be kept from every compiler: `new Function("name", "return import(name)")`. A call of such a function counts as a `require` of a file of the package's own, and a package with one ships with everything it depends on.
+
 ### A dynamic import carrying import attributes
 
 `import("./data.json", { with: { type: "json" } })` is the worst shape available, and is refused at build time. It is the one case where the bundler does half the job and the half it skips is invisible until the binary runs on another machine.

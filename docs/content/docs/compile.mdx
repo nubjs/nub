@@ -315,6 +315,12 @@ nub compile app.ts --unbundled css-tree
 
 This is not `--external`. That flag leaves a package *out* of the binary entirely, to be resolved on the machine that runs it. This one still carries the package; it just stops rewriting it.
 
+An installed tool compiles from its own file. If its package has to ship unbundled, it starts there as it does with `node`:
+
+```bash
+nub compile node_modules/typescript/bin/tsc --out tsc
+```
+
 ## `--bundled`
 
 Bundle a package Nub would otherwise ship unbundled:
