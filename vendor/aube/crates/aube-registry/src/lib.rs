@@ -1174,8 +1174,8 @@ pub enum Error {
     #[error("HTTP error: {}", redact_http_error(.0))]
     Http(#[source] reqwest::Error),
     /// The socket was refused by policy, not by the network: the OS or a
-    /// sandbox denied it (`EPERM`, an empty network namespace, a proxy
-    /// that refuses the tunnel). Split from the transient [`Error::Http`]
+    /// sandbox denied it (`EPERM`, and inside an agent's sandbox an unreachable
+    /// network or a proxy that refuses the tunnel). Split from the transient [`Error::Http`]
     /// because no retry fixes it and the remedy is environmental; the
     /// resolver keys its help on this variant's message.
     #[error("network access denied: {}", redact_http_error(.0))]
