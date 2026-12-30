@@ -75,6 +75,7 @@ use super::one_spelling::OneSpelling;
 use super::own_folder::Found;
 use super::own_programs::{Programs, Started, programs};
 use super::program_path::{ProgramPath, Role, Roles};
+use super::scope;
 use super::unbundlable::Reason;
 use super::uri_checks::UriChecks;
 use super::{
@@ -1689,22 +1690,20 @@ fn commonjs_source_inserts(
     tsconfig: Option<&Path>,
     required: bool,
 ) -> Vec<SourceEdit> {
-    let mut inserts: Vec<SourceEdit> = concise_arrow_require_inserts(path, source)
-        .into_iter()
-        .map(|(at, text)| SourceEdit::insert(at, text))
-        .collect();
-    if let Some((at, decls)) = cjs_path_globals_edit(path, source, mirror, tsconfig, required) {
-        inserts.push(SourceEdit::insert(at, decls));
-    } else {
+    let mut inserts = cjs_path_globals_edits(path, source, mirror, tsconfig, required);
+    if inserts.is_empty() {
         // Only when the CJS shim did NOT apply, which is nearly but not exactly
         // "this module is an ES module": that shim also declines a module that
-        // never names `__dirname`/`__filename`, and one that declares them or
-        // `require` itself. So this arm can see a CommonJS-classified module — but
+        // never names `__dirname`/`__filename`, and one that declares them
+        // itself. So this arm can see a CommonJS-classified module — but
         // only one that uses `import.meta`, which Node rejects outright in CommonJS,
         // so there is no valid source it can reach. The `.cjs`/`.cts` and
         // parse-diagnostic guards below hold the line.
         inserts.extend(esm_meta_dirname_edits(path, source, mirror));
     }
+    // Last, since one at the end of the file has to stay in front of what closes it.
+    let arrows = concise_arrow_require_inserts(path, source).into_iter();
+    inserts.extend(arrows.map(|(at, text)| SourceEdit::insert(at, text)));
     inserts
 }
 
@@ -1778,18 +1777,10 @@ fn esm_meta_dirname_edits(path: &str, source: &str, mirror: &ModuleMirror) -> Ve
     // import, not a dynamic one: `import.meta.dirname` is legal inside an ordinary
     // function, where `await` is a syntax error, so the value has to already be in
     // scope. `splice_point` keeps a hashbang at byte 0.
-    let named: Vec<_> = scan
-        .used
-        .iter()
-        .map(|(export, local)| format!("{export} as {local}"))
-        .collect();
+    let used: Vec<_> = scan.used.iter().copied().collect();
     scan.edits.push(SourceEdit::insert(
         splice_point(&parsed.program, source),
-        format!(
-            ";import {{ {} }} from {};",
-            named.join(", "),
-            serde_json::to_string(PATH_GLOBALS_ID).expect("a virtual id serializes")
-        ),
+        take(PATH_GLOBALS_ID, &used, true),
     ));
     scan.edits
 }
@@ -1913,6 +1904,16 @@ impl SourceEdit {
     }
 }
 
+/// Take `span` out of `source` without moving a line.
+fn blanked(source: &str, span: oxc_span::Span) -> SourceEdit {
+    let (at, end) = (span.start as usize, span.end as usize);
+    SourceEdit {
+        at,
+        replacing: end - at,
+        text: "\n".repeat(source[at..end].matches('\n').count()),
+    }
+}
+
 /// Give a `require()` written as the entire concise body of an arrow function an
 /// explicit block body, so its VALUE survives bundling.
 ///
@@ -1996,35 +1997,48 @@ fn is_static_require_call(expr: &Expression<'_>) -> bool {
         )
 }
 
-/// Where to splice the declarations a CJS-origin module needs, and what they are —
-/// or `None` to leave the module alone.
+/// The declaration that gives a module `names` of one of Nub's own, each with what the
+/// module calls it.
 ///
-/// `require` rather than an `import`: adding an import statement to a module that
-/// uses `module.exports` flips Rolldown's own ESM/CommonJS classification and
-/// breaks its exports. `import.meta.url` survives verbatim because Rolldown
-/// rewrites it only for a CJS output format, and is NOT one of the signals that
-/// classification reads — both confirmed against a compiled binary.
-fn cjs_path_globals_edit(
+/// An `import` makes an ES module of a file that nothing else says the kind of, so a
+/// CommonJS file gets a `require`. The id is raw, because an escape in a `require()` reads
+/// as a computed specifier, which costs the program the shape that unpacks nothing.
+pub(super) fn take(id: &str, names: &[(&str, &str)], import: bool) -> String {
+    let named = |separator: &str| {
+        let named = names
+            .iter()
+            .map(|(name, own)| format!("{name}{separator}{own}"));
+        named.collect::<Vec<_>>().join(", ")
+    };
+    match import {
+        true => format!(";import {{ {} }} from \"{id}\";", named(" as ")),
+        false => format!(";const {{ {} }} = require(\"{id}\");", named(": ")),
+    }
+}
+
+/// The declarations a CJS-origin module needs, none for one to leave alone.
+fn cjs_path_globals_edits(
     path: &str,
     source: &str,
     mirror: &ModuleMirror,
     tsconfig: Option<&Path>,
     required: bool,
-) -> Option<(usize, String)> {
+) -> Vec<SourceEdit> {
     use oxc_allocator::Allocator;
+    use oxc_ast::ast::Declaration;
     use oxc_parser::Parser;
-    use oxc_span::SourceType;
+    use oxc_span::{GetSpan, SourceType};
 
     // Cheap reject first: this hook sees every module in the graph and almost none
     // of them name either global.
     if !source.contains("__dirname") && !source.contains("__filename") {
-        return None;
+        return Vec::new();
     }
     let allocator = Allocator::default();
     let source_type = SourceType::from_path(path).unwrap_or_else(|_| SourceType::mjs());
     let mut parsed = Parser::new(&allocator, source, source_type).parse();
     if parsed.panicked {
-        return None;
+        return Vec::new();
     }
     // A file TypeScript compiles to CommonJS has both names whatever statements it is
     // written in. Rolldown keeps one with an `export` an ES module, which has no
@@ -2033,39 +2047,26 @@ fn cjs_path_globals_edit(
     let emitted = syntax.is_esm() && emits_commonjs(path, &parsed.program, tsconfig);
     let commonjs = !syntax.is_esm() && (required || node_classifies_as_commonjs(path, syntax));
     if !commonjs && !emitted {
-        return None;
+        return Vec::new();
     }
 
-    let scoping = scoping_in_the_bundle(path, &mut parsed.program);
-    // The splice calls it.
-    if declares_one_of(&scoping, &["require"]) {
-        return None;
+    let scoping = scope::in_the_bundle(path, &mut parsed.program);
+    // A `require` of the file's own is no way to get them. Its names go into a function,
+    // where Node has them too. Some of what TypeScript adds can't be in one.
+    let own_require = !syntax.export && scope::declares_one_of(&scoping, &["require"]);
+    if own_require && source_type.is_typescript() {
+        return Vec::new();
     }
     // A name the module declares is its own, where it declares it.
     let reads = |name| scoping.root_unresolved_references().contains_key(name);
     let (dirname, filename) = (reads("__dirname"), reads("__filename"));
     if !filename && !dirname {
-        return None;
+        return Vec::new();
     }
-    let id = &PATH_GLOBALS_ID[1..];
-    let load = |bindings: &[(&str, &str)]| {
-        let named = |separator: &str| {
-            let names: Vec<_> = bindings
-                .iter()
-                .map(|(name, local)| format!("{name}{separator}{local}"))
-                .collect();
-            names.join(", ")
-        };
-        if syntax.export {
-            format!(";import {{ {} }} from \"\\0{id}\";", named(" as "))
-        } else {
-            format!(";const {{ {} }} = require(\"\\0{id}\");", named(": "))
-        }
-    };
     // An empty offset means the module sits in the entry's own directory, where the
     // chunk already is. Emitting the plain destructuring there keeps the generated
     // text — and every existing build's output — byte-identical.
-    let decls = match mirror.claim(Path::new(path)) {
+    let mut decls = match mirror.claim(Path::new(path)) {
         None => {
             let bindings: Vec<(&str, &str)> = [
                 (filename, ("file", "__filename")),
@@ -2074,7 +2075,7 @@ fn cjs_path_globals_edit(
             .into_iter()
             .filter_map(|(used, binding)| used.then_some(binding))
             .collect();
-            load(&bindings)
+            take(PATH_GLOBALS_ID, &bindings, syntax.export)
         }
         Some(offset) => {
             // Declared together so `path.dirname(__filename) === __dirname` holds,
@@ -2087,7 +2088,7 @@ fn cjs_path_globals_edit(
             // its generated text byte-identical, while a moved one reports its own
             // source basename. Neither names a file that exists — the module was
             // bundled away — so the asymmetry costs nothing a real program reads.
-            let mut out = load(&[("at", "__nubAt")]);
+            let mut out = take(PATH_GLOBALS_ID, &[("at", "__nubAt")], syntax.export);
             if dirname {
                 out.push_str(&format!(
                     ";const __dirname = __nubAt({});",
@@ -2108,33 +2109,36 @@ fn cjs_path_globals_edit(
             out
         }
     };
-    Some((splice_point(&parsed.program, source), decls))
-}
-
-/// The names of a file as Rolldown finds them. It reads every file as JavaScript once its
-/// types are gone: `.cjs` and `.cts` as a sloppy script, where a function declared in a block
-/// is a variable of the whole file, and any other as strict code.
-fn scoping_in_the_bundle(path: &str, program: &mut Program<'_>) -> oxc_semantic::Scoping {
-    program.source_type = match Path::new(path).extension().and_then(|ext| ext.to_str()) {
-        Some("cjs" | "cts") => SourceType::cjs(),
-        _ => SourceType::mjs(),
-    };
-    oxc_semantic::SemanticBuilder::new()
-        .build(program)
-        .semantic
-        .into_scoping()
-}
-
-/// Whether a statement at the top of a module would find one of `names` to be the
-/// module's own. A function's is out of its reach, a UMD factory's parameter for one, and
-/// a `declare` or a type is gone when the module runs.
-fn declares_one_of(scoping: &oxc_semantic::Scoping, names: &[&str]) -> bool {
-    names.iter().any(|name| {
-        scoping
-            .get_root_binding((*name).into())
-            .map(|symbol| scoping.symbol_flags(symbol))
-            .is_some_and(|flags| flags.is_value() && !flags.is_ambient())
-    })
+    // `declare const __dirname: string` says nothing that is left when the module runs, and
+    // the bundler takes it for a second declaration of the name.
+    let told = parsed.program.body.iter().filter_map(|statement| {
+        let it = statement.as_declaration().filter(|it| it.declare())?;
+        let names = match it {
+            Declaration::VariableDeclaration(it) => it
+                .declarations
+                .iter()
+                .flat_map(|it| it.id.get_binding_identifiers())
+                .collect(),
+            _ => Vec::from_iter(it.id()),
+        };
+        let mut names = names.iter().map(|it| it.name.as_str());
+        names
+            .any(|name| ["__dirname", "__filename"].contains(&name))
+            .then(|| it.span())
+    });
+    let mut edits: Vec<_> = told.map(|span| blanked(source, span)).collect();
+    if own_require {
+        decls.push_str("(function () {");
+        edits.push(SourceEdit::insert(
+            source.len(),
+            "\n}).call(module.exports);".into(),
+        ));
+    }
+    edits.push(SourceEdit::insert(
+        splice_point(&parsed.program, source),
+        decls,
+    ));
+    edits
 }
 
 /// The byte offset at which the declarations may be spliced without changing what
@@ -2481,9 +2485,7 @@ fn hoist_runtime_declarations(path: &str, source: &str) -> Option<MagicString<'s
     if parsed.panicked {
         return None;
     }
-    let semantic = oxc_semantic::SemanticBuilder::new()
-        .build(&parsed.program)
-        .semantic;
+    let semantic = scope::names(&parsed.program);
     let scoping = semantic.scoping();
     let hoisted = parsed
         .program
@@ -2569,10 +2571,7 @@ fn finish_eager_startup(
         // Reported by `reject_invalid_chunks`; one error path.
         return Ok(None);
     }
-    let semantic = oxc_semantic::SemanticBuilder::new()
-        .with_build_nodes(true)
-        .build(&parsed.program)
-        .semantic;
+    let semantic = scope::names_and_nodes(&parsed.program);
     let mut magic = MagicString::new(code.to_owned());
     let mut edited = false;
     for node in semantic.nodes().iter() {
@@ -3719,10 +3718,7 @@ fn rewrite_main_checks(
     if !answers {
         return None;
     }
-    let semantic = oxc_semantic::SemanticBuilder::new()
-        .with_build_nodes(true)
-        .build(&parsed.program)
-        .semantic;
+    let semantic = scope::names_and_nodes(&parsed.program);
 
     #[derive(Clone, Copy)]
     struct Edit {
@@ -3775,7 +3771,7 @@ fn rewrite_main_checks(
         matches!(
             unparenthesized(expr),
             Expression::Identifier(identifier)
-                if identifier.name == name && is_unbound_global(identifier, semantic)
+                if identifier.name == name && scope::is_free(semantic.scoping(), identifier)
         )
     }
 
@@ -3853,19 +3849,24 @@ fn name_the_main_module(path: &str, source: &str, tsconfig: Option<&Path>) -> Op
     {
         return None;
     }
-    let scoping = scoping_in_the_bundle(path, &mut parsed.program);
-    // [`cjs_path_globals_edit`] declares `__filename` for the line, and calls `require` to.
-    let reads = ["module", "process", "Object", "__filename", "require"];
-    if declares_one_of(&scoping, &reads) {
+    let scoping = scope::in_the_bundle(path, &mut parsed.program);
+    // [`cjs_path_globals_edits`] declares `__filename` for the line.
+    if scope::declares_one_of(&scoping, &["module", "__filename"]) {
         return None;
     }
+    // A program can have a `process` or a `globalThis` of its own.
+    let global = ["globalThis", "global"]
+        .into_iter()
+        .find(|name| !scope::declares_one_of(&scoping, &[name]))?;
+    let line = format!(
+        ";try {{ {global}.process.mainModule = {global}.Object.assign(module, \
+          {{ id: \".\", filename: __filename, parent: null }}); }} catch {{}}"
+    );
     Some(apply_source_inserts(
         source,
         vec![SourceEdit::insert(
             splice_point(&parsed.program, source),
-            ";try { process.mainModule = Object.assign(module, \
-              { id: \".\", filename: __filename, parent: null }); } catch {}"
-                .into(),
+            line,
         )],
     ))
 }
@@ -3918,9 +3919,7 @@ fn settle_module_kind(
     if syntax.export {
         return None;
     }
-    let semantic = oxc_semantic::SemanticBuilder::new()
-        .build(&parsed.program)
-        .semantic;
+    let semantic = scope::names(&parsed.program);
     // Collected as REFERENCE IDS rather than as a yes/no, so the exemption below can
     // require the assignment to target one of THESE and not a local binding that merely
     // shares the name.
@@ -4146,16 +4145,6 @@ fn opens_its_own_path(path: &str, source: &str) -> bool {
     let mut scan = Scan(false);
     scan.visit_program(&parsed.program);
     scan.0
-}
-
-fn is_unbound_global(
-    identifier: &oxc_ast::ast::IdentifierReference<'_>,
-    semantic: &oxc_semantic::Semantic<'_>,
-) -> bool {
-    identifier
-        .reference_id
-        .get()
-        .is_some_and(|id| semantic.scoping().get_reference(id).symbol_id().is_none())
 }
 
 /// Whether an import of this installed file can find CommonJS. One that doesn't parse
@@ -4826,25 +4815,9 @@ fn rewrite_new_urls(source: &str, edits: &[(NewUrlEdit, String)], splice: (usize
     let calls: BTreeSet<_> = edits.iter().filter_map(|(edit, _)| edit.path).collect();
     if !calls.is_empty() {
         let (at, imports) = splice;
-        let named = |separator: &str| {
-            let named: Vec<_> = calls
-                .iter()
-                .map(|(export, local)| format!("{export}{separator}{local}"))
-                .collect();
-            named.join(", ")
-        };
+        let calls: Vec<_> = calls.into_iter().collect();
         out.push_str(&source[..at]);
-        // The id is raw: an escape in a `require()` reads as a computed specifier.
-        out.push_str(&match imports {
-            true => format!(
-                ";import {{ {} }} from \"{PATH_GLOBALS_ID}\";",
-                named(" as ")
-            ),
-            false => format!(
-                ";const {{ {} }} = require(\"{PATH_GLOBALS_ID}\");",
-                named(": ")
-            ),
-        });
+        out.push_str(&take(PATH_GLOBALS_ID, &calls, imports));
         last = at;
     }
     for (edit, name) in edits {
@@ -4883,10 +4856,7 @@ fn scan_new_urls(id: &str, source: &str) -> NewUrlScan {
     if parsed.panicked {
         return NewUrlScan::default();
     }
-    let semantic = oxc_semantic::SemanticBuilder::new()
-        .with_build_nodes(true)
-        .build(&parsed.program)
-        .semantic;
+    let semantic = scope::names_and_nodes(&parsed.program);
     let node_builtins = node_builtin_import_bindings(&parsed.program);
     let cjs_worker_bindings = cjs_worker_thread_bindings(&parsed.program, &semantic);
     let worker_aliases = worker_alias_bindings(&parsed.program, &semantic, &node_builtins);
@@ -5067,7 +5037,7 @@ fn cjs_worker_thread_bindings(
             &call.callee,
             Expression::Identifier(callee)
                 if callee.name == "require"
-                    && is_unbound_global(callee, semantic)
+                    && scope::is_free(semantic.scoping(), callee)
         ) && call.arguments.len() == 1
             && matches!(
                 call.arguments[0].as_expression(),
@@ -5223,7 +5193,7 @@ fn is_global_object(expr: &Expression<'_>, semantic: &oxc_semantic::Semantic<'_>
         expr.get_inner_expression(),
         Expression::Identifier(object)
             if matches!(object.name.as_str(), "globalThis" | "global" | "self" | "window")
-                && is_unbound_global(object, semantic)
+                && scope::is_free(semantic.scoping(), object)
     )
 }
 
@@ -5435,7 +5405,7 @@ fn is_compiler_builtin(
     semantic: &oxc_semantic::Semantic<'_>,
     node_builtins: &BTreeMap<oxc_semantic::SymbolId, &'static str>,
 ) -> bool {
-    (identifier.name == name && is_unbound_global(identifier, semantic))
+    (identifier.name == name && scope::is_free(semantic.scoping(), identifier))
         || resolved_symbol(identifier, semantic).is_some_and(|symbol| {
             node_builtins
                 .get(&symbol)
@@ -6741,25 +6711,37 @@ struct RequireMark {
     module_require: bool,
 }
 
+/// Whose `require` a call names.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Requires {
+    /// The one Node gives a module, which the bundler follows.
+    Given,
+    /// A variable at the top of the module, which `createRequire` can have made.
+    Held,
+    /// A parameter, which can be handed the real one: `(function (require) { … })(require)`.
+    Handed,
+    /// A function of the module's own. What it is called with is no module of ours.
+    Own,
+}
+
 fn scan_unresolvable_with_rewrites(id: &str, source: &str) -> UnresolvableScan {
     use oxc_allocator::Allocator;
     use oxc_ast::AstKind;
     use oxc_ast::ast::{
         BindingPattern, CallExpression, ExportAllDeclaration, ExportNamedDeclaration, Expression,
-        FormalParameters, ImportDeclaration, Statement, TryStatement,
+        FormalParameters, IdentifierReference, ImportDeclaration, Statement, TryStatement,
     };
     use oxc_ast_visit::{Visit, walk};
     use oxc_parser::Parser;
+    use oxc_semantic::{Scoping, SymbolId};
     use oxc_span::{GetSpan, SourceType, Span};
 
     struct Visitor<'source> {
         source: &'source str,
-        /// One entry per enclosing function; `true` when that function's own
-        /// parameters bind `require`.
-        fn_stack: Vec<bool>,
-        /// A module-level `var/let/const require = …` (the `createRequire` shape)
-        /// shadows for the whole file.
-        module_binds_require: bool,
+        /// The names of a module that mentions `require`.
+        scoping: Option<&'source Scoping>,
+        /// What each `require` that the module declares is.
+        declared: BTreeMap<SymbolId, Requires>,
         /// Module-scope `const` specifiers this pass could read. See
         /// [`literal_consts`].
         consts: BTreeMap<String, Vec<String>>,
@@ -6790,8 +6772,19 @@ fn scan_unresolvable_with_rewrites(id: &str, source: &str) -> UnresolvableScan {
             *self.named.entry((form, specifier)).or_insert(true) &= guarded;
         }
 
-        fn require_is_local(&self) -> bool {
-            self.module_binds_require || self.fn_stack.iter().any(|shadows| *shadows)
+        fn whose(&self, name: &IdentifierReference<'_>) -> Option<Requires> {
+            // What [`known_imports`] renamed the module's own binding to.
+            if name.name == known_imports::OWN_REQUIRE {
+                return Some(Requires::Held);
+            }
+            if name.name != "require" {
+                return None;
+            }
+            let reference = self.scoping?.get_reference(name.reference_id.get()?);
+            Some(match reference.symbol_id() {
+                None => Requires::Given,
+                Some(symbol) => *self.declared.get(&symbol).unwrap_or(&Requires::Own),
+            })
         }
 
         /// What can be said about an `import()` whose specifier is not a literal.
@@ -6823,29 +6816,33 @@ fn scan_unresolvable_with_rewrites(id: &str, source: &str) -> UnresolvableScan {
         /// yargs-parser's `--config` reader — each wrapped in try/catch or a
         /// `typeof require` guard, and each harmless in a compiled artifact.
         /// Failing on them would break compiles that work.
-        fn classify_require(&self, call: &CallExpression<'_>) -> Option<SiteKind> {
-            let Expression::Identifier(callee) = &call.callee else {
-                return None;
-            };
-            let renamed = callee.name == known_imports::OWN_REQUIRE;
-            if !names_require(&callee.name) {
-                return None;
-            }
-            let spec = static_specifier(call.arguments.first()?.as_expression()?)?;
+        fn classify_require(&self, whose: Requires, specifier: &str) -> Option<SiteKind> {
             // A builtin resolves from the artifact exactly as it does in
             // development — it never needed node_modules.
-            if nub_phantom_core::builtins::is_builtin(&spec) {
+            if nub_phantom_core::builtins::is_builtin(specifier) {
                 return None;
             }
-            (renamed || self.require_is_local()).then_some(SiteKind::Indirect)
+            matches!(whose, Requires::Held | Requires::Handed).then_some(SiteKind::Indirect)
+        }
+
+        /// Note a parameter that is called `require`.
+        fn is_handed(&mut self, parameters: &FormalParameters<'_>) {
+            for parameter in &parameters.items {
+                if let BindingPattern::BindingIdentifier(id) = &parameter.pattern
+                    && id.name == "require"
+                    && let Some(symbol) = id.symbol_id.get()
+                {
+                    self.declared.insert(symbol, Requires::Handed);
+                }
+            }
         }
     }
 
     impl<'a> Visit<'a> for Visitor<'_> {
         fn enter_node(&mut self, kind: AstKind<'a>) {
             match kind {
-                AstKind::Function(f) => self.fn_stack.push(binds_require(&f.params)),
-                AstKind::ArrowFunctionExpression(a) => self.fn_stack.push(binds_require(&a.params)),
+                AstKind::Function(f) => self.is_handed(&f.params),
+                AstKind::ArrowFunctionExpression(a) => self.is_handed(&a.params),
                 _ => return,
             }
             self.try_stack.push(0);
@@ -6856,7 +6853,6 @@ fn scan_unresolvable_with_rewrites(id: &str, source: &str) -> UnresolvableScan {
                 kind,
                 AstKind::Function(_) | AstKind::ArrowFunctionExpression(_)
             ) {
-                self.fn_stack.pop();
                 self.try_stack.pop();
             }
         }
@@ -6939,11 +6935,9 @@ fn scan_unresolvable_with_rewrites(id: &str, source: &str) -> UnresolvableScan {
                 && let Expression::StaticMemberExpression(member) = &call.callee
                 && member.property.name == "resolve"
                 && let Some(form) = match &member.object {
-                    Expression::Identifier(object)
-                        if names_require(&object.name)
-                            && !self.fn_stack.iter().any(|shadows| *shadows) =>
-                    {
-                        Some(absent::Form::Require)
+                    Expression::Identifier(object) => {
+                        matches!(self.whose(object), Some(Requires::Given | Requires::Held))
+                            .then_some(absent::Form::Require)
                     }
                     Expression::MetaProperty(meta) if meta.property.name == "meta" => {
                         Some(absent::Form::DynamicImport)
@@ -6959,17 +6953,18 @@ fn scan_unresolvable_with_rewrites(id: &str, source: &str) -> UnresolvableScan {
                 });
             }
             if let Expression::Identifier(callee) = &call.callee
-                && names_require(&callee.name)
+                && let Some(whose) = self.whose(callee)
+                && whose != Requires::Own
                 && let Some(argument) = call.arguments.first().and_then(|a| a.as_expression())
                 && let Some(specifier) = static_specifier(argument)
             {
                 let guarded = self.in_try();
-                if let Some(kind) = self.classify_require(call) {
+                if let Some(kind) = self.classify_require(whose, &specifier) {
                     let mark = RequireMark {
                         guarded,
                         argument: argument.span().start,
                         specifier,
-                        module_require: !self.fn_stack.iter().any(|shadows| *shadows),
+                        module_require: whose == Requires::Held,
                     };
                     self.found.push((kind, call.span, Vec::new(), Some(mark)));
                 } else {
@@ -6978,11 +6973,6 @@ fn scan_unresolvable_with_rewrites(id: &str, source: &str) -> UnresolvableScan {
             }
             walk::walk_call_expression(self, call);
         }
-    }
-
-    /// `require`, or what [`known_imports`] renamed the module's own binding of it to.
-    fn names_require(name: &str) -> bool {
-        name == "require" || name == known_imports::OWN_REQUIRE
     }
 
     /// The start of the `import()` whose rejection `call` handles: `import(x).catch(f)`,
@@ -7014,10 +7004,26 @@ fn scan_unresolvable_with_rewrites(id: &str, source: &str) -> UnresolvableScan {
         }
     }
 
-    fn binds_require(params: &FormalParameters<'_>) -> bool {
-        params.items.iter().any(
-            |p| matches!(&p.pattern, BindingPattern::BindingIdentifier(id) if id.name == "require"),
-        )
+    /// Each variable at the top of the module that is called `require`. One that only ever
+    /// holds a function written there is the module's own.
+    fn held_requires(program: &Program<'_>, scoping: &Scoping) -> BTreeMap<SymbolId, Requires> {
+        let declared = program.body.iter().filter_map(|statement| match statement {
+            Statement::VariableDeclaration(it) => Some(&it.declarations),
+            _ => None,
+        });
+        declared
+            .flatten()
+            .filter_map(|it| {
+                let id = it
+                    .id
+                    .get_binding_identifier()
+                    .filter(|id| id.name == "require")?;
+                let symbol = id.symbol_id.get()?;
+                let function = it.init.as_ref().is_some_and(|init| init.is_function());
+                let own = function && !scoping.symbol_is_mutated(symbol);
+                Some((symbol, if own { Requires::Own } else { Requires::Held }))
+            })
+            .collect()
     }
 
     // A Rolldown module id can carry a `?query`, which is why every other path
@@ -7032,17 +7038,18 @@ fn scan_unresolvable_with_rewrites(id: &str, source: &str) -> UnresolvableScan {
     if parsed.panicked {
         return UnresolvableScan::default();
     }
+    let names = source
+        .contains("require")
+        .then(|| scope::names(&parsed.program));
+    let scoping = names.as_ref().map(|names| names.scoping());
     let mut visitor = Visitor {
         source,
-        fn_stack: Vec::new(),
-        module_binds_require: parsed.program.body.iter().any(|stmt| {
-            matches!(stmt, Statement::VariableDeclaration(d)
-            if d.declarations.iter().any(|decl| {
-                matches!(&decl.id, BindingPattern::BindingIdentifier(id) if id.name == "require")
-            }))
-        }),
+        declared: scoping
+            .map(|scoping| held_requires(&parsed.program, scoping))
+            .unwrap_or_default(),
+        scoping,
         // A second full walk, so it is skipped for the modules that cannot need
-        // it — the same cheap reject `cjs_path_globals_edit` opens with, and most
+        // it — the same cheap reject `cjs_path_globals_edits` opens with, and most
         // of a dependency graph names `import(` nowhere.
         consts: if source.contains("import(") {
             literal_consts(&parsed.program)
@@ -8938,16 +8945,18 @@ mod tests {
         // The generated text, so the offset is provably reaching the splice and not
         // merely computed. `dirname(__filename)` must equal `__dirname`.
         let src = "module.exports = () => [__dirname, __filename];\n";
-        let (_, decls) = cjs_path_globals_edit("/p/sub/reader.js", src, &flat, None, false)
-            .expect("a CJS shim applies");
+        let shimmed = |path| {
+            let edits = cjs_path_globals_edits(path, src, &flat, None, false);
+            apply_source_inserts(src, edits)
+        };
+        let decls = shimmed("/p/sub/reader.js");
         assert!(
             decls.contains("__nubAt(\"sub\")") && decls.contains("__nubAt(\"sub/reader.js\")"),
             "the splice must carry the offset for both names, got:\n{decls}"
         );
-        let (_, root) = cjs_path_globals_edit("/p/index.js", src, &flat, None, false)
-            .expect("a CJS shim applies");
+        let root = shimmed("/p/index.js");
         assert!(
-            !root.contains("__nubAt"),
+            root != src && !root.contains("__nubAt"),
             "an unmoved module must keep the plain destructuring, got:\n{root}"
         );
     }
@@ -9031,10 +9040,11 @@ mod tests {
     #[test]
     fn the_declarations_splice_after_a_directive_prologue_and_after_a_hashbang() {
         let splice = |src: &str| {
-            let (at, decls) =
-                cjs_path_globals_edit("dep.js", src, &ModuleMirror::default(), None, false)
-                    .expect("a CJS shim applies");
-            format!("{}{decls}{}", &src[..at], &src[at..])
+            let mirror = ModuleMirror::default();
+            apply_source_inserts(
+                src,
+                cjs_path_globals_edits("dep.js", src, &mirror, None, false),
+            )
         };
 
         let strict = splice("\"use strict\";\nmodule.exports = () => __dirname;\n");
@@ -9072,12 +9082,10 @@ mod tests {
     // The three cases that must NOT be shimmed, and they fail differently. An ES
     // module has no `__dirname` on Node, so handing it one would make nub run code
     // plain Node rejects. A module that declares the name itself already owns it,
-    // and a second `const` of the same name would not parse. A module can declare a
-    // `require` of its own, and the splice's call would land on it rather than on the
-    // loader. In all three a successful bundle is itself half the assertion, since
-    // `reject_invalid_chunks` re-parses what is emitted.
+    // and a second `const` of the same name would not parse. In both a successful bundle is
+    // itself half the assertion, since `reject_invalid_chunks` re-parses what is emitted.
     #[test]
-    fn the_path_global_shim_skips_esm_and_modules_that_bind_the_names_it_uses() {
+    fn the_path_global_shim_skips_esm_and_modules_that_bind_the_names() {
         let cases = [
             (
                 "esm-dirname",
@@ -9091,12 +9099,6 @@ mod tests {
                 "var __dirname = '/baked';\nmodule.exports.dir = () => __dirname;\n",
                 "a module that declares __dirname itself must be left alone",
             ),
-            (
-                "own-require",
-                r#"{"name":"dep","version":"1.0.0","main":"index.js"}"#,
-                "var require = null;\nmodule.exports.dir = () => __dirname;\n",
-                "a module that declares require must not have a call of it spliced in",
-            ),
             // The package's `"type"` says it when the file doesn't.
             (
                 "esm-no-keywords",
@@ -9109,7 +9111,7 @@ mod tests {
             let dir = fixture_dir(tag);
             std::fs::write(dir.join("package.json"), pkg_json).unwrap();
             let file = dir.join("index.js");
-            let edit = cjs_path_globals_edit(
+            let edits = cjs_path_globals_edits(
                 &file.to_string_lossy(),
                 body,
                 &ModuleMirror::default(),
@@ -9117,7 +9119,7 @@ mod tests {
                 false,
             );
             let _ = std::fs::remove_dir_all(&dir);
-            assert!(edit.is_none(), "{why}");
+            assert!(edits.is_empty(), "{why}");
             // The real bundle is the second half of the assertion: a duplicate
             // declaration or a shim call bound to the module's own `require`
             // would fail Rolldown or the emitted-chunk parse gate.
@@ -9363,9 +9365,7 @@ mod tests {
         let allocator = Allocator::default();
         let parsed = Parser::new(&allocator, code, SourceType::mjs()).parse();
         assert!(!parsed.panicked, "an emitted chunk must parse:\n{code}");
-        let semantic = oxc_semantic::SemanticBuilder::new()
-            .build(&parsed.program)
-            .semantic;
+        let semantic = scope::names(&parsed.program);
         let scoping = semantic.scoping();
         let declared = scoping.get_root_binding("require".into()).is_some();
         let unbound = scoping
@@ -10805,6 +10805,9 @@ mod tests {
     #[test]
     fn a_program_can_have_names_of_its_own_beside_the_wrappers() {
         let dir = fixture_dir("own-names-in-the-program");
+        std::fs::write(dir.join("part.cjs"), "exports.part = 'part';\n").unwrap();
+        let own = "var require = 'own';\nconsole.log(require, typeof __dirname);\n";
+        std::fs::write(dir.join("own.cjs"), own).unwrap();
         let asks = "console.log(require.main === module, require.main.filename === __filename);\n";
         let umd = format!(
             "(function (factory) {{ factory(exports, require); }})(function (exports, require) {{\n\
@@ -10857,6 +10860,55 @@ mod tests {
                 "function.cjs",
                 "console.log(require());\nfunction require() { return 'own'; }\n".into(),
                 "own\n",
+            ),
+            (
+                "loader.cjs",
+                "var require = (name) => `own ${name}`;\n\
+                 console.log(require('./part'), typeof __dirname, module.id, this === exports);\n\
+                 process.on('exit', () => console.log(globalThis.last()));\n\
+                 globalThis.last = () => require('./part')"
+                    .into(),
+                "own ./part string . true\nown ./part\n",
+            ),
+            (
+                "loader.js",
+                "function require() { return 'own'; }\n\
+                 console.log(require(), typeof __filename, process.mainModule === module);\n"
+                    .into(),
+                "own string true\n",
+            ),
+            (
+                "loads.cjs",
+                "require('./own.cjs');\n".into(),
+                "own string\n",
+            ),
+            (
+                "process.cjs",
+                "const process = require('node:process');\n\
+                 console.log(process.mainModule === module, module.id);\n"
+                    .into(),
+                "true .\n",
+            ),
+            (
+                "global.cjs",
+                "const globalThis = 'own';\n\
+                 console.log(process.mainModule === module, module.id, globalThis);\n"
+                    .into(),
+                "true . own\n",
+            ),
+            (
+                "told-function.ts",
+                "declare function __dirname(): string;\nconsole.log(typeof __dirname);\n".into(),
+                "string\n",
+            ),
+            (
+                "told.ts",
+                "declare const require: (name: string) => any;\n\
+                 declare const module: any;\n\
+                 declare const __dirname: string;\n\
+                 console.log(require('./part.cjs').part, module.id, typeof __dirname);\n"
+                    .into(),
+                "part . string\n",
             ),
         ] {
             let entry = dir.join(file);

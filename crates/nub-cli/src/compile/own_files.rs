@@ -25,7 +25,6 @@ use oxc_allocator::Allocator;
 use oxc_ast::ast::{Argument, CallExpression, Expression, NewExpression, TryStatement};
 use oxc_ast_visit::{Visit, walk};
 use oxc_parser::Parser;
-use oxc_semantic::SemanticBuilder;
 use oxc_span::SourceType;
 use rolldown::plugin::{
     HookTransformArgs, HookTransformReturn, HookUsage, Plugin, SharedTransformPluginContext,
@@ -37,6 +36,7 @@ use super::absent::owning_package;
 use super::bundle::{canonicalize, slash_path, static_specifier};
 use super::known_imports::{Makers, computes_a_name, hands_on_require};
 use super::own_path::{Around, Known, Names};
+use super::scope;
 use super::unbundlable::{Reason, builds_a_path, first_asset};
 
 /// Behind every plugin that turns such a call into something the bundler follows, so
@@ -231,7 +231,7 @@ fn looks(package: &Path, module: &Path, source: &str) -> Option<Looks> {
     if parsed.panicked {
         return None;
     }
-    let semantic = SemanticBuilder::new().build(&parsed.program).semantic;
+    let semantic = scope::names(&parsed.program);
     let mut makers = Makers::imported(&parsed.program, semantic.scoping(), module.to_str()?);
     makers.visit_program(&parsed.program);
     let mut calls = Calls {

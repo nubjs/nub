@@ -55,6 +55,7 @@ use rolldown_utils::url::clean_url;
 use super::bundle::canonicalize;
 use super::native_layout::{DroppedEdge, IslandFile, Seed};
 use super::own_files::OwnFiles;
+use super::scope;
 use super::unbundlable::Reason;
 
 /// Whether an ELF addon is linked against musl, glibc, or neither detectably.
@@ -2599,34 +2600,11 @@ fn transport_targets(code: &str) -> Vec<String> {
 fn require_rebindings(id: &str, source: &str) -> Vec<(usize, usize)> {
     use oxc_allocator::Allocator;
     use oxc_ast::ast::{
-        AssignmentOperator, AssignmentTarget, BindingPattern, Declaration, Expression,
+        AssignmentOperator, AssignmentTarget, BindingPattern, Expression,
         ImportDeclarationSpecifier, ImportOrExportKind, Statement, VariableDeclarationKind,
     };
     use oxc_parser::Parser;
     use oxc_span::{GetSpan, SourceType};
-
-    /// Whether a top-level statement introduces a `require` binding of its own.
-    fn declares_require(stmt: &Statement<'_>) -> bool {
-        match stmt {
-            Statement::VariableDeclaration(d) => d.declarations.iter().any(|decl| {
-                matches!(&decl.id, BindingPattern::BindingIdentifier(id) if id.name == "require")
-            }),
-            Statement::FunctionDeclaration(f) => {
-                f.id.as_ref().is_some_and(|id| id.name == "require")
-            }
-            Statement::ClassDeclaration(c) => c.id.as_ref().is_some_and(|id| id.name == "require"),
-            Statement::ImportDeclaration(i) => i.specifiers.as_ref().is_some_and(|specs| {
-                specs.iter().any(|s| s.local().name == "require")
-            }),
-            // An exported `const require = …` is still a declaration.
-            Statement::ExportNamedDeclaration(e) => e.declaration.as_ref().is_some_and(|d| {
-                matches!(d, Declaration::VariableDeclaration(v) if v.declarations.iter().any(|decl| {
-                    matches!(&decl.id, BindingPattern::BindingIdentifier(id) if id.name == "require")
-                }))
-            }),
-            _ => false,
-        }
-    }
 
     fn is_module_builtin(specifier: &str) -> bool {
         matches!(specifier, "module" | "node:module")
@@ -2742,7 +2720,8 @@ fn require_rebindings(id: &str, source: &str) -> Vec<(usize, usize)> {
     if parsed.panicked {
         return Vec::new();
     }
-    if parsed.program.body.iter().any(declares_require) {
+    let names = scope::names(&parsed.program);
+    if scope::declares_one_of(names.scoping(), &["require"]) {
         return Vec::new();
     }
 

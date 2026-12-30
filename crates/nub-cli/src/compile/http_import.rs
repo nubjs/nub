@@ -12,6 +12,8 @@ use oxc_ast::AstKind;
 use oxc_ast::ast::{Expression, ImportDeclarationSpecifier};
 use oxc_span::SourceType;
 
+use super::scope;
+
 /// The names whose getters load `fetch`.
 const FETCH_NAMES: [&str; 3] = ["WebSocket", "CloseEvent", "MessageEvent"];
 
@@ -79,10 +81,7 @@ fn http_use(code: &str) -> Use {
     if parsed.panicked {
         return Use::MayReadFetchNames;
     }
-    let semantic = oxc_semantic::SemanticBuilder::new()
-        .with_build_nodes(true)
-        .build(&parsed.program)
-        .semantic;
+    let semantic = scope::names_and_nodes(&parsed.program);
     let nodes = semantic.nodes();
     let is_fetch = |name: &str| FETCH_NAMES.contains(&name);
     let mut found = Use::None;

@@ -144,6 +144,10 @@ pub fn to_commonjs<'a>(
     shape: ModuleShape,
     options: CjsOptions,
 ) -> (Scoping, Vec<OxcDiagnostic>, String) {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the transform is handed every name of the file, the declared ones too"
+    )]
     let scoping = SemanticBuilder::new()
         .build(program)
         .semantic

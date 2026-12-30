@@ -19,13 +19,13 @@ use oxc_allocator::Allocator;
 use oxc_ast::ast::{Argument, CallExpression, Expression, NewExpression};
 use oxc_ast_visit::{Visit, walk};
 use oxc_parser::Parser;
-use oxc_semantic::SemanticBuilder;
 use oxc_span::{GetSpan, SourceType};
 
 use super::bundle::{loads_as_commonjs, splice_point};
 use super::own_path::{Around, Names};
 use super::own_shipment::imports_what_is_not_shipped;
 use super::program_path::names_the_program;
+use super::scope;
 
 /// One file that a module starts.
 #[derive(Debug, PartialEq, Eq)]
@@ -61,7 +61,7 @@ pub fn programs(module: &Path, source: &str, tsconfig: Option<&Path>) -> Program
     if parsed.panicked {
         return Programs::default();
     }
-    let semantic = SemanticBuilder::new().build(&parsed.program).semantic;
+    let semantic = scope::names(&parsed.program);
     let commonjs = loads_as_commonjs(module, &parsed.program, tsconfig);
     let mut scan = Scan {
         names: Names::read(
