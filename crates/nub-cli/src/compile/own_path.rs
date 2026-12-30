@@ -15,11 +15,12 @@ use std::path::{Path, PathBuf};
 
 use oxc_ast::ast::{
     Argument, AssignmentExpression, AssignmentTarget, BindingIdentifier, BindingPattern,
-    Expression, IdentifierReference, ImportDeclaration, ImportDeclarationSpecifier, NewExpression,
-    ObjectExpression, ObjectPropertyKind, Program, VariableDeclarator,
+    CallExpression, Expression, FormalParameters, Function, IdentifierReference, ImportDeclaration,
+    ImportDeclarationSpecifier, NewExpression, ObjectExpression, ObjectPropertyKind, Program,
+    VariableDeclarator,
 };
 use oxc_ast_visit::{Visit, walk};
-use oxc_semantic::{Scoping, SymbolId};
+use oxc_semantic::{ScopeFlags, Scoping, SymbolId};
 use rustc_hash::FxHashMap;
 
 use super::assets::normalize;
@@ -334,6 +335,9 @@ pub struct Around<'l> {
     pub nitro: Option<&'l Path>,
     /// What the modules it imports export.
     pub links: Option<&'l Links<'l>>,
+    /// A parameter holds what the module calls the function with, though another module can
+    /// call it with something else.
+    pub calls: bool,
 }
 
 /// What the variables of a module are given, for those that hold a name or a part of one.
@@ -352,6 +356,8 @@ pub struct Names<'m, 's> {
     seen: FxHashMap<SymbolId, Vec<Known>>,
     /// The variable being given a value.
     giving: Option<SymbolId>,
+    /// The parameters of each function that has a name. See [`Around::calls`].
+    parameters: BTreeMap<SymbolId, Vec<Option<SymbolId>>>,
 }
 
 impl<'m, 's> Names<'m, 's> {
@@ -371,7 +377,13 @@ impl<'m, 's> Names<'m, 's> {
             taken: BTreeSet::new(),
             seen: FxHashMap::default(),
             giving: None,
+            parameters: BTreeMap::new(),
         };
+        if around.calls {
+            let mut functions = Functions::default();
+            functions.visit_program(program);
+            names.parameters = functions.0;
+        }
         // A variable can be read above where it is given its value.
         for _ in 0..DEPTH {
             names.visit_program(program);
@@ -741,5 +753,56 @@ impl<'a> Visit<'a> for Names<'_, '_> {
             self.hold(self.symbol(id), &it.right, added);
         }
         walk::walk_assignment_expression(self, it);
+    }
+
+    fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
+        if let Expression::Identifier(id) = it.callee.get_inner_expression()
+            && let Some(parameters) = self.symbol(id).and_then(|it| self.parameters.get(&it))
+        {
+            for (parameter, given) in parameters.clone().into_iter().zip(&it.arguments) {
+                if let Some(given) = given.as_expression().filter(|_| parameter.is_some()) {
+                    self.hold(parameter, given, false);
+                }
+            }
+        }
+        walk::walk_call_expression(self, it);
+    }
+}
+
+/// The parameters of each function that has a name.
+#[derive(Default)]
+struct Functions(BTreeMap<SymbolId, Vec<Option<SymbolId>>>);
+
+impl Functions {
+    fn note(&mut self, name: Option<&BindingIdentifier<'_>>, parameters: &FormalParameters<'_>) {
+        if let Some(function) = name.and_then(|name| name.symbol_id.get()) {
+            let parameters = parameters.items.iter().map(|it| match &it.pattern {
+                BindingPattern::BindingIdentifier(id) => id.symbol_id.get(),
+                _ => None,
+            });
+            self.0.insert(function, parameters.collect());
+        }
+    }
+}
+
+impl<'a> Visit<'a> for Functions {
+    fn visit_function(&mut self, it: &Function<'a>, flags: ScopeFlags) {
+        self.note(it.id.as_ref(), &it.params);
+        walk::walk_function(self, it, flags);
+    }
+
+    fn visit_variable_declarator(&mut self, it: &VariableDeclarator<'a>) {
+        if let BindingPattern::BindingIdentifier(id) = &it.id {
+            match it.init.as_ref().map(Expression::get_inner_expression) {
+                Some(Expression::FunctionExpression(function)) => {
+                    self.note(Some(id), &function.params);
+                }
+                Some(Expression::ArrowFunctionExpression(function)) => {
+                    self.note(Some(id), &function.params);
+                }
+                _ => {}
+            }
+        }
+        walk::walk_variable_declarator(self, it);
     }
 }

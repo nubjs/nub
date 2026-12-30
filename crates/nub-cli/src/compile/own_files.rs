@@ -247,24 +247,32 @@ fn looks(package: &Path, module: &Path, source: &str) -> Option<Looks> {
     let semantic = scope::names(&parsed.program);
     let mut makers = Makers::imported(&parsed.program, semantic.scoping(), module.to_str()?);
     makers.visit_program(&parsed.program);
+    let names = |calls| {
+        let around = Around {
+            commonjs: makers.commonjs,
+            calls,
+            ..Around::default()
+        };
+        Names::read(&parsed.program, module, semantic.scoping(), around)
+    };
     let mut calls = Calls {
         makers: &makers,
-        names: Names::read(
-            &parsed.program,
-            module,
-            semantic.scoping(),
-            Around {
-                commonjs: makers.commonjs,
-                ..Around::default()
-            },
-        ),
+        names: names(false),
         module,
         package,
+        only_loads: false,
         trying: 0,
         placed: 0,
         looks: Looks::default(),
     };
     calls.visit_program(&parsed.program);
+    // The name can be a parameter: `const load = (name) => require(name)`, with
+    // `load("./rules/" + rule)` elsewhere in the module.
+    if calls.looks.by_name && calls.looks.own_file.is_none() {
+        calls.names = names(true);
+        calls.only_loads = true;
+        calls.visit_program(&parsed.program);
+    }
     Some(calls.looks)
 }
 
@@ -273,6 +281,9 @@ struct Calls<'p, 'm, 's> {
     names: Names<'m, 's>,
     module: &'p Path,
     package: &'p Path,
+    /// Whether only what `require` itself gets counts. A function that resolves the name it
+    /// is given does so for its caller, and mostly tries `./name` as one of several places.
+    only_loads: bool,
     /// How many `try` blocks the walk is in.
     trying: usize,
     /// How many paths from where the module is the walk is in.
@@ -352,7 +363,8 @@ impl Calls<'_, '_, '_> {
         };
         let makers = self.makers;
         let known = self.names.of(argument);
-        let resolves = matches!(callee.get_inner_expression(),
+        let resolves = !self.only_loads
+            && matches!(callee.get_inner_expression(),
             Expression::StaticMemberExpression(member) if member.property.name == "resolve"
                 && (makers.is_require(&member.object)
                     || matches!(&member.object, Expression::MetaProperty(meta) if meta.meta.name == "import")));
@@ -371,6 +383,9 @@ impl Calls<'_, '_, '_> {
             for own in own {
                 self.look(&own, true);
             }
+            return;
+        }
+        if self.only_loads {
             return;
         }
         for path in known.iter().filter_map(Known::path) {
@@ -392,6 +407,9 @@ impl Calls<'_, '_, '_> {
 
 impl<'a> Visit<'a> for Calls<'_, '_, '_> {
     fn visit_expression(&mut self, it: &Expression<'a>) {
+        if self.only_loads {
+            return walk::walk_expression(self, it);
+        }
         let mut placed = false;
         if !matches!(it, Expression::Identifier(_)) {
             for known in self.names.of(it).iter().filter(|known| known.is_placed()) {
@@ -494,6 +512,24 @@ mod tests {
             ),
             (
                 "let get = () => require; get = other; get()('./' + name)",
+                None,
+            ),
+            (
+                "const { l } = lists; load('./l' + l); function load(name) { return require(name); }",
+                Some("lib/l*"),
+            ),
+            (
+                "const load = (ok, name) => { let at; try { at = require.resolve(`${name}.cjs`); }\n\
+                 catch { at = name; } return require(at); }; load(true, `../rules/${x}`)",
+                Some("rules/*"),
+            ),
+            (
+                "const load = (name) => require(name); load(x); other('../rules/' + x)",
+                None,
+            ),
+            (
+                "const load = (name) => require(find(name)); find('../rules/' + x);\n\
+                 function find(name) { return cache[name] || require.resolve(name); }",
                 None,
             ),
             (

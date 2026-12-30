@@ -3614,7 +3614,8 @@ fn a_script_a_compiled_program_starts_by_path_gets_what_it_needs() {
 
 /// `langs` looks its files up by a name it builds, so the bundler can't follow it and the
 /// package has to ship as files. `views` builds a name that says nothing about whose file it
-/// is, and stays in the bundle. `umd` names its file, to a `require` it is handed.
+/// is, and stays in the bundle. `umd` names its file, to a `require` it is handed, and
+/// `kinds` to a function of its own.
 #[cfg(feature = "compile")]
 #[test]
 fn a_compiled_package_loads_its_own_files_by_a_name_it_builds() {
@@ -3657,9 +3658,20 @@ fn a_compiled_package_loads_its_own_files_by_a_name_it_builds() {
         ),
         ("node_modules/umd/part.js", "module.exports = ' part';\n"),
         (
+            "node_modules/kinds/package.json",
+            r#"{"name":"kinds","version":"1.0.0","main":"index.js"}"#,
+        ),
+        (
+            "node_modules/kinds/index.js",
+            "const load = (name) => { try { return require(name); } catch { return undefined; } };\n\
+             module.exports = (kind) => load(`./all/${kind}`) || load(kind) || 'none';\n",
+        ),
+        ("node_modules/kinds/all/big.js", "module.exports = 'big';\n"),
+        (
             "bundled.mjs",
             "import langs from 'langs';\nimport views from 'views';\nimport umd from 'umd';\n\
-             console.log(langs.load('en') + umd.part, views());\n",
+             import kinds from 'kinds';\n\
+             console.log(langs.load('en') + umd.part, views(), kinds('big'), kinds('small'));\n",
         ),
         (
             "closure.mjs",
@@ -3667,7 +3679,7 @@ fn a_compiled_package_loads_its_own_files_by_a_name_it_builds() {
         ),
     ];
     for (entry, flags, expected) in [
-        ("bundled.mjs", &[][..], "hello part no engine"),
+        ("bundled.mjs", &[][..], "hello part no engine big none"),
         ("closure.mjs", &["--unbundled", "host"], "hello part"),
     ] {
         assert_compiled_prints_what_node_prints(entry, &files, entry, flags, expected);
