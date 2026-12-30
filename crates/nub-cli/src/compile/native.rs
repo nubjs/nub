@@ -717,11 +717,10 @@ impl NativeAddons {
                 // ship nothing loadable.
                 anyhow::bail!(
                     "no native addon here can be loaded on {}: {}\n\
-                     \x20 Its platform packages are all for another C library. Install this \
-                     dependency\n\x20 for the target and compile again, or drop --platform to \
-                     build for this machine.",
+                     \x20 Its platform packages are all for another C library.\n{}",
                     self.target.triple(),
-                    addon.display()
+                    addon.display(),
+                    install_advice(&self.target)
                 );
             }
         }
@@ -2779,18 +2778,7 @@ enum Classification {
 /// the platform defines make resolution pick the TARGET's platform package
 /// whenever one is installed, so a mismatch means it genuinely is not there.
 fn check_target(bytes: &[u8], path: &Path, target: &TargetPlatform) -> Result<()> {
-    // Names only Nub's own `--os` / `--cpu` / `--libc` install flags, which work
-    // in every project. The persistent `supportedArchitectures` setting is not
-    // offered: the engine reads it only from an incumbent pnpm or yarn's config,
-    // so for a nub, npm or bun project it is advice that cannot be followed.
-    let advice = "\x20\x20A native addon is machine code for one platform, and a compiled binary \
-                  loads it\n\x20\x20from a real file at run time — there is no later step that \
-                  could translate it. The\n\x20\x20install has to put the target's own platform \
-                  package on disk before you compile.\n\
-                  \n\x20\x20Select it with nub install --os <os> --cpu <cpu> --libc <libc>, then \
-                  compile again.\n\x20\x20If no prebuilt exists for the target, install on the \
-                  target platform itself — a\n\x20\x20container is the usual way — or drop \
-                  --platform to build for this machine.";
+    let advice = install_advice(target);
     let found = match classify(bytes) {
         Some(Classification::Object(found)) => found,
         Some(Classification::UnsupportedMachine { os }) => bail!(
@@ -2823,6 +2811,34 @@ fn check_target(bytes: &[u8], path: &Path, target: &TargetPlatform) -> Result<()
         );
     }
     Ok(())
+}
+
+/// How to put the target's own platform package on disk. The install keeps this machine's
+/// too, since each one removes the platforms it isn't told of and the next build for this
+/// machine would need them.
+///
+/// The `supportedArchitectures` setting is not offered: the engine reads it only from a pnpm
+/// or yarn project's config.
+pub(super) fn install_advice(target: &TargetPlatform) -> String {
+    let install = if target.is_host() {
+        "nub install".to_string()
+    } else {
+        let triple = target.triple();
+        let mut parts = triple.split('-');
+        let (os, cpu) = (parts.next().unwrap(), parts.next().unwrap());
+        let libc = match target.os {
+            TargetOs::Linux => format!(" --libc current,{}", parts.next().unwrap_or("glibc")),
+            _ => String::new(),
+        };
+        format!("nub install --os current,{os} --cpu current,{cpu}{libc}")
+    };
+    format!(
+        "\x20\x20A native addon is machine code for one platform, so the target's own package has \
+         to be\n\x20\x20installed before you compile:\n\
+         \n\x20\x20\x20\x20{install}\n\
+         \n\x20\x20If none is published for the target, install on that platform, in a container for \
+         example."
+    )
 }
 
 fn os_name(os: TargetOs) -> &'static str {
@@ -3322,6 +3338,10 @@ mod tests {
             "must name what was targeted: {msg}"
         );
         assert!(msg.contains("x.node"), "must name the file: {msg}");
+        if TargetPlatform::host() != Some(target("linux-x64")) {
+            let install = "nub install --os current,linux --cpu current,x64 --libc current,glibc";
+            assert!(msg.contains(install), "must keep this machine's: {msg}");
+        }
 
         // Right OS, wrong arch is the same class of unloadable.
         assert!(

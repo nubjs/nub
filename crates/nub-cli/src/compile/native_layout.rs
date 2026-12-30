@@ -14,6 +14,8 @@ use nub_core::compile::{TargetArch, TargetOs, TargetPlatform};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use super::native::install_advice;
+
 const ISLAND_DIR: &str = "__nub_native";
 
 #[derive(Debug, Clone)]
@@ -291,7 +293,7 @@ impl Seed {
                         EdgeKind::Required => bail!(
                             "native package {} requires {name}, but no installed binding was found\n{}",
                             package.meta.name,
-                            architecture_advice()
+                            install_advice(target)
                         ),
                         EdgeKind::Optional => dropped.push(DroppedEdge {
                             owner: package.meta.name.clone(),
@@ -319,7 +321,7 @@ impl Seed {
                     .or_else(|_| source_root.strip_prefix(anchor).map(Path::to_path_buf))
                     .map_err(|_| anyhow!(
                         "native dependency {name} resolved outside the package installation root {}: {}\n{}",
-                        anchor.display(), binding.display(), architecture_advice()
+                        anchor.display(), binding.display(), install_advice(target)
                     ))?;
                 queue.push_back(Package {
                     source_root: source_root.clone(),
@@ -507,19 +509,8 @@ fn ensure_metadata_matches(
         package.name,
         target.triple(),
         root.display(),
-        architecture_advice()
+        install_advice(target)
     )
-}
-
-/// Names only Nub's own `--os` / `--cpu` / `--libc` install flags, for the same
-/// reason [`super::native`]'s `check_target` does: the persistent
-/// `supportedArchitectures` setting is read only from an incumbent pnpm or
-/// yarn's config, so it is advice a nub, npm or bun project cannot follow.
-fn architecture_advice() -> &'static str {
-    "\x20\x20Install a compatible optional package before compiling.\n\
-     \n\x20\x20Select it with nub install --os <os> --cpu <cpu> --libc <libc>, then compile again.\n\
-     \x20\x20If no prebuilt exists for the target, install on the target platform itself; a\n\
-     \x20\x20container is the usual way."
 }
 
 /// Resolve a declared edge to an installed, readable package.

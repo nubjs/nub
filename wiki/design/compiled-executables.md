@@ -239,7 +239,7 @@ Neither is `--external`, which leaves a package out of the binary entirely, to b
 Building for another platform is bounded by one fact: **an installed dependency tree holds the build machine's binaries.**
 
 - A package shipping prebuilt addons for several platforms contributes the one matching the target; the rest are dropped from the artifact.
-- A package with no addon for the target fails the build, naming the platform found, the platform wanted, and the `supportedArchitectures` settings that install a foreign tree.
+- A package with no addon for the target fails the build, naming the platform found, the platform wanted, and the install that puts the target's package beside this machine's.
 
 Both halves matter. Rejecting every foreign addon fails ordinary packages, since a package carrying a Windows prebuild beside a macOS one is perfectly healthy. Skipping every foreign addon ships a package with nothing loadable and defers the failure to the user's machine.
 
@@ -247,11 +247,13 @@ The rule is about the whole dependency closure, not one package. Where `better-s
 
 A sidecar that rules the target out is dropped whole rather than merely stripped of its addon, because most of one is the shared library beside the addon. `os`, `cpu` and `libc` are the same fields npm and pnpm read to decide whether to install an optional dependency, so the package states the answer itself: `@img/sharp-darwin-arm64` declares `os: ["darwin"]`, and the musl build adds `libc: ["musl"]`. Absent fields mean it runs anywhere. For sharp this is the difference between 52 MB and 38 MB.
 
-Where pnpm or yarn is the incumbent, its `supportedArchitectures` setting installs a foreign dependency tree. Other projects can select the target for one install:
+Where pnpm or yarn is the incumbent, its `supportedArchitectures` setting installs a foreign dependency tree. Other projects can name the platforms for one install:
 
 ```bash
-nub install --os linux --cpu arm64 --libc musl
+nub install --os current,linux --cpu current,arm64 --libc current,musl
 ```
+
+`current` keeps this machine's own packages. An install removes the platforms it isn't told of, and the next build for this machine would then be the one that fails.
 
 If no prebuilt exists for the target, install on that platform, usually in a container.
 
