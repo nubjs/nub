@@ -222,6 +222,10 @@ impl Assets {
         Ok(name)
     }
 
+    pub fn has(&self, name: &str) -> bool {
+        self.0.lock().is_ok_and(|assets| assets.contains_key(name))
+    }
+
     /// Every asset this build emitted, in a deterministic order — `app_sha256`
     /// hashes the payload in order, so a nondeterministic one would re-key the
     /// extraction dir on every compile of identical inputs.

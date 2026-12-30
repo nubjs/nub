@@ -74,6 +74,7 @@ use super::program_path::{ProgramPath, Role, Roles};
 use super::unbundlable::Reason;
 use super::{
     absent, known_imports, loaders, main_file, metafile, native, native_layout, own_folder,
+    own_path,
 };
 use nub_core::compile::{NameRules, is_safe_relative_name_for};
 
@@ -660,7 +661,7 @@ fn bundle_once(
         });
     let mirror = opts
         .module_mirror
-        .for_run(&prelude.runtime_dir, ships_files);
+        .for_run(&prelude.runtime_dir, &new_urls, ships_files);
     // `CjsPathGlobals` runs LAST among the transforms that rewrite user source, so the
     // scanners ahead of it see the module as its author wrote it. `NativeAddons` is
     // pushed after it but cannot disturb that: its transform is gated on the source
@@ -1343,6 +1344,8 @@ pub struct ModuleMirror {
     /// Nub's own runtime modules, which are not part of the source tree even when
     /// the anchor is a directory above them.
     runtime_dir: Option<PathBuf>,
+    /// Tells a URL that already names what the bundle put beside the chunks.
+    placed: Option<Arc<NewUrlAssets>>,
     /// The anchor-relative directory of every module that reads its own location.
     /// The launcher makes a directory only as the parent of a file it writes, so
     /// one that holds nothing but code has to be asked for by name.
@@ -1366,8 +1369,9 @@ impl ModuleMirror {
     }
 
     /// This mirror for one bundler run, with nothing claimed yet.
-    fn for_run(&self, runtime_dir: &Path, ships_files: bool) -> Self {
+    fn for_run(&self, runtime_dir: &Path, placed: &Arc<NewUrlAssets>, ships_files: bool) -> Self {
         Self {
+            placed: Some(Arc::clone(placed)),
             ships_files: self.ships_files || ships_files,
             runtime_dir: Some(runtime_dir.to_path_buf()),
             claimed: Arc::default(),
@@ -1454,13 +1458,14 @@ const PATH_GLOBALS_ID: &str = "\0nub-path-globals";
 /// point. It carries neither `__dirname` nor `__filename` as text, so the transform
 /// hook's own cheap reject skips it.
 const PATH_GLOBALS_SOURCE: &str = concat!(
-    "const { fileURLToPath: __nubToPath } = process[Symbol.for(\"nub.compile.bootstrap\")].getBuiltin(\"node:url\");\n",
+    "const { fileURLToPath: __nubToPath, pathToFileURL: __nubToUrl } = process[Symbol.for(\"nub.compile.bootstrap\")].getBuiltin(\"node:url\");\n",
     "const { dirname: __nubDirname, join: __nubJoin } = process[Symbol.for(\"nub.compile.bootstrap\")].getBuiltin(\"node:path\");\n",
     "export const file = __nubToPath(import.meta.url);\n",
     "export const dir = __nubDirname(file);\n",
     // The offset form. `rel` is `/`-separated and may lead with `..`; `join`
     // normalizes both, so one helper serves a module above or below the entry.
     "export const at = (rel) => __nubJoin(dir, rel);\n",
+    "export const urlAt = (rel) => __nubToUrl(at(rel));\n",
 );
 
 impl Plugin for CjsPathGlobals {
@@ -1586,8 +1591,8 @@ fn commonjs_source_inserts(
     inserts
 }
 
-/// Rewrite an ES module's `import.meta.dirname` / `import.meta.filename` to the
-/// module's own directory inside the extracted app dir.
+/// Rewrite an ES module's `import.meta.dirname`, `.filename` and `.url` to the
+/// module's own place inside the extracted app dir.
 ///
 /// The ESM half of the `__dirname` fix, and it exists so the two halves agree. A
 /// project's own helper under `sub/` reading `join(import.meta.dirname, "data/x")`
@@ -1597,9 +1602,9 @@ fn commonjs_source_inserts(
 /// other would leave the same source failing or passing according to how it spells
 /// the same idea.
 ///
-/// `import.meta.url` is deliberately untouched: it is what the `new URL(…)` asset
-/// rewrite resolves against, and those assets are re-emitted at the chunk root, so
-/// moving it would break the one idiom that already worked.
+/// `import.meta.url` keeps the chunk's place where the bundle put what is asked for beside
+/// the chunk: as the base of a `new URL(…)` that names an embedded asset or a worker, and
+/// for `createRequire`.
 ///
 /// ONLY THE STATIC-MEMBER SPELLING. `import.meta["dirname"]`, and a module that
 /// copies `import.meta` into a variable first, keep the chunk's directory. Those
@@ -1644,6 +1649,8 @@ fn esm_meta_dirname_edits(path: &str, source: &str, mirror: &ModuleMirror) -> Ve
     let mut scan = MetaDirnameScan {
         offset: &offset,
         path,
+        placed: mirror.placed.as_deref(),
+        used: BTreeSet::new(),
         edits: Vec::new(),
     };
     scan.visit_program(&parsed.program);
@@ -1654,26 +1661,48 @@ fn esm_meta_dirname_edits(path: &str, source: &str, mirror: &ModuleMirror) -> Ve
     // import, not a dynamic one: `import.meta.dirname` is legal inside an ordinary
     // function, where `await` is a syntax error, so the value has to already be in
     // scope. `splice_point` keeps a hashbang at byte 0.
+    let named: Vec<_> = scan
+        .used
+        .iter()
+        .map(|(export, local)| format!("{export} as {local}"))
+        .collect();
     scan.edits.push(SourceEdit::insert(
         splice_point(&parsed.program, source),
         format!(
-            ";import {{ at as {META_AT} }} from {};",
+            ";import {{ {} }} from {};",
+            named.join(", "),
             serde_json::to_string(PATH_GLOBALS_ID).expect("a virtual id serializes")
         ),
     ));
     scan.edits
 }
 
-/// The name the ESM rewrite binds. Long and nub-private because, unlike the
-/// CommonJS splice, this one cannot check for a clashing declaration first — the
-/// rewrite is driven by expression spans, not by a whole-module scan for bindings.
-const META_AT: &str = "__nub_meta_at__";
+/// The names the ESM rewrite binds, with what [`PATH_GLOBALS_SOURCE`] calls them. Long and
+/// nub-private because, unlike the CommonJS splice, this one cannot check for a clashing
+/// declaration first — the rewrite is driven by expression spans, not by a whole-module
+/// scan for bindings.
+const META_AT: (&str, &str) = ("at", "__nub_meta_at__");
+const META_URL_AT: (&str, &str) = ("urlAt", "__nub_meta_url_at__");
 
-/// Collects the spans of `import.meta.dirname` / `import.meta.filename`.
+/// Collects the spans of `import.meta.dirname`, `.filename` and `.url`.
 struct MetaDirnameScan<'s> {
     offset: &'s str,
     path: &'s str,
+    placed: Option<&'s NewUrlAssets>,
+    used: BTreeSet<(&'static str, &'static str)>,
     edits: Vec<SourceEdit>,
+}
+
+impl MetaDirnameScan<'_> {
+    /// Whether `new` is a URL of something that is beside the chunk.
+    fn is_placed(&self, new: &NewExpression<'_>) -> bool {
+        matches!(&new.callee, Expression::Identifier(callee) if callee.name == "URL")
+            && new
+                .arguments
+                .first()
+                .and_then(|argument| static_specifier(argument.as_expression()?))
+                .is_some_and(|name| self.placed.is_some_and(|placed| placed.has(&name)))
+    }
 }
 
 impl<'a> oxc_ast_visit::Visit<'a> for MetaDirnameScan<'_> {
@@ -1684,21 +1713,26 @@ impl<'a> oxc_ast_visit::Visit<'a> for MetaDirnameScan<'_> {
                 if m.meta.name == "import" && m.property.name == "meta"
         );
         if is_meta {
-            let rel = match it.property.name.as_str() {
-                "dirname" => Some(self.offset.to_string()),
-                "filename" => Path::new(self.path)
-                    .file_name()
-                    .map(|n| format!("{}/{}", self.offset, n.to_string_lossy())),
+            let own = Path::new(self.path)
+                .file_name()
+                .map(|n| format!("{}/{}", self.offset, n.to_string_lossy()));
+            let place = match it.property.name.as_str() {
+                "dirname" => Some((self.offset.to_string(), META_AT)),
+                "filename" => own.map(|own| (own, META_AT)),
+                "url" => own.map(|own| (own, META_URL_AT)),
                 _ => None,
             };
-            if let Some(rel) = rel {
+            if let Some((rel, function)) = place {
+                self.used.insert(function);
                 let at = it.span.start as usize;
                 // A call expression, not a declaration: an ES module can hold
                 // `import.meta.dirname` anywhere an expression goes, including
                 // before any statement this could declare a binding ahead of.
                 let text = format!(
-                    "{META_AT}({})",
+                    "{}({}){}",
+                    function.1,
                     serde_json::to_string(&rel).expect("a path offset serializes"),
+                    if function == META_URL_AT { ".href" } else { "" },
                 );
                 self.edits.push(SourceEdit {
                     at,
@@ -1709,6 +1743,18 @@ impl<'a> oxc_ast_visit::Visit<'a> for MetaDirnameScan<'_> {
             }
         }
         oxc_ast_visit::walk::walk_static_member_expression(self, it);
+    }
+
+    fn visit_new_expression(&mut self, it: &NewExpression<'a>) {
+        if !self.is_placed(it) {
+            oxc_ast_visit::walk::walk_new_expression(self, it);
+        }
+    }
+
+    fn visit_call_expression(&mut self, it: &oxc_ast::ast::CallExpression<'a>) {
+        if own_path::called(&it.callee) != Some("createRequire") {
+            oxc_ast_visit::walk::walk_call_expression(self, it);
+        }
     }
 }
 
@@ -4327,6 +4373,17 @@ impl NewUrlAssets {
             .map_err(|e| anyhow!("bundling the worker entry {}: {e}", source.display()))?;
         }
         Ok(entry)
+    }
+
+    /// Whether `specifier` names a file or a worker that this build put beside the chunks.
+    fn has(&self, specifier: &str) -> bool {
+        specifier.strip_prefix("./").is_some_and(|name| {
+            self.collected.has(name)
+                || self
+                    .workers
+                    .lock()
+                    .is_ok_and(|workers| workers.contains_key(name))
+        })
     }
 
     fn note_worker_refusals(&self, refusals: Vec<WorkerRefusal>) {
