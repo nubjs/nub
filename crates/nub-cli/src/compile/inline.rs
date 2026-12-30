@@ -108,6 +108,10 @@ const ENTRY_PLACEHOLDER: &str = "__NUB_INLINE_ENTRY__";
 /// One line, so the source-map shift stays exactly one generated line.
 const EVAL_GLOBAL_CLEANUP: &str = "{const L=process[Symbol.for(\"nub.compile.bootstrap\")]?.getBuiltin(\"node:module\")?.builtinModules;for(const k of[\"require\",\"module\",\"exports\",\"__filename\",\"__dirname\"])delete globalThis[k];if(L)for(const k of L){if(k===\"process\"||k===\"console\")continue;const d=Object.getOwnPropertyDescriptor(globalThis,k);if(!d||!d.get)continue;if(k===\"crypto\"&&globalThis.crypto?.constructor?.name===\"Crypto\")continue;delete globalThis[k];}}";
 
+/// Node sets these two only for a module from a `file:` URL, and a chunk here is a `data:`
+/// one.
+const OWN_PATHS: &str = "{const{getBuiltin:b}=process[Symbol.for(\"nub.compile.bootstrap\")];import.meta.filename=b(\"node:url\").fileURLToPath(import.meta.url);import.meta.dirname=b(\"node:path\").dirname(import.meta.filename);}";
+
 /// Why a payload cannot run inline. Reported in the build summary rather than as an
 /// error: each of these is a payload that works, just not without extracting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -470,7 +474,15 @@ fn rewrite_chunk(source: &str, name: &str, chunks: &BTreeSet<String>) -> String 
     out.push_str("import.meta.url = \"");
     out.push_str(VIRTUAL_ROOT);
     out.push_str(name);
-    out.push_str("\";\n");
+    out.push_str("\";");
+    if source
+        .split("import.meta")
+        .skip(1)
+        .any(|rest| !rest.starts_with(".url"))
+    {
+        out.push_str(OWN_PATHS);
+    }
+    out.push('\n');
     let mut code = source.to_string();
     for dep in chunks.iter().filter(|dep| dep.as_str() != name) {
         // Always DOUBLE-quoted on the way out, whatever it was on the way in, so the
