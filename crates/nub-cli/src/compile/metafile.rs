@@ -537,13 +537,20 @@ mod tests {
         );
     }
 
+    /// `path` as an absolute path of this system. `/proj` has no drive, so to Windows it is
+    /// a relative one, and a module id never is.
+    fn absolute(path: &str) -> String {
+        format!("{}{path}", if cfg!(windows) { "C:" } else { "" })
+    }
+
     #[test]
     fn paths_under_the_base_are_relative_and_others_stay_absolute() {
-        let base = Path::new("/proj");
-        assert_eq!(render_id("/proj/src/app.ts", Some(base)), "src/app.ts");
+        let base = absolute("/proj");
+        let render = |path: &str| render_id(&absolute(path), Some(Path::new(&base)));
+        assert_eq!(render("/proj/src/app.ts"), "src/app.ts");
         assert_eq!(
-            render_id("/elsewhere/lib.ts", Some(base)),
-            "/elsewhere/lib.ts",
+            render("/elsewhere/lib.ts"),
+            absolute("/elsewhere/lib.ts"),
             "a path outside the base must not be rewritten"
         );
     }
@@ -552,20 +559,20 @@ mod tests {
     fn an_unparsed_import_target_is_reported_external() {
         let collector = Collector::default();
         collector.modules.lock().unwrap().push(Module {
-            id: "/proj/app.ts".into(),
+            id: absolute("/proj/app.ts"),
             bytes: 12,
             format: ExportsKind::Esm,
-            imports: vec!["/proj/dep.ts".into(), "node:fs".into()],
+            imports: vec![absolute("/proj/dep.ts"), "node:fs".into()],
             dynamic_imports: Vec::new(),
         });
         collector.modules.lock().unwrap().push(Module {
-            id: "/proj/dep.ts".into(),
+            id: absolute("/proj/dep.ts"),
             bytes: 4,
             format: ExportsKind::Esm,
             imports: Vec::new(),
             dynamic_imports: Vec::new(),
         });
-        let report = Report::new(Some("/proj".into()));
+        let report = Report::new(Some(absolute("/proj").into()));
         let metafile = report.finish(&[("app.mjs", 9)], &collector, &EdgeKinds::default(), &[]);
 
         let app = &metafile.inputs["app.ts"];

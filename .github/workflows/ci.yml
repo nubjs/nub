@@ -1313,29 +1313,27 @@ jobs:
       # `compile` is not a default feature, so the bare `cargo test` above never
       # builds `src/compile/**` — including the bundler's emitted-chunk validity
       # gate, whose whole job is to stop `nub compile` reporting success on output
-      # that cannot load. Its unit assertions are OS-independent, so keep the
-      # Rolldown-heavy unit invocation to one leg.
+      # that cannot load.
+      #
+      # Every system runs all of it, and so does the step below. The compiler works
+      # on paths, and Windows spells one file in several ways: `\\?\C:\app` from
+      # `canonicalize`, `C:\app` in a module id, and a short name or `c:\app` in the
+      # links of an install. A program that could not start and a package that was in
+      # it twice came of that, each with a test that ran on Linux only.
       - name: Compile-pipeline unit tests
-        if: matrix.part == 'compile' && matrix.os == 'ubuntu-latest' && matrix.node == '24'
+        if: matrix.part == 'compile' && matrix.node == '24'
         # QUOTED, and it has to stay quoted: a plain YAML scalar ending in `:`
         # parses as a mapping key, so the unquoted form made this whole workflow
         # unparseable. GitHub then produced runs named `.github/workflows/ci.yml`
         # with ZERO jobs — which read as "CI ran and failed" in `gh run list`
         # while nothing had actually executed.
+        shell: bash
         run: "cargo test -p nub-cli --features compile --bin nub -- compile:: cli_reference::"
-      # The compiled process topology is OS-sensitive: in particular, Node SEA's
-      # cluster argv shape differs on Windows. So is what keeps a running program's
-      # unpacked files from another program's cleanup, and where a package lands that ships
-      # as files, since Windows spells one path in two ways. Build the actual launcher and
-      # run these tests on every current-Node OS leg.
-      #
-      # Linux additionally runs the WHOLE integration target rather than a list of
-      # named tests. Naming them left ~220 compile tests carried by two: a silent
+      # The WHOLE integration target rather than a list of named tests, against the
+      # actual launcher. Naming them left ~220 compile tests carried by two: a silent
       # `require(esm)`-from-CJS defect (a deferred require resolved to `undefined`)
-      # sat in that gap, and the one test that would have caught it was masked
-      # anyway, because `set -e` aborts this step at the first failure and topology
-      # runs first. One Linux leg is the cost; running the whole target is the point.
-      - name: Compile artifact process topology
+      # sat in that gap. Running all of it takes about two minutes on every system.
+      - name: Compile integration tests
         if: matrix.part == 'compile' && matrix.node == '24'
         shell: bash
         run: |
@@ -1350,18 +1348,12 @@ jobs:
           if [[ "$RUNNER_OS" == "Windows" ]]; then launcher="$launcher.exe"; fi
           test -f "$launcher"
           export __NUB_LAUNCHER_TEMPLATE="$launcher"
-          cargo test -p nub-cli --features compile --test integration -- --exact \
-            compile_artifact_process_bootstrap_topology a_compiled_program_keeps_its_files_while_it_runs \
-            a_transport_named_only_as_a_string_ships_with_the_binary \
-            a_compiled_program_holds_what_its_packages_load_without_a_dependency_on_it
+          cargo test -p nub-cli --features compile --test integration
           compiler="$GITHUB_WORKSPACE/target/debug/nub"
           if [[ "$RUNNER_OS" == "Windows" ]]; then compiler="$compiler.exe"; fi
           node tests/compile-code-cache/probe.mjs \
             --nub "$compiler" --target "$(node -p process.versions.node)" \
             --out "$RUNNER_TEMP/nub-compile-code-cache"
-          if [[ "$RUNNER_OS" == "Linux" ]]; then
-            cargo test -p nub-cli --features compile --test integration
-          fi
       # nub-launcher's cache-directory probe chain is the most platform-specific
       # code in the repo — owner and DACL checks, exec bits, junction rejection —
       # and until now it ran on ubuntu only, from the clippy job. That is precisely
