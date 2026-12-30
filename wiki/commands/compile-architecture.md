@@ -117,7 +117,7 @@ The remaining steps describe a launcher artifact. The cache is chosen before any
 1. The launcher decodes its payload. No argument spelling is reserved at any argument count; the embedded Node notice is reached only through the private `__NUB_COMPILED_LAUNCHER_MODE=licenses` channel with no application arguments (release CI's gate), which prints it before cache resolution or Node startup.
 2. A `--smol` launcher first proves whether a usable external Node exists. This determines whether the selected cache will hold app data only or must supply Node.
 3. `cache::resolve()` selects one cache root and threads it through the run. Normal candidates are the XDG cache, the home cache, and a per-user temporary directory. A cold cache must be writable; it must permit execution only when it will supply Node. A proven external `--smol` Node makes a `noexec` app cache valid.
-4. `acquire_node` extracts or provisions Node when no external `--smol` Node was found. `ensure_app` extracts the bundled entry and assets. The staged app tree is flushed and validated against the payload's names, recorded lengths and executable bits before atomic publication. A warm run checks the private app directory and its parent, the completion marker, and each file as [[compile-architecture#Runtime path#What a warm start checks]] describes. The embedded Node has to be executable and have its recorded length.
+4. `acquire_node` extracts or provisions Node when no external `--smol` Node was found. `ensure_app` extracts the bundled entry and assets. The staged app tree is validated against the payload's names, recorded lengths and executable bits before atomic publication. Starts that need the same files at the same time take turns, so one unpacks and the others use what it unpacked. A warm run checks the private app directory and its parent, the completion marker, and each file as [[compile-architecture#Runtime path#What a warm start checks]] describes. The embedded Node has to be executable and have its recorded length.
 5. `compute_inject_flags` selects flags for the Node version. The launcher prepends the absolute compile bootstrap as a `--require` preload, or hands over its path in the environment for a payload whose preamble bootstraps itself, appends the extracted entry and application arguments, and inherits `NODE_OPTIONS` unchanged. A payload that runs from memory has no file to preload, so Node gets the bootstrap and loader as `-e`, without their comments: on Windows a whole command line, the program's own arguments included, has 32,767 characters. A payload whose module graph is sealed — no `--external` packages, no retained computed `import()`, and no verbatim payload file — additionally skips the V8 syntax flags, both the argv-only rows and the runtime rows the preload turns on inside the process: those enable in-progress syntax in files Node parses at runtime, which a sealed bundle does not have, and a V8 flag that is non-default at startup makes Node reject its embedded builtin code cache for every internal module compiled afterwards.
 6. On Unix the launcher replaces its own process image with Node via `exec`, so the artifact and Node are one process: the terminal delivers signals directly, the exit status is Node's own, and no per-run child process is created or torn down. Windows has no `exec`, so the launcher there starts Node as a child in its own process group, forwards signals and the exit status, and hands an interactive terminal to it.
 
@@ -135,6 +135,24 @@ The check reads no file, so a change that keeps the length goes unnoticed.
 [[crates/nub-launcher/src/main.rs#restore_app_files]] writes only the files that don't fit, each under a temporary name first. Everything else in the directory stays, because what the program saved there has no other copy. A restored file fits the ones around it, since the directory's name is a hash of the payload. The whole directory is replaced only where it can't be trusted or was never complete: without its marker, with a mode that lets others write to it, or with a link in the place of a directory.
 
 Windows doesn't let go of a `.node` or `.exe` file while a program has it loaded. If such a file is damaged and another copy of the program runs from it, the start ends with an error that asks to close that copy.
+
+### Files that never reached the disk
+
+A first start doesn't wait for the disk, and a power cut soon after it can leave files empty or full of zeros. The launcher finds out at the first start after the computer was restarted.
+
+The system writes new files out by itself within a minute. Asking for it and waiting takes several times as long as unpacking, and much longer when many programs start at once. So [[crates/nub-launcher/src/on_disk.rs]] puts a note next to an unpacked directory that names the current boot of the computer.
+
+- **In the same boot** the files are whole, whether they are still in memory or already on the disk.
+- **In another boot** one start reads every file and compares it with the payload. Files that differ are unpacked again as above, and then the note goes, so that no later start reads them. A data file that was changed after the unpacking is the program's own and isn't compared.
+- **In a copy**, such as a layer of a container image, the note is another file than the one it describes. Making the copy read all the files, so they count as whole.
+
+Three cases wait for the disk before the program starts:
+
+- **Without a name for the boot**, as in a container that has no `/proc`, there is nothing to note.
+- **With a memory limit below 256 MiB**, what was written could fill the memory before it is on the disk, and Linux would end the program.
+- **A restored file** can't be covered by a note, whose new date would also cover what the program wrote before. The same goes for a Node that is put into Nub's own store, where others start from it that know nothing of the note.
+
+The boot is named by `/proc/sys/kernel/random/boot_id` on Linux, by `kern.bootsessionuuid` on macOS, and on Windows by the time at which the computer started. The note is next to the directory because launchers of earlier versions refuse a Node with another file beside it.
 
 ## Build-time code cache
 

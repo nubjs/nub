@@ -182,6 +182,14 @@ pub fn leftover_of(name: &str) -> Option<&str> {
     (!owner.is_empty()).then_some(owner)
 }
 
+/// Where a compiled program notes that a power cut may still damage what it unpacked into
+/// `dir`.
+pub fn note_path(dir: &Path) -> PathBuf {
+    let mut name = dir.file_name().unwrap_or_default().to_os_string();
+    name.push(".nub-unwritten");
+    dir.with_file_name(name)
+}
+
 /// Remove an unused directory unless a process holds it.
 ///
 /// It leaves its name in one step, before anything in it is deleted, so a program that
@@ -207,6 +215,7 @@ fn remove_unless_held(dir: &Path) {
     // The starts that wait for it need not wait for the deletion.
     drop(claim);
     if moved {
+        let _ = fs::remove_file(note_path(dir));
         let _ = fs::remove_dir_all(&aside);
     }
 }
@@ -432,23 +441,30 @@ mod tests {
         let cache = Cache::new("rule");
         let current = cache.entry("v-current", 40 * DAY);
         let running = cache.entry("v-running", 40 * DAY);
-        cache.entry("v-recent", 20 * DAY);
-        cache.entry("v-unused", 40 * DAY);
+        let recent = cache.entry("v-recent", 20 * DAY);
+        let unused = cache.entry("v-unused", 40 * DAY);
         cache.entry("other", 40 * DAY);
+        for dir in [&recent, &unused] {
+            fs::write(note_path(dir), "").unwrap();
+        }
 
         let held = hold(&running).expect("a directory can be held");
         // As after 40 days without another start.
         cache.entry("v-running", 40 * DAY);
         clean(&cache.0, std::slice::from_ref(&current), versions);
-        assert_eq!(
-            names(&cache.0),
-            ["other", "v-current", "v-recent", "v-running"]
-        );
+        let left = [
+            "other",
+            "v-current",
+            "v-recent",
+            "v-recent.nub-unwritten",
+            "v-running",
+        ];
+        assert_eq!(names(&cache.0), left);
         assert!(running.join("lib").join("file").is_file());
 
         release(held);
         clean(&cache.0, std::slice::from_ref(&current), versions);
-        assert_eq!(names(&cache.0), ["other", "v-current", "v-recent"]);
+        assert_eq!(names(&cache.0), left[..4]);
     }
 
     #[test]

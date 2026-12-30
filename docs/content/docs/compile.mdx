@@ -936,6 +936,8 @@ Each candidate is tried for real. A read-only cold cache is skipped rather than 
 
 Each run checks that the app's extracted files are all there and that its code is complete. A file that is missing or damaged is unpacked again. The rest stays as it is, including what your app has written or changed there.
 
+The first run doesn't wait until the files are on the disk. After the machine has restarted, the next run compares them once and unpacks again what a power cut damaged.
+
 For a locked-down Linux deploy, warm the cache at image-build time in an executable XDG cache directory. The extraction lands in an ordinary layer, and the runtime hit writes nothing at all.
 
 ```dockerfile

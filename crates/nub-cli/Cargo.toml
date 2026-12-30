@@ -249,8 +249,8 @@ pathdiff = { version = "0.2", optional = true }
 serde_yaml = { package = "yaml_serde", version = "0.10" }
 sha2.workspace = true
 hex = "0.4"
-# Records the embedded Node's optional BLAKE3 format-headroom field. The launcher
-# does not hash the extracted runtime on its current warm path.
+# The digest of the embedded Node by which the launcher finds out, once after a restart,
+# whether the unpacked one reached the disk.
 blake3 = "1"
 tracing.workspace = true
 tempfile = "3"

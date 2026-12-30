@@ -161,9 +161,9 @@ pub struct Manifest {
     /// cached official Node. Empty for `smol`.
     #[serde(default)]
     pub node_sha256: String,
-    /// BLAKE3 (hex) of the DECOMPRESSED embedded Node, retained as format headroom
-    /// for a future verification or migration policy. The current launcher's warm
-    /// path checks [`Self::node_size`] instead and does not read this field.
+    /// BLAKE3 (hex) of the DECOMPRESSED embedded Node. The first start after the
+    /// computer was restarted compares it, if the unpacked file was not known to be on
+    /// the disk by then. Every other start checks [`Self::node_size`] instead.
     /// Empty for `smol`.
     #[serde(default)]
     pub node_blake3: String,
