@@ -188,7 +188,7 @@ macro_rules! verb_cli {
             #[allow(dead_code)]
             fn parse_argv(
                 bin: &str,
-                args: &[String],
+                args: &[impl nub_core::node::argv::Arg],
             ) -> crate::pm_engine::publish_family::Parsed<Self> {
                 use crate::pm_engine::publish_family::{
                     Parsed, eprint_page, print_page, set_display_name,
@@ -207,10 +207,7 @@ macro_rules! verb_cli {
                         return Parsed::Exit(aube_codes::exit::EXIT_CLI_USAGE);
                     }
                 };
-                let owned: Vec<::std::ffi::OsString> =
-                    args.iter().map(::std::ffi::OsString::from).collect();
-                let argv: Vec<&::std::ffi::OsStr> =
-                    owned.iter().map(::std::ffi::OsString::as_os_str).collect();
+                let argv: Vec<&::std::ffi::OsStr> = args.iter().map(AsRef::as_ref).collect();
                 match Self::parse_from(&argv) {
                     Ok(parsed) => Parsed::Ok(parsed),
                     Err(usage_rs::Error::Help { cmd, long }) => {

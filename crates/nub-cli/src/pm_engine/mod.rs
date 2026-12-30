@@ -80,6 +80,7 @@ pub mod use_nub;
 pub mod vite_compat;
 mod yarn_patches;
 
+pub(crate) use install_family::run_tool;
 pub use install_family::{
     CiFlags, InstallFlags, WorkspaceFilterFlags, run_ci, run_dlx_for_nubx, run_install,
 };
@@ -185,6 +186,13 @@ pub struct VerbSpec {
     /// The table the verb's words are parsed against. `None` for a verb nub
     /// registers only to refuse.
     pub table: Option<fn() -> &'static usage_rs::Command<'static>>,
+}
+
+impl VerbSpec {
+    /// Whether the arguments go to a program that the command starts, not to nub.
+    pub(crate) fn runs_a_tool(&self) -> bool {
+        matches!(self.canonical, "dlx" | "create")
+    }
 }
 
 /// The registered aube verb surface, per the module doc's

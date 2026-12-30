@@ -295,8 +295,8 @@ pub fn run_in_place(cmd: &mut Command, reach: Reach) -> std::io::Result<ExitStat
 pub struct SpawnConfig<'a> {
     /// The resolved Node binary.
     pub node: &'a ResolvedNode,
-    /// User's original argv to pass to Node.
-    pub user_args: &'a [String],
+    /// User's original argv to pass to Node, as it was typed.
+    pub user_args: &'a [OsString],
     /// Whether to skip all runtime augmentation (--node compat mode).
     pub compat_mode: bool,
     /// Nub's --show-warnings flag.
@@ -374,7 +374,8 @@ pub fn cmd_shim_for(program: &Path) -> &'static [&'static str] {
 /// In compat mode, spawns Node with only the user's args — no flag
 /// injection, no preloads, no PATH shim.
 pub fn spawn_node(config: &SpawnConfig<'_>) -> Result<SpawnResult> {
-    super::headers::before_launch(config.node, config.user_args);
+    let user_args = super::argv::text(config.user_args);
+    super::headers::before_launch(config.node, &user_args);
     // With an external env owner, the loader goes in FRONT of Node rather than
     // inside it: `<loader> run --path <dir> -- <node> …`. That is its full-capability
     // mode — it owns resolution and pipes the child's streams through its own
@@ -456,7 +457,7 @@ pub fn spawn_node(config: &SpawnConfig<'_>) -> Result<SpawnResult> {
     // after the entry (`nub app.js --permission`) is the program's. Two readers keep
     // the full argv on purpose: `force_async_tier_env` looks for a `tsx` ENTRY, and
     // `gc::eligible` inspects where the entry sits.
-    let node_args = super::argv::leading_options(config.user_args);
+    let node_args = super::argv::leading_options(&user_args);
     // Read the inherited NODE_OPTIONS once and reuse it for the permission scan,
     // the re-entrancy check and the flag-injection block below — the env value is
     // constant across a single spawn.
@@ -671,10 +672,9 @@ pub fn spawn_node(config: &SpawnConfig<'_>) -> Result<SpawnResult> {
         // ERR_METHOD_NOT_IMPLEMENTED (see force_async_tier_env / node_hook_compose_broken).
         // An inherited `--import` the chainer folds is counted by the runtime, from the
         // snapshot (`foldedImportPresent` in preload-common.cjs).
-        if let Some((k, val)) = force_async_tier_env(
-            &config.node.version,
-            config.user_args.iter().map(String::as_str),
-        ) {
+        if let Some((k, val)) =
+            force_async_tier_env(&config.node.version, user_args.iter().map(String::as_str))
+        {
             cmd.env(k, val);
         }
 
@@ -1071,7 +1071,7 @@ pub fn spawn_node(config: &SpawnConfig<'_>) -> Result<SpawnResult> {
         && env::var_os("NODE_OPTIONS").is_none_or(|value| value.to_str().is_some())
         && super::gc::eligible(
             &config.node.version,
-            config.user_args,
+            &user_args,
             node_options.as_deref(),
             super::gc::constrained_memory,
         )

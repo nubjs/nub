@@ -28,9 +28,10 @@
 //! and one hash could not cover 8 per-platform binaries — so the release-channel
 //! checksum is the integrity anchor, not the pin.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
+use nub_core::node::argv::Arg;
 use usage_rs::argv::{Event, Parser};
 
 /// Set on a delegated child so it never re-delegates — the exec-loop guard,
@@ -276,9 +277,9 @@ impl Request {
 pub(crate) fn handoff_args(
     version: &str,
     rest: &[String],
-    args: Vec<String>,
+    args: Vec<OsString>,
     cwd_override: Option<&Path>,
-) -> Result<Vec<String>, String> {
+) -> Result<Vec<OsString>, String> {
     let pinned = semver::Version::parse(version).map_err(|err| err.to_string())?;
     if pinned >= READS_IGNORE_SCRIPTS {
         return Ok(args);
@@ -313,11 +314,11 @@ fn scripts_off(request: &Request, cwd_override: Option<&Path>) -> bool {
     off
 }
 
-fn with_scripts_off(
+fn with_scripts_off<A: Arg>(
     pinned: &semver::Version,
     request: &Request,
-    mut args: Vec<String>,
-) -> Result<Vec<String>, String> {
+    mut args: Vec<A>,
+) -> Result<Vec<A>, String> {
     if *pinned < request.obeys_the_flag_since() {
         return Err(format!(
             "install scripts are turned off, but this project pins nub@{pinned}, which can't \
@@ -326,8 +327,9 @@ fn with_scripts_off(
         ));
     }
     if request.ignore_scripts.is_none() {
-        let end = args.iter().position(|arg| arg == "--");
-        args.insert(end.unwrap_or(args.len()), "--ignore-scripts".to_string());
+        let end = args.iter().position(|arg| arg.as_ref() == "--");
+        let flag = "--ignore-scripts".to_string();
+        args.insert(end.unwrap_or(args.len()), flag.into());
     }
     Ok(args)
 }

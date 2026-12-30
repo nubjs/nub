@@ -4,6 +4,7 @@ use crate::diagnostic::IntoDiagnostic;
 use aube_manifest::AllowBuildRaw;
 use miette::{Context, miette};
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::sync::Arc;
 
 #[derive(Debug, Default, usage_rs::Args)]
@@ -26,7 +27,7 @@ pub struct DlxArgs {
     /// positionals are joined and evaluated by `sh -c` instead of
     /// looked up directly.
     #[usage(arg, name = "COMMAND", double_dash = "automatic")]
-    pub params: Vec<String>,
+    pub params: Vec<OsString>,
     /// Run the command through `sh -c`.
     ///
     /// `<scratch>/node_modules/.bin` is prepended to `PATH`. Use this
@@ -111,19 +112,26 @@ pub async fn run_in(
     // Bare `aube dlx` or `aube dlx --help` / `-h` prints aube's dlx help.
     // Once a command is present, any further flags (including `--help`)
     // belong to the installed binary.
-    let first = params.first().map(String::as_str);
-    if matches!(first, None | Some("--help" | "-h")) && package.is_empty() {
+    let asks_for_help = params
+        .first()
+        .is_none_or(|word| word == "--help" || word == "-h");
+    if asks_for_help && package.is_empty() {
         crate::print_subcommand_help("dlx")?;
         return Ok(None);
     }
 
     // When only `-p` is given, dlx needs at least one arg to serve as the
     // bin name; without it, we don't know which binary to exec.
+    let text = |word: &OsString| {
+        word.to_str()
+            .map(str::to_string)
+            .ok_or_else(|| miette!("dlx: '{}' is not valid UTF-8", word.display()))
+    };
     let command = params
         .first()
-        .cloned()
         .ok_or_else(|| miette!("dlx: missing command to run"))?;
-    let bin_args: Vec<String> = params.iter().skip(1).cloned().collect();
+    let command = text(command)?;
+    let bin_args = &params[1..];
 
     // Remember whether `-p` was given. With `-p` the user has named the
     // bin explicitly (`aube dlx -p which node-which`), so we run their
@@ -185,7 +193,7 @@ pub async fn run_in(
                 &initial_cwd,
                 &bin_path,
                 &bin_name,
-                &bin_args,
+                bin_args,
                 false,
                 &child_env,
             )
@@ -260,9 +268,10 @@ pub async fn run_in(
         // redirects, subshells). Matches pnpm dlx --shell-mode and is
         // why this call does not shell-quote like aube exec --shell-mode
         // does. Join with space preserves that contract.
-        let line = std::iter::once(command.as_str())
-            .chain(bin_args.iter().map(String::as_str))
-            .collect::<Vec<_>>()
+        let line = params
+            .iter()
+            .map(text)
+            .collect::<miette::Result<Vec<_>>>()?
             .join(" ");
         // `dlx` installs into a scratch tempdir, which honors `modulesDir`
         // from the user's `~/.npmrc` / `aube-workspace.yaml` if it's set
@@ -308,7 +317,7 @@ pub async fn run_in(
             &prev_cwd,
             &bin_path,
             &resolved_bin_name,
-            &bin_args,
+            bin_args,
             &[],
             false,
             &child_env,
