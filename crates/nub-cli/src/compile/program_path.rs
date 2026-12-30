@@ -267,7 +267,7 @@ fn takes_a_location(name: &str) -> bool {
     ) || name.starts_with("read")
 }
 
-fn callee_name<'a>(callee: &'a Expression<'_>) -> Option<&'a str> {
+pub(super) fn callee_name<'a>(callee: &'a Expression<'_>) -> Option<&'a str> {
     match callee.get_inner_expression() {
         Expression::Identifier(it) => Some(it.name.as_str()),
         Expression::StaticMemberExpression(it) => Some(it.property.name.as_str()),
@@ -280,7 +280,7 @@ fn is_import_meta(it: &MetaProperty<'_>) -> bool {
 }
 
 /// `import.meta.<name>`.
-fn own_member<'a>(expression: &'a Expression<'_>) -> Option<(&'a str, Span)> {
+pub(super) fn own_member<'a>(expression: &'a Expression<'_>) -> Option<(&'a str, Span)> {
     let Expression::StaticMemberExpression(member) = expression.get_inner_expression() else {
         return None;
     };

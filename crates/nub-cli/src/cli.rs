@@ -3129,6 +3129,7 @@ fn dispatch_subcommand(rest: Vec<String>) -> Result<i32> {
                 unbundled,
                 bundled,
                 allow_dynamic_import,
+                names_files: false,
                 tsconfig: tsconfig.map(PathBuf::from),
                 loaders: loader,
                 native_target: None,

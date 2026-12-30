@@ -70,7 +70,9 @@ use string_wizard::{Hires, MagicString, SourceMapOptions};
 use super::names::{ReservedNames, generated_base};
 use super::program_path::{ProgramPath, Role, Roles};
 use super::unbundlable::Reason;
-use super::{absent, known_imports, loaders, main_file, metafile, native, native_layout};
+use super::{
+    absent, known_imports, loaders, main_file, metafile, native, native_layout, own_folder,
+};
 use nub_core::compile::{NameRules, is_safe_relative_name_for};
 
 /// Where the source map goes. `Linked` and `External` both emit a real `.map`;
@@ -144,6 +146,9 @@ pub struct BundleOptions {
     /// importer's path is known for every site and is the thing an author
     /// controls.
     pub allow_dynamic_import: Vec<String>,
+    /// Whether `--include` named anything, which answers the note about files found by a
+    /// computed name: see [`own_folder`].
+    pub names_files: bool,
     /// Explicit tsconfig; `None` keeps Rolldown's auto-discovery.
     pub tsconfig: Option<PathBuf>,
     /// `EXT=TYPE` from `--loader`, applied over nub's defaults. See
@@ -325,6 +330,7 @@ pub fn bundle_worker_scope(opts: &BundleOptions) -> Result<Vec<u8>> {
         unbundled: Vec::new(),
         bundled: Vec::new(),
         allow_dynamic_import: Vec::new(),
+        names_files: false,
         tsconfig: None,
         loaders: Vec::new(),
         native_target: opts.native_target,
@@ -1004,8 +1010,25 @@ fn bundle_once(
     } else {
         BTreeSet::new()
     };
+    // Before anything is reported: after a failure the bundle can run again, and only the
+    // one that is kept may speak.
+    if let Some(plugin) = &native_plugin {
+        refuse_unreached_unbundled(&plugin.unreached_forced_unbundled())?;
+    }
+    // `files` is still chunks-only here — maps are merged in below.
+    reject_invalid_chunks(files.iter().map(|chunk| {
+        (
+            chunk.name.as_str(),
+            chunk.bytes.as_slice(),
+            SourceType::mjs(),
+        )
+    }))?;
+
     absent::report(&left_out);
     known.report(&emitted, &opts.module_mirror.included);
+    if !opts.names_files {
+        own_folder::report(&emitted, &working_dir, runtime_dir.as_deref());
+    }
     if !deferred.is_empty() {
         warn_deferred_imports(&deferred);
     }
@@ -1024,17 +1047,8 @@ fn bundle_once(
     // which is precisely the failure bun ships (measured: silent build, runtime
     // error naming the package's own fallback path rather than the real one).
     if let Some(plugin) = &native_plugin {
-        refuse_unreached_unbundled(&plugin.unreached_forced_unbundled())?;
         report_unbundled_packages(&plugin.unbundled_summaries());
     }
-    // `files` is still chunks-only here — maps are merged in below.
-    reject_invalid_chunks(files.iter().map(|chunk| {
-        (
-            chunk.name.as_str(),
-            chunk.bytes.as_slice(),
-            SourceType::mjs(),
-        )
-    }))?;
 
     // A referenced map has to travel with the chunk that names it; an external
     // one must NOT, or `--sourcemap=external` would ship the sources it exists
@@ -6859,7 +6873,7 @@ fn quoted_list(values: &[String]) -> String {
         .join(" or ")
 }
 
-fn line_col(source: &str, offset: usize) -> (usize, usize) {
+pub(super) fn line_col(source: &str, offset: usize) -> (usize, usize) {
     let prefix = source.get(..offset).unwrap_or(source);
     let line = prefix.matches('\n').count() + 1;
     let column = prefix
@@ -6871,7 +6885,7 @@ fn line_col(source: &str, offset: usize) -> (usize, usize) {
 
 /// The offending expression, on one line and bounded — a bundled dependency can
 /// carry a very long `import()` argument.
-fn snippet(source: &str, start: usize, end: usize) -> String {
+pub(super) fn snippet(source: &str, start: usize, end: usize) -> String {
     const MAX: usize = 72;
     let text = source
         .get(start..end.min(source.len()))
@@ -7823,6 +7837,7 @@ mod tests {
             unbundled: Vec::new(),
             bundled: Vec::new(),
             allow_dynamic_import: Vec::new(),
+            names_files: false,
             tsconfig: None,
             loaders: Vec::new(),
             native_target: None,

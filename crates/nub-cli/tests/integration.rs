@@ -3386,6 +3386,95 @@ fn a_compiled_package_finds_the_files_it_ships() {
     }
 }
 
+/// `parts` and `src/load.cjs` each lead to a file that can't be bundled, so the bundle is made
+/// three times, and a failure after the last is no reason to speak. `words` looks for a file of
+/// its own too, but ships with it.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compile_names_the_programs_own_search_once_and_only_when_it_builds() {
+    let files = [
+        (
+            "node_modules/parts/package.json",
+            r#"{"name":"parts","version":"1.0.0"}"#,
+        ),
+        (
+            "node_modules/parts/index.js",
+            "module.exports = (name) => require('./parts/' + name);\n",
+        ),
+        (
+            "node_modules/parts/parts/a.js",
+            "module.exports = 'part';\n",
+        ),
+        ("node_modules/parts/parts/bad.js", "module.exports = ;\n"),
+        (
+            "node_modules/words/package.json",
+            r#"{"name":"words","version":"1.0.0"}"#,
+        ),
+        (
+            "node_modules/words/index.js",
+            "const { join } = require('path');\nmodule.exports = (name) =>\n  \
+             require('fs').readFileSync(join(__dirname, 'lists', name), 'utf8').trim();\n",
+        ),
+        ("node_modules/words/lists/en.txt", "hello\n"),
+        (
+            "src/load.cjs",
+            "module.exports = (name) => require('./plugins/' + name);\n",
+        ),
+        (
+            "src/plugins/bad.js",
+            "module.exports = require('not-installed');\n",
+        ),
+        (
+            "src/find.cjs",
+            "const { join } = require('path');\nmodule.exports = (name) =>\n  \
+             require('fs').existsSync(join(__dirname, 'pages', name));\n",
+        ),
+        ("src/pages/home.html", "home\n"),
+        (
+            "src/app.mjs",
+            "import parts from 'parts';\nimport words from 'words';\nimport load from './load.cjs';\n\
+             import find from './find.cjs';\n\
+             console.log(parts('a'), words('en.txt'), typeof load, find('gone'));\n",
+        ),
+    ];
+    let expected = "part hello function false";
+    let said =
+        assert_compiled_prints_what_node_prints("note", &files, "src/app.mjs", &[], expected);
+    let note = "finds a file from its own folder";
+    assert_eq!(said.matches(note).count(), 1, "{said}");
+    assert!(said.contains(&format!("src/find.cjs:3 {note}")), "{said}");
+    assert_eq!(
+        said.matches("src/load.cjs:1 loads files").count(),
+        1,
+        "{said}"
+    );
+
+    let work = unique_test_cache();
+    for (path, text) in files {
+        let path = work.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    let runtime = compile_test_runtime();
+    let refused = scratch::nub()
+        .args(["compile", "--smol", "--target", &runtime.node_target])
+        .args(["--unbundled", "nowhere", "--out", "app", "src/app.mjs"])
+        .current_dir(&work)
+        .env("__NUB_LAUNCHER_TEMPLATE", &runtime.launcher)
+        .output()
+        .expect("spawn nub compile");
+    let said = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        !refused.status.success() && said.contains("nowhere"),
+        "{said}"
+    );
+    assert!(
+        !said.contains(note) && !said.contains("loads files"),
+        "{said}"
+    );
+    let _ = std::fs::remove_dir_all(&work);
+}
+
 /// `host` ships unbundled. It lists `driver` only as an optional peer, and doesn't list the
 /// client that was generated for it at all. `orm` is bundled, in the program or for `host`,
 /// and is told which driver to load, so nothing in the source leads to it.
