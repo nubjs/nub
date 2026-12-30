@@ -45,6 +45,7 @@ use rolldown_common::ModuleType;
 use rolldown_utils::url::clean_url;
 
 use super::bundle::{SourceEdit, apply_source_inserts, node_classifies_as_commonjs, splice_point};
+use super::own_path::called;
 
 /// What a module is to the program, which decides the location it asks with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -267,14 +268,6 @@ fn takes_a_location(name: &str) -> bool {
     ) || name.starts_with("read")
 }
 
-pub(super) fn callee_name<'a>(callee: &'a Expression<'_>) -> Option<&'a str> {
-    match callee.get_inner_expression() {
-        Expression::Identifier(it) => Some(it.name.as_str()),
-        Expression::StaticMemberExpression(it) => Some(it.property.name.as_str()),
-        _ => None,
-    }
-}
-
 fn is_import_meta(it: &MetaProperty<'_>) -> bool {
     it.meta.name == "import" && it.property.name == "meta"
 }
@@ -318,7 +311,7 @@ impl<'a> Visit<'a> for Scan {
     // The base of a `new URL("./x", import.meta.url)` is where the bundle's files are, and
     // `new Worker(…)` loads what it is given.
     fn visit_new_expression(&mut self, it: &NewExpression<'a>) {
-        let name = callee_name(&it.callee);
+        let name = called(&it.callee);
         self.visit_expression(&it.callee);
         let names_program = self.names_program;
         self.names_program &= name != Some("Worker");
@@ -333,7 +326,7 @@ impl<'a> Visit<'a> for Scan {
     }
 
     fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
-        let name = callee_name(&it.callee);
+        let name = called(&it.callee);
         let asked = name.is_none_or(|name| !takes_a_location(name));
         self.visit_expression(&it.callee);
         for argument in &it.arguments {
@@ -410,5 +403,19 @@ impl<'a> Visit<'a> for Scan {
         if !it.operator.is_typeof() {
             walk::walk_unary_expression(self, it);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A compiler writes `(0, url_1.fileURLToPath)(…)` for `fileURLToPath(…)`.
+    #[test]
+    fn a_location_made_a_path_is_not_asked_about_however_the_call_is_written() {
+        let asks = |source: &str| own_location("/app/a.mjs", source, Role::Entry, "a.mjs");
+        assert!(asks("isMain(import.meta.url)").is_some());
+        assert_eq!(asks("fileURLToPath(import.meta.url)"), None);
+        assert_eq!(asks("(0, url_1.fileURLToPath)(import.meta.url)"), None);
     }
 }
