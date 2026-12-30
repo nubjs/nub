@@ -1891,7 +1891,7 @@ fn discover_external_smol_node(m: &Manifest) -> Result<Option<(PathBuf, NodeVers
         let (actual, origin) = probe_node_version(&probes, &path)?;
         smol_candidate_matches(&actual, &target).then_some((path, actual, origin))
     });
-    Ok(verified.or_else(|| probe_path_node(&probes, &target)))
+    Ok(verified.or_else(|| probe_path_node(&probes, &target, std::env::var_os("PATH").as_deref())))
 }
 
 /// Node stores to READ, nearest first: the probed cache base, then the location
@@ -2197,24 +2197,17 @@ fn is_executable_file(path: &Path) -> bool {
     kept::has_content(path)
 }
 
-/// Return a PATH candidate only when it meets the same policy as store scans.
-fn select_path_node(
-    candidate: (PathBuf, NodeVersion),
-    target: &SmolTarget,
-) -> Option<(PathBuf, NodeVersion)> {
-    smol_candidate_matches(&candidate.1, target).then_some(candidate)
-}
-
-/// Resolve `node` on PATH to its path + version, or `None` if absent, unparseable,
-/// or unsuitable for this payload.
+/// The first `node` on `path` that runs and that the payload accepts. A folder may hold
+/// one that is too old, in front of the one the user installed since.
 fn probe_path_node(
     probes: &cache::ProbeStore,
     target: &SmolTarget,
+    path: Option<&std::ffi::OsStr>,
 ) -> Option<(PathBuf, NodeVersion, NodeOrigin)> {
-    let path = which_on_path(node_exe_name())?;
-    let (version, origin) = probe_node_version(probes, &path)?;
-    let (path, version) = select_path_node((path, version), target)?;
-    Some((path, version, origin))
+    nub_core::all_on_path_in(path?, node_exe_name()).find_map(|node| {
+        let (version, origin) = probe_node_version(probes, &node)?;
+        smol_candidate_matches(&version, target).then_some((node, version, origin))
+    })
 }
 
 /// The version of the Node at `path` and whether that path is a shim, from a remembered
@@ -5332,11 +5325,6 @@ mod tests {
         assert!(!smol_candidate_matches(&newer, &exact));
         assert!(smol_candidate_matches(&newer, &legacy_floor));
 
-        // PATH probing shells out only to identify `node --version`; selection is
-        // pure so this exercises the shared policy without launching a process.
-        assert!(select_path_node((PathBuf::from("node"), floor), &exact).is_some());
-        assert!(select_path_node((PathBuf::from("node"), newer), &exact).is_none());
-
         let range = SmolTarget {
             floor: NodeVersion::new(22, 0, 0),
             exact: false,
@@ -5347,10 +5335,6 @@ mod tests {
         assert!(!smol_candidate_matches(&NodeVersion::new(21, 7, 3), &range));
         assert!(!smol_candidate_matches(&NodeVersion::new(23, 0, 0), &range));
         assert!(!smol_candidate_matches(&NodeVersion::new(26, 5, 0), &range));
-        assert!(
-            select_path_node((PathBuf::from("node"), NodeVersion::new(26, 5, 0)), &range).is_none(),
-            "PATH must apply the range ceiling too"
-        );
     }
 
     /// A payload carrying a `registerHooks` shim must refuse a discovered Node that
@@ -5512,6 +5496,43 @@ mod tests {
             Some((version.clone(), true))
         );
         assert_eq!(probe_node_version_inner(&shim), Some((version, false)));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// 23.2 is inside the range and lacks the API the program needs, 26 is above it, and
+    /// one doesn't start.
+    #[cfg(unix)]
+    #[test]
+    fn a_later_node_on_path_is_used_when_the_first_ones_are_not_accepted() {
+        let base = fresh_cache_dir("smol-path-order");
+        let node = |folder: &str, script: &str| {
+            let node = base.join(folder).join("node");
+            fs::create_dir_all(node.parent().unwrap()).unwrap();
+            nub_core::test_support::write_executable(&node, script);
+            node
+        };
+        node("a", "#!/bin/sh\nprintf 'v23.2.0\\n'\n");
+        node("b", "#!/definitely/not/a/real/interpreter\n");
+        node("d", "#!/bin/sh\nprintf 'v26.0.0\\n'\n");
+        let good = node("e", "#!/bin/sh\nprintf 'v24.14.0\\n'\n");
+        node("f", "#!/bin/sh\nprintf 'v25.0.0\\n'\n");
+        let target = SmolTarget {
+            floor: NodeVersion::new(22, 15, 0),
+            exact: false,
+            range: Some(parse_target_spec(">=22.15 <26").unwrap()),
+            requires_augmentation: true,
+        };
+
+        let path = std::env::join_paths(["a", "b", "c", "d", "e", "f"].map(|dir| base.join(dir)));
+        let found = probe_path_node(
+            &cache::ProbeStore::resolve(),
+            &target,
+            Some(path.unwrap().as_os_str()),
+        );
+        assert_eq!(
+            found.map(|(node, version, _)| (node, version)),
+            Some((good, NodeVersion::new(24, 14, 0)))
+        );
         let _ = fs::remove_dir_all(&base);
     }
 
