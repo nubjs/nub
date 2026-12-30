@@ -45,6 +45,7 @@ mod http_import;
 mod icu;
 mod inject;
 mod inline;
+mod kept_node;
 mod known_imports;
 mod launcher;
 mod loaders;
@@ -602,8 +603,7 @@ pub fn run(mut opts: CompileOptions) -> Result<i32> {
     // happens to emit. Per file rather than per region because `nub_core::compile`
     // is a pure container that does no compression of its own — the same split the
     // Node blob already uses, and it lets the launcher decode only the files it
-    // actually extracts. Level 19 matches the Node blob; the app region is small
-    // enough that the time is not noticeable next to the ~107 MB one.
+    // actually extracts.
     // An inline payload takes BROTLI instead, because the code that decompresses it
     // is the artifact's own JavaScript: `zlib.zstdDecompressSync` is missing on Node
     // 23.5 and 23.6 while brotli is on every supported version. Nothing in Rust ever
@@ -2818,18 +2818,70 @@ fn build_node_blob(
     icu: Option<&[String]>,
     delivery: NodeDelivery,
 ) -> Result<EmbeddedNode> {
+    let store = node_store_root(cache_root, target);
+    let store_dir = store.join("node").join(version.to_string());
+    let node_bin = node_binary_in(&store_dir, target);
+    let strip = which_first(strippers(target));
+    let kept = || {
+        let triple = target.triple();
+        kept_node::dir(
+            cache_root,
+            version,
+            &triple,
+            icu,
+            &node_bin,
+            strip.as_deref(),
+        )
+    };
+    let package = |record: kept_node::Record,
+                   license: Vec<u8>,
+                   bytes: &dyn Fn() -> Result<Vec<u8>>|
+     -> Result<EmbeddedNode> {
+        let (blob, frames, license) = match delivery {
+            // A single-executable artifact IS this binary, so there is nothing to
+            // compress and nothing to decompress at start.
+            NodeDelivery::Verbatim => (bytes()?, Vec::new(), license),
+            NodeDelivery::Compressed => {
+                // The name says how it was compressed, since an earlier nub left other
+                // ones there.
+                let name = format!("{}.{}m.zst", record.sha256, NODE_PART >> 20);
+                let cached = cache_root.join("compile-node-blob").join(name);
+                let (blob, frames) = compressed_node(&cached, bytes)?;
+                let license = zstd::bulk::compress(&license, 19)
+                    .context("zstd-19 compressing Node LICENSE")?;
+                (blob, frames, license)
+            }
+        };
+        Ok(EmbeddedNode {
+            path: Some(node_bin.clone()),
+            blob,
+            sha256: record.sha256,
+            blake3: record.blake3,
+            size: record.size,
+            frames,
+            license,
+            icu: icu.map(|l| l.join(",")).unwrap_or_default(),
+        })
+    };
+
+    if let Some(node) = kept().and_then(|dir| kept_node::read(&dir))
+        && let Ok(embedded) = package(node.record.clone(), node.license.clone(), &|| node.bytes())
+    {
+        node.record.notes.iter().for_each(|line| note(line));
+        return Ok(embedded);
+    }
+
     let (os, arch, musl) = dist_platform(target);
     // Provisioning prints the `Using Node.js <v> (resolved from <source>)` line +
     // downloads (verified against SHASUMS256.txt before it commits).
-    let (dir, license) = version_management::provision_node_with_license_for_platform(
+    let (_, license) = version_management::provision_node_with_license_for_platform(
         version,
         os,
         arch,
         musl,
-        &node_store_root(cache_root, target),
+        &store,
         Some(resolved_from),
     )?;
-    let node_bin = node_binary_in(&dir, target);
     if !node_bin.is_file() {
         bail!(
             "provisioned Node {version} for {} but its binary is missing at {}",
@@ -2837,55 +2889,36 @@ fn build_node_blob(
             node_bin.display()
         );
     }
-
-    let bytes = prepare_node_bytes(&node_bin, target, icu)?;
-    let sha = crate::cli::sha256_hex(&bytes);
-    let b3 = blake3::hash(&bytes).to_hex().to_string();
-    // Compressing a ~113 MB Node at zstd-19 costs a minute of CPU, and it was paid on
-    // every single compile even though the input never changes for a given Node and
-    // target. Keyed by the hash of the bytes being compressed, so a stale entry
-    // is not expressible: different bytes are a different key.
-    // A single-executable artifact IS this binary, so there is nothing to
-    // compress and nothing to decompress at start — which is also what removes
-    // the zstd-19 pass on a cache miss below.
-    if delivery == NodeDelivery::Verbatim {
-        return Ok(EmbeddedNode {
-            path: Some(node_bin),
-            size: bytes.len() as u64,
-            frames: Vec::new(),
-            blob: bytes,
-            sha256: sha,
-            blake3: b3,
-            license,
-            icu: icu.map(|l| l.join(",")).unwrap_or_default(),
-        });
-    }
-    // The name says how it was compressed, since an earlier nub left other ones there.
-    let cached = cache_root
-        .join("compile-node-blob")
-        .join(format!("{sha}.{}m.zst", NODE_PART >> 20));
-    let (blob, frames) = compressed_node(&cached, &bytes)?;
-    let license = zstd::encode_all(&license[..], 19).context("zstd-19 compressing Node LICENSE")?;
-    Ok(EmbeddedNode {
-        path: Some(node_bin),
-        blob,
-        sha256: sha,
-        blake3: b3,
+    let PreparedNode { bytes, notes } =
+        prepare_node_bytes(&node_bin, target, strip.as_deref(), icu)?;
+    let hash = |bytes: &[u8]| blake3::hash(bytes).to_hex().to_string();
+    let record = kept_node::Record {
+        sha256: crate::cli::sha256_hex(&bytes),
+        blake3: hash(&bytes),
         size: bytes.len() as u64,
-        frames,
-        license,
-        icu: icu.map(|l| l.join(",")).unwrap_or_default(),
-    })
+        license_blake3: hash(&license),
+        notes: notes.clone().unwrap_or_default(),
+    };
+    if notes.is_some()
+        && let Some(dir) = kept()
+    {
+        kept_node::keep(&dir, &record, &license, &bytes);
+    }
+    package(record, license, &|| Ok(bytes.clone()))
 }
 
-/// The Node in `bytes`, compressed, and the length of each frame in it, from `cached` if
-/// an earlier compile left it there.
-fn compressed_node(cached: &Path, bytes: &[u8]) -> Result<(Vec<u8>, Vec<u64>)> {
+/// The Node in `bytes`, compressed, and the length of each frame in it. Compressing it takes
+/// longer than the rest of a build, so the result stays at `cached` for the next one.
+fn compressed_node(
+    cached: &Path,
+    bytes: &dyn Fn() -> Result<Vec<u8>>,
+) -> Result<(Vec<u8>, Vec<u64>)> {
     if let Ok(blob) = std::fs::read(cached)
         && let Some(frames) = frame_lengths(&blob)
     {
         return Ok((blob, frames));
     }
+    let bytes = &bytes()?;
     // Only on a cache MISS, which is the slow path. Worth a line of its own
     // rather than a phase alone, because it names WHY this build is slower
     // than the last one.
@@ -2955,6 +2988,23 @@ fn node_binary_in(version_dir: &Path, target: &TargetPlatform) -> PathBuf {
     }
 }
 
+/// What [`prepare_node_bytes`] made.
+struct PreparedNode {
+    bytes: Vec<u8>,
+    /// What it said about it. `None` where it gave a warning and the Node as it was, which
+    /// the next build has to do too.
+    notes: Option<Vec<String>>,
+}
+
+/// The programs that can strip a Node for `target`. A native-format target may use whichever
+/// is around; a foreign format needs the multi-format llvm-strip.
+fn strippers(target: &TargetPlatform) -> &'static [&'static str] {
+    match TargetPlatform::host().is_some_and(|host| host.format() == target.format()) {
+        true => &["llvm-strip", "strip"],
+        false => &["llvm-strip"],
+    }
+}
+
 /// Produce the runnable Node bytes to embed, applying the target's strip+sign
 /// policy. Falls back to the untouched original on any failure — an unstripped
 /// Node costs ~4 MB post-zstd, a broken one costs the user a binary that cannot
@@ -2978,10 +3028,13 @@ fn node_binary_in(version_dir: &Path, target: &TargetPlatform) -> PathBuf {
 fn prepare_node_bytes(
     node_bin: &Path,
     target: &TargetPlatform,
+    strip: Option<&Path>,
     icu: Option<&[String]>,
-) -> Result<Vec<u8>> {
+) -> Result<PreparedNode> {
     let original = fs::read(node_bin).with_context(|| format!("reading {}", node_bin.display()))?;
     let format = target.format();
+    let unchanged = |bytes| PreparedNode { bytes, notes: None };
+    let mut notes = Vec::new();
 
     // Every fallback below ships the ORIGINAL Node, which is correct but larger.
     // That trade is fine for a strip nobody asked for and wrong for an explicit
@@ -3000,30 +3053,21 @@ fn prepare_node_bytes(
             "no codesign on PATH, so the embedded Node is not stripped",
             &["A stripped macOS Node could not be re-signed, and an unsigned one cannot launch."],
         );
-        return Ok(original);
+        return Ok(unchanged(original));
     }
 
-    // A native-format target may use whichever stripper is around; a foreign
-    // format needs the multi-format llvm-strip.
-    let native = TargetPlatform::host().is_some_and(|h| h.format() == format);
-    let candidates: &[&str] = if native {
-        &["llvm-strip", "strip"]
-    } else {
-        &["llvm-strip"]
-    };
     // Optional, because an ICU trim is worth staging for on its own: a cross-format
     // target needs llvm-strip specifically, so a Mac compiling for Windows routinely
     // has no usable stripper and must still be able to honour `--icu`.
-    let strip = which_first(candidates);
     if strip.is_none() && icu.is_none() {
         warn(
             &format!(
                 "no {} on PATH, so the embedded Node is not stripped",
-                candidates.join("/")
+                strippers(target).join("/")
             ),
             &["The artifact is larger than it needs to be; installing the tool shrinks it."],
         );
-        return Ok(original);
+        return Ok(unchanged(original));
     }
 
     // The trim lands on the STAGED copy, never on `original`, so every fallback path
@@ -3037,12 +3081,13 @@ fn prepare_node_bytes(
             // reporting the raw figure would promise an artifact four times smaller
             // than the one this build is about to produce. The `output` row below
             // states the size that actually ships.
-            note(&format!(
+            notes.push(format!(
                 "Trimmed ICU to {} ({} of {} locale resources kept)",
                 locales.join(", "),
                 report.kept,
                 report.total
             ));
+            note(notes.last().unwrap());
             bytes
         }
         None => original.clone(),
@@ -3081,7 +3126,7 @@ fn prepare_node_bytes(
         )
         && fs::metadata(&entitlements).is_ok_and(|m| m.len() > 0);
 
-    let mut ok = match &strip {
+    let mut ok = match strip {
         Some(strip) => {
             let mut argv: Vec<&std::ffi::OsStr> =
                 strip_flags(format).iter().map(AsRef::as_ref).collect();
@@ -3172,13 +3217,17 @@ fn prepare_node_bytes(
             "the embedded Node is not stripped",
             &[why, "The artifact is larger than it needs to be."],
         );
-        return Ok(original);
+        return Ok(unchanged(original));
     }
 
     if !needs_resign && strip.is_some() {
-        note("Stripped the embedded Node");
+        notes.push("Stripped the embedded Node".to_string());
+        note(notes.last().unwrap());
     }
-    Ok(stripped)
+    Ok(PreparedNode {
+        bytes: stripped,
+        notes: Some(notes),
+    })
 }
 
 /// Can this Node reach its ICU data and format through it?
@@ -4077,7 +4126,7 @@ mod tests {
             if let Some(content) = before {
                 fs::write(&cached, content).unwrap();
             }
-            let (blob, frames) = compressed_node(&cached, b"node").unwrap();
+            let (blob, frames) = compressed_node(&cached, &|| Ok(b"node".to_vec())).unwrap();
             assert_eq!(zstd::decode_all(&blob[..]).unwrap(), b"node");
             assert_eq!(frames, [blob.len() as u64]);
             assert_eq!(
@@ -4087,7 +4136,8 @@ mod tests {
             );
         }
         fs::write(&cached, &other).unwrap();
-        assert_eq!(compressed_node(&cached, b"node").unwrap().0, other);
+        let (blob, _) = compressed_node(&cached, &|| bail!("nobody needs them")).unwrap();
+        assert_eq!(blob, other);
         let _ = fs::remove_dir_all(cached.ancestors().nth(2).unwrap());
     }
 

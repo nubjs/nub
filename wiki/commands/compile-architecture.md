@@ -263,7 +263,7 @@ A single-executable artifact extracts nothing, and still writes Node's compile c
 
 Content-keyed directories pile up: every rebuild unpacks under a new key. An unpacked directory is removed once no program has started from it for 30 days and no running program holds it.
 
-[[crates/nub-core/src/unpacked.rs#clean_compiled]] applies the rule each time a launcher artifact starts and each time `nub compile` runs. The extracted runtime of each Nub version follows the same rule, applied when another version starts.
+[[crates/nub-core/src/unpacked.rs#clean_compiled]] applies the rule each time a launcher artifact starts and each time `nub compile` runs. The Node that [[compiled-executables#Startup#Build time|a build keeps for the next one]] and the extracted runtime of each Nub version follow the same rule, the latter when another version starts.
 
 The last start is the directory's own modification time, renewed at most once a day. The hold is a shared lock on the directory itself, which the system drops when the process ends, however it ends. Neither is enough alone: the date would remove the files of a server that has been up for over 30 days, and the lock would remove those of a program that isn't running right now.
 

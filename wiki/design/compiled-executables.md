@@ -465,6 +465,8 @@ The compressed bytes are cached under the hash already computed for them, and a 
 
 Lowering the compression level is the obvious alternative and is not taken. It would compress several times faster for about a tenth more artifact, and decompression is level-independent so it would cost nothing at run time — but artifact size is what this design is best at, and caching wins the build time without spending any of it.
 
+Preparing the Node costs over a second more: it is hashed, stripped, and started to see that it still works. The result is the same each time, so [[crates/nub-cli/src/compile/kept_node.rs#dir|a build keeps it for the next one]], under a name that covers the version, the target, the kept languages, the installed Node, the strip tool, and the version of Nub. A build checks its hash before using it, and prepares the Node again if it doesn't match.
+
 ### The first run is the expensive one
 
 Those figures are warm — the cache is already populated. The first run of an **embed** artifact also decompresses its Node and then executes that freshly written file for the first time.
