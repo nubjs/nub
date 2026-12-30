@@ -459,7 +459,7 @@ That overhead is close to fixed, so hello-world is the worst case for it. The 12
 
 ### Build time
 
-Compressing the embedded Node dominates a build — around twenty seconds for a ~113 MB Node. The input does not change for a given Node version and target, so the first build pays it and later ones do not.
+Compressing the embedded Node dominates a build. It is done in parts, side by side, and takes about eight seconds for a ~113 MB Node on eight CPUs. Only the first build for a Node version and target pays it.
 
 The compressed bytes are cached under the hash already computed for them, and a cached build produces a byte-identical artifact.
 
@@ -467,12 +467,12 @@ Lowering the compression level is the obvious alternative and is not taken. It w
 
 ### The first run is the expensive one
 
-Those figures are warm — the cache is already populated. The first run of an **embed** artifact also decompresses its Node, writes it to disk, and then executes that freshly written file for the first time.
+Those figures are warm — the cache is already populated. The first run of an **embed** artifact also decompresses its Node and then executes that freshly written file for the first time.
 
-On Linux the whole first run costs a few hundred milliseconds; on macOS it is closer to a second, because the system validates a newly written executable before running it. `--smol` carries no Node, so its first run is close to its warm one.
+On Linux the whole first run costs between one and three hundred milliseconds, depending on the number of CPUs; on macOS it is closer to a second, because the system validates a newly written executable before running it. `--smol` carries no Node, so its first run is close to its warm one.
 
 That matters wherever the cache is not reused. A developer pays it once; continuous integration, containers and short-lived serverless instances start from an empty cache every time and pay it on every run. `--smol` is the shape for those, provided a compatible Node is present or can be provisioned.
 
-Decompressing and writing the Node accounts for about 150 ms of it. The rest is the first execution of that file, which is paid by whichever code runs it first — so moving work around inside the launcher does not reduce it.
+Decompressing the Node takes between 60 and 200 ms of it, because [[compile-architecture#Runtime path#Unpacking Node|up to four CPUs share the work]]. No start [[compile-architecture#Runtime path#Files that never reached the disk|waits for the disk]]. The rest is the first execution of that file, which is paid by whichever code runs it first — so moving work around inside the launcher does not reduce it.
 
 V8 startup snapshots do not help. An empty snapshot measured slower than no snapshot, because Node already applies its own built-in snapshot and the extra blob is another large file to read.

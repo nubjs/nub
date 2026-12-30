@@ -35,6 +35,8 @@ use std::fs;
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex};
 
 use anyhow::{Context, Result, anyhow, bail};
 use nub_core::compile::{self, AppFile, Manifest, PayloadView, Shape, is_safe_relative_name};
@@ -1631,7 +1633,8 @@ fn acquire_embedded_node(
     let discard = |_: &anyhow::Error| {
         let _ = fs::remove_dir_all(&tmp);
     };
-    decompress_to_file(view.node_blob, &tmp_bin)
+    node_frames(view)
+        .and_then(|frames| unpack_frames(&frames, &tmp_bin))
         .context("decompressing the embedded Node")
         .inspect_err(discard)?;
     phase("      node: decompressed + written");
@@ -3293,20 +3296,106 @@ fn hold_unpacked(base: &Path, node: &Path, app_dir: Option<&Path>) -> Vec<fs::Fi
         .collect()
 }
 
-/// Stream the decoder into the file rather than materializing the whole ~94 MB
-/// Node in a `Vec` first. Same wall time (the decode dominates; the write is
-/// ~60 ms of it) at roughly half the peak RSS — which is what decides the run on
-/// a memory-capped host whose writable filesystem is tmpfs charged against that
-/// same limit.
-fn decompress_to_file(compressed: &[u8], dest: &Path) -> Result<()> {
-    let mut decoder =
-        zstd::stream::Decoder::new(compressed).map_err(|e| anyhow!("zstd init: {e}"))?;
-    let file = fs::File::create(dest).with_context(|| format!("creating {}", dest.display()))?;
-    let mut out = std::io::BufWriter::with_capacity(1 << 20, file);
-    std::io::copy(&mut decoder, &mut out)
-        .with_context(|| format!("decompressing Node into {}", dest.display()))?;
-    out.flush()
-        .with_context(|| format!("writing {}", dest.display()))
+/// The zstd frames of the embedded Node, each a part of the file.
+fn node_frames<'a>(view: &PayloadView<'a>) -> Result<Vec<&'a [u8]>> {
+    if view.manifest.node_frames.is_empty() {
+        return Ok(vec![view.node_blob]);
+    }
+    let mut rest = view.node_blob;
+    let frames = view
+        .manifest
+        .node_frames
+        .iter()
+        .map(|&length| {
+            let (frame, after) = rest.split_at_checked(usize::try_from(length).ok()?)?;
+            rest = after;
+            Some(frame)
+        })
+        .collect::<Option<Vec<_>>>();
+    frames
+        .filter(|_| rest.is_empty())
+        .context("the payload's Node does not have the length it says")
+}
+
+/// Write what `frames` hold to the file `dest`, one after the other, unpacking several at
+/// a time.
+///
+/// Each thread keeps one part in memory, so their number has a limit: a program in a small
+/// container must not need more memory to unpack than to run. The parts are written in
+/// their order, because Windows fills the space before a later one with zeros first, and
+/// Linux lets only one thread at a time write to a file.
+fn unpack_frames(frames: &[&[u8]], dest: &Path) -> Result<()> {
+    const MAX_THREADS: usize = 4;
+
+    let mut file =
+        fs::File::create(dest).with_context(|| format!("creating {}", dest.display()))?;
+    let memory_is_short = on_disk::memory_is_short();
+    let next = AtomicUsize::new(0);
+    // The file and whose part it waits for, or nobody's once one of them failed.
+    let out = Mutex::new((&mut file, Some(0)));
+    let written = Condvar::new();
+    let work = || -> Result<()> {
+        let mut decoder = zstd::bulk::Decompressor::new().context("creating the decompressor")?;
+        let mut part = Vec::new();
+        loop {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            let Some(frame) = frames.get(index) else {
+                return Ok(());
+            };
+            let unpacked = unpack_frame(&mut decoder, frame, &mut part);
+            let mut out = written
+                .wait_while(out.lock().unwrap(), |(_, turn)| {
+                    turn.is_some_and(|turn| turn != index)
+                })
+                .unwrap();
+            let (file, turn) = &mut *out;
+            if turn.is_none() {
+                return Ok(());
+            }
+            let result = unpacked.and_then(|()| {
+                file.write_all(&part)
+                    .and_then(|()| match memory_is_short {
+                        true => file.sync_data(),
+                        false => Ok(()),
+                    })
+                    .with_context(|| format!("writing {}", dest.display()))
+            });
+            *turn = result.is_ok().then_some(index + 1);
+            written.notify_all();
+            result?;
+        }
+    };
+    let threads = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(MAX_THREADS)
+        .min(frames.len());
+    std::thread::scope(|scope| {
+        // Where the system allows no more threads, those there are do it all.
+        let others: Vec<_> = (1..threads)
+            .map_while(|_| std::thread::Builder::new().spawn_scoped(scope, work).ok())
+            .collect();
+        let own = work();
+        others
+            .into_iter()
+            .map(|other| other.join().unwrap())
+            .fold(own, Result::and)
+    })
+}
+
+/// Unpack `frame` into `part`, in place of what it held.
+fn unpack_frame(
+    decoder: &mut zstd::bulk::Decompressor<'_>,
+    frame: &[u8],
+    part: &mut Vec<u8>,
+) -> Result<()> {
+    let length = zstd::zstd_safe::get_frame_content_size(frame)
+        .ok()
+        .flatten()
+        .context("a part of the payload does not say how long it is")?;
+    part.clear();
+    part.reserve(usize::try_from(length)?);
+    decoder.decompress_to_buffer(frame, part)?;
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -3770,6 +3859,7 @@ mod tests {
             node_sha256: format!("{:x}", Sha256::digest(b"node")),
             node_blake3: String::new(),
             node_size: b"node".len() as u64,
+            node_frames: Vec::new(),
             node_icu: String::new(),
             app_compressed: false,
             app_sha256: "app-cache-key".to_string(),
@@ -4303,7 +4393,7 @@ mod tests {
     fn a_program_unpacks_into_every_base_the_directory_check_accepts() {
         use std::os::unix::fs::PermissionsExt;
 
-        let node_blob = zstd::encode_all(&b"node"[..], 1).unwrap();
+        let node_blob = zstd::bulk::compress(b"node", 1).unwrap();
         for mode in [0o700, 0o755, 0o775] {
             let base = fresh_cache_dir("accepted-base");
             fs::set_permissions(&base, fs::Permissions::from_mode(mode)).unwrap();
@@ -4466,11 +4556,38 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    #[test]
+    fn a_node_in_parts_is_put_together_in_order() {
+        let base = fresh_cache_dir("node-parts");
+        let dest = base.join("node");
+        // Each an eighth of the one before, so that later ones are ready first.
+        let parts: Vec<Vec<u8>> = (0..8u8).map(|n| vec![n; (32 << 20) >> (n * 3)]).collect();
+        let frames: Vec<Vec<u8>> = parts
+            .iter()
+            .map(|part| zstd::bulk::compress(part, 1).unwrap())
+            .collect();
+        let blob = frames.concat();
+        let mut view = PayloadView {
+            node_blob: &blob,
+            ..test_view()
+        };
+        view.manifest.node_frames = frames.iter().map(|frame| frame.len() as u64).collect();
+        unpack_frames(&node_frames(&view).unwrap(), &dest).unwrap();
+        assert!(fs::read(&dest).unwrap() == parts.concat());
+
+        let mut damaged = node_frames(&view).unwrap();
+        damaged[5] = b"not a frame";
+        assert!(unpack_frames(&damaged, &dest).is_err());
+        view.manifest.node_frames.pop();
+        assert!(node_frames(&view).is_err());
+        let _ = fs::remove_dir_all(&base);
+    }
+
     /// No start waits for the disk, so the first one after a restart reads everything once.
     #[test]
     fn a_restart_has_what_was_unpacked_read_once() {
         let base = fresh_cache_dir("restart");
-        let node_blob = zstd::encode_all(&b"node"[..], 1).unwrap();
+        let node_blob = zstd::bulk::compress(b"node", 1).unwrap();
         let mut view = PayloadView {
             node_blob: &node_blob,
             ..test_view()
@@ -4684,7 +4801,7 @@ mod tests {
         let test = test_view();
         let mut manifest = test.manifest;
         manifest.node_version = "99.99.99".to_string();
-        let node_blob = zstd::encode_all(&b"node"[..], 1).unwrap();
+        let node_blob = zstd::bulk::compress(b"node", 1).unwrap();
         let view = PayloadView {
             manifest,
             app_files: test.app_files,
@@ -4718,7 +4835,7 @@ mod tests {
         let test = test_view();
         let mut manifest = test.manifest;
         manifest.node_version = "98.98.98".to_string();
-        let node_blob = zstd::encode_all(&b"different native bytes"[..], 1).unwrap();
+        let node_blob = zstd::bulk::compress(b"different native bytes", 1).unwrap();
         let view = PayloadView {
             manifest,
             app_files: test.app_files,
