@@ -465,7 +465,7 @@ fn written_as(file: &str) -> Vec<String> {
 }
 
 /// Split a template or a `+` chain into its fixed text, one value between each two.
-pub(super) fn flatten(expr: &Expression<'_>, text: &mut Vec<String>, depth: u32) -> Option<()> {
+fn flatten(expr: &Expression<'_>, text: &mut Vec<String>, depth: u32) -> Option<()> {
     let depth = depth.checked_sub(1)?;
     match expr.get_inner_expression() {
         Expression::StringLiteral(literal) => text.last_mut()?.push_str(&literal.value),
@@ -850,7 +850,7 @@ struct Made {
 pub(super) struct Makers<'s> {
     scoping: &'s Scoping,
     /// Node loads the module as CommonJS, so it is given a `require`.
-    commonjs: bool,
+    pub(super) commonjs: bool,
     /// Each name for it, and where it is named.
     create_require: BTreeMap<SymbolId, (u32, u32)>,
     module: BTreeSet<SymbolId>,

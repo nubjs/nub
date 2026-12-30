@@ -3208,6 +3208,63 @@ fn a_compiled_program_is_told_which_files_its_require_will_not_find() {
     }
 }
 
+/// `words` reads a file it ships, and which kind of file that is makes no difference.
+/// `site` tells where it is, for the program to serve its files from.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compiled_package_finds_the_files_it_ships() {
+    let files = [
+        (
+            "node_modules/words/package.json",
+            r#"{"name":"words","version":"1.0.0","main":"index.js"}"#,
+        ),
+        (
+            "node_modules/words/index.js",
+            "const { readFileSync } = require('fs');\nconst { join } = require('path');\n\
+             module.exports = () => JSON.parse(readFileSync(join(__dirname, 'words.json')))[0];\n",
+        ),
+        ("node_modules/words/words.json", r#"["hello"]"#),
+        (
+            "node_modules/site/package.json",
+            r#"{"name":"site","version":"1.0.0","main":"index.js"}"#,
+        ),
+        ("node_modules/site/index.js", "module.exports = 'site';\n"),
+        (
+            "node_modules/site/location.js",
+            "module.exports = require('path').resolve(__dirname);\n",
+        ),
+        ("node_modules/site/style.css", "p {}\n"),
+        (
+            "node_modules/host/package.json",
+            r#"{"name":"host","version":"1.0.0","main":"index.js","dependencies":{"words":"*"}}"#,
+        ),
+        (
+            "node_modules/host/index.js",
+            "module.exports = () => require('words')();\n",
+        ),
+        (
+            "reads.mjs",
+            "import words from 'words';\nconsole.log(words());\n",
+        ),
+        (
+            "tells.mjs",
+            "import { readFileSync } from 'node:fs';\nimport site from 'site/location.js';\n\
+             console.log(readFileSync(`${site}/style.css`, 'utf8').trim());\n",
+        ),
+        (
+            "closure.mjs",
+            "import host from 'host';\nconsole.log(host());\n",
+        ),
+    ];
+    for (entry, flags, expected) in [
+        ("reads.mjs", &[][..], "hello"),
+        ("tells.mjs", &[], "p {}"),
+        ("closure.mjs", &["--unbundled", "host"], "hello"),
+    ] {
+        assert_compiled_prints_what_node_prints(entry, &files, entry, flags, expected);
+    }
+}
+
 /// `host` ships unbundled. It lists `driver` only as an optional peer, and doesn't list the
 /// client that was generated for it at all. `orm` is bundled, in the program or for `host`,
 /// and is told which driver to load, so nothing in the source leads to it.
