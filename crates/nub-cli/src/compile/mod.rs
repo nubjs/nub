@@ -52,6 +52,7 @@ mod metafile;
 mod names;
 mod native;
 mod native_layout;
+mod own_files;
 mod program_path;
 mod sea;
 mod unbundlable;
@@ -208,6 +209,11 @@ pub fn run(mut opts: CompileOptions) -> Result<i32> {
         !layout.assets.is_empty(),
         Some(target.name_rules()),
     );
+    opts.bundle.module_mirror.included = layout
+        .assets
+        .iter()
+        .map(|asset| bundle::strip_verbatim_prefix(asset.source.clone(), cfg!(windows)))
+        .collect();
 
     // The exact target Node must be known BEFORE bundling: it decides which
     // polyfills the preamble carries, and a static import cannot be tree-shaken

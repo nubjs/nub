@@ -250,7 +250,7 @@ Ship a package inside the binary but leave it out of the bundle, in its own inst
 nub compile app.ts --unbundled pino
 ```
 
-Nub already does this for packages it can tell load native code. Reach for the flag when a package loads a file by a path it builds at run time — a worker script, a data file, an addon Nub did not recognise — and so breaks when bundled.
+Nub already does this for packages it can tell load native code or look for their own files when they run. Reach for the flag when it misses one: a package that loads a worker script, a data file or an addon by a path it builds at run time breaks when bundled.
 
 That failure looks like a missing file inside the extracted binary, because the package computed its path from `__dirname` and bundling moved it:
 

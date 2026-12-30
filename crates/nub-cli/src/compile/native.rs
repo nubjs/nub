@@ -36,7 +36,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, bail};
 use nub_core::compile::{TargetArch, TargetOs, TargetPlatform};
@@ -53,6 +53,7 @@ use rolldown_common::side_effects::HookSideEffects;
 use rolldown_utils::url::clean_url;
 
 use super::native_layout::{DroppedEdge, IslandFile, Seed};
+use super::own_files::OwnFiles;
 use super::unbundlable::Reason;
 
 /// Whether an ELF addon is linked against musl, glibc, or neither detectably.
@@ -516,6 +517,9 @@ pub struct NativeAddons {
     /// Packages to place at the top `node_modules`, by real directory — see
     /// [`Payload::spread_out`].
     hoisted: Mutex<BTreeSet<PathBuf>>,
+    /// What the bundled modules look for in their own packages when they run. One for the
+    /// bundle and for those [`super::closure`] makes.
+    own_files: Arc<OwnFiles>,
     /// Every external this bundle kept: the specifier, who named it, and the install
     /// that importer resolves.
     external_edges: Mutex<BTreeSet<(String, String, PathBuf)>>,
@@ -548,9 +552,15 @@ impl NativeAddons {
             stranded: Mutex::new(moved.keys().cloned().collect()),
             moved,
             hoisted: Mutex::new(BTreeSet::new()),
+            own_files: Arc::default(),
             external_edges: Mutex::new(BTreeSet::new()),
             reached_subpaths: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    /// The plugin that watches what bundled modules look for. See [`super::own_files`].
+    pub fn own_files(&self) -> SharedPluginable {
+        Arc::clone(&self.own_files) as SharedPluginable
     }
 
     /// What to add to a failed bundle's error, if an addon was refused.
@@ -1144,7 +1154,12 @@ impl NativeAddons {
             }
             self.materialise_root(&root, Some(at), &caller, &mut payload, &mut closure)?;
         }
-        let bundled = super::closure::bundle(&closure, external, shape)?;
+        let shared: Vec<SharedPluginable> = external
+            .cloned()
+            .into_iter()
+            .chain([self.own_files()])
+            .collect();
+        let bundled = super::closure::bundle(&closure, &shared, shape)?;
         Ok((payload, bundled))
     }
 
@@ -1179,12 +1194,17 @@ impl NativeAddons {
                 .map(|seen| seen.clone())
                 .unwrap_or_default(),
         };
+        let look = self.look_beside(in_bundle.iter().copied());
+        if !look.is_empty() {
+            return Ok(Planned::Move(look));
+        }
         // Again from the top each time a bundled package turns out to need shipping as
         // files, since that moves whatever it depends on. Each round adds a package,
         // and a closure with none left to add has no chunks to get wrong.
         let (mut payload, closure_files) = loop {
             let (payload, bundled) = self.plan_closures(&selected, entry, external, shape)?;
             let stranded = payload.stranded_by(&bundled.imports);
+            let look = self.look_beside(bundled.modules.iter().flatten().map(String::as_str));
             let twice = self.loaded_twice(in_bundle, &bundled.modules, &payload);
             let shared: BTreeMap<PathBuf, Reason> = twice
                 .iter()
@@ -1199,7 +1219,13 @@ impl NativeAddons {
                 bail!("the stranded package set was poisoned");
             };
             let before = known.len() + hoisted.len();
-            known.extend(stranded.keys().chain(twice.keys()).cloned());
+            known.extend(
+                stranded
+                    .keys()
+                    .chain(twice.keys())
+                    .chain(look.keys())
+                    .cloned(),
+            );
             hoisted.extend(payload.spread_out());
             if known.len() + hoisted.len() == before {
                 if let Some(why) = stranded.values().next() {
@@ -1461,6 +1487,20 @@ impl NativeAddons {
             }
         }
         twice
+    }
+
+    /// The packages, by real directory, whose bundled `modules` look for files that only
+    /// their own directory has.
+    fn look_beside<'m>(&self, modules: impl Iterator<Item = &'m str>) -> BTreeMap<PathBuf, Reason> {
+        self.own_files
+            .among(modules)
+            .into_iter()
+            .filter(|(name, package, _)| {
+                !self.moved.contains_key(package)
+                    && super::bundle::flagged(&self.forced_bundled, name).is_none()
+            })
+            .map(|(_, package, reason)| (package, reason))
+            .collect()
     }
 
     /// Whether a package reached INSIDE an eject closure has to ship verbatim too.

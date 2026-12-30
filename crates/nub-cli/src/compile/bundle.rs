@@ -393,12 +393,24 @@ fn bundle_inner(
     moved: &BTreeMap<PathBuf, Reason>,
     ships_files: bool,
 ) -> Result<BundleResult> {
-    let known = known_imports_plugin(entry_abs, opts, known_imports::Scope::All);
-    let built = bundle_once(entry_abs, opts, launch_root, moved, ships_files, &known);
+    use known_imports::Scope;
+    let build = |scope, why: Option<&anyhow::Error>| {
+        let known = known_imports_plugin(entry_abs, opts, scope, why);
+        let built = bundle_once(entry_abs, opts, launch_root, moved, ships_files, &known);
+        (built, known)
+    };
     // See `known_imports`: what it follows beyond the refused forms builds as written.
-    if built.is_err() && known.followed_optional.load(AtomicOrdering::Relaxed) {
-        let known = known_imports_plugin(entry_abs, opts, known_imports::Scope::Refused);
-        return bundle_once(entry_abs, opts, launch_root, moved, ships_files, &known);
+    let (mut built, known) = build(Scope::All, None);
+    let followed = |by: &AtomicBool| by.load(AtomicOrdering::Relaxed);
+    let packages = followed(&known.followed_in_packages);
+    let own_source = followed(&known.followed_in_own_source);
+    if built.is_err() && packages && own_source {
+        (built, _) = build(Scope::OwnSource, None);
+    }
+    if let Err(why) = &built
+        && (packages || own_source)
+    {
+        (built, _) = build(Scope::Refused, Some(why));
     }
     built
 }
@@ -407,6 +419,7 @@ fn known_imports_plugin(
     entry_abs: &Path,
     opts: &BundleOptions,
     scope: known_imports::Scope,
+    why: Option<&anyhow::Error>,
 ) -> Arc<known_imports::KnownImports> {
     Arc::new(known_imports::KnownImports {
         scope,
@@ -417,7 +430,8 @@ fn known_imports_plugin(
         runtime_dir: compile_runtime_dir()
             .ok()
             .map(|dir| canonicalize_for_bundler(&dir)),
-        followed_optional: false.into(),
+        why: why.map(known_imports::reason),
+        ..Default::default()
     })
 }
 
@@ -659,6 +673,13 @@ fn bundle_once(
         // of the flag obvious rather than order-dependent.
         Arc::new(loaders::DataPlugin::new(&loader_plan)) as SharedPluginable,
         Arc::clone(&new_urls) as SharedPluginable,
+    ]);
+    if let Some(plugin) = &native_plugin {
+        // Between those that turn a path into something the bundle carries and those that
+        // rewrite where a module says it is.
+        plugins.push(plugin.own_files());
+    }
+    plugins.extend([
         // Before the two that rewrite `import.meta` for other reasons: it wraps the
         // expression, and they go on to rewrite what is inside.
         Arc::new(ProgramPath {
@@ -969,6 +990,7 @@ fn bundle_once(
         BTreeSet::new()
     };
     absent::report(&left_out);
+    known.report(&emitted, &opts.module_mirror.included);
     if !deferred.is_empty() {
         warn_deferred_imports(&deferred);
     }
@@ -1261,6 +1283,8 @@ pub struct ModuleMirror {
     /// What the target allows in a directory name. A module under one it refuses
     /// (`aux/` on Windows) keeps the chunk's directory, since its own cannot exist.
     pub rules: Option<NameRules>,
+    /// The source files `--include` selected.
+    pub included: BTreeSet<PathBuf>,
     /// Nub's own runtime modules, which are not part of the source tree even when
     /// the anchor is a directory above them.
     runtime_dir: Option<PathBuf>,
@@ -9111,12 +9135,15 @@ mod tests {
                 (
                     "entry.mjs",
                     r#"import dep from "dep";
+                    import rule from "rule";
                     const load = (name) =>
                         import(`./locales/${name}.js`).then((m) => m.default, (e) => e.code);
                     for (const name of ["en", "old/fr", "./en", "xx"]) console.log(await load(name));
                     const data = (name) => import("./data/" + name + ".json", { with: { type: "json" } });
                     console.log((await data("a")).default.a);
-                    console.log(dep("one"), dep("two"));"#,
+                    console.log(dep("one"), dep("two"));
+                    for (const name of ["one", "one.js", "three", "deep", "pack", "stale", "two"])
+                        console.log(rule(name));"#,
                 ),
                 ("locales/en.js", "export default 'hello';"),
                 ("locales/old/fr.js", "export default 'bonjour';"),
@@ -9130,12 +9157,45 @@ mod tests {
                     };"#,
                 ),
                 ("node_modules/dep/parts/part-one.js", "module.exports = 1;"),
+                ("node_modules/rule/package.json", "{}"),
+                (
+                    "node_modules/rule/index.js",
+                    r#"module.exports = (name) => {
+                        let load;
+                        try { load = require; return load("./rules/" + name); } catch (e) { return e.code; }
+                    };"#,
+                ),
+                ("node_modules/rule/rules/one.js", "module.exports = 1;"),
+                ("node_modules/rule/rules/three.json", "3"),
+                (
+                    "node_modules/rule/rules/deep/index.js",
+                    "module.exports = 'deep';",
+                ),
+                (
+                    "node_modules/rule/rules/pack/package.json",
+                    r#"{ "main": "lib/rule" }"#,
+                ),
+                (
+                    "node_modules/rule/rules/pack/lib/rule.js",
+                    "module.exports = 'pack';",
+                ),
+                (
+                    "node_modules/rule/rules/stale/package.json",
+                    r#"{ "main": "gone.js" }"#,
+                ),
+                (
+                    "node_modules/rule/rules/stale/index.js",
+                    "module.exports = 'stale';",
+                ),
+                ("node_modules/rule/rules/README.md", "Not a rule."),
             ],
         ) else {
             return;
         };
         assert_eq!(
-            expected, "hello\nbonjour\nhello\nERR_MODULE_NOT_FOUND\n1\n1 MODULE_NOT_FOUND\n",
+            expected,
+            "hello\nbonjour\nhello\nERR_MODULE_NOT_FOUND\n1\n1 MODULE_NOT_FOUND\n\
+             1\n1\n3\ndeep\npack\nstale\nMODULE_NOT_FOUND\n",
             "the fixture itself, under Node"
         );
         assert_eq!(actual, expected);

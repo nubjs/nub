@@ -223,11 +223,16 @@ A specifier with a value in it is still settled at build time when it fixes the 
 
 - It starts with `./` or `../` and names a folder, or the start of a file name, before the first value. `` `./${name}.js` `` would take in every script beside the module.
 - It ends in a fixed extension, which `import()` needs anyway and which keeps a folder's other files out. `.node` is excluded, because one addon per platform is on disk and only one can ship.
+- A `require` can leave the extension out, as in `require("./locales/" + lang)`. The table then holds the scripts and JSON files the name could load, and a lookup tries the endings in Node's order. A folder counts too when its `package.json` has a `main`, and its name then loads that file.
 - A value that follows a `/` can contain a `/`, so files in subfolders match. Any other value stays within one name. `node_modules`, names starting with a dot, linked directories and `.d.ts` files never match.
 
 A fixed name called through `createRequire(import.meta.url)`, directly or through a variable, is resolved as a plain `require` of it is. When every use of the function was such a call, the call to `createRequire` and its import are taken out as well, because a module that still names it counts as one that can load anything by name, and that rules out the single-executable shape. One that resolves to nothing stays refused, and so does a relative call through any other local function named `require`. The native-addon transform separately removes the narrow generated-loader rebinding it can prove safe to remove.
 
-A computed `require`, and a `createRequire` function under another name, are not refused as written, so following them must not fail a build. If the files they lead to do not bundle, the build runs again without following them, and those calls are resolved where the program runs.
+A variable that only ever holds the `require` of a CommonJS module counts as that `require`.
+
+A computed `require`, and a `createRequire` function under another name, are not refused as written, so following them must not fail a build. If the files they lead to do not bundle, the build runs again and leaves the calls as written, to be resolved where the program runs. Calls in installed packages are left first, and those in the program's own source only if that isn't enough.
+
+In an installed package, a call whose name says it is a file of that package makes the package ship as files instead: see [[design/compiled-executables#Compiled executables#What manifests cannot see#Modules a package loads by a name it builds]]. The program's own source has no such way out, so the build [[crates/nub-cli/src/compile/known_imports.rs#KnownImports#report|names the call]], its folder and the file that does not bundle. `--include` of that folder makes the call work, because a call that is left looks from where its own module would be in the extracted files.
 
 CommonJS and ESM modules can participate in immediate and lazy cycles in the bundled output.
 

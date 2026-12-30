@@ -254,15 +254,15 @@ pub fn export_entry(at: &str, entry: &Entry) -> (String, &'static str, String) {
 /// root. Neither is where the importing module sat, so the imports are returned for
 /// the caller to check against the payload.
 ///
-/// `external` is the plugin that gives the main bundle's `--external` imports their
-/// ids. A chunk can inline modules from several packages, and sits apart from all of
+/// `shared` is what the main bundle's plugins have to do here too. One gives `--external`
+/// imports their ids: a chunk can inline modules from several packages, and sits apart from all of
 /// them when it is shared, so only the import itself can say which module made it.
-pub fn bundle(plan: &Plan, external: Option<&SharedPluginable>, shape: Shape) -> Result<Bundled> {
+pub fn bundle(plan: &Plan, shared: &[SharedPluginable], shape: Shape) -> Result<Bundled> {
     let mut bundled = Bundled::default();
     for esm in [false, true] {
         let entries: Vec<&Entry> = plan.entries.iter().filter(|e| e.esm == esm).collect();
         if !entries.is_empty() {
-            let built = build(&entries, &plan.verbatim, external, esm, shape)?;
+            let built = build(&entries, &plan.verbatim, shared, esm, shape)?;
             bundled.files.extend(built.files);
             bundled.modules.extend(built.modules);
             bundled.imports.extend(built.imports);
@@ -281,7 +281,7 @@ fn failed(error: &rolldown_error::BatchedBuildDiagnostic) -> anyhow::Error {
 fn build(
     plan: &[&Entry],
     verbatim: &BTreeSet<PathBuf>,
-    external: Option<&SharedPluginable>,
+    shared: &[SharedPluginable],
     esm: bool,
     shape: Shape,
 ) -> Result<Bundled> {
@@ -376,9 +376,9 @@ fn build(
         }),
         ..Default::default()
     };
-    let plugins: Vec<SharedPluginable> = external
+    let plugins: Vec<SharedPluginable> = shared
+        .iter()
         .cloned()
-        .into_iter()
         .chain([
             entries as SharedPluginable,
             Arc::new(super::names::ReservedNames) as SharedPluginable,
@@ -1366,7 +1366,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        let bundled = bundle(&plan, None, Shape::default()).expect("bundle the closure");
+        let bundled = bundle(&plan, &[], Shape::default()).expect("bundle the closure");
         let chunks: String = bundled
             .files
             .iter()
@@ -1411,7 +1411,7 @@ mod tests {
                 }],
                 ..Default::default()
             };
-            bundle(&plan, None, Shape::default()).unwrap_or_else(|e| panic!("esm {esm}: {e}"));
+            bundle(&plan, &[], Shape::default()).unwrap_or_else(|e| panic!("esm {esm}: {e}"));
         }
     }
 
@@ -1430,7 +1430,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        let Err(error) = bundle(&plan, None, Shape::default()) else {
+        let Err(error) = bundle(&plan, &[], Shape::default()) else {
             panic!("a dependency that does not parse was bundled");
         };
         let error = error.to_string();
