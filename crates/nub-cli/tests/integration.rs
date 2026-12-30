@@ -3836,6 +3836,48 @@ fn a_compiled_tool_from_node_modules_finds_what_it_ships() {
     }
 }
 
+/// `orm` loads the driver it is told to. One isn't installed, and the other has no such file.
+/// The program runs until it asks for one of them, and then gets the error that Node throws.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compiled_program_runs_without_what_a_dependency_may_never_load() {
+    let files = [
+        (
+            "app.mjs",
+            "import open from 'orm';\nconst tried = [open('memory')];\n\
+             for (const driver of ['first', 'second']) {\n  try { open(driver); } catch (error) { tried.push(error.code); }\n}\n\
+             tried.push(await open('third').catch((error) => error.code));\nconsole.log(tried.join(' '));\n",
+        ),
+        (
+            "node_modules/orm/package.json",
+            r#"{"name":"orm","version":"1.0.0"}"#,
+        ),
+        (
+            "node_modules/orm/index.js",
+            "module.exports = (driver) => {\n  switch (driver) {\n    case 'first': return require('driver-a');\n\
+             \x20   case 'second': return require('driver-b/lib/pool');\n    case 'third': return import('driver-a');\n\
+             \x20   default: return 'open';\n  }\n};\n",
+        ),
+        (
+            "node_modules/driver-b/package.json",
+            r#"{"name":"driver-b","version":"1.0.0"}"#,
+        ),
+        ("node_modules/driver-b/index.js", ""),
+    ];
+    for flags in [&["--smol"][..], &[]] {
+        let said = assert_compiled_in(
+            &unique_test_cache(),
+            &format!("absent drivers {flags:?}"),
+            &files,
+            "app.mjs",
+            flags,
+            "open MODULE_NOT_FOUND MODULE_NOT_FOUND ERR_MODULE_NOT_FOUND",
+        );
+        let left_out = "  driver-a, driver-b/lib/pool (imported by orm)";
+        assert!(said.contains(left_out), "{said}");
+    }
+}
+
 /// What comes back from `require.resolve("plugin")` is where a package is, so it has to be
 /// somewhere. `preset` asks at once, in a file that webpack made of several, and ships with
 /// what it asks for. `lazy` asks in a function nobody calls, and `optional` only whether

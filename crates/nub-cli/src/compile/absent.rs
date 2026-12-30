@@ -1,11 +1,11 @@
-//! Imports a dependency can live without: what the build does when they are not
-//! installed.
+//! Imports of a dependency that lead nowhere: what the build does when a package, or
+//! the file of it that is named, is not installed.
 //!
 //! A package probes for its optional peers in code of its own — a `try` around a
 //! `require`, an `import()` with a catch handler, a loader named in
-//! `peerDependenciesMeta`. Under Node the probe fails and the package carries on.
-//! [`super::bundle`] refuses any import it cannot resolve, which stops the build of
-//! a program that runs.
+//! `peerDependenciesMeta` — or loads one in a function that a program may never call.
+//! Under Node only an import that is reached fails. [`super::bundle`] refuses any
+//! import it cannot resolve, which stops the build of a program that runs.
 //!
 //! The answer here is decided at BUILD time and carried in the output: the edge is
 //! pointed at a generated module whose only act is to throw the error Node throws.
@@ -22,10 +22,10 @@
 //!   no reason to extract.
 //!
 //! Only an import written in a package under `node_modules` qualifies, and only when
-//! it NAMES a package that is absent. A computed name may be an installed package, and
-//! a guard around it would then hide that the executable does not carry it. One that is
-//! installed and still did not resolve is a different problem, and the project's own
-//! files are the author's to fix.
+//! it NAMES what is absent. A computed name may be an installed package, and a guard
+//! around it would then hide that the executable does not carry it. The project's own
+//! files are the author's to fix. So is an import that the program can't start without:
+//! see [`AbsentImports::starts`].
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -62,10 +62,28 @@ impl Form {
     }
 }
 
-/// Per module, each literal specifier it names and whether EVERY site naming it that
-/// way is guarded. One unguarded site makes the pair unguarded, because the bundler
+/// What the sites that name one specifier in one way have in common. The bundler
 /// resolves the pair once for all of them.
-pub type Guards = Arc<Mutex<HashMap<String, BTreeMap<(Form, String), bool>>>>;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sites {
+    /// EVERY one is guarded.
+    pub guarded: bool,
+    /// One runs whenever its module does, and nothing catches its failure.
+    pub first: bool,
+}
+
+/// Per module, each literal specifier it names.
+pub type Named = Arc<Mutex<HashMap<String, BTreeMap<(Form, String), Sites>>>>;
+
+/// What is not there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Gap {
+    Package,
+    /// A file, in a package that is installed when the specifier names one.
+    File,
+    /// The package is installed, and its `exports` have no such path.
+    Export,
+}
 
 /// One import left out of the executable.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -77,23 +95,28 @@ pub struct Absent {
     pub importer: String,
     /// The importing package.
     pub owner: String,
+    pub gap: Gap,
 }
 
 impl Absent {
-    pub fn new(specifier: &str, form: Form, importer: &str) -> Option<Self> {
+    pub fn new(specifier: &str, form: Form, importer: &str, gap: Gap) -> Option<Self> {
         let (owner, _) = owning_package(importer)?;
         Some(Self {
             specifier: specifier.to_string(),
             form,
             importer: portable(importer),
             owner,
+            gap,
         })
     }
 
     /// What was left out, as the note names it: the package, or the specifier when it
     /// is a file.
     pub fn subject(&self) -> &str {
-        package_of(&self.specifier).unwrap_or(&self.specifier)
+        match self.gap {
+            Gap::Package => package_of(&self.specifier).unwrap_or(&self.specifier),
+            Gap::File | Gap::Export => &self.specifier,
+        }
     }
 
     /// A JavaScript expression building the error Node gives this import. The first
@@ -103,6 +126,21 @@ impl Absent {
         let why = format!(
             "\n\n  {subject} was not installed when this executable was built, so it is not part of it."
         );
+        if self.gap == Gap::Export
+            && let Some(package) = package_of(&self.specifier)
+        {
+            let path = &self.specifier[package.len()..];
+            let from = match self.form {
+                Form::Require => String::new(),
+                Form::Import | Form::DynamicImport => format!(" imported from {}", self.importer),
+            };
+            return format!(
+                "Object.assign(new Error({}),{{code:\"ERR_PACKAGE_PATH_NOT_EXPORTED\"}})",
+                js_string(&format!(
+                    "Package subpath '.{path}' is not defined by \"exports\" in node_modules/{package}/package.json{from}"
+                ))
+            );
+        }
         match self.form {
             Form::Require => format!(
                 "Object.assign(new Error({}),{{code:\"MODULE_NOT_FOUND\",requireStack:[{}]}})",
@@ -116,10 +154,9 @@ impl Absent {
                 "Object.assign(new Error({}),{{code:\"ERR_MODULE_NOT_FOUND\"}})",
                 js_string(&format!(
                     "Cannot find {} '{subject}' imported from {}{why}",
-                    if package_of(&self.specifier).is_some() {
-                        "package"
-                    } else {
-                        "module"
+                    match self.gap {
+                        Gap::Package => "package",
+                        Gap::File | Gap::Export => "module",
                     },
                     self.importer
                 ))
@@ -208,20 +245,58 @@ fn declares_optional(root: &Path, wanted: &str) -> bool {
         || manifest["optionalDependencies"].get(wanted).is_some()
 }
 
-/// Whether a dependency's import of an absent package is one it can live without.
+/// Whether a dependency says that it can live without an absent package.
 ///
 /// `guarded` is what the source shows; the manifest is asked otherwise.
-pub fn tolerates(importer: &str, specifier: &str, guarded: bool) -> bool {
-    let Some((_, root)) = owning_package(importer) else {
+pub fn optional(importer: &str, specifier: &str, guarded: bool) -> bool {
+    owning_package(importer).is_some_and(|(_, root)| {
+        package_of(specifier).is_some_and(|package| {
+            (guarded || declares_optional(&root, package)) && !installed(importer, package)
+        })
+    })
+}
+
+/// What is missing for a dependency's import of `specifier`, which names a package.
+///
+/// `None` also where only the resolver can tell: a package that has no usable `main`, or a
+/// path that is there and still doesn't resolve. That is a fault of the build.
+pub fn gap(importer: &str, specifier: &str) -> Option<Gap> {
+    owning_package(importer)?;
+    if nub_phantom_core::builtins::is_builtin(specifier) {
+        return None;
+    }
+    let package = package_of(specifier)?;
+    let mut places = Path::new(clean_url(importer)).ancestors().skip(1);
+    let Some(root) = places.find_map(|dir| {
+        let root = dir.join("node_modules").join(package);
+        root.exists().then_some(root)
+    }) else {
+        return Some(Gap::Package);
+    };
+    let path = specifier[package.len()..].strip_prefix('/')?;
+    let manifest = nub_core::package_json::load::<serde_json::Value>(root.join("package.json"));
+    let exports = manifest.ok().map(|mut manifest| manifest["exports"].take());
+    if let Some(exports) = exports.filter(|exports| !exports.is_null()) {
+        return (!may_export(&exports, path)).then_some(Gap::Export);
+    }
+    let there = |ending: &str| root.join(format!("{path}{ending}")).exists();
+    let endings = [
+        "", ".js", ".json", ".node", ".mjs", ".cjs", ".ts", ".mts", ".cts",
+    ];
+    (!endings.into_iter().any(there)).then_some(Gap::File)
+}
+
+/// Whether a key of `exports` covers `path`. Where that leads is left open.
+fn may_export(exports: &serde_json::Value, path: &str) -> bool {
+    let Some(keys) = exports.as_object() else {
         return false;
     };
-    match package_of(specifier) {
-        Some(package) => {
-            (guarded || declares_optional(&root, package)) && !installed(importer, package)
-        }
-        // A missing FILE inside a package is only ever excused by a guard.
-        None => guarded,
-    }
+    keys.keys()
+        .filter_map(|key| key.strip_prefix("./"))
+        .any(|key| match key.split_once('*') {
+            Some((start, end)) => path.starts_with(start) && path.ends_with(end),
+            None => key == path || (key.ends_with('/') && path.starts_with(key)),
+        })
 }
 
 const ID_PREFIX: &str = "\0nub:absent:";
@@ -233,30 +308,35 @@ pub fn is_generated(id: &str) -> bool {
     id.starts_with(ID_PREFIX)
 }
 
-/// Points a dependency's import of an absent optional package at a generated module that
-/// throws.
+/// Points a dependency's import of what is not installed at a generated module that throws.
 ///
-/// Guarded means one of: inside a `try` that has a `catch`, an `import()` with a catch
-/// handler, or a package the importing package lists under `optionalDependencies` or
-/// marks optional in `peerDependenciesMeta`.
+/// A missing FILE, named by a relative path, is only ever excused by a guard: a `try` that
+/// has a `catch`, or an `import()` with a catch handler.
 #[derive(Debug)]
 pub struct AbsentImports {
-    guards: Guards,
+    named: Named,
     /// Packages an `--alias` names, whose failure is about the alias.
     aliased: Vec<String>,
     records: Mutex<BTreeMap<String, Absent>>,
-    /// Each module's static imports, for [`Self::required_at_startup`]. Only ES modules:
-    /// a CommonJS module's edges are `require` calls, which may never run.
-    static_imports: Mutex<HashMap<String, Vec<String>>>,
+    edges: Mutex<HashMap<String, Edges>>,
+}
+
+/// What one module leads to, by module id.
+#[derive(Debug)]
+struct Edges {
+    esm: bool,
+    /// By `import` and `require`, which the bundler doesn't tell apart.
+    imported: Vec<String>,
+    dynamic: Vec<String>,
 }
 
 impl AbsentImports {
-    pub fn new(guards: Guards, aliased: Vec<String>) -> Self {
+    pub fn new(named: Named, aliased: Vec<String>) -> Self {
         Self {
-            guards,
+            named,
             aliased,
             records: Mutex::default(),
-            static_imports: Mutex::default(),
+            edges: Mutex::default(),
         }
     }
 
@@ -277,26 +357,48 @@ impl AbsentImports {
             .unwrap_or_default()
     }
 
-    /// Which of `ids` the program cannot start without: reached from `root` through
-    /// static imports alone. Node refuses such a program before any of its code runs, so
-    /// no guard can be what makes it work.
-    pub fn required_at_startup(&self, root: &str, ids: &BTreeMap<String, Absent>) -> Vec<Absent> {
-        let Ok(edges) = self.static_imports.lock() else {
-            return Vec::new();
+    /// The modules that run whenever the program does, `root` first: reached from it through
+    /// static imports, and through each `require` and `import()` that is in no function,
+    /// condition or `try`. Node fails when one of these is missing, so no guard elsewhere
+    /// can be what makes the program work.
+    pub fn starts(&self, root: &str) -> BTreeSet<String> {
+        let (Ok(edges), Ok(named), Ok(records)) =
+            (self.edges.lock(), self.named.lock(), self.records.lock())
+        else {
+            return BTreeSet::new();
         };
-        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        let leads = |from: &str, (form, specifier): &(Form, String), to: &str| {
+            let record = records.get(to);
+            record.map_or_else(
+                || may_lead(from, specifier, to),
+                |record| record.form == *form && record.specifier == *specifier,
+            )
+        };
+        let mut seen: BTreeSet<String> = BTreeSet::new();
         let mut queue = vec![root];
         while let Some(id) = queue.pop() {
-            if seen.insert(id)
-                && let Some(next) = edges.get(id)
-            {
-                queue.extend(next.iter().map(String::as_str));
+            if !seen.insert(id.to_string()) {
+                continue;
             }
+            let Some(edges) = edges.get(id) else {
+                continue;
+            };
+            let sites = named.get(id);
+            let by = |form: Form, first: bool, to: &str| {
+                sites.into_iter().flatten().any(|(name, site)| {
+                    name.0 == form && site.first == first && leads(id, name, to)
+                })
+            };
+            queue.extend(edges.imported.iter().map(String::as_str).filter(|to| {
+                by(Form::Import, true, to)
+                    || (!by(Form::Require, false, to) && (edges.esm || by(Form::Require, true, to)))
+            }));
+            let dynamic = edges.dynamic.iter().map(String::as_str);
+            queue.extend(dynamic.filter(|to| {
+                by(Form::DynamicImport, true, to) && !by(Form::DynamicImport, false, to)
+            }));
         }
-        ids.iter()
-            .filter(|(id, record)| record.form == Form::Import && seen.contains(id.as_str()))
-            .map(|(_, record)| record.clone())
-            .collect()
+        seen
     }
 
     fn candidate(&self, args: &HookResolveIdArgs<'_>) -> Option<Absent> {
@@ -311,22 +413,22 @@ impl AbsentImports {
         {
             return None;
         }
-        // The bundler already leaves a missing relative `require` in a `try` alone, and
-        // that is how a package probes for its own compiled addon.
-        if form == Form::Require && package_of(args.specifier).is_none() {
-            return None;
-        }
-        let guarded = self.guards.lock().is_ok_and(|guards| {
-            guards.get(importer).is_some_and(|named| {
+        let gap = match package_of(args.specifier) {
+            Some(_) => gap(importer, args.specifier)?,
+            // The bundler already leaves a missing relative `require` in a `try` alone, and
+            // that is how a package probes for its own compiled addon.
+            None if form == Form::Require => return None,
+            None => {
+                let named = self.named.lock().ok()?;
+                let site = (form, args.specifier.to_string());
                 named
-                    .get(&(form, args.specifier.to_string()))
-                    .copied()
-                    .unwrap_or(false)
-            })
-        });
-        tolerates(importer, args.specifier, guarded)
-            .then(|| Absent::new(args.specifier, form, importer))
-            .flatten()
+                    .get(importer)?
+                    .get(&site)?
+                    .guarded
+                    .then_some(Gap::File)?
+            }
+        };
+        Absent::new(args.specifier, form, importer, gap)
     }
 }
 
@@ -412,20 +514,33 @@ impl Plugin for AbsentImports {
         module_info: Arc<ModuleInfo>,
         _module: &NormalModule,
     ) -> impl std::future::Future<Output = HookNoopReturn> + Send {
-        if module_info.input_format != ExportsKind::CommonJs
-            && let Ok(mut edges) = self.static_imports.lock()
-        {
-            edges.insert(
-                module_info.id.as_str().to_string(),
-                module_info
-                    .imported_ids
-                    .iter()
-                    .map(|id| id.as_str().to_string())
-                    .collect(),
-            );
+        if let Ok(mut edges) = self.edges.lock() {
+            let ids = |ids: &mut dyn Iterator<Item = &rolldown_common::ModuleId>| {
+                ids.map(|id| id.as_str().to_string()).collect()
+            };
+            let found = Edges {
+                esm: module_info.input_format != ExportsKind::CommonJs,
+                imported: ids(&mut module_info.imported_ids.iter()),
+                dynamic: ids(&mut module_info.dynamically_imported_ids.iter()),
+            };
+            edges.insert(module_info.id.as_str().to_string(), found);
         }
         async move { Ok(()) }
     }
+}
+
+/// Whether `specifier`, in the module `from`, can be what led to the module `to`. The bundler
+/// says which modules one leads to, and not by which name.
+fn may_lead(from: &str, specifier: &str, to: &str) -> bool {
+    if let Some(package) = package_of(specifier) {
+        return owning_package(to).is_some_and(|(name, _)| name == package);
+    }
+    let Some(dir) = Path::new(clean_url(from)).parent() else {
+        return false;
+    };
+    let at = super::assets::normalize(&dir.join(specifier));
+    let to = Path::new(clean_url(to)).with_extension("");
+    to == at || to == at.with_extension("") || to == at.join("index")
 }
 
 /// Say what was left out, and which package asked for it.

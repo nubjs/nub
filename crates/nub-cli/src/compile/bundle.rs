@@ -82,8 +82,8 @@ use super::scope;
 use super::unbundlable::{ImportSite, Reason};
 use super::uri_checks::UriChecks;
 use super::{
-    absent, assets, known_imports, loaders, main_file, metafile, native, native_layout, own_folder,
-    own_path, own_shipment, unbundlable,
+    absent, assets, known_imports, loaders, main_file, metafile, native, native_layout, own_files,
+    own_folder, own_path, own_shipment, unbundlable,
 };
 use nub_core::compile::{NameRules, is_safe_relative_name_for};
 
@@ -677,18 +677,15 @@ fn bundle_once(
         opts.bundled.clone(),
         working_dir.clone(),
     );
-    let guards = absent::Guards::default();
+    let named = absent::Named::default();
+    let aliased = opts.alias.iter().filter_map(|entry| split_once_eq(entry));
+    let aliased: Vec<String> = aliased.map(|(from, _)| from).collect();
     let scan = Arc::new(DynamicImportScan {
-        guards: Arc::clone(&guards),
+        named: Arc::clone(&named),
+        aliased: aliased.clone(),
         ..Default::default()
     });
-    let absent_plugin = Arc::new(absent::AbsentImports::new(
-        guards,
-        opts.alias
-            .iter()
-            .filter_map(|entry| split_once_eq(entry).map(|(from, _)| from))
-            .collect(),
-    ));
+    let absent_plugin = Arc::new(absent::AbsentImports::new(named, aliased));
     // One collector behind both emitting plugins, so a file reached by an
     // `import` AND by a `new URL(…)` ships once.
     let collected = Arc::new(loaders::Assets::default());
@@ -997,7 +994,17 @@ fn bundle_once(
         })
         .collect();
     let survivors = absent_plugin.survivors(&emitted);
-    let fatal = absent_plugin.required_at_startup(COMPILE_ROOT_ID, &survivors);
+    let (left, left_first) = scan.take_left(&emitted);
+    let fatal = if survivors.is_empty() && left_first.is_empty() {
+        Vec::new()
+    } else {
+        let starts = absent_plugin.starts(COMPILE_ROOT_ID);
+        let imported = survivors.iter().filter(|(id, _)| starts.contains(*id));
+        let required = left_first.iter().filter(|(id, _)| starts.contains(id));
+        let imported = imported.map(|(_, record)| record.clone());
+        let required = required.map(|(_, record)| record.clone());
+        imported.chain(required).collect()
+    };
     reject_unresolved(
         &sites,
         &output.warnings,
@@ -1024,10 +1031,7 @@ fn bundle_once(
         }
         _ => refused,
     })?;
-    let left_out = survivors
-        .into_values()
-        .chain(scan.take_left(&emitted))
-        .collect();
+    let left_out = survivors.into_values().chain(left).collect();
     // Every `import()` shape is excused by the flag and served by the same runtime
     // hook, so all are counted — omitting the variable-held one would ship an
     // artifact whose hook the build decided it did not need.
@@ -6700,10 +6704,12 @@ struct DynamicSite {
 #[derive(Debug, Default)]
 struct DynamicImportScan {
     sites: Mutex<Vec<DynamicSite>>,
-    guards: absent::Guards,
+    named: absent::Named,
+    aliased: Vec<String>,
     /// A `require` or a probe bound by the module itself, of a package that is not
-    /// installed, let through instead of refused. Keyed by the module it was found in.
-    left: Mutex<BTreeMap<String, Vec<absent::Absent>>>,
+    /// installed, let through instead of refused, and whether it runs whenever its module
+    /// does with nothing to catch its failure. Keyed by the module it was found in.
+    left: Mutex<BTreeMap<String, Vec<(absent::Absent, bool)>>>,
 }
 
 impl DynamicImportScan {
@@ -6714,22 +6720,37 @@ impl DynamicImportScan {
             .unwrap_or_default()
     }
 
-    /// The packages left out by modules that reached the output.
-    fn take_left(&self, emitted: &BTreeSet<&str>) -> Vec<absent::Absent> {
-        self.left
-            .lock()
-            .map(|mut left| std::mem::take(&mut *left))
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|(id, _)| emitted.contains(id.as_str()))
-            .flat_map(|(_, records)| records)
-            .collect()
+    /// What the modules that reached the output left out, and the part of it that runs
+    /// first in its module.
+    fn take_left(
+        &self,
+        emitted: &BTreeSet<&str>,
+    ) -> (Vec<absent::Absent>, Vec<(String, absent::Absent)>) {
+        let left = self.left.lock().map(|mut left| std::mem::take(&mut *left));
+        let (mut all, mut first) = (Vec::new(), Vec::new());
+        for (id, records) in left.unwrap_or_default() {
+            if !emitted.contains(id.as_str()) {
+                continue;
+            }
+            for (record, runs_first) in records {
+                if runs_first {
+                    first.push((id.clone(), record.clone()));
+                }
+                all.push(record);
+            }
+        }
+        (all, first)
     }
 
-    /// Decide each site the scan found: a dependency's optional import of a package that
-    /// is not installed is let through, and everything else stays in `scan.sites` to be
-    /// refused. Returns the text to splice in for the ones let through.
+    /// Decide each site the scan found: a dependency's import of what is not installed is
+    /// let through, and everything else stays in `scan.sites` to be refused. Returns the
+    /// text to splice in for the ones let through.
     fn let_through(&self, id: &str, scan: &mut UnresolvableScan) -> Vec<(u32, String)> {
+        if !scan.named.is_empty()
+            && let Ok(mut named) = self.named.lock()
+        {
+            named.insert(id.to_string(), std::mem::take(&mut scan.named));
+        }
         if absent::owning_package(id).is_none() {
             return Vec::new();
         }
@@ -6745,8 +6766,9 @@ impl DynamicImportScan {
             Some("js" | "mjs")
         ) {
             for specifier in &scan.static_imports {
-                if absent::package_of(specifier).is_some()
-                    && absent::tolerates(id, specifier, false)
+                let mut aliased = self.aliased.iter();
+                if !aliased.any(|from| is_package_specifier(specifier, from))
+                    && absent::gap(id, specifier).is_some()
                 {
                     let specifier = serde_json::to_string(specifier).expect("a string serializes");
                     edits.push((0, format!("import {specifier};")));
@@ -6757,16 +6779,16 @@ impl DynamicImportScan {
         // The probe gets the build's answer too. Left alone it would ask the machine, and a
         // copy there would send the program on to an import that always fails.
         for probe in &scan.probes {
-            if absent::package_of(&probe.specifier).is_some()
-                && !nub_phantom_core::builtins::is_builtin(&probe.specifier)
-                && absent::tolerates(id, &probe.specifier, probe.guarded)
-                && let Some(record) = absent::Absent::new(&probe.specifier, probe.form, id)
+            if !nub_phantom_core::builtins::is_builtin(&probe.specifier)
+                && absent::optional(id, &probe.specifier, probe.guarded)
+                && let gap = absent::Gap::Package
+                && let Some(record) = absent::Absent::new(&probe.specifier, probe.form, id, gap)
             {
                 edits.push((
                     probe.argument,
                     format!("(()=>{{throw {}}})()||", record.error_expression()),
                 ));
-                left.push(record);
+                left.push((record, false));
             }
         }
         let marks = std::mem::take(&mut scan.marks);
@@ -6776,12 +6798,9 @@ impl DynamicImportScan {
                 return true;
             };
             let specifier = &mark.specifier;
-            if absent::package_of(specifier).is_none()
-                || !absent::tolerates(id, specifier, mark.guarded)
-            {
-                return true;
-            }
-            let Some(record) = absent::Absent::new(specifier, absent::Form::Require, id) else {
+            let record = absent::gap(id, specifier)
+                .and_then(|gap| absent::Absent::new(specifier, absent::Form::Require, id, gap));
+            let Some(record) = record else {
                 return true;
             };
             // A `require` that is a function PARAMETER may be a bundle's own loader, which
@@ -6792,18 +6811,13 @@ impl DynamicImportScan {
                     format!("(()=>{{throw {}}})()||", record.error_expression()),
                 ));
             }
-            left.push(record);
+            left.push((record, mark.first));
             false
         });
         if !left.is_empty()
             && let Ok(mut all) = self.left.lock()
         {
             all.insert(id.to_string(), left);
-        }
-        if !scan.named.is_empty()
-            && let Ok(mut guards) = self.guards.lock()
-        {
-            guards.insert(id.to_string(), std::mem::take(&mut scan.named));
         }
         edits
     }
@@ -6989,8 +7003,8 @@ struct UnresolvableScan {
     /// Parallel to `sites`. `None` for an `import()`.
     marks: Vec<Option<RequireMark>>,
     dynamic_import_ignores: Vec<usize>,
-    /// Every literal specifier, and whether all the sites naming it are guarded.
-    named: BTreeMap<(absent::Form, String), bool>,
+    /// Every literal specifier that is imported.
+    named: BTreeMap<(absent::Form, String), absent::Sites>,
     /// Specifiers of `import … from` and `export … from`, types excluded.
     static_imports: BTreeSet<String>,
     probes: Vec<Probe>,
@@ -7010,7 +7024,8 @@ struct Probe {
 /// diagnostic does not print.
 #[derive(Debug, Clone)]
 struct RequireMark {
-    guarded: bool,
+    /// See [`absent::Sites::first`].
+    first: bool,
     argument: u32,
     specifier: String,
     /// `require` is bound at the module's top level rather than by a function parameter.
@@ -7055,9 +7070,14 @@ fn scan_unresolvable_with_rewrites(id: &str, source: &str) -> UnresolvableScan {
         /// Per enclosing function, how many `try` blocks with a `catch` hold this node. A
         /// function runs when it is called, so its caller's `try` says nothing here.
         try_stack: Vec<usize>,
+        /// How many functions and conditions hold this node, any of which may keep it from
+        /// running when its module does. A function that is called on the spot is none.
+        held: usize,
+        /// Starts of the functions that are called on the spot.
+        called: BTreeSet<u32>,
         /// Starts of the `import()`s whose promise has a rejection handler attached.
         handled: BTreeSet<u32>,
-        named: BTreeMap<(absent::Form, String), bool>,
+        named: BTreeMap<(absent::Form, String), absent::Sites>,
         static_imports: BTreeSet<String>,
         probes: Vec<Probe>,
         /// Byte offsets at the start of every non-literal import argument.
@@ -7075,7 +7095,37 @@ fn scan_unresolvable_with_rewrites(id: &str, source: &str) -> UnresolvableScan {
         }
 
         fn name(&mut self, form: absent::Form, specifier: String, guarded: bool) {
-            *self.named.entry((form, specifier)).or_insert(true) &= guarded;
+            let sites = self.named.entry((form, specifier));
+            let sites = sites.or_insert(absent::Sites {
+                guarded: true,
+                first: false,
+            });
+            sites.guarded &= guarded;
+            sites.first |= !guarded && self.held == 0;
+        }
+
+        fn import(&mut self, specifier: &str) {
+            self.static_imports.insert(specifier.to_string());
+            let sites = absent::Sites {
+                guarded: false,
+                first: true,
+            };
+            let named = (absent::Form::Import, specifier.to_string());
+            self.named.insert(named, sites);
+        }
+
+        fn holds(&self, kind: AstKind<'_>) -> bool {
+            match kind {
+                AstKind::Function(_) | AstKind::ArrowFunctionExpression(_) => {
+                    !self.called.contains(&kind.span().start)
+                }
+                AstKind::IfStatement(_)
+                | AstKind::ConditionalExpression(_)
+                | AstKind::LogicalExpression(_)
+                | AstKind::SwitchCase(_)
+                | AstKind::CatchClause(_) => true,
+                _ => false,
+            }
         }
 
         fn whose(&self, name: &IdentifierReference<'_>) -> Option<Requires> {
@@ -7146,6 +7196,7 @@ fn scan_unresolvable_with_rewrites(id: &str, source: &str) -> UnresolvableScan {
 
     impl<'a> Visit<'a> for Visitor<'_> {
         fn enter_node(&mut self, kind: AstKind<'a>) {
+            self.held += usize::from(self.holds(kind));
             match kind {
                 AstKind::Function(f) => self.is_handed(&f.params),
                 AstKind::ArrowFunctionExpression(a) => self.is_handed(&a.params),
@@ -7155,6 +7206,7 @@ fn scan_unresolvable_with_rewrites(id: &str, source: &str) -> UnresolvableScan {
         }
 
         fn leave_node(&mut self, kind: AstKind<'a>) {
+            self.held -= usize::from(self.holds(kind));
             if matches!(
                 kind,
                 AstKind::Function(_) | AstKind::ArrowFunctionExpression(_)
@@ -7165,13 +7217,13 @@ fn scan_unresolvable_with_rewrites(id: &str, source: &str) -> UnresolvableScan {
 
         fn visit_import_declaration(&mut self, it: &ImportDeclaration<'a>) {
             if !it.import_kind.is_type() {
-                self.static_imports.insert(it.source.value.to_string());
+                self.import(&it.source.value);
             }
         }
 
         fn visit_export_all_declaration(&mut self, it: &ExportAllDeclaration<'a>) {
             if !it.export_kind.is_type() {
-                self.static_imports.insert(it.source.value.to_string());
+                self.import(&it.source.value);
             }
         }
 
@@ -7179,7 +7231,7 @@ fn scan_unresolvable_with_rewrites(id: &str, source: &str) -> UnresolvableScan {
             if let Some(source) = &it.source
                 && !it.export_kind.is_type()
             {
-                self.static_imports.insert(source.value.to_string());
+                self.import(&source.value);
             }
             walk::walk_export_named_declaration(self, it);
         }
@@ -7234,6 +7286,7 @@ fn scan_unresolvable_with_rewrites(id: &str, source: &str) -> UnresolvableScan {
             if let Some(import) = handled_import(call) {
                 self.handled.insert(import);
             }
+            self.called.extend(own_files::called_on_the_spot(call));
             // One argument only: a second names where to look.
             if let [argument] = call.arguments.as_slice()
                 && let Some(argument) = argument.as_expression()
@@ -7267,7 +7320,7 @@ fn scan_unresolvable_with_rewrites(id: &str, source: &str) -> UnresolvableScan {
                 let guarded = self.in_try();
                 if let Some(kind) = self.classify_require(whose, &specifier) {
                     let mark = RequireMark {
-                        guarded,
+                        first: !guarded && self.held == 0,
                         argument: argument.span().start,
                         specifier,
                         module_require: whose == Requires::Held,
@@ -7364,6 +7417,8 @@ fn scan_unresolvable_with_rewrites(id: &str, source: &str) -> UnresolvableScan {
         },
         found: Vec::new(),
         try_stack: vec![0],
+        held: 0,
+        called: BTreeSet::new(),
         handled: BTreeSet::new(),
         named: BTreeMap::new(),
         static_imports: BTreeSet::new(),
@@ -13404,7 +13459,7 @@ globalThis.value = read();
             require("both");
         "#;
         let named = scan_unresolvable_with_rewrites("/p/x.js", source).named;
-        let guarded = |form, name: &str| named[&(form, name.to_string())];
+        let guarded = |form, name: &str| named[&(form, name.to_string())].guarded;
         for name in ["caught", "two-handlers", "chained", "awaited"] {
             assert!(guarded(DynamicImport, name), "{name} is guarded");
         }
@@ -13461,9 +13516,8 @@ globalThis.value = read();
     }
 
     #[test]
-    fn a_dependencys_absent_optional_import_becomes_the_error_node_throws() {
-        const HOST: &str = r#"{ "name": "host", "main": "index.js", "optionalDependencies": { "listed": "1" },
-            "peerDependenciesMeta": { "peer": { "optional": true } } }"#;
+    fn a_dependencys_import_of_what_is_absent_becomes_the_error_node_throws() {
+        const HOST: &str = r#"{ "name": "host", "main": "index.js" }"#;
         for (name, body, code) in [
             (
                 "try",
@@ -13471,9 +13525,29 @@ globalThis.value = read();
                 "MODULE_NOT_FOUND",
             ),
             (
-                "listed",
-                "exports.load = () => require('listed');",
+                "function",
+                "exports.load = () => require('gone');",
                 "MODULE_NOT_FOUND",
+            ),
+            (
+                "condition",
+                "if (process.env.HOST_DEV) require('gone');",
+                "MODULE_NOT_FOUND",
+            ),
+            (
+                "own-require",
+                "const load = require('node:module').createRequire(__filename); exports.load = () => load('gone');",
+                "MODULE_NOT_FOUND",
+            ),
+            (
+                "file",
+                "exports.load = () => require('there/lib/gone');",
+                "MODULE_NOT_FOUND",
+            ),
+            (
+                "export",
+                "exports.load = () => import('closed/gone.js');",
+                "ERR_PACKAGE_PATH_NOT_EXPORTED",
             ),
             (
                 "resolve",
@@ -13495,6 +13569,12 @@ globalThis.value = read();
                     ),
                     ("node_modules/host/package.json", HOST),
                     ("node_modules/host/index.js", body),
+                    ("node_modules/there/package.json", r#"{ "name": "there" }"#),
+                    ("node_modules/there/lib/other.js", ""),
+                    (
+                        "node_modules/closed/package.json",
+                        r#"{ "name": "closed", "exports": { ".": "./index.js", "./lib/*": "./lib/*" } }"#,
+                    ),
                 ],
             )
             .unwrap_or_else(|err| panic!("{name} must build: {err}"));
@@ -13513,7 +13593,7 @@ globalThis.value = read();
     }
 
     #[test]
-    fn an_absent_import_stays_refused_where_it_is_the_authors_or_not_optional() {
+    fn an_absent_import_stays_refused_where_it_is_the_authors_or_the_program_cant_start() {
         const HOST: &str = r#"{ "name": "host", "main": "index.js" }"#;
         let guarded = "try { require('gone'); } catch {} import('gone').catch(() => {});";
         for (name, files) in [
@@ -13525,13 +13605,17 @@ globalThis.value = read();
                 ],
             ),
             (
-                "unguarded",
+                "first",
                 vec![
                     ("entry.mjs", "import 'host';"),
                     ("node_modules/host/package.json", HOST),
                     (
                         "node_modules/host/index.js",
-                        "exports.load = () => require('gone');",
+                        "(function () { require('./lib/other'); }).call(this);",
+                    ),
+                    (
+                        "node_modules/host/lib/other.js",
+                        "exports.gone = require('gone');",
                     ),
                 ],
             ),
