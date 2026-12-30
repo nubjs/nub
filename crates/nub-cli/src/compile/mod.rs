@@ -56,6 +56,7 @@ mod names;
 mod native;
 mod native_layout;
 mod own_files;
+mod own_folder;
 mod program_path;
 mod sea;
 mod unbundlable;
@@ -441,6 +442,7 @@ fn build(
     //    branch dead-code-eliminates for the machine the artifact will run on,
     //    not the one it was built on.
     opts.bundle.auto_define = target_defines(&target);
+    opts.bundle.names_files = !opts.include.is_empty();
     // Native addons are embedded for the TARGET, and those same defines are what
     // make resolution pick the target's platform package rather than the host's.
     opts.bundle.native_target = Some(target);
@@ -5354,6 +5356,7 @@ mod tests {
                 unbundled: Vec::new(),
                 bundled: Vec::new(),
                 allow_dynamic_import: Vec::new(),
+                names_files: false,
                 tsconfig: None,
                 loaders: Vec::new(),
                 native_target: None,

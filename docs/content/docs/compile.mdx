@@ -204,6 +204,16 @@ const instructions = readFileSync(join(here, "instructions.md"), "utf8");
 const icons = createReadStream(join(here, "..", "assets", "icons.xml"));
 ```
 
+When your code finds a file by a name it computes, Nub can't tell which file that is. The build points out the first such place:
+
+```console wide
+$ nub compile src/main.js
+nub 0.11.9 · compiling src/main.js → main
+note: src/main.js:5 finds a file from its own folder, by a name only known when it runs:
+    join(pages, `${process.argv[2]}.html`)
+  Files found that way aren't in the program. To add them: --include pages
+```
+
 Because they are real files, every filesystem API works on them — `readFile`, `createReadStream`, `stat`, `readdir`, and a native addon opening the path itself.
 
 An embedded file that was executable stays executable, so a platform binary your app spawns keeps working:
