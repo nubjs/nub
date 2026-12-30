@@ -128,6 +128,46 @@ fn compile_test_runtime() -> CompileTestRuntime {
     }
 }
 
+/// A cache folder that has the Node of `runtime` in it, ready to go into a program. To
+/// download and compress it takes longer than the rest of a build, so the tests share one.
+/// Every file is there before a second test sees the folder, and it goes away with the last
+/// test that uses it.
+#[cfg(feature = "compile")]
+fn cache_with_a_node(runtime: &CompileTestRuntime) -> PathBuf {
+    use std::sync::{Arc, Mutex, Weak};
+    static SHARED: Mutex<Weak<tempfile::TempDir>> = Mutex::new(Weak::new());
+    thread_local! {
+        static HELD: std::cell::OnceCell<Arc<tempfile::TempDir>> = const { std::cell::OnceCell::new() };
+    }
+    HELD.with(|held| {
+        let dir = held.get_or_init(|| {
+            let mut shared = SHARED.lock().unwrap_or_else(|failed| failed.into_inner());
+            if let Some(dir) = shared.upgrade() {
+                return dir;
+            }
+            let temp = scratch::dir().parent().unwrap().to_path_buf();
+            let dir = Arc::new(tempfile::tempdir_in(temp).expect("a shared cache"));
+            let work = unique_test_cache();
+            std::fs::create_dir_all(&work).unwrap();
+            std::fs::write(work.join("app.mjs"), "").unwrap();
+            std::fs::write(work.join("data.txt"), "").unwrap();
+            let compiled = scratch::nub()
+                .args(["compile", "--target", &runtime.node_target])
+                .args(["--include", "data.txt", "--out", "app", "app.mjs"])
+                .current_dir(&work)
+                .env("XDG_CACHE_HOME", dir.path())
+                .env("__NUB_LAUNCHER_TEMPLATE", &runtime.launcher)
+                .output()
+                .expect("spawn nub compile");
+            let said = String::from_utf8_lossy(&compiled.stderr);
+            assert!(compiled.status.success(), "{said}");
+            *shared = Arc::downgrade(&dir);
+            dir
+        });
+        dir.path().to_path_buf()
+    })
+}
+
 #[cfg(feature = "compile")]
 fn compile_smol_artifact(
     runtime: &CompileTestRuntime,
@@ -3366,7 +3406,7 @@ fn assert_compiled_in(
         .arg(&artifact)
         .arg(entry)
         .current_dir(work)
-        .env("XDG_CACHE_HOME", work.join("cache"))
+        .env("XDG_CACHE_HOME", cache_with_a_node(&runtime))
         .env("__NUB_LAUNCHER_TEMPLATE", &runtime.launcher)
         .output()
         .expect("spawn nub compile");
