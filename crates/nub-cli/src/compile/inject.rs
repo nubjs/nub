@@ -1007,6 +1007,36 @@ mod tests {
         let _ = fs::remove_file(&plain);
     }
 
+    /// The official Windows Node is signed. Its certificate table names the signature by
+    /// file offset, so an entry left in place would point into the payload.
+    #[test]
+    fn a_signed_template_loses_its_signature() {
+        const CERTIFICATE_TABLE: usize = 0x80 + 24 + 112 + 4 * 8;
+        let mut template = fixtures::pe();
+        let signature = [0xC5u8; 64];
+        let at = template.len() as u32;
+        template[CERTIFICATE_TABLE..][..4].copy_from_slice(&at.to_le_bytes());
+        template[CERTIFICATE_TABLE + 4..][..4]
+            .copy_from_slice(&(signature.len() as u32).to_le_bytes());
+        template.extend_from_slice(&signature);
+        template.extend_from_slice(b"after the signature");
+
+        let target = TargetPlatform::parse("win32-x64").unwrap();
+        let out = tmp("artifact-signed-template");
+        let payload = payload("main.js");
+        inject(&target, &template, &payload, None, None, false, &out).expect("inject");
+        let produced = fs::read(&out).unwrap();
+
+        assert_eq!(produced[CERTIFICATE_TABLE..][..8], [0; 8]);
+        assert!(!produced.windows(signature.len()).any(|w| w == signature));
+        assert!(produced.ends_with(b"after the signature"));
+        assert_eq!(
+            find_payload(ContainerFormat::Pe, &produced).unwrap(),
+            Some(&payload[..])
+        );
+        let _ = fs::remove_file(&out);
+    }
+
     /// The negative control for the scan above: without one it must report none
     /// rather than matching something else in the resource tree.
     #[test]
