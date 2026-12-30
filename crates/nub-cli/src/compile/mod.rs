@@ -2641,10 +2641,11 @@ fn node_flags(opts: &CompileOptions) -> Result<Vec<String>> {
     Ok(flags)
 }
 
-/// Whether only a Node started as usual honours this stored option. A single executable
-/// ignores `--import` and `--loader`, and reads an env file without setting its variables.
-/// The others act on the start that checks a build: they read a file that only the folder
-/// the program runs in has, or wait for a debugger.
+/// Whether only a Node started as usual honours this stored option. A single executable reads
+/// an env file without setting its variables, and gives `--import` and `--loader` to each child
+/// that runs a script, also in a folder where the file isn't. The others act on the start that
+/// checks a build: they read a file that only the folder the program runs in has, or wait for a
+/// debugger.
 fn needs_a_started_node(option: &str) -> bool {
     let name = option.split('=').next().unwrap_or(option).replace('_', "-");
     matches!(

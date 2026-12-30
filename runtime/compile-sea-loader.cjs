@@ -63,6 +63,9 @@
   const PROGRAM = process.execPath;
   // The flags the build gave this program. Node adds them to every process of it.
   const BAKED_FLAGS = process.execArgv;
+  // The files that Node leaves to the main script of a single executable: see `importAll`.
+  // Read now, because the program can change the variable.
+  const imports = importsIn(process.env.NODE_OPTIONS, []);
 
   // What a process of this program that started this executable wants it to run, or null
   // for the program: see `startOwnNode`, which wrote it.
@@ -88,7 +91,7 @@
   if (asked !== null && asked.chunk === undefined) {
     process.env.__NUB_COMPILED_NODE = "1";
     process.env.__NUB_COMPILED_EXEC_PATH = PROGRAM;
-    installPayloadContainer(ROOT, [], [], null, BAKED_FLAGS);
+    installPayloadContainer(ROOT, [], [], null, BAKED_FLAGS, []);
     runAsNode(asked);
     return;
   }
@@ -159,7 +162,7 @@
   // below the 22.20 / 24.7 floor this container already carries for the blob's own
   // `execArgv`. In a worker it is also the only route: the bootstrap that publishes that
   // accessor has not run there yet, because this is what starts the module that runs it.
-  function installPayloadContainer(root, names, workerNames, scope, baked) {
+  function installPayloadContainer(root, names, workerNames, scope, baked, imports) {
     const sea = process.getBuiltinModule("node:sea");
     const Module = process.getBuiltinModule("node:module");
     const files = new Set(names);
@@ -291,9 +294,11 @@
 
     // Built per construction rather than once, so a payload that never starts a
     // worker does not pay to serialize its own file list.
-    const installer = () =>
+    const installer = (first) =>
       `(() => {\nconst requireArg = undefined;\n` +
       [
+        importAll,
+        importsIn,
         installCompiledChildren,
         installCompiledFork,
         installCompiledSelfStart,
@@ -305,21 +310,29 @@
         withCompiledIdentity,
         withoutRefusedExecArgv,
       ].join("\n") +
-      `\ninstallPayloadContainer(${[root, names, workerNames, scope, baked].map((value) => JSON.stringify(value)).join(", ")});\n})();\n`;
-    const bootstrapFor = (name) =>
-      installer() +
-      // Node publishes the CommonJS wrapper's names as globals for eval source, which
-      // this is and the worker's own file is not.
-      `for (const name of ["exports", "require", "module", "__filename", "__dirname"]) ` +
-      `delete globalThis[name];\n` +
-      // Node names eval source `[worker eval]`, and a worker's file by its path.
-      `process.argv[1] = ${JSON.stringify(rootPath + name)};\n` +
-      // The entry failing to LOAD is reported the same way a throw inside it is:
-      // rethrown out of the microtask queue, so it becomes this thread's uncaught
-      // exception and the parent's `error` event. An unhandled rejection would
-      // reach the same place under Node's default, but only by that default.
-      `import(${JSON.stringify(root + name)}).catch((error) => {\n` +
-      `  setImmediate(() => {\n    throw error;\n  });\n});\n`;
+      `\ninstallPayloadContainer(${[root, names, workerNames, scope, baked].map((value) => JSON.stringify(value)).join(", ")}, ${first});\n})();\n`;
+    const bootstrapFor = (name, first) => {
+      const entry = `import(${JSON.stringify(root + name)})`;
+      const main =
+        first.length === 0
+          ? entry
+          : `(${importAll})(${JSON.stringify(first)}).then(() => ${entry})`;
+      return (
+        installer(JSON.stringify(first)) +
+        // Node publishes the CommonJS wrapper's names as globals for eval source, which
+        // this is and the worker's own file is not.
+        `for (const name of ["exports", "require", "module", "__filename", "__dirname"]) ` +
+        `delete globalThis[name];\n` +
+        // Node names eval source `[worker eval]`, and a worker's file by its path.
+        `process.argv[1] = ${JSON.stringify(rootPath + name)};\n` +
+        // The entry failing to LOAD is reported the same way a throw inside it is:
+        // rethrown out of the microtask queue, so it becomes this thread's uncaught
+        // exception and the parent's `error` event. An unhandled rejection would
+        // reach the same place under Node's default, but only by that default.
+        `${main}.catch((error) => {\n` +
+        `  setImmediate(() => {\n    throw error;\n  });\n});\n`
+      );
+    };
 
     // Any other worker keeps its own target and gains one `--import` that installs
     // this container and then loads the preamble through the generated scope
@@ -334,7 +347,7 @@
       (scopeArg ??=
         "--import=data:text/javascript;by=nub;base64," +
         Buffer.from(
-          `${installer()}await import(${JSON.stringify(root + scope)});\n`,
+          `${installer("importsIn(process.env.NODE_OPTIONS, process.execArgv)")}await import(${JSON.stringify(root + scope)});\n`,
           "utf8",
         ).toString("base64"));
 
@@ -377,13 +390,23 @@
         // `eval` last, so an application that passed `eval: false` beside a payload
         // target cannot turn the generated bootstrap back into a path. Everything
         // else — `workerData`, `env`, `execArgv`, `transferList` — passes through.
-        super(bootstrapFor(name), { ...options, eval: true });
+        // Node reads a worker's options from what the worker is given, else it has its parent's.
+        const { env, execArgv } = options ?? {};
+        const own = env !== null && typeof env === "object";
+        const first =
+          own || Array.isArray(execArgv)
+            ? importsIn(
+                (own ? env : process.env).NODE_OPTIONS,
+                Array.isArray(execArgv) ? execArgv : [],
+              )
+            : imports;
+        super(bootstrapFor(name, first), { ...options, eval: true });
       }
     }
     threads.Worker = Worker;
   }
 
-  installPayloadContainer(ROOT, FILES, WORKERS, WORKER_SCOPE, BAKED_FLAGS);
+  installPayloadContainer(ROOT, FILES, WORKERS, WORKER_SCOPE, BAKED_FLAGS, imports);
 
   // `nub compile`'s build-time self-check, the counterpart to the launcher's
   // probe mode and deliberately the LAST thing before the app would start: every
@@ -570,8 +593,41 @@
         set: define,
       });
     }
-    const result = script.runInThisContext();
-    if (prints) process.on("exit", () => console.log(result));
+    afterImports(() => {
+      const result = script.runInThisContext();
+      if (prints) process.on("exit", () => console.log(result));
+    });
+  }
+
+  // One that never settles ends Node without a word, so nothing watches these.
+  function afterImports(start) {
+    if (imports.length === 0) start();
+    else importAll(imports).then(start).catch((error) => throwUncaught(error, boot.getBuiltin));
+  }
+
+  // The `--import` values of `NODE_OPTIONS`, then of `args`, as Node reads both.
+  function importsIn(nodeOptions, args) {
+    // Almost no start has one. Quotes and backslashes may stand in the option's name.
+    if (!/import/.test([nodeOptions, ...args].join(" ").replace(/["\\]/g, ""))) return [];
+    // runtime/node-options.cjs. Reading it takes half a millisecond, so it isn't in this file.
+    const grammar = process.getBuiltinModule("node:sea").getAsset("__nub_node_options", "utf8");
+    const { Script } = process.getBuiltinModule("node:vm");
+    const { optionValues, splitNodeOptions } = new Script(grammar).runInThisContext();
+    const given = optionValues([...splitNodeOptions(nodeOptions), ...args], new Set(["--import"]));
+    // The container's own preload, in the flags of a worker that passes them on.
+    return given.filter((specifier) => !/^data:[^,]*;by=nub;/.test(specifier));
+  }
+
+  // Node imports the files `--import` names ahead of its own main script, one after the other,
+  // and only checks the option in a single executable. They are found from the working
+  // directory, so a module of that name has to ask for them: see `importEntry`.
+  async function importAll(specifiers) {
+    const Module = process.getBuiltinModule("node:module");
+    const { pathToFileURL } = process.getBuiltinModule("node:url");
+    const from = new Module("--import", null);
+    from.filename = pathToFileURL(`${process.cwd()}/`).href;
+    from._compile("module.exports = (specifier) => import(specifier);", from.filename);
+    for (const specifier of specifiers) await from.exports(specifier);
   }
 
   function importEntry(url) {
@@ -583,7 +639,7 @@
     const shim = new Module(ROOT + "__nub_sea_entry", null);
     shim.filename = ROOT + "__nub_sea_entry";
     shim.paths = [];
-    shim._compile(`module.exports = import(${JSON.stringify(url)});`, shim.filename);
-    watchEntry(shim.exports, url, boot.getBuiltin);
+    shim._compile(`module.exports = () => import(${JSON.stringify(url)});`, shim.filename);
+    afterImports(() => watchEntry(shim.exports(), url, boot.getBuiltin));
   }
 })();
