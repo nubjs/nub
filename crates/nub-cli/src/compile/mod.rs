@@ -59,6 +59,8 @@ mod one_spelling;
 mod own_files;
 mod own_folder;
 mod own_path;
+mod own_shipment;
+mod own_uses;
 mod program_path;
 mod sea;
 mod unbundlable;
@@ -206,6 +208,10 @@ pub fn run(mut opts: CompileOptions) -> Result<i32> {
     // behind the slowest step in the pipeline.
     let cwd = std::env::current_dir().context("resolving the current directory")?;
     let layout = assets::plan(entry_dir, &cwd, &opts.include, &opts.exclude)?;
+    opts.bundle.flags = assets::Flags {
+        included: layout.assets.iter().map(|it| it.source.clone()).collect(),
+        excludes: assets::Excludes::parse(&cwd, &opts.exclude)?,
+    };
 
     // The exact target Node must be known BEFORE bundling: it decides which
     // polyfills the preamble carries, and a static import cannot be tree-shaken
@@ -399,17 +405,17 @@ fn build(
     let hide_console = opts.hide_console && windows;
     // A bundled CommonJS module's `__dirname` has to land where the extraction dir
     // actually puts that module's directory, which only the layout knows.
-    opts.bundle.module_mirror = bundle::ModuleMirror::new(
-        layout.anchor.clone(),
-        entry_dir.to_path_buf(),
-        !layout.assets.is_empty(),
-        Some(target.name_rules()),
-    );
-    opts.bundle.module_mirror.included = layout
-        .assets
-        .iter()
-        .map(|asset| asset.source.clone())
-        .collect();
+    let mirror = |layout: &assets::Layout| {
+        let mut mirror = bundle::ModuleMirror::new(
+            layout.anchor.clone(),
+            entry_dir.to_path_buf(),
+            !layout.assets.is_empty(),
+            Some(target.name_rules()),
+        );
+        mirror.included = layout.assets.iter().map(|it| it.source.clone()).collect();
+        mirror
+    };
+    opts.bundle.module_mirror = mirror(layout);
 
     let shape = if opts.smol { Shape::Smol } else { Shape::Embed };
     let (os, arch, musl) = dist_platform(&target);
@@ -444,12 +450,23 @@ fn build(
     //    branch dead-code-eliminates for the machine the artifact will run on,
     //    not the one it was built on.
     opts.bundle.auto_define = target_defines(&target);
-    opts.bundle.names_files = !opts.include.is_empty();
     // Native addons are embedded for the TARGET, and those same defines are what
     // make resolution pick the target's platform package rather than the host's.
     opts.bundle.native_target = Some(target);
     phase("bundling", &opts.entry);
-    let mut bundled = bundle::bundle_for_compile(entry_abs, &opts.bundle, cwd)?;
+    // The files the program names itself join the layout as `--include`d ones do, and its
+    // modules are bundled again to know where they are in it.
+    let with_named;
+    let (mut bundled, layout) = match bundle::bundle_or_name_files(entry_abs, &opts.bundle, cwd)? {
+        bundle::Bundled::Done(bundled) => (*bundled, layout),
+        bundle::Bundled::Names(own) => {
+            let files: Vec<PathBuf> = own.files().into_iter().collect();
+            with_named = layout.with(entry_dir, &files)?;
+            opts.bundle.module_mirror = mirror(&with_named);
+            let bundled = bundle::bundle_with_files(entry_abs, &opts.bundle, cwd, &own)?;
+            (bundled, &with_named)
+        }
+    };
     // Written as soon as the bundle exists, not at the end: everything after this
     // point can fail on the network or on the target's launcher, and a report of
     // what the bundler produced is exactly what someone diagnosing a size problem
@@ -1655,6 +1672,14 @@ fn mb(bytes: u64) -> String {
         format!("{:.1} MB", bytes as f64 / 1_000_000.0)
     } else {
         format!("{:.0} KB", bytes as f64 / 1_000.0)
+    }
+}
+
+/// [`mb`], for a size that can be a few bytes.
+fn file_size(bytes: u64) -> String {
+    match bytes {
+        0..1000 => format!("{bytes} B"),
+        _ => mb(bytes),
     }
 }
 
@@ -5369,7 +5394,7 @@ mod tests {
                 unbundled: Vec::new(),
                 bundled: Vec::new(),
                 allow_dynamic_import: Vec::new(),
-                names_files: false,
+                flags: Default::default(),
                 tsconfig: None,
                 loaders: Vec::new(),
                 native_target: None,

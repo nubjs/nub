@@ -3504,6 +3504,39 @@ fn a_compiled_package_finds_the_files_it_ships() {
     }
 }
 
+/// The entry is in a folder beside `lib`, so a package the bundle can't hold is laid out where
+/// only the entry's folder leads to, and a file in `lib` only where its own folder does.
+#[cfg(feature = "compile")]
+#[test]
+fn a_module_beside_the_entrys_folder_finds_its_files_and_its_packages() {
+    let files = [
+        ("package.json", r#"{"name":"app"}"#),
+        (
+            "node_modules/words/package.json",
+            r#"{"name":"words","version":"1.0.0"}"#,
+        ),
+        (
+            "node_modules/words/index.js",
+            "const { join } = require('path');\nmodule.exports = (name) =>\n  \
+             require('fs').readFileSync(join(__dirname, 'lists', name), 'utf8').trim();\n",
+        ),
+        ("node_modules/words/lists/en.txt", "hello\n"),
+        ("lib/text/a.txt", "text\n"),
+        (
+            "lib/find.mjs",
+            "import { readFileSync } from 'node:fs';\nimport { createRequire } from 'node:module';\n\
+             const load = createRequire(import.meta.url);\n\
+             const text = readFileSync(new URL(`./text/${process.argv[2] ?? 'a'}.txt`, import.meta.url), 'utf8');\n\
+             export default [load('words')('en.txt'), text.trim()].join(' ');\n",
+        ),
+        (
+            "src/app.mjs",
+            "import found from '../lib/find.mjs';\nconsole.log(found);\n",
+        ),
+    ];
+    assert_compiled_prints_what_node_prints("beside", &files, "src/app.mjs", &[], "hello text");
+}
+
 /// `parts` and `src/load.cjs` each lead to a file that can't be bundled, so the bundle is made
 /// three times, and a failure after the last is no reason to speak. `words` looks for a file of
 /// its own too, but ships with it.
@@ -3545,9 +3578,8 @@ fn a_compile_names_the_programs_own_search_once_and_only_when_it_builds() {
         (
             "src/find.cjs",
             "const { join } = require('path');\nmodule.exports = (name) =>\n  \
-             require('fs').existsSync(join(__dirname, 'pages', name));\n",
+             { try { return require('fs').readFileSync(join(__dirname, name)); } catch { return false; } };\n",
         ),
-        ("src/pages/home.html", "home\n"),
         (
             "src/app.mjs",
             "import parts from 'parts';\nimport words from 'words';\nimport load from './load.cjs';\n\

@@ -994,8 +994,9 @@ const ENV_EXAMPLES: [&str; 9] = [
 /// `.env` files and keys, which npm and pnpm pack. Nub leaves them out of a
 /// directory it is told to publish, and packs one that an entry matches itself.
 /// [`ENV_EXAMPLES`] are packed: they are written to be shared, and a template
-/// package that lost its own would be broken without a message.
-fn is_env_or_key(name: &str) -> bool {
+/// package that lost its own would be broken without a message. `nub compile` asks the same
+/// of a file the program names.
+pub fn is_env_or_key(name: &str) -> bool {
     let last_part = name.rsplit('.').next().unwrap_or(name);
     matches!(
         name,

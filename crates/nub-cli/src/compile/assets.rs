@@ -24,7 +24,7 @@
 //! `createReadStream`, `fs.promises`, native addons opening paths from C — that a
 //! real tree gives for free and that Bun's and Deno's VFS holes are made of.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -66,6 +66,82 @@ impl Layout {
             format!("{}/{name}", self.entry_prefix)
         }
     }
+
+    /// This layout with `files` in it, which the program names from where its modules are.
+    /// They are placed as it names them, so a folder it reaches through a link keeps the
+    /// link's name.
+    pub fn with(&self, entry_dir: &Path, files: &[PathBuf]) -> Result<Self> {
+        let mut anchor = self.anchor.clone();
+        for file in files {
+            anchor =
+                common_ancestor(&anchor, file.parent().unwrap_or(file)).with_context(|| {
+                    format!("{} is on another drive than the entry", file.display())
+                })?;
+        }
+        let below = relative_slash(&anchor, &self.anchor)?;
+        let below = |rel: &str| match below.as_str() {
+            "" => rel.to_string(),
+            below => format!("{below}/{rel}"),
+        };
+        let mut all: BTreeMap<String, PathBuf> = BTreeMap::new();
+        for file in files {
+            all.insert(relative_slash(&anchor, file)?, file.clone());
+        }
+        let included = self.assets.iter();
+        all.extend(included.map(|asset| (below(&asset.rel), asset.source.clone())));
+        Ok(Self {
+            entry_prefix: relative_slash(&anchor, entry_dir)?,
+            anchor,
+            assets: all
+                .into_iter()
+                .map(|(rel, source)| Asset { source, rel })
+                .collect(),
+        })
+    }
+}
+
+/// What `--include` and `--exclude` settled.
+#[derive(Default)]
+pub struct Flags {
+    /// The files `--include` ships, each as [`resolve_parent`] has it.
+    pub included: BTreeSet<PathBuf>,
+    pub excludes: Excludes,
+}
+
+impl Flags {
+    /// Whether `path` ships because of a flag.
+    pub fn include(&self, path: &Path) -> bool {
+        !self.included.is_empty() && self.included.contains(&resolve_parent(path))
+    }
+
+    /// Whether a flag says what happens with `path`, or with something in it.
+    pub fn settle(&self, path: &Path) -> bool {
+        let path = resolve_parent(path);
+        self.excludes.cover(&path)
+            || self
+                .included
+                .range(path.clone()..)
+                .next()
+                .is_some_and(|file| file.starts_with(&path))
+    }
+}
+
+/// The `--exclude` tokens of one build.
+#[derive(Default)]
+pub struct Excludes(Vec<Matcher>);
+
+impl Excludes {
+    pub fn parse(cwd: &Path, tokens: &[String]) -> Result<Self> {
+        let parsed = tokens.iter().map(|token| Matcher::parse(cwd, token));
+        parsed.collect::<Result<_>>().map(Self)
+    }
+
+    pub fn cover(&self, path: &Path) -> bool {
+        !self.0.is_empty() && {
+            let path = resolve_parent(path);
+            self.0.iter().any(|token| token.matches(&path))
+        }
+    }
 }
 
 /// Resolve `--include` / `--exclude` into the payload layout.
@@ -79,10 +155,7 @@ pub fn plan(
     include: &[String],
     exclude: &[String],
 ) -> Result<Layout> {
-    let excludes = exclude
-        .iter()
-        .map(|token| Matcher::parse(cwd, token))
-        .collect::<Result<Vec<_>>>()?;
+    let excludes = Excludes::parse(cwd, exclude)?;
 
     // Roots first: the anchor depends on every include, so nothing can be made
     // relative until all of them are known.
@@ -110,7 +183,7 @@ pub fn plan(
         let found = m.walk()?;
         let mut hits = 0usize;
         for file in &found {
-            if excludes.iter().any(|e| e.matches(file)) {
+            if excludes.cover(file) {
                 continue;
             }
             let rel = relative_slash(&anchor, file)?;
