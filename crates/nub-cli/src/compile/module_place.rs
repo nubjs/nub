@@ -5,6 +5,7 @@
 //! reads the source. What is known about the one spelling then holds for the other.
 
 use std::borrow::Cow;
+use std::sync::{Arc, Mutex};
 
 use nub_phantom_core::module_syntax::ModuleSyntax;
 use oxc_allocator::Allocator;
@@ -21,12 +22,15 @@ use rolldown_common::ModuleType;
 use rolldown_utils::url::clean_url;
 
 use super::bundle::{SourceEdit, apply_source_inserts, node_classifies_as_commonjs};
+use super::loads::{Loads, untyped};
 use super::scope;
 
 const NAMES: [(&str, &str); 2] = [("filename", "__filename"), ("path", "__dirname")];
 
-#[derive(Debug)]
-pub struct ModulePlace;
+#[derive(Debug, Default)]
+pub struct ModulePlace {
+    pub loads: Arc<Mutex<Loads>>,
+}
 
 impl Plugin for ModulePlace {
     fn name(&self) -> Cow<'static, str> {
@@ -47,7 +51,10 @@ impl Plugin for ModulePlace {
             ModuleType::Js | ModuleType::Jsx | ModuleType::Ts | ModuleType::Tsx
         );
         let code = javascript
-            .then(|| by_free_name(clean_url(args.id), args.code))
+            .then(|| {
+                let untyped = untyped(&self.loads, args.id);
+                by_free_name(clean_url(args.id), args.code, untyped)
+            })
             .flatten();
         Ok(code.map(|code| HookTransformOutput {
             code: Some(code),
@@ -57,7 +64,7 @@ impl Plugin for ModulePlace {
     }
 }
 
-fn by_free_name(path: &str, source: &str) -> Option<String> {
+fn by_free_name(path: &str, source: &str, untyped: bool) -> Option<String> {
     let written = |name: &str| {
         ["module.", "module?."]
             .iter()
@@ -69,7 +76,8 @@ fn by_free_name(path: &str, source: &str) -> Option<String> {
     let allocator = Allocator::default();
     let source_type = SourceType::from_path(path).unwrap_or_else(|_| SourceType::mjs());
     let parsed = Parser::new(&allocator, source, source_type).parse();
-    if parsed.panicked || !node_classifies_as_commonjs(path, ModuleSyntax::of(&parsed.program)) {
+    let syntax = ModuleSyntax::of(&parsed.program);
+    if parsed.panicked || !node_classifies_as_commonjs(path, syntax, untyped) {
         return None;
     }
     let semantic = scope::names(&parsed.program);
@@ -152,7 +160,7 @@ mod tests {
     #[test]
     fn a_function_can_have_the_name_that_stands_for_the_files() {
         let source = "const at = (__dirname) => [__dirname, module.path];\nat(module.path);\n";
-        let code = by_free_name("/app/a.cjs", source).unwrap();
+        let code = by_free_name("/app/a.cjs", source, false).unwrap();
         assert!(code.contains("[__dirname, module.path]"), "{code}");
         assert!(code.contains("at(__dirname"), "{code}");
     }

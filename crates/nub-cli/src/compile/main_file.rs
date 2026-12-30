@@ -35,7 +35,7 @@ use super::bundle::{
     CommonJsEmit, answer_from, answer_with, canonicalize_for_bundler, compiles_to_commonjs,
     requires_through_a_parameter,
 };
-use super::module_parent::Loads;
+use super::loads::Loads;
 use super::native::resolve_package_root;
 
 /// What the bundler's own resolver reads. [`MainFile`] holds the rest of the rule, so a
@@ -77,12 +77,18 @@ pub struct MainFile {
 struct Manifest {
     exports: bool,
     module: Option<PathBuf>,
+    format: ModuleDefFormat,
 }
 
 impl MainFile {
-    pub fn new(tsconfig: Option<PathBuf>) -> Self {
+    pub fn new(tsconfig: Option<PathBuf>, target_node: Option<(u64, u64, u64)>) -> Self {
+        let loads = Loads {
+            target_node,
+            ..Loads::default()
+        };
         Self {
             tsconfig,
+            loads: Arc::new(Mutex::new(loads)),
             ..Self::default()
         }
     }
@@ -97,6 +103,11 @@ impl MainFile {
             .map(|manifest| Manifest {
                 exports: manifest.get("exports").is_some_and(|map| !map.is_null()),
                 module: manifest["module"].as_str().map(|file| dir.join(file)),
+                format: match manifest["type"].as_str() {
+                    Some("module") => ModuleDefFormat::EsmPackageJson,
+                    Some("commonjs") => ModuleDefFormat::CjsPackageJson,
+                    _ => ModuleDefFormat::Unknown,
+                },
             });
         known.insert(dir.to_path_buf(), found.clone());
         found
@@ -142,11 +153,8 @@ impl MainFile {
     /// them is the one the bundler has without a type, whatever the package says.
     fn type_for_imports(&self, found: &ResolvedId) -> Option<&'static str> {
         let path = Path::new(found.id.as_str());
-        let script = path
-            .extension()
-            .is_some_and(|ext| ["js", "jsx", "ts", "tsx"].iter().any(|one| ext == *one));
         let from_module = |all: &BTreeSet<PathBuf>| all.iter().any(|dir| path.starts_with(dir));
-        if !script
+        if !goes_by_type(path)
             || self
                 .from_module
                 .lock()
@@ -168,12 +176,20 @@ impl MainFile {
     /// The bundler reads the type from the manifest a file comes with, so the file gets
     /// another one where that isn't right. A `"module"` has the same meaning for a CommonJS
     /// file, whose only imports are the `import()` calls Node treats alike everywhere.
-    fn answer(&self, found: ResolvedId) -> Option<HookResolveIdOutput> {
+    fn answer(&self, mut found: ResolvedId) -> Option<HookResolveIdOutput> {
+        let path = Path::new(found.id.as_str());
         if found.external.is_external()
-            || !Path::new(found.id.as_str()).is_absolute()
+            || !path.is_absolute()
             || clean_url(&found.id).len() != found.id.len()
         {
             return None;
+        }
+        // The bundler asks the outermost manifest of an installed package where the nearest
+        // names no type, and always for `.jsx` and `.tsx`.
+        if goes_by_type(path) {
+            let mut folders = path.ancestors().skip(1);
+            let nearest = folders.find_map(|dir| self.manifest(dir));
+            found.module_def_format = nearest.map_or(ModuleDefFormat::Unknown, |it| it.format);
         }
         let manifest = self
             .type_for_imports(&found)
@@ -195,6 +211,11 @@ impl MainFile {
         });
         Some(dir.as_ref()?.path().join(named))
     }
+}
+
+fn goes_by_type(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ["js", "jsx", "ts", "tsx"].iter().any(|one| ext == *one))
 }
 
 impl Plugin for MainFile {
@@ -260,16 +281,11 @@ impl Plugin for MainFile {
         };
         if let Ok(mut loads) = self.loads.lock() {
             let id = found.id.to_string();
-            match (args.kind, args.importer) {
-                (ImportKind::Require, _) => {
-                    loads.required.insert(id);
-                }
-                (ImportKind::Import, Some(importer)) => {
-                    let files = loads.imported.entry(id).or_default();
-                    files.insert(importer.to_string());
-                }
-                _ => {}
-            }
+            match kind {
+                ImportKind::Require => loads.required.insert(id),
+                ImportKind::Import => args.importer.is_some() && loads.imported.insert(id),
+                _ => false,
+            };
         }
         Ok(self.answer(found))
     }

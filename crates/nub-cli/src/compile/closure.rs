@@ -396,14 +396,18 @@ fn build(
         }),
         ..Default::default()
     };
+    let main_file = super::main_file::MainFile::new(None, shape.target_node);
+    let places = super::module_place::ModulePlace {
+        loads: Arc::clone(&main_file.loads),
+    };
     let plugins: Vec<SharedPluginable> = shared
         .iter()
         .cloned()
         .chain([
             entries as SharedPluginable,
-            Arc::new(super::module_place::ModulePlace) as SharedPluginable,
+            Arc::new(places) as SharedPluginable,
             Arc::new(super::names::ReservedNames) as SharedPluginable,
-            Arc::new(super::main_file::MainFile::default()) as SharedPluginable,
+            Arc::new(main_file) as SharedPluginable,
         ])
         .chain(
             cfg!(windows)
