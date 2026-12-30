@@ -47,7 +47,7 @@ use rolldown::plugin::{
 use rolldown::{BundlerBuilder, BundlerOptions, InputItem};
 use rolldown_common::{
     AttachDebugInfo, ExperimentalOptions, IsExternal, ModuleType, Output, OutputFormat, Platform,
-    RawMinifyOptions, ResolveOptions,
+    RawCompressOptions, RawMinifyOptions, ResolveOptions,
 };
 use rolldown_error::{BuildDiagnostic, DiagnosticOptions, EventKind};
 
@@ -368,7 +368,11 @@ fn build(
             )
             .into(),
         ),
-        minify: Some(RawMinifyOptions::Bool(shape.minify)),
+        minify: Some(if shape.minify {
+            super::bundle::minified(shape.keep_names, RawCompressOptions::default())
+        } else {
+            RawMinifyOptions::Bool(false)
+        }),
         keep_names: Some(shape.keep_names),
         // Unminified, each module would be headed by a `//#region` comment naming it
         // relative to this process, through the store on this machine. Nothing reads

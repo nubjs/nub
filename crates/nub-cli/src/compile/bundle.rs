@@ -109,11 +109,11 @@ pub struct BundleOptions {
     /// offset entirely, which is what every caller outside `compile` wants.
     pub module_mirror: ModuleMirror,
     pub minify: bool,
-    /// Preserve `fn.name` / `Class.name` under minification. Default ON: minify
-    /// silently renames a class, and the frameworks that key on `Class.name`
-    /// (NestJS DI, TypeORM/MikroORM entities, class-keyed registries) then fail
-    /// at RUNTIME, inside a frozen binary, with nothing in the stack trace
-    /// pointing at the cause.
+    /// Leave every name as written under minification. Default ON, because a program
+    /// can read its names, and one that finds a shortened name fails at RUNTIME, inside
+    /// a frozen binary, with nothing in the stack trace pointing at the cause. NestJS,
+    /// TypeORM and MikroORM key on `Class.name`; awilix and `async.autoInject` find what
+    /// to inject by the names of a function's parameters, in its source text.
     pub keep_names: bool,
     pub sourcemap: SourcemapMode,
     /// Embed the original source text in the map. `--sourcemap-exclude-sources`
@@ -637,12 +637,13 @@ fn bundle_once(
         entry_filenames: Some("[name].mjs".to_string().into()),
         chunk_filenames: Some("[name]-[hash].mjs".to_string().into()),
         minify: Some(minify_options(opts)),
-        // The ONLY keep-names switch we touch. Rolldown threads this single flag
-        // into both the finalizer's `__name` helper and the minifier's
-        // mangle/compress keep-names, so applying it a second time (e.g. via
+        // Still needed where nothing is mangled: it is what restores `fn.name` where
+        // Rolldown renames one of two functions that share a name. Rolldown threads
+        // this single flag into both the finalizer's `__name` helper and the
+        // minifier's own keep-names, so applying it a second time (e.g. via
         // `RawMangleOptions::keep_names`) would run the name-preserving transform
-        // twice and break tree-shaking (vitejs/vite#9164). [`minify_options`]
-        // leaves both nested fields unset for exactly that reason.
+        // twice and break tree-shaking (vitejs/vite#9164). [`minified`] leaves both
+        // nested fields unset for exactly that reason.
         keep_names: Some(opts.keep_names),
         treeshake: treeshake_options(opts),
         define: Some(defines(opts)?),
@@ -6136,10 +6137,7 @@ fn treeshake_options(opts: &BundleOptions) -> TreeshakeOptions {
 ///
 /// Dropping is not a pass of its own: `console.*()` removal and `debugger`
 /// removal live in oxc's compressor, which Rolldown reaches only through the
-/// minify options. So `--drop` rides the object form, whose sole difference from
-/// `Bool(true)` is the two flags — Rolldown's own `object_all_true_equals_bool_true`
-/// test pins that equivalence, and both `keep_names` fields stay `None` so the
-/// single top-level `keep_names` option keeps driving them.
+/// minify options.
 ///
 /// The consequence is the invariant [`reject_drop_without_minify`] enforces:
 /// there is no compress pass to carry the drop when minification is off, and the
@@ -6152,16 +6150,28 @@ fn treeshake_options(opts: &BundleOptions) -> TreeshakeOptions {
 /// would make `--drop console` start EMITTING `debugger` statements that plain
 /// minification removes — measured on a compiled artifact, not reasoned about.
 fn minify_options(opts: &BundleOptions) -> RawMinifyOptions {
-    if !opts.drop_console && !opts.drop_debugger {
-        return RawMinifyOptions::Bool(opts.minify);
+    if !opts.minify {
+        return RawMinifyOptions::Bool(false);
     }
-    RawMinifyOptions::Object(RawMinifyOptionsDetailed {
-        mangle: Some(RawMangleOptions::default()),
-        compress: Some(RawCompressOptions {
+    minified(
+        opts.keep_names,
+        RawCompressOptions {
             drop_console: opts.drop_console.then_some(true),
             drop_debugger: opts.drop_debugger.then_some(true),
             ..RawCompressOptions::default()
-        }),
+        },
+    )
+}
+
+/// How every bundle that goes into an executable is minified.
+///
+/// Shortening names is the only part of it that a program can notice, so it is left out
+/// unless the user asks for it. Rolldown has no setting that would spare the parameters
+/// alone. `Bool(true)` shortens them, and is otherwise the same as this.
+pub(super) fn minified(keep_names: bool, compress: RawCompressOptions) -> RawMinifyOptions {
+    RawMinifyOptions::Object(RawMinifyOptionsDetailed {
+        mangle: (!keep_names).then(RawMangleOptions::default),
+        compress: Some(compress),
         remove_whitespace: true,
     })
 }
@@ -15282,31 +15292,31 @@ const pkg = require("./package.json");
         code
     }
 
-    // The load-bearing guarantee: minify is ON by default and would rename
-    // `Registry` to a single letter, silently breaking every framework that
-    // keys on `Class.name` at runtime inside a frozen binary. Setting the
-    // rolldown flag is NOT proof it works (Bun's own --keep-names is a verified
-    // no-op), so this asserts against the EMITTED, minified bundle.
+    // The load-bearing guarantee: minify is ON by default and would shorten every
+    // name here, silently breaking what reads one at runtime inside a frozen
+    // binary. `--drop` goes through the same settings. Setting the rolldown flag is
+    // NOT proof it works, so this asserts against the EMITTED, minified bundle.
     #[test]
     fn keep_names_survives_minification() {
-        const SRC: &str = "class Registry {}\nfunction handler() {}\n\
-                           globalThis.OUT = Registry.name + handler.name;\n";
+        const SRC: &str = "class Registry {}\nfunction openLedger(database) { return [database]; }\n\
+                           globalThis.OUT = [Registry, openLedger];\n";
 
-        let kept = opts();
-        let code = bundle_fixture(SRC, &kept);
-        assert!(
-            code.contains("Registry") && code.contains("handler"),
-            "keep_names=true must preserve the class/fn names through minify, got:\n{code}"
-        );
-
-        let mut mangled = opts();
-        mangled.keep_names = false;
-        let code = bundle_fixture(SRC, &mangled);
-        assert!(
-            !code.contains("Registry"),
-            "control: keep_names=false must let minify rename the class (else the \
-             positive case proves nothing), got:\n{code}"
-        );
+        for drop_console in [false, true] {
+            for keep_names in [true, false] {
+                let mut o = opts();
+                o.drop_console = drop_console;
+                o.keep_names = keep_names;
+                let code = bundle_fixture(SRC, &o);
+                for name in ["Registry", "openLedger", "database"] {
+                    assert_eq!(
+                        code.contains(name),
+                        keep_names,
+                        "{name}, keep_names={keep_names} drop_console={drop_console}:\n{code}"
+                    );
+                }
+                assert!(!code.contains(") {\n"), "not minified:\n{code}");
+            }
+        }
     }
 
     // A compiled artifact must not carry syntax the target's Node cannot PARSE.
