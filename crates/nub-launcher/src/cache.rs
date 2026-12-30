@@ -48,6 +48,8 @@ enum Reject {
     ReadOnly,
     /// Mounted `noexec`: writable, but nothing under it can be exec'd.
     NoExec,
+    /// Has less room than the files take.
+    Full { free: u64, needed: u64 },
     /// Exists, owned by another uid.
     ForeignOwner,
     /// Exists with write bits for a principal other than the owner.
@@ -66,6 +68,12 @@ impl fmt::Display for Reject {
             #[cfg(any(unix, test))]
             Reject::ReadOnly => write!(f, "read-only filesystem"),
             Reject::NoExec => write!(f, "mounted noexec"),
+            Reject::Full { free, needed } => write!(
+                f,
+                "has {} MiB left, and the program takes {} MiB",
+                free >> 20,
+                needed.div_ceil(1 << 20)
+            ),
             Reject::ForeignOwner => write!(f, "owned by another user"),
             Reject::Shared => write!(f, "writable by other users"),
             Reject::Symlinked => write!(f, "is a symlink or reparse point"),
@@ -124,14 +132,16 @@ impl fmt::Display for CacheError {
             CacheUse::Executable => write!(
                 f,
                 "  Any one of these fixes it:\n\
-                 \x20   - make one of the cache paths above writable and executable\n\
-                 \x20   - mount a writable exec volume (Docker: --tmpfs /tmp:exec; \
-                 Kubernetes: an emptyDir volume)\n\
                  \x20   - run the program once while building the image, so that nothing is \
-                 left to unpack.\n\
-                 \x20     Done as root, for a program that runs as another user, it also \
-                 takes\n\
-                 \x20     chmod -R go+rX on the cache path\n\
+                 left to unpack:\n\
+                 \x20       ENV XDG_CACHE_HOME=/var/cache/app\n\
+                 \x20       RUN app --version && chmod -R go+rX /var/cache/app\n\
+                 \x20   - make one of the paths above writable and executable, or mount a \
+                 folder there that is\n\
+                 \x20     (Docker: -v app-cache:/tmp; Kubernetes: an emptyDir volume)\n\
+                 \x20   - mount one in memory (Docker: --tmpfs /tmp:exec), which counts as \
+                 memory that the\n\
+                 \x20     program uses\n\
                  \x20   - build with --smol against a Node already installed on the box, \
                  which extracts no runtime"
             ),
@@ -168,12 +178,14 @@ pub struct Resolution<T> {
 ///
 /// `warm` is the caller's because only it knows the payload: the launcher checks
 /// for the exact content-keyed artifacts its manifest names, so "warm" means
-/// genuinely nothing left to write rather than "the directory is there".
+/// genuinely nothing left to write rather than "the directory is there". `needed` is how
+/// many bytes are left to write in a directory that isn't warm.
 pub fn resolve<T>(
     use_: CacheUse,
+    needed: &dyn Fn(&Path) -> u64,
     warm: &dyn Fn(&Path) -> Option<T>,
 ) -> Result<Resolution<T>, CacheError> {
-    resolve_from(candidates(), use_, warm)
+    resolve_from(candidates(), use_, needed, warm)
 }
 
 /// Re-run the read-only namespace gate immediately before the launcher hands
@@ -214,6 +226,7 @@ pub(crate) fn create_shared_test_directory(path: &Path) -> io::Result<()> {
 fn resolve_from<T>(
     candidates: Vec<Candidate>,
     use_: CacheUse,
+    needed: &dyn Fn(&Path) -> u64,
     warm: &dyn Fn(&Path) -> Option<T>,
 ) -> Result<Resolution<T>, CacheError> {
     let mut attempts = Vec::new();
@@ -239,7 +252,7 @@ fn resolve_from<T>(
         let verdict = if warm.is_some() {
             probe_warm(&path, use_)
         } else {
-            probe(&path, use_)
+            probe(&path, use_).and_then(|()| room_for(&path, needed(&path)))
         };
         match verdict {
             Ok(()) => return Ok(Resolution { path, warm }),
@@ -504,6 +517,13 @@ fn probe_warm(path: &Path, use_: CacheUse) -> Result<(), Reject> {
     Ok(())
 }
 
+fn room_for(path: &Path, needed: u64) -> Result<(), Reject> {
+    match free_space(path) {
+        Some(free) if free < needed => Err(Reject::Full { free, needed }),
+        _ => Ok(()),
+    }
+}
+
 fn exec_gate(path: &Path) -> Result<(), Reject> {
     if mount_is_noexec(path) {
         return Err(Reject::NoExec);
@@ -683,6 +703,19 @@ fn statvfs(dir: &Path) -> Option<libc::statvfs> {
     let c = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
     let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
     (unsafe { libc::statvfs(c.as_ptr(), &mut st) } == 0).then_some(st)
+}
+
+#[cfg(target_os = "linux")]
+fn free_space(dir: &Path) -> Option<u64> {
+    // A filesystem that can't tell says that it has no blocks at all.
+    let st = statvfs(dir).filter(|st| st.f_blocks > 0)?;
+    Some(st.f_bavail * st.f_frsize)
+}
+
+/// Containers get small folders, so only Linux looks. Elsewhere the write fails.
+#[cfg(not(target_os = "linux"))]
+fn free_space(_dir: &Path) -> Option<u64> {
+    None
 }
 
 #[cfg(target_os = "macos")]
@@ -938,6 +971,7 @@ mod tests {
                 path: Some(reparse.clone()),
             }],
             CacheUse::Executable,
+            &|_| 0,
             &|_: &Path| {
                 warm_calls.fetch_add(1, Ordering::SeqCst);
                 None::<()>
@@ -1039,6 +1073,7 @@ mod tests {
                 },
             ],
             CacheUse::Executable,
+            &|_| 0,
             &|_: &Path| None::<()>,
         )
         .unwrap();
@@ -1072,6 +1107,7 @@ mod tests {
                     path: Some(locked.clone()),
                 }],
                 CacheUse::Executable,
+                &|_| 0,
                 &|_: &Path| warm.then_some(()),
             )
         };
@@ -1134,6 +1170,7 @@ mod tests {
                     path,
                 }],
                 CacheUse::Executable,
+                &|_| 0,
                 &|_: &Path| warm.then_some(()),
             )
         };

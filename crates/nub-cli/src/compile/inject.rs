@@ -383,17 +383,17 @@ pub fn find_manifest_resource(image: &[u8]) -> Result<Option<(&[u8], u32)>> {
 // overflow-checked and computed offsets saturate — a malformed image must return
 // None, never panic.
 
-fn u16le(b: &[u8], at: usize) -> Option<u16> {
+pub(super) fn u16le(b: &[u8], at: usize) -> Option<u16> {
     Some(u16::from_le_bytes(
         b.get(at..at.checked_add(2)?)?.try_into().ok()?,
     ))
 }
-fn u32le(b: &[u8], at: usize) -> Option<u32> {
+pub(super) fn u32le(b: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_le_bytes(
         b.get(at..at.checked_add(4)?)?.try_into().ok()?,
     ))
 }
-fn u64le(b: &[u8], at: usize) -> Option<u64> {
+pub(super) fn u64le(b: &[u8], at: usize) -> Option<u64> {
     Some(u64::from_le_bytes(
         b.get(at..at.checked_add(8)?)?.try_into().ok()?,
     ))
@@ -810,6 +810,8 @@ mod tests {
             node_size: 0,
             node_frames: Vec::new(),
             node_icu: String::new(),
+            node_brings_libatomic: false,
+            unpacks_for_node: false,
             app_compressed: false,
             app_sha256: "aa".into(),
             app_dirs: Vec::new(),

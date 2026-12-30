@@ -16,7 +16,7 @@
 //!      process; on Windows as a child, forwarding signals + the exit code
 //!      (nub-core's `run_in_place`, with the machinery of `nub run`).
 //!
-//! Node itself is bit-exact official Node — never patched. The compile preamble
+//! Node's code is the official build's — never patched. The compile preamble
 //! restores `process.execPath` to this outer compiled launcher, matching the
 //! process identity exposed by other compiled executable runtimes.
 
@@ -26,6 +26,7 @@
 
 mod cache;
 mod hidden;
+mod libatomic;
 mod on_disk;
 mod ui;
 
@@ -238,7 +239,8 @@ fn launch(view: &PayloadView<'_>, launcher_path: &Path) -> Result<ExitStatus> {
             // (a mkdir plus a zero-byte file) is not repeated per payload. A
             // candidate already holding this payload's artifacts skips the write
             // half of that probe.
-            let resolved = cache::resolve(cache_use, &|dir: &Path| {
+            let needed = |dir: &Path| left_to_unpack(view, dir);
+            let resolved = cache::resolve(cache_use, &needed, &|dir: &Path| {
                 if external_smol.is_some() {
                     app_is_usable(view, &app_cache_dir(dir, &view.manifest))
                         .then_some(CacheWarm::AppOnly)
@@ -518,6 +520,19 @@ fn launch(view: &PayloadView<'_>, launcher_path: &Path) -> Result<ExitStatus> {
         // Node marks the files it inherits as not for its own children, so these stay
         // with this program.
         in_use.iter().for_each(unpacked::keep_across_exec);
+        #[cfg(target_os = "linux")]
+        if loses_capabilities() {
+            let line = nub_core::node::startup::libatomic_requirement().other_line;
+            let or_build = match view.manifest.unpacks_for_node {
+                true => format!(", or build with --target {line}"),
+                false => String::new(),
+            };
+            eprintln!(
+                "nub: the rights that setcap gave this file don't reach the program, whose Node \
+                 is another file. Give them to its service instead (AmbientCapabilities= in \
+                 systemd){or_build}."
+            );
+        }
         // Returns only on failure; success never comes back.
         let error = cmd.exec();
         Err(node_spawn_error(&node_path, base.as_deref(), error))
@@ -824,25 +839,59 @@ fn verify_warm_cache(view: &PayloadView<'_>, dir: &Path) -> Option<VerifiedWarmC
         return None;
     }
 
-    let node_dir = node_cache_dir(dir, m);
-    let node_path = if embedded_node_is_usable(m, &node_dir) {
-        phase("  warm: node cache READY");
-        node_dir.join(node_exe_name())
-    } else if path_entry_exists(&node_dir) {
-        phase("  warm: FAIL — node dir exists but is not ready");
-        return None;
-    } else {
-        phase("  warm: node dir absent, trying official store");
-        match official_node_for_manifest(dir, m) {
-            Some(p) => p,
-            None => {
-                phase("  warm: FAIL — no official node either");
-                return None;
-            }
-        }
-    };
+    let node_path = cached_node(m, dir)?;
     phase("  warm: VERIFIED");
     Some(VerifiedWarmCache { node_path, app_dir })
+}
+
+/// Whether this process has capabilities that end when it becomes Node. Handing them on would
+/// give them to every program that this one starts, too.
+#[cfg(target_os = "linux")]
+fn loses_capabilities() -> bool {
+    // Set where a start gains rights. Any other one doesn't read the list.
+    // SAFETY: both only return a number.
+    if unsafe { libc::getauxval(libc::AT_SECURE) == 0 || libc::geteuid() == 0 } {
+        return false;
+    }
+    let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let set = |name| {
+        let line = status.lines().find_map(|line| line.strip_prefix(name))?;
+        u64::from_str_radix(line.trim(), 16).ok()
+    };
+    set("CapPrm:").unwrap_or(0) & !set("CapAmb:").unwrap_or(0) != 0
+}
+
+fn cached_node(m: &Manifest, dir: &Path) -> Option<PathBuf> {
+    let node_dir = node_cache_dir(dir, m);
+    if embedded_node_is_usable(m, &node_dir) {
+        phase("  warm: node cache READY");
+        return Some(node_dir.join(node_exe_name()));
+    }
+    if path_entry_exists(&node_dir) {
+        phase("  warm: FAIL — node dir exists but is not ready");
+        return None;
+    }
+    phase("  warm: node dir absent, trying official store");
+    let official = official_node_for_manifest(dir, m);
+    if official.is_none() {
+        phase("  warm: FAIL — no official node either");
+    }
+    official
+}
+
+/// How many bytes are left to write in `dir`, where the program isn't unpacked yet.
+fn left_to_unpack(view: &PayloadView<'_>, dir: &Path) -> u64 {
+    let m = &view.manifest;
+    let has_node = m.shape == Shape::Smol || cached_node(m, dir).is_some();
+    let app: u64 = match m.inline_app {
+        true => 0,
+        false => view
+            .app_files
+            .iter()
+            .filter_map(|file| file.plain_size)
+            .sum(),
+    };
+    app + if has_node { 0 } else { m.node_size }
 }
 
 /// Publication seals and validates the staged tree before atomically moving it
@@ -856,9 +905,9 @@ fn completion_marker_is_ready(cache_dir: &Path) -> bool {
     })
 }
 
-/// A completed embedded-Node cache is exactly one trusted regular executable plus
-/// the empty completion marker. Current payloads check its expected length; a
-/// payload predating `node_size` falls back to its content digest.
+/// A completed embedded-Node cache is exactly one trusted regular executable, the library
+/// it needs on this machine, if any, and the empty completion marker. Current payloads check
+/// its expected length; a payload predating `node_size` falls back to its content digest.
 fn embedded_node_cache_is_ready(manifest: &Manifest, cache_dir: &Path) -> bool {
     if !cache_artifact_directory_is_trusted(cache_dir) || !completion_marker_is_ready(cache_dir) {
         return false;
@@ -866,8 +915,10 @@ fn embedded_node_cache_is_ready(manifest: &Manifest, cache_dir: &Path) -> bool {
 
     let expected_node = std::ffi::OsStr::new(node_exe_name());
     let marker = std::ffi::OsStr::new(CACHE_COMPLETE_MARKER);
+    let library = libatomic::for_node(manifest);
     let mut saw_node = false;
     let mut saw_marker = false;
+    let mut saw_library = library.is_none();
     let Ok(entries) = fs::read_dir(cache_dir) else {
         return false;
     };
@@ -887,11 +938,18 @@ fn embedded_node_cache_is_ready(manifest: &Manifest, cache_dir: &Path) -> bool {
                 return false;
             }
             saw_node = true;
+        } else if name.as_os_str() == libatomic::NAME {
+            if saw_library
+                || !library.is_some_and(|it| regular_file_matches_bytes(&entry.path(), it))
+            {
+                return false;
+            }
+            saw_library = true;
         } else {
             return false;
         }
     }
-    saw_node && saw_marker
+    saw_node && saw_marker && saw_library
 }
 
 /// [`embedded_node_cache_is_ready`], and no power cut damaged it.
@@ -1432,12 +1490,18 @@ fn embedded_node_file_is_ready(path: &Path, manifest: &Manifest) -> bool {
 
 /// Where this payload's embedded Node extracts to, keyed by content so two
 /// binaries carrying the same Node share one extraction.
+///
+/// A library beside it is part of that content. Machines can share a cache, and an image can
+/// get the library later: the Node beside ours is never started where the system has one.
 fn node_cache_dir(base: &Path, m: &Manifest) -> PathBuf {
-    base.join(unpacked::COMPILED_NODES).join(format!(
-        "{}-{}",
-        m.node_version,
-        short_key(&m.node_sha256)
-    ))
+    let key = match libatomic::for_node(m) {
+        Some(library) => blake3::hash(&[m.node_sha256.as_bytes(), library].concat())
+            .to_hex()
+            .to_string(),
+        None => m.node_sha256.clone(),
+    };
+    base.join(unpacked::COMPILED_NODES)
+        .join(format!("{}-{}", m.node_version, short_key(&key)))
 }
 
 /// Where this payload's app files extract to, keyed the same way.
@@ -1641,6 +1705,15 @@ fn acquire_embedded_node(
         .inspect_err(discard)?;
     phase("      node: decompressed + written");
     set_executable(&tmp_bin).inspect_err(discard)?;
+    if let Some(library) = libatomic::for_node(m) {
+        fs::write(tmp.join(libatomic::NAME), library)
+            .context("writing the library that the embedded Node needs")
+            .inspect_err(discard)?;
+    }
+    // Before others find it, because they would start it without a look.
+    if cfg!(target_os = "linux") {
+        explain_if_node_cannot_start(&tmp_bin).inspect_err(discard)?;
+    }
 
     // Windows doesn't rename a directory that is open.
     drop(held);
@@ -1648,36 +1721,18 @@ fn acquire_embedded_node(
         embedded_node_cache_is_ready(m, dir)
     })?;
     phase("      node: published");
-    explain_if_node_cannot_start(&node_bin)?;
     Ok(node_bin)
 }
 
-/// Turn a dynamic-linker failure into something the reader can act on.
+/// Turn a failure of the system's loader into something the reader can act on.
 ///
-/// The artifact carries its own Node, so nothing about it needs installing —
-/// except that Node itself links a handful of system libraries, and a minimal
-/// container image can lack one. On Linux the usual absentee is `libatomic`, and
-/// what the user sees without this is the linker's own line, which names a
-/// filename and says nothing about nub, the binary they ran, or the fix.
+/// The program brings its own Node, so nothing about it needs installing, except that Node
+/// links a few libraries of the system and a small image can lack one. The loader's line
+/// names a file and says nothing about what to do.
 ///
-/// Only on the COLD path. It cannot be done on the warm path at all: the launcher
-/// execs Node with inherited stdio, so the child's failure text goes straight to
-/// the terminal and is never seen here.
-///
-/// This spawn is the LARGEST single phase of a cold embed start — measured at
-/// 1059-1276 ms on macOS, four to seven times the decompression above — and it is
-/// still nearly free, for a reason worth writing down because the raw number says
-/// the opposite. What it pays for is the FIRST execution of a newly written,
-/// ad-hoc-signed ~107 MB Mach-O, which macOS validates once and then caches: a
-/// standalone control on a freshly copied and re-signed 145 MB `node` measured
-/// 1.52 s on the first exec and 0.02 s on each of the next three. The launcher's
-/// own exec follows immediately and would pay that validation itself if this
-/// did not. So the net cost here is the second spawn, ~20 ms — not the second
-/// that a phase trace attributes to it.
-///
-/// An earlier version of this comment claimed the decompression dominates and the
-/// spawn "is not measurable". Both halves are false on macOS, and the sentence
-/// sent one investigation looking for a regression that was never here.
+/// Only before a Node is unpacked for good. Every other start turns into that Node, and what
+/// the loader says then is never seen here. So a Node that fails this isn't kept, and each
+/// start of the program gives the same answer.
 fn explain_if_node_cannot_start(node_bin: &Path) -> Result<()> {
     let mut probe = Command::new(node_bin);
     probe.arg("--version");
@@ -1916,6 +1971,10 @@ fn official_node_for_manifest(base: &Path, manifest: &Manifest) -> Option<PathBu
     // ICU the MACHINE happened to have, so a trimmed payload never dedups: it is
     // the one case where the embedded bytes are the point.
     if !manifest.node_icu.is_empty() {
+        return None;
+    }
+    // An official Node looks for its libraries only where the system has them.
+    if libatomic::for_node(manifest).is_some() {
         return None;
     }
     node_stores(base).into_iter().find_map(|store| {
@@ -3885,6 +3944,8 @@ mod tests {
             node_size: b"node".len() as u64,
             node_frames: Vec::new(),
             node_icu: String::new(),
+            node_brings_libatomic: false,
+            unpacks_for_node: false,
             app_compressed: false,
             app_sha256: "app-cache-key".to_string(),
             app_dirs: Vec::new(),

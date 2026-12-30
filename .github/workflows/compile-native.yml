@@ -24,6 +24,7 @@ on:
       - 'tests/compile-metadata/**'
       - 'tests/compile-hide-console/**'
       - 'tests/compile-signing/**'
+      - 'tests/compile-stock-linux/**'
       - 'tests/lib/**'
       - 'scripts/elf-needs.mts'
       - 'scripts/pe-imports.mts'
@@ -50,6 +51,7 @@ on:
       - 'tests/compile-metadata/**'
       - 'tests/compile-hide-console/**'
       - 'tests/compile-signing/**'
+      - 'tests/compile-stock-linux/**'
       - 'tests/lib/**'
       - 'scripts/elf-needs.mts'
       - 'scripts/pe-imports.mts'
@@ -155,6 +157,10 @@ jobs:
           set -euo pipefail
           node scripts/elf-needs.mts target/release/nub crates/nub-launcher/target/release/nub-launcher runtime/addons
           docker run --rm -v "$PWD/target/release:/nub:ro" almalinux:8 /nub/nub --version
+      - name: Compiled programs start on stock Linux images
+        if: runner.os == 'Linux'
+        shell: bash
+        run: tests/compile-stock-linux/run.sh target/release/nub crates/nub-launcher/target/release/nub-launcher
       # The check release.yml makes, for both architectures. The runners have the Visual C++
       # redistributable, so no test here notices a file that needs it.
       - name: Check that no file needs the Visual C++ redistributable
