@@ -472,6 +472,18 @@ mod tests {
             ("require(ok ? `./l${x}` : other)", Some("lib/l*")),
             ("const load = require; load('./' + name)", Some("lib/*")),
             (
+                "const load = get(); function get() { return require; } load('./' + name)",
+                Some("lib/*"),
+            ),
+            (
+                "const get = () => require; get()('./' + name)",
+                Some("lib/*"),
+            ),
+            (
+                "let get = () => require; get = other; get()('./' + name)",
+                None,
+            ),
+            (
                 "const { createRequire } = require('module');\n\
                  const load = createRequire(__filename); load.resolve('./loader.js')",
                 Some("lib/loader.js"),
