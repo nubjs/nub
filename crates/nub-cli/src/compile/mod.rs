@@ -799,11 +799,16 @@ fn build(
     } else {
         // One compressor per thread, reused across the files it takes, and always the
         // one-shot call. `zstd::encode_all` is the STREAMING encoder: it cannot see the
-        // input's length, so at level 19 every call sets up tables for the largest one,
+        // input's length, so at a high level every call sets up tables for the largest one,
         // tens of megabytes, and a package shipped as files paid that once per file.
-        app_files
-            .into_par_iter()
-            .map_init(zstd::bulk::Compressor::default, |compressor, file| {
+        //
+        // The largest first, so that no thread starts on one when the others are done.
+        let mut queue: Vec<_> = app_files.into_iter().enumerate().collect();
+        queue.sort_by_key(|(_, file)| std::cmp::Reverse(file.bytes.len()));
+        let mut packed = queue
+            .into_iter()
+            .par_bridge()
+            .map_init(zstd::bulk::Compressor::default, |compressor, (at, file)| {
                 // The length the LAUNCHER will find on disk, so it is read before
                 // anything below can compress or move these bytes.
                 let plain_size = file.bytes.len() as u64;
@@ -824,21 +829,24 @@ fn build(
                     let level = if has_code_cache && file.name == code_cache::PACK_NAME {
                         1
                     } else {
-                        19
+                        APP_LEVEL
                     };
                     compressor
                         .set_compression_level(level)
                         .and_then(|()| compressor.compress(&file.bytes))
                         .with_context(|| format!("zstd-compressing {}", file.name))?
                 };
-                Ok::<_, anyhow::Error>(nub_core::compile::AppFile {
+                let file = nub_core::compile::AppFile {
                     name: file.name,
                     plain_size: Some(plain_size),
                     bytes,
                     executable: file.executable,
-                })
+                };
+                Ok::<_, anyhow::Error>((at, file))
             })
-            .collect::<Result<_>>()?
+            .collect::<Result<Vec<_>>>()?;
+        packed.sort_by_key(|(at, _)| *at);
+        packed.into_iter().map(|(_, file)| file).collect()
     };
 
     // 4. Manifest + payload.
@@ -4380,14 +4388,17 @@ fn run_ok(program: impl AsRef<std::ffi::OsStr>, args: &[&std::ffi::OsStr]) -> bo
         .unwrap_or(false)
 }
 
-/// Brotli at the maximum quality, for an inline payload's chunks.
-///
-/// Quality 11 with a 24-bit window, matching what the zstd-19 it replaces is
-/// reaching for: this runs once per build on a few tens of kilobytes, and the bytes
-/// it produces are shipped to every user of the artifact.
+/// The zstd level of a payload's files. Level 19, which Node gets, takes up to a third longer
+/// and makes an executable at most 0.6% smaller, and no cache keeps its result for the next
+/// build. Level 17 is faster still, and makes a `--smol` one with large addons or data files 2%
+/// to 14% larger.
+const APP_LEVEL: i32 = 18;
+
+/// Brotli, for an inline payload's chunks. Quality 11 makes an executable at most 1.5%
+/// smaller and takes 1.5 seconds for a chunk of 1 MB, where this takes 0.1.
 fn brotli_encode(bytes: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::new();
-    let mut reader = brotli::CompressorReader::new(bytes, 4096, 11, 24);
+    let mut reader = brotli::CompressorReader::new(bytes, 4096, 9, 24);
     std::io::copy(&mut reader, &mut out).context("brotli-compressing an inline payload chunk")?;
     Ok(out)
 }

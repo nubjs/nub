@@ -3331,7 +3331,8 @@ fn a_compiled_program_is_told_which_files_its_require_will_not_find() {
 }
 
 /// `words` reads a file it ships, and which kind of file that is makes no difference.
-/// `site` tells where it is, for the program to serve its files from.
+/// `site` tells where it is, for the program to serve its files from. `rules` also imports
+/// what it is told to, which a bundle can't hold, and a package that ships as files can.
 #[cfg(feature = "compile")]
 #[test]
 fn a_compiled_package_finds_the_files_it_ships() {
@@ -3365,6 +3366,22 @@ fn a_compiled_package_finds_the_files_it_ships() {
             "module.exports = () => require('words')();\n",
         ),
         (
+            "node_modules/rules/package.json",
+            r#"{"name":"rules","version":"1.0.0"}"#,
+        ),
+        (
+            "node_modules/rules/index.js",
+            "const { join } = require('path');\nexports.load = (name) =>\n  \
+             import(name.replace('own:', 'data:text/javascript,'));\n\
+             exports.all = () => require('fs').readdirSync(join(__dirname, 'all')).join();\n",
+        ),
+        ("node_modules/rules/all/semi.js", "module.exports = 1;\n"),
+        (
+            "imports.mjs",
+            "import rules from 'rules';\nconst own = await rules.load('own:export default 1');\n\
+             console.log(rules.all(), own.default);\n",
+        ),
+        (
             "reads.mjs",
             "import words from 'words';\nconsole.log(words());\n",
         ),
@@ -3381,6 +3398,7 @@ fn a_compiled_package_finds_the_files_it_ships() {
     for (entry, flags, expected) in [
         ("reads.mjs", &[][..], "hello"),
         ("tells.mjs", &[], "p {}"),
+        ("imports.mjs", &[], "semi.js 1"),
         ("closure.mjs", &["--unbundled", "host"], "hello"),
     ] {
         assert_compiled_prints_what_node_prints(entry, &files, entry, flags, expected);
