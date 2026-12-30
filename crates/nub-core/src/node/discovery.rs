@@ -2372,13 +2372,21 @@ pub fn accepted_env_flags(
         return None;
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    remember_accepted_env_flags(node_path, version, &String::from_utf8_lossy(&output.stdout))
+}
+
+/// Keep `listed`, the `process.allowedNodeEnvironmentFlags` that this Node gave to a caller
+/// who had to start it anyway, as [`accepted_env_flags`]' answer. `None` for an empty list.
+pub fn remember_accepted_env_flags(
+    node_path: &Path,
+    version: &NodeVersion,
+    listed: &str,
+) -> Option<std::collections::BTreeSet<String>> {
     let flags: std::collections::BTreeSet<String> =
-        stdout.split_whitespace().map(str::to_string).collect();
+        listed.split_whitespace().map(str::to_string).collect();
     if flags.is_empty() {
         return None;
     }
-
     write_env_flags_cache(node_path, version, &flags);
     Some(flags)
 }
