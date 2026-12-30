@@ -188,6 +188,13 @@ pub struct Manifest {
     /// the launcher falls back to the digest then, so old artifacts keep working.
     #[serde(default)]
     pub node_size: u64,
+    /// The length in the payload of each zstd frame that holds a part of the embedded
+    /// Node, in the order of the parts. The launcher unpacks the frames side by side,
+    /// and to find them itself it would first have to read through the whole blob.
+    ///
+    /// Empty for `smol`, and in a payload from before this field: its blob is one frame.
+    #[serde(default)]
+    pub node_frames: Vec<u64>,
     /// The locales `--icu` kept in the embedded Node, comma-joined. Empty means the
     /// Node is the official one, untrimmed — which is the default, and what every
     /// manifest written before this field existed describes.
@@ -1030,6 +1037,7 @@ mod tests {
             node_sha256: "abc123".into(),
             node_blake3: String::new(),
             node_size: 0,
+            node_frames: Vec::new(),
             node_icu: String::new(),
             app_compressed: false,
             app_sha256: "def456".into(),
@@ -1064,6 +1072,7 @@ mod tests {
             node_sha256: "abc123".into(),
             node_blake3: String::new(),
             node_size: 0,
+            node_frames: Vec::new(),
             node_icu: String::new(),
             app_compressed: false,
             app_sha256: "def456".into(),
@@ -1124,6 +1133,7 @@ mod tests {
             node_sha256: String::new(),
             node_blake3: String::new(),
             node_size: 0,
+            node_frames: Vec::new(),
             node_icu: String::new(),
             app_compressed: false,
             app_sha256: "aa".into(),

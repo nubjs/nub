@@ -123,6 +123,14 @@ The remaining steps describe a launcher artifact. The cache is chosen before any
 
 Cache selection validates the properties it relies on before using extracted files, including ownership or access control. It checks for an executable mount where supported only when Node will run from that cache. This protects the launcher's cache handoff from other principals; it is not a sandbox, and code running as the same user can modify user-owned files.
 
+### Unpacking Node
+
+Node is about 120 MB, so its unpacking decides how long a first start takes. The payload holds it as parts of 8 MiB, each a zstd frame of its own, and [[crates/nub-launcher/src/main.rs#unpack_frames]] unpacks up to four at a time.
+
+One thread needs about 200 ms for all of Node, two on two CPUs 105, and four 60. More threads gain nothing, because the parts are written to the file one after the other: Windows fills the space before a part that comes too early with zeros, and Linux lets one thread at a time write to a file. Each thread holds one part in memory. Smaller parts would need less of it and compress worse, and at this size the executable is 1 MB larger than with Node in one piece.
+
+The manifest records the length of each frame, so that the launcher doesn't have to read through the payload to find them.
+
 ### What a warm start checks
 
 A cache directory loses files one by one when a tool cleans up old ones, and the program must not run from what is left. [[crates/nub-launcher/src/main.rs#app_cache_is_ready]] looks at every unpacked file on each start, and one that doesn't fit is unpacked again.
@@ -149,7 +157,7 @@ The system writes new files out by itself within a minute. Asking for it and wai
 Three cases wait for the disk before the program starts:
 
 - **Without a name for the boot**, as in a container that has no `/proc`, there is nothing to note.
-- **With a memory limit below 256 MiB**, what was written could fill the memory before it is on the disk, and Linux would end the program.
+- **With a memory limit below 256 MiB**, what was written could fill the memory before it is on the disk, and Linux would end the program. Each part of Node is then written out before the next one.
 - **A restored file** can't be covered by a note, whose new date would also cover what the program wrote before. The same goes for a Node that is put into Nub's own store, where others start from it that know nothing of the note.
 
 The boot is named by `/proc/sys/kernel/random/boot_id` on Linux, by `kern.bootsessionuuid` on macOS, and on Windows by the time at which the computer started. The note is next to the directory because launchers of earlier versions refuse a Node with another file beside it.

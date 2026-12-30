@@ -669,6 +669,7 @@ pub fn run(mut opts: CompileOptions) -> Result<i32> {
         node_sha256: node.sha256,
         node_blake3: node.blake3,
         node_size: node.size,
+        node_frames: node.frames,
         node_icu: node.icu,
         app_compressed: !inline_app,
         app_sha256: app_sha,
@@ -2776,6 +2777,8 @@ struct EmbeddedNode {
     blake3: String,
     /// Length of the same bytes — the launcher's warm-start check.
     size: u64,
+    /// See [`Manifest::node_frames`].
+    frames: Vec<u64>,
     /// The Node LICENSE, compressed or plain to match `blob`.
     license: Vec<u8>,
     /// The locales `--icu` kept, comma-joined, or empty for an untrimmed Node.
@@ -2829,6 +2832,7 @@ fn build_node_blob(
         return Ok(EmbeddedNode {
             path: Some(node_bin),
             size: bytes.len() as u64,
+            frames: Vec::new(),
             blob: bytes,
             sha256: sha,
             blake3: b3,
@@ -2836,10 +2840,11 @@ fn build_node_blob(
             icu: icu.map(|l| l.join(",")).unwrap_or_default(),
         });
     }
+    // The name says how it was compressed, since an earlier nub left other ones there.
     let cached = cache_root
         .join("compile-node-blob")
-        .join(format!("{sha}.zst"));
-    let blob = compressed_node(&cached, &bytes)?;
+        .join(format!("{sha}.{}m.zst", NODE_PART >> 20));
+    let (blob, frames) = compressed_node(&cached, &bytes)?;
     let license = zstd::encode_all(&license[..], 19).context("zstd-19 compressing Node LICENSE")?;
     Ok(EmbeddedNode {
         path: Some(node_bin),
@@ -2847,17 +2852,19 @@ fn build_node_blob(
         sha256: sha,
         blake3: b3,
         size: bytes.len() as u64,
+        frames,
         license,
         icu: icu.map(|l| l.join(",")).unwrap_or_default(),
     })
 }
 
-/// The Node in `bytes`, compressed, from `cached` if an earlier compile left it there.
-fn compressed_node(cached: &Path, bytes: &[u8]) -> Result<Vec<u8>> {
+/// The Node in `bytes`, compressed, and the length of each frame in it, from `cached` if
+/// an earlier compile left it there.
+fn compressed_node(cached: &Path, bytes: &[u8]) -> Result<(Vec<u8>, Vec<u64>)> {
     if let Ok(blob) = std::fs::read(cached)
-        && !blob.is_empty()
+        && let Some(frames) = frame_lengths(&blob)
     {
-        return Ok(blob);
+        return Ok((blob, frames));
     }
     // Only on a cache MISS, which is the slow path. Worth a line of its own
     // rather than a phase alone, because it names WHY this build is slower
@@ -2867,6 +2874,7 @@ fn compressed_node(cached: &Path, bytes: &[u8]) -> Result<Vec<u8>> {
         bytes.len() as f64 / 1_000_000.0
     ));
     let blob = compress_node(bytes).context("zstd-19 compressing Node")?;
+    let frames = frame_lengths(&blob).context("the compressed Node has no whole frames")?;
     // Through a temporary file that is on the disk before it gets the name, so that
     // neither a killed compile nor a power cut leaves a part of it to the next one.
     if let Some(dir) = cached.parent() {
@@ -2877,18 +2885,33 @@ fn compressed_node(cached: &Path, bytes: &[u8]) -> Result<Vec<u8>> {
             let _ = std::fs::remove_file(&tmp);
         }
     }
-    Ok(blob)
+    Ok((blob, frames))
 }
 
-/// Zstd-19 over the whole Node binary, across every core. The frame does not depend on
-/// how many workers wrote it, so two machines still produce the same artifact.
+/// How much of Node each zstd frame holds. The launcher unpacks one frame per thread at a
+/// time and keeps what it holds in memory meanwhile. Smaller parts compress worse.
+const NODE_PART: usize = 8 << 20;
+
+/// Zstd-19 over the Node binary in parts of [`NODE_PART`], each a frame of its own. The
+/// result does not depend on how many threads there are, so two machines still produce the
+/// same artifact.
 fn compress_node(bytes: &[u8]) -> std::io::Result<Vec<u8>> {
-    let workers = std::thread::available_parallelism().map_or(1, usize::from);
-    let mut encoder = zstd::stream::Encoder::new(Vec::new(), 19)?;
-    encoder.multithread(workers as u32)?;
-    encoder.set_pledged_src_size(Some(bytes.len() as u64))?;
-    std::io::Write::write_all(&mut encoder, bytes)?;
-    encoder.finish()
+    let frames: Vec<Vec<u8>> = bytes
+        .par_chunks(NODE_PART)
+        .map(|part| zstd::bulk::compress(part, 19))
+        .collect::<std::io::Result<_>>()?;
+    Ok(frames.concat())
+}
+
+/// The length of each zstd frame in `blob`, or `None` unless it is made of whole ones.
+fn frame_lengths(mut blob: &[u8]) -> Option<Vec<u64>> {
+    let mut lengths = Vec::new();
+    while !blob.is_empty() {
+        let length = zstd::zstd_safe::find_frame_compressed_size(blob).ok()?;
+        blob = blob.get(length..)?;
+        lengths.push(length as u64);
+    }
+    (!lengths.is_empty()).then_some(lengths)
 }
 
 /// The store root a target's Node is provisioned into. A NON-host Node must not
@@ -4029,21 +4052,22 @@ mod tests {
     #[test]
     fn a_compressed_node_that_lost_its_content_is_made_again() {
         let cached = fresh_dir("node-blob").join("kept").join("node.zst");
-        for before in [None, Some("")] {
+        let other = zstd::bulk::compress(b"the next compile takes it", 1).unwrap();
+        for before in [None, Some(&b""[..]), Some(&other[..other.len() - 1])] {
             if let Some(content) = before {
                 fs::write(&cached, content).unwrap();
             }
-            let blob = compressed_node(&cached, b"node").unwrap();
+            let (blob, frames) = compressed_node(&cached, b"node").unwrap();
             assert_eq!(zstd::decode_all(&blob[..]).unwrap(), b"node");
+            assert_eq!(frames, [blob.len() as u64]);
             assert_eq!(
                 fs::read(&cached).unwrap(),
                 blob,
                 "kept, before it: {before:?}"
             );
         }
-        fs::write(&cached, "the next compile takes it").unwrap();
-        let blob = compressed_node(&cached, b"node").unwrap();
-        assert_eq!(blob, b"the next compile takes it");
+        fs::write(&cached, &other).unwrap();
+        assert_eq!(compressed_node(&cached, b"node").unwrap().0, other);
         let _ = fs::remove_dir_all(cached.ancestors().nth(2).unwrap());
     }
 
@@ -4977,6 +5001,7 @@ mod tests {
             node_sha256: "node".into(),
             node_blake3: String::new(),
             node_size: 0,
+            node_frames: Vec::new(),
             node_icu: String::new(),
             app_compressed: false,
             app_sha256: "app".into(),
