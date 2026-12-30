@@ -43,7 +43,7 @@ fn tmp(tag: &str) -> PathBuf {
 fn shim_link(dir: &Path, name: &str) -> PathBuf {
     let link = dir.join(format!("{name}.exe"));
     if std::fs::hard_link(scratch::nub_binary(), &link).is_err() {
-        std::fs::copy(scratch::nub_binary(), &link).unwrap();
+        nub_core::test_support::copy_executable(&scratch::nub_binary(), &link);
     }
     link
 }

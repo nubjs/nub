@@ -4088,23 +4088,7 @@ fn make_compile_test_node_alias(source: &Path, work: &Path) -> PathBuf {
     if std::fs::hard_link(source, &destination).is_ok() {
         return destination;
     }
-    std::fs::copy(source, &destination).unwrap_or_else(|error| {
-        panic!(
-            "copying explicit fork Node {} to {}: {error}",
-            source.display(),
-            destination.display()
-        )
-    });
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(source)
-            .expect("read explicit fork Node permissions")
-            .permissions()
-            .mode();
-        std::fs::set_permissions(&destination, std::fs::Permissions::from_mode(mode))
-            .expect("preserve explicit fork Node executable permissions");
-    }
+    nub_core::test_support::copy_executable(source, &destination);
     destination
 }
 
@@ -12215,7 +12199,7 @@ fn nubx_help_and_version_do_not_error_on_missing_bin() {
     #[cfg(unix)]
     std::os::unix::fs::symlink(scratch::nub_binary(), &nubx).expect("symlink nub → nubx");
     #[cfg(windows)]
-    std::fs::copy(scratch::nub_binary(), &nubx).expect("copy nub → nubx");
+    nub_core::test_support::copy_executable(&scratch::nub_binary(), &nubx);
 
     for flag in ["-h", "--help"] {
         let help = scratch::command(&nubx)
@@ -12309,7 +12293,7 @@ fn nubx_alias() -> (PathBuf, PathBuf) {
     #[cfg(unix)]
     std::os::unix::fs::symlink(scratch::nub_binary(), &nubx).expect("symlink nub → nubx");
     #[cfg(windows)]
-    std::fs::copy(scratch::nub_binary(), &nubx).expect("copy nub → nubx");
+    nub_core::test_support::copy_executable(&scratch::nub_binary(), &nubx);
     (nubx, dir)
 }
 
@@ -13729,7 +13713,7 @@ fn compat_launch_does_not_opt_out_a_nested_nub_invocation() {
     std::fs::create_dir_all(&persistent_dir).unwrap();
     let persistent_node = persistent_dir.join("node");
     if std::fs::hard_link(scratch::nub_binary(), &persistent_node).is_err() {
-        std::fs::copy(scratch::nub_binary(), &persistent_node).expect("copy nub → node");
+        nub_core::test_support::copy_executable(&scratch::nub_binary(), &persistent_node);
     }
 
     let proj = dir.join("proj");

@@ -110,8 +110,8 @@ fn make_selfowned_install(root: &Path) -> PathBuf {
     let install = root.join(".nub");
     let bin = install.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    std::fs::copy(scratch::nub_binary(), bin.join("nub.exe")).unwrap();
-    std::fs::copy(scratch::nub_binary(), bin.join("nubx.exe")).unwrap();
+    nub_core::test_support::copy_executable(&scratch::nub_binary(), &bin.join("nub.exe"));
+    nub_core::test_support::copy_executable(&scratch::nub_binary(), &bin.join("nubx.exe"));
     for name in sidecar_names() {
         std::fs::write(bin.join(name), STALE_SIDECAR_BYTES).unwrap();
     }
@@ -311,7 +311,7 @@ fn npm_upgrade_starts_the_npm_on_path_with_the_range_as_typed() {
     for dir in [&bin, &tools, &project] {
         std::fs::create_dir_all(dir).unwrap();
     }
-    std::fs::copy(scratch::nub_binary(), bin.join("nub.exe")).unwrap();
+    nub_core::test_support::copy_executable(&scratch::nub_binary(), &bin.join("nub.exe"));
     // The project's two are never started. One has the name of the npm on `PATH`, the
     // other has a name that `PATH` can't answer for.
     for npm in [
@@ -383,7 +383,7 @@ fn cmd_runs_and_upgrades_the_nub_that_npm_installed() {
         assert!(built.success(), "{} did not compile", source.display());
     };
     let binary = platform.join(r"bin\nub.exe");
-    std::fs::copy(scratch::nub_binary(), &binary).unwrap();
+    nub_core::test_support::copy_executable(&scratch::nub_binary(), &binary);
     compile(
         &repo.join("crates/nub-alias/src/main.rs"),
         &platform.join(r"alias\nub-alias.exe"),

@@ -125,7 +125,7 @@ fn launches(dir: &Path) -> Vec<(&'static str, Command)> {
     };
     let bin = dir.join(format!("node_modules/@nubjs/nub-win32-{arch}/bin"));
     std::fs::create_dir_all(&bin).unwrap();
-    std::fs::copy(scratch::nub_binary(), bin.join("nub.exe")).unwrap();
+    nub_core::test_support::copy_executable(&scratch::nub_binary(), &bin.join("nub.exe"));
     let built = scratch::command("rustc")
         .args(["--edition", "2024", "-o"])
         .arg(bin.join("nubx.exe"))

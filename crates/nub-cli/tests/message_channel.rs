@@ -117,7 +117,7 @@ fn a_program_has_the_message_channel_and_the_pipe_that_nub_was_given() {
         // As in the release zip, the alias finds `nub.exe` beside it.
         let release = scratch::dir().join("release");
         std::fs::create_dir_all(&release).unwrap();
-        std::fs::copy(&nub, release.join("nub.exe")).unwrap();
+        nub_core::test_support::copy_executable(&nub, &release.join("nub.exe"));
         let nubx = release.join("nubx.exe");
         let alias = concat!(env!("CARGO_MANIFEST_DIR"), "/../nub-alias/src/main.rs");
         let built = scratch::command("rustc")

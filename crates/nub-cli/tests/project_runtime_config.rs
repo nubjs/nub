@@ -120,7 +120,7 @@ impl Fixture {
         std::os::unix::fs::symlink(scratch::nub_binary(), &node).unwrap();
         #[cfg(windows)]
         if std::fs::hard_link(scratch::nub_binary(), &node).is_err() {
-            std::fs::copy(scratch::nub_binary(), &node).unwrap();
+            nub_core::test_support::copy_executable(&scratch::nub_binary(), &node);
         }
         #[cfg(unix)]
         let nubx = {
@@ -2076,7 +2076,7 @@ process.exit(child.status ?? 1);
     std::fs::create_dir_all(&shim_dir).unwrap();
     let shim_node = shim_dir.join(format!("node{}", std::env::consts::EXE_SUFFIX));
     if std::fs::hard_link(scratch::nub_binary(), &shim_node).is_err() {
-        std::fs::copy(scratch::nub_binary(), &shim_node).unwrap();
+        nub_core::test_support::copy_executable(&scratch::nub_binary(), &shim_node);
     }
 
     let command = |program: &Path| {
@@ -2351,7 +2351,7 @@ fn a_relative_node_executable_anchors_to_its_config_file() {
     std::os::unix::fs::symlink(&fixture.node, &linked).unwrap();
     #[cfg(windows)]
     if std::fs::hard_link(&fixture.node, &linked).is_err() {
-        std::fs::copy(&fixture.node, &linked).unwrap();
+        nub_core::test_support::copy_executable(&fixture.node, &linked);
     }
     fixture.write_config("./tools/node");
 
@@ -2378,7 +2378,7 @@ fn a_relative_node_executable_anchors_to_its_config_file() {
     std::os::unix::fs::symlink(&fixture.node, &nested_node).unwrap();
     #[cfg(windows)]
     if std::fs::hard_link(&fixture.node, &nested_node).is_err() {
-        std::fs::copy(&fixture.node, &nested_node).unwrap();
+        nub_core::test_support::copy_executable(&fixture.node, &nested_node);
     }
     fixture.write_config(&NodeExecutableFixture::print_command(&format!(
         "./node{}",

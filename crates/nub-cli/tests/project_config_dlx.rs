@@ -8,7 +8,7 @@ fn nubx_alias(root: &Path) -> PathBuf {
     #[cfg(unix)]
     std::os::unix::fs::symlink(scratch::nub_binary(), &alias).unwrap();
     #[cfg(windows)]
-    std::fs::copy(scratch::nub_binary(), &alias).unwrap();
+    nub_core::test_support::copy_executable(&scratch::nub_binary(), &alias);
     alias
 }
 
