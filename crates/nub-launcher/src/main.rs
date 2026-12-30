@@ -1624,16 +1624,14 @@ fn acquire_embedded_node(
     if embedded_node_is_usable(m, &node_cache) {
         return Ok(node_bin);
     }
-    let tmp = base.join(unpacked::staging_name(unpacked::COMPILED_NODES));
-    let _ = fs::remove_dir_all(&tmp);
-    create_staging_dir(&tmp)?;
+    let (tmp, held) = new_staging_dir(base, unpacked::COMPILED_NODES)?;
     let tmp_bin = tmp.join(node_exe_name());
     // Sub-phases, because acquiring the Node is ~90% of a cold start and this was
     // one opaque span — which is what stopped an investigation into where that
     // second goes. Free unless __NUB_LAUNCHER_TIMING is set.
     phase("      node: staging ready");
     // A failure here is most often a full disk, so the partial ~100 MB Node goes
-    // now rather than waiting out the orphan sweep's age limit.
+    // now rather than with the next cleanup.
     let discard = |_: &anyhow::Error| {
         let _ = fs::remove_dir_all(&tmp);
     };
@@ -1644,6 +1642,8 @@ fn acquire_embedded_node(
     phase("      node: decompressed + written");
     set_executable(&tmp_bin).inspect_err(discard)?;
 
+    // Windows doesn't rename a directory that is open.
+    drop(held);
     publish_cache_dir(&tmp, &node_cache, Flush::Noted, |dir| {
         embedded_node_cache_is_ready(m, dir)
     })?;
@@ -2597,11 +2597,9 @@ fn ensure_app(view: &PayloadView<'_>, base: &Path) -> Result<PathBuf> {
         return Ok(app_dir);
     }
 
-    let tmp = base.join(unpacked::staging_name(unpacked::COMPILED_APPS));
-    let _ = fs::remove_dir_all(&tmp);
-    create_staging_dir(&tmp)?;
-    // A partial tree goes now rather than waiting out the orphan sweep's age
-    // limit; `publish_cache_dir` owns the staging directory from here on.
+    let (tmp, held) = new_staging_dir(base, unpacked::COMPILED_APPS)?;
+    // A partial tree goes now rather than with the next cleanup; `publish_cache_dir`
+    // owns the staging directory from here on.
     extract_app_files(view, &view.app_files, &tmp)
         .and_then(|()| match app_cache_matches_payload(view, &tmp) {
             true => Ok(()),
@@ -2610,6 +2608,7 @@ fn ensure_app(view: &PayloadView<'_>, base: &Path) -> Result<PathBuf> {
         .inspect_err(|_| {
             let _ = fs::remove_dir_all(&tmp);
         })?;
+    drop(held);
     publish_cache_dir(&tmp, &app_dir, Flush::Noted, |dir| {
         app_cache_is_ready(view, dir)
     })?;
@@ -2632,8 +2631,7 @@ fn restore_app_files(view: &PayloadView<'_>, base: &Path, app_dir: &Path) -> Res
     };
     phase_with(|| format!("  writing {} files again", damaged.len()));
 
-    let tmp = base.join(unpacked::staging_name(unpacked::COMPILED_APPS));
-    create_staging_dir(&tmp)?;
+    let (tmp, _held) = new_staging_dir(base, unpacked::COMPILED_APPS)?;
     // They are written out first. A note with a new date would also cover what the program
     // wrote before now.
     let restored = extract_app_files(view, damaged.iter().copied(), &tmp)
@@ -2672,6 +2670,15 @@ fn move_app_files(
         })?;
     }
     Ok(true)
+}
+
+/// A new directory in the cache to unpack into. While the handle is open, no cleanup takes it
+/// for what an interrupted start left behind.
+fn new_staging_dir(base: &Path, owner: &str) -> Result<(PathBuf, Option<fs::File>)> {
+    let tmp = base.join(unpacked::staging_name(owner));
+    create_staging_dir(&tmp)?;
+    let held = unpacked::hold(&tmp);
+    Ok((tmp, held))
 }
 
 /// Wait while another start unpacks what belongs at `cache_dir`. A machine that starts a
@@ -4703,6 +4710,19 @@ mod tests {
         });
         drop(turn);
         assert!(app.join("first").exists(), "it unpacked its own");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_folder_is_a_leftover_once_nobody_unpacks_into_it() {
+        let base = fresh_cache_dir("leftover");
+        let (tmp, held) = new_staging_dir(&base, unpacked::COMPILED_NODES).unwrap();
+        for (held, stays) in [(held, true), (None, false)] {
+            unpacked::set_age(&tmp, Duration::from_secs(60 * 60));
+            unpacked::clean_compiled(&base, &[]);
+            assert_eq!(tmp.exists(), stays);
+            drop(held);
+        }
         let _ = fs::remove_dir_all(&base);
     }
 
