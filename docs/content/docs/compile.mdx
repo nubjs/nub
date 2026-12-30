@@ -610,6 +610,15 @@ nub compile app.ts --platform linux-x64     # → ./app, from a Mac
 nub compile app.ts --platform win32-x64     # → ./app.exe
 ```
 
+Repeat the flag to build for several platforms. Each file gets its platform's name:
+
+```bash
+nub compile app.ts --platform linux-x64 --platform win32-x64
+# → ./app-linux-x64, ./app-win32-x64.exe
+```
+
+The builds run in order and stop at the first failure. Files that are already finished stay.
+
 Accepted values:
 
 ```
@@ -815,6 +824,8 @@ Write a report describing what went into the bundle:
 ```bash
 nub compile app.ts --metafile report.json
 ```
+
+With several platforms there is one report for each, such as `report-linux-x64.json`.
 
 The report is JSON in [esbuild's metafile schema](https://esbuild.github.io/api/#metafile), so it opens in the tools already written for that format — esbuild's own `analyzeMetafile`, esbuild-visualizer, bundle-buddy. It has two keys: `inputs`, every module the bundler read with its source length, module format and imports; and `outputs`, every file the bundler emitted with its size and how many bytes each input contributed to it.
 

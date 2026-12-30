@@ -441,11 +441,11 @@ pub fn report(left_out: &BTreeSet<Absent>) {
             .or_default()
             .insert(record.subject());
     }
-    super::note("note: left out optional imports that are not installed:");
+    let mut lines = vec!["note: left out optional imports that are not installed:".to_string()];
     for (owner, subjects) in by_owner {
         let shown: Vec<&str> = subjects.iter().copied().take(MAX).collect();
         let more = subjects.len() - shown.len();
-        super::note(&format!(
+        lines.push(format!(
             "  {}{} (imported by {owner})",
             shown.join(", "),
             if more == 0 {
@@ -455,4 +455,5 @@ pub fn report(left_out: &BTreeSet<Absent>) {
             }
         ));
     }
+    super::note(&lines.join("\n"));
 }

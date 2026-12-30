@@ -15448,6 +15448,77 @@ fn yaml_alias_reuse_within_the_budget_still_loads() {
     );
 }
 
+/// The launcher given here is this machine's, so it can't make the second platform's
+/// executable: a failure that needs no network and no second Node.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compile_for_several_platforms_stops_at_the_first_failure_and_keeps_what_is_finished() {
+    let runtime = compile_test_runtime();
+    let dir = unique_test_cache();
+    let cache = dir.join("cache");
+    std::fs::create_dir_all(&cache).unwrap();
+    std::fs::write(dir.join("app.ts"), "console.log(process.platform);\n").unwrap();
+    let host = nub_core::compile::TargetPlatform::host().unwrap();
+    let (host, exe) = (host.triple(), host.exe_suffix());
+    let other = if cfg!(target_os = "linux") {
+        "darwin-arm64"
+    } else {
+        "linux-x64"
+    };
+    let compile = |platforms: &[&str]| {
+        let output = scratch::nub()
+            .args(["compile", "app.ts", "--smol", "--metafile", "meta.json"])
+            .args(["--target", &runtime.node_target])
+            .args(platforms.iter().flat_map(|name| ["--platform", *name]))
+            .current_dir(&dir)
+            .env("XDG_CACHE_HOME", &cache)
+            .env("__NUB_LAUNCHER_TEMPLATE", &runtime.launcher)
+            .env("NO_COLOR", "1")
+            .output()
+            .expect("spawn nub compile");
+        let mut files: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|file| file.unwrap().file_name().into_string().unwrap())
+            .filter(|name| !matches!(name.as_str(), "app.ts" | "cache"))
+            .collect();
+        files.sort();
+        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+        (output.status.code(), files, stderr)
+    };
+
+    let (code, files, stderr) = compile(&[&host, other, "sunos-sparc"]);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(
+        files.is_empty(),
+        "built before every name was checked: {files:?}"
+    );
+
+    let (code, files, stderr) = compile(&[&host, &host, other, "win32-arm64"]);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert_eq!(
+        files,
+        [format!("app-{host}{exe}"), format!("meta-{host}.json"),],
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("for 3 platforms") && stderr.contains(&format!("stopped at app-{other}")),
+        "{stderr}"
+    );
+    let ran = scratch::command(dir.join(format!("app-{host}{exe}")))
+        .env("XDG_CACHE_HOME", &cache)
+        .output()
+        .expect("run the finished executable");
+    assert!(
+        String::from_utf8_lossy(&ran.stdout).trim() == host.split('-').next().unwrap(),
+        "{ran:?}"
+    );
+
+    let (code, files, stderr) = compile(&[&host, &host]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(files.contains(&format!("app{exe}")), "{files:?}");
+    assert!(files.contains(&"meta.json".to_string()), "{files:?}");
+}
+
 /// A failed compile reports itself, and does not also reach `Termination`.
 ///
 /// The unit tests around `error_lines` and `diagnostic_lines` all stay green if

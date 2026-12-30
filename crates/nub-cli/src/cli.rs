@@ -1186,12 +1186,14 @@ pub enum Command {
         #[usage(long, value_name = "VERSION")]
         target: Option<String>,
 
-        /// Target platform. Default: the host. One of `darwin-arm64`,
+        /// Target platform, repeatable. Default: the host. One of `darwin-arm64`,
         /// `darwin-x64`, `linux-arm64`, `linux-arm64-musl`, `linux-x64`,
         /// `linux-x64-musl`, `win32-arm64`, `win32-x64`. A foreign platform's
-        /// launcher is fetched from this release and cached.
+        /// launcher is fetched from this release and cached. With more than one,
+        /// each file has its platform in its name: `app-linux-x64`,
+        /// `app-win32-x64.exe`.
         #[usage(long, value_name = "PLATFORM")]
-        platform: Option<String>,
+        platform: Vec<String>,
 
         /// Disable minification (default: minify on).
         #[usage(long = "no-minify")]
@@ -1296,7 +1298,8 @@ pub enum Command {
         /// Write a build report to this path, in esbuild's metafile JSON schema:
         /// every module the bundler read, every file it emitted, and what each
         /// module contributed to each. Reads in esbuild's `analyzeMetafile`,
-        /// esbuild-visualizer, and bundle-buddy.
+        /// esbuild-visualizer, and bundle-buddy. With more than one `--platform`,
+        /// each gets its own: `meta-linux-x64.json`.
         #[usage(long, value_name = "PATH")]
         metafile: Option<String>,
 

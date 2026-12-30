@@ -7313,15 +7313,14 @@ fn report_unbundled_packages(packages: &[String]) {
     if unique.is_empty() {
         return;
     }
-    super::note(&format!(
+    let mut lines = vec![format!(
         "Shipping {} package{} unbundled, in {} own installed layout:",
         unique.len(),
         if unique.len() == 1 { "" } else { "s" },
         if unique.len() == 1 { "its" } else { "their" }
-    ));
-    for package in unique {
-        super::note(&format!("  {package}"));
-    }
+    )];
+    lines.extend(unique.iter().map(|package| format!("  {package}")));
+    super::note(&lines.join("\n"));
 }
 
 /// Name every `import()` that `--allow-dynamic-import` let through.

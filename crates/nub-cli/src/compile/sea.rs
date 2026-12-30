@@ -756,12 +756,6 @@ pub fn verify_artifact(
     super::verify_windows_dressing(&image, version_info, hide_console)?;
 
     if !target.is_host() {
-        super::note(&format!(
-            "note: cross-compiled for {} — blob verified statically; the run-it \
-             self-check needs a {} host",
-            target.triple(),
-            target.triple()
-        ));
         return Ok(());
     }
 
