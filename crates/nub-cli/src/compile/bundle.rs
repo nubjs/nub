@@ -76,6 +76,7 @@ use super::one_spelling::OneSpelling;
 use super::own_folder::Found;
 use super::own_programs::{Programs, Started, programs};
 use super::program_path::{ProgramPath, Role, Roles};
+use super::required_modules::RequiredModules;
 use super::scope;
 use super::unbundlable::Reason;
 use super::uri_checks::UriChecks;
@@ -809,6 +810,7 @@ fn bundle_once(
             loads: Arc::clone(&main_file.loads),
         }) as SharedPluginable,
         Arc::new(ReservedNames) as SharedPluginable,
+        Arc::new(RequiredModules) as SharedPluginable,
         Arc::new(UriChecks) as SharedPluginable,
     ]);
     if let Some(plugin) = &native_plugin {
