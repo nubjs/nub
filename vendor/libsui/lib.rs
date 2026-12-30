@@ -679,6 +679,18 @@ pub(crate) fn first_content_offset(image: &[u8]) -> Result<usize, Error> {
     Ok(first)
 }
 
+/// Whether the header of `image` has room for the segment that [`Macho::write_section`] adds.
+///
+/// The code begins right behind the load commands, so one more than fits would take the place
+/// of the first functions. A linker leaves as much room as it was told to.
+pub fn macho_has_room(image: &[u8]) -> Result<bool, Error> {
+    let header =
+        Header64::read_from_prefix(image).ok_or(Error::InvalidObject("Failed to read header"))?;
+    let commands = size_of::<Header64>() + header.sizeofcmds as usize;
+    let segment = size_of::<SegmentCommand64>() + size_of::<Section64>();
+    Ok(commands + segment <= first_content_offset(image)?)
+}
+
 impl Macho {
     pub fn from(obj: Vec<u8>) -> Result<Self, Error> {
         let header = Header64::read_from_prefix(&obj)
@@ -788,6 +800,12 @@ impl Macho {
             sectname,
             ..self.sec
         };
+
+        if !macho_has_room(&self.data)? {
+            return Err(Error::InvalidObject(
+                "the Mach-O header has no room for another segment",
+            ));
+        }
 
         self.linkedit_cmd.vmaddr += self.seg.vmsize;
         let linkedit_fileoff = self.linkedit_cmd.fileoff;
@@ -1750,6 +1768,21 @@ mod tests {
             assert!(checked.status.success(), "{arch}: {said}");
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // Node 24.24.0 for Intel Macs leaves 112 bytes, and the new segment takes 152.
+    #[test]
+    fn a_new_segment_takes_nothing_from_the_code() {
+        let with_room = |room| image(CPU_TYPE_X86_64, &[LC_CODE_SIGNATURE], room);
+        assert!(macho_has_room(&with_room(152)).unwrap());
+        let built = add_blob(with_room(152)).unwrap();
+        let code = first_content_offset(&built).unwrap();
+        assert_eq!(built[code..code + CODE.len()], CODE);
+
+        assert!(!macho_has_room(&with_room(151)).unwrap());
+        assert!(add_blob(with_room(151)).is_err());
+        let unsigned = image(CPU_TYPE_X86_64, &[], 160);
+        assert!(add_blob(unsigned).is_err(), "no room for a signature");
     }
 
     // Build a minimal arm64 Mach-O containing __TEXT, __LINKEDIT, and the
