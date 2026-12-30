@@ -53,6 +53,7 @@ use rolldown_common::side_effects::HookSideEffects;
 use rolldown_utils::url::clean_url;
 
 use super::native_layout::{DroppedEdge, IslandFile, Seed};
+use super::unbundlable::Reason;
 
 /// Whether an ELF addon is linked against musl, glibc, or neither detectably.
 ///
@@ -509,9 +510,12 @@ pub struct NativeAddons {
     /// `--external`: nothing shipped carries these, so a shipped package looks them up
     /// when it runs, like the bundle does — see `external::shim`.
     external: Vec<String>,
-    /// Packages an earlier bundle found out of reach, by real directory, each with
-    /// the dependency that decided it — see [`Self::out_of_reach`].
-    own_installs: BTreeMap<PathBuf, String>,
+    /// Packages an earlier bundle found it can't hold, by real directory — see
+    /// [`Self::out_of_reach`] and [`Self::loaded_twice`].
+    moved: BTreeMap<PathBuf, Reason>,
+    /// Packages to place at the top `node_modules`, by real directory — see
+    /// [`Payload::spread_out`].
+    hoisted: Mutex<BTreeSet<PathBuf>>,
     /// Every external this bundle kept: the specifier, who named it, and the install
     /// that importer resolves.
     external_edges: Mutex<BTreeSet<(String, String, PathBuf)>>,
@@ -526,7 +530,7 @@ impl NativeAddons {
         forced_unbundled: Vec<String>,
         forced_bundled: Vec<String>,
         external: Vec<String>,
-        own_installs: BTreeMap<PathBuf, String>,
+        moved: BTreeMap<PathBuf, Reason>,
     ) -> Self {
         Self {
             target,
@@ -541,8 +545,9 @@ impl NativeAddons {
             verbatim_members: Mutex::new(BTreeSet::new()),
             shipped_names: Mutex::new(BTreeSet::new()),
             external,
-            stranded: Mutex::new(own_installs.keys().cloned().collect()),
-            own_installs,
+            stranded: Mutex::new(moved.keys().cloned().collect()),
+            moved,
+            hoisted: Mutex::new(BTreeSet::new()),
             external_edges: Mutex::new(BTreeSet::new()),
             reached_subpaths: Mutex::new(BTreeMap::new()),
         }
@@ -890,7 +895,14 @@ impl NativeAddons {
                         continue;
                     };
                     let real_rel = next.strip_prefix(anchor).ok().map(payload_path);
-                    let at = placement_for(&context, real_rel.as_deref(), name);
+                    let hoisted = self.hoisted.lock().is_ok_and(|hoisted| {
+                        std::fs::canonicalize(&next).is_ok_and(|real| hoisted.contains(&real))
+                    });
+                    let at = if hoisted {
+                        format!("node_modules/{name}")
+                    } else {
+                        placement_for(&context, real_rel.as_deref(), name)
+                    };
                     queue.push_back((next, at, Some(context.clone())));
                 }
             }
@@ -964,7 +976,7 @@ impl NativeAddons {
                 }
                 if let Some(root) = resolve_package_root(entry, name) {
                     seen.insert(name.clone());
-                    let reason = crate::compile::unbundlable::Reason::Forced.describe();
+                    let reason = Reason::Forced.describe();
                     found.push((root, format!("{name} — {reason}")));
                 }
             }
@@ -1139,13 +1151,16 @@ impl NativeAddons {
     /// Plan only islands whose fixed-width seed token survived into emitted
     /// JavaScript. Replacing it with the equal-length content digest does not
     /// move generated lines or columns, so source-map geometry stays valid.
+    ///
+    /// `in_bundle` is every module those chunks hold.
     pub fn plan_survivors(
         &self,
         chunks: &mut [super::bundle::BundledFile],
+        in_bundle: &BTreeSet<&str>,
         entry: &Path,
         external: Option<&SharedPluginable>,
         shape: super::closure::Shape,
-    ) -> Result<PlannedNative> {
+    ) -> Result<Planned> {
         let seeds = self
             .seeds
             .lock()
@@ -1170,13 +1185,23 @@ impl NativeAddons {
         let (mut payload, closure_files) = loop {
             let (payload, bundled) = self.plan_closures(&selected, entry, external, shape)?;
             let stranded = payload.stranded_by(&bundled.imports);
-            let mut known = self
-                .stranded
-                .lock()
-                .map_err(|_| anyhow::anyhow!("the stranded package set was poisoned"))?;
-            let before = known.len();
-            known.extend(stranded.keys().cloned());
-            if known.len() == before {
+            let twice = self.loaded_twice(in_bundle, &bundled.modules, &payload);
+            let shared: BTreeMap<PathBuf, Reason> = twice
+                .iter()
+                .filter(|(package, bundled)| **bundled && !self.moved.contains_key(*package))
+                .map(|(package, _)| (package.clone(), Reason::Shared))
+                .collect();
+            if !shared.is_empty() {
+                return Ok(Planned::Move(shared));
+            }
+            let (Ok(mut known), Ok(mut hoisted)) = (self.stranded.lock(), self.hoisted.lock())
+            else {
+                bail!("the stranded package set was poisoned");
+            };
+            let before = known.len() + hoisted.len();
+            known.extend(stranded.keys().chain(twice.keys()).cloned());
+            hoisted.extend(payload.spread_out());
+            if known.len() + hoisted.len() == before {
                 if let Some(why) = stranded.values().next() {
                     bail!(
                         "{why}.\n\
@@ -1234,7 +1259,7 @@ impl NativeAddons {
             .iter()
             .map(|(at, holder)| (at.clone(), holder.instance.clone()))
             .collect();
-        Ok(PlannedNative {
+        Ok(Planned::Ready(PlannedNative {
             placed,
             dropped,
             files: payload
@@ -1248,7 +1273,7 @@ impl NativeAddons {
                 .chain(closure_files)
                 .collect(),
             summaries: summaries.into_iter().collect(),
-        })
+        }))
     }
 
     /// Whether a bare specifier names a package that must ship unbundled.
@@ -1267,15 +1292,14 @@ impl NativeAddons {
         // wins, and leaves two installs to claim one directory.
         let package = super::closure::package_of(specifier);
         let forced_bundled = super::bundle::flagged(&self.forced_bundled, specifier).is_some();
-        if !self.own_installs.is_empty() && !forced_bundled {
+        if !self.moved.is_empty() && !forced_bundled && super::closure::is_code(specifier) {
             let moved = resolve_package_root(Path::new(importer), package).and_then(|root| {
                 let real = std::fs::canonicalize(&root).ok()?;
-                let dependency = self.own_installs.get(&real)?;
-                Some((root, dependency))
+                let reason = self.moved.get(&real)?;
+                Some((root, reason))
             });
-            if let Some((root, dependency)) = moved {
-                let reason = crate::compile::unbundlable::Reason::OwnInstall(dependency.clone());
-                self.record_external(package, specifier, importer, root, &reason);
+            if let Some((root, reason)) = moved {
+                self.record_external(package, specifier, importer, root, reason);
                 return true;
             }
         }
@@ -1301,7 +1325,7 @@ impl NativeAddons {
             if let Ok(mut seen) = self.forced_seen.lock() {
                 seen.insert(flag.clone());
             }
-            crate::compile::unbundlable::Reason::Forced
+            Reason::Forced
         } else {
             match crate::compile::unbundlable::classify(&root, &manifest) {
                 Some(reason) => reason,
@@ -1318,7 +1342,7 @@ impl NativeAddons {
         specifier: &str,
         importer: &str,
         root: PathBuf,
-        reason: &crate::compile::unbundlable::Reason,
+        reason: &Reason,
     ) {
         if let Ok(mut edges) = self.external_edges.lock() {
             edges.insert((package.to_string(), importer.to_string(), root.clone()));
@@ -1352,7 +1376,7 @@ impl NativeAddons {
     /// A package that is not an installed one, such as a workspace member shipping
     /// source, cannot move. It stays, and both installs then claim the one directory,
     /// which fails the build naming them.
-    pub fn out_of_reach(&self, entry: &Path) -> BTreeMap<PathBuf, String> {
+    pub fn out_of_reach(&self, entry: &Path) -> BTreeMap<PathBuf, Reason> {
         let edges = self
             .external_edges
             .lock()
@@ -1376,12 +1400,67 @@ impl NativeAddons {
             if real
                 .components()
                 .any(|part| part.as_os_str() == "node_modules")
-                && !self.own_installs.contains_key(&real)
+                && !self.moved.contains_key(&real)
             {
-                moved.entry(real).or_insert_with(|| package.clone());
+                moved
+                    .entry(real)
+                    .or_insert_with(|| Reason::OwnInstall(package.clone()));
             }
         }
         moved
+    }
+
+    /// The packages a program would hold two copies of, by real directory, each with
+    /// whether the bundle has one of them.
+    ///
+    /// Code reaches the binary in the bundle, in the bundles [`super::closure`] makes, or
+    /// as a package's own files, and each keeps its own instance of a module. Node loads a
+    /// file once, so a second copy is a class that fails `instanceof` against the first, or
+    /// a setting made on one and read from the other.
+    ///
+    /// Asked of the modules that shipped, not of the manifests: two packages can use
+    /// different files of a third, and a package with an ESM and a CommonJS build is
+    /// loaded twice by Node too.
+    fn loaded_twice(
+        &self,
+        in_bundle: &BTreeSet<&str>,
+        in_closures: &[BTreeSet<String>],
+        payload: &Payload,
+    ) -> BTreeMap<PathBuf, bool> {
+        let mut copies: BTreeMap<&str, usize> = BTreeMap::new();
+        for module in in_bundle
+            .iter()
+            .copied()
+            .chain(in_closures.iter().flatten().map(String::as_str))
+            .filter(|module| crate::compile::unbundlable::is_code(module))
+        {
+            *copies.entry(module).or_default() += 1;
+        }
+        let as_files: BTreeSet<&Path> = payload
+            .holders
+            .values()
+            .filter(|holder| holder.stub.is_none())
+            .map(|holder| holder.instance.as_path())
+            .collect();
+        let mut installed: BTreeMap<PathBuf, Option<PathBuf>> = BTreeMap::new();
+        let mut twice = BTreeMap::new();
+        for (module, copies) in copies {
+            let Some((name, root)) = super::absent::owning_package(module) else {
+                continue;
+            };
+            let Some(real) = installed
+                .entry(root)
+                .or_insert_with_key(|root| std::fs::canonicalize(root).ok())
+            else {
+                continue;
+            };
+            if (copies > 1 || as_files.contains(real.as_path()))
+                && super::bundle::flagged(&self.forced_bundled, &name).is_none()
+            {
+                *twice.entry(real.clone()).or_insert(false) |= in_bundle.contains(module);
+            }
+        }
+        twice
     }
 
     /// Whether a package reached INSIDE an eject closure has to ship verbatim too.
@@ -1462,6 +1541,13 @@ impl NativeAddons {
     fn claims(&self, id: &str) -> bool {
         !self.user_mapped && Path::new(id).extension().is_some_and(|e| e == "node")
     }
+}
+
+/// What came of planning a bundle's packages.
+pub enum Planned {
+    Ready(PlannedNative),
+    /// The bundle has to leave these out first.
+    Move(BTreeMap<PathBuf, Reason>),
 }
 
 pub struct PlannedNative {
@@ -1766,6 +1852,35 @@ impl Payload {
             }
         }
         stranded
+    }
+
+    /// The packages whose files were placed in more than one directory, though the binary
+    /// has a single install of that name. An isolated install does that: a package sits
+    /// beside each of its dependents through a link, a payload holds no links, and each
+    /// copy would be an instance of its own. With one install the top `node_modules`
+    /// serves every dependent.
+    fn spread_out(&self) -> BTreeSet<PathBuf> {
+        let mut named: BTreeMap<&str, Vec<&Holder>> = BTreeMap::new();
+        for (at, holder) in &self.holders {
+            let name = at
+                .rsplit_once("node_modules/")
+                .map_or(&**at, |(_, name)| name);
+            named.entry(name).or_default().push(holder);
+        }
+        named
+            .into_values()
+            .filter(|holders| {
+                holders
+                    .iter()
+                    .filter(|holder| holder.stub.is_none())
+                    .count()
+                    > 1
+                    && holders
+                        .iter()
+                        .all(|holder| holder.instance == holders[0].instance)
+            })
+            .map(|holders| holders[0].instance.clone())
+            .collect()
     }
 
     /// Fail when a verbatim package would load a different install than it does

@@ -69,6 +69,7 @@ use string_wizard::{Hires, MagicString, SourceMapOptions};
 
 use super::names::{ReservedNames, generated_base};
 use super::program_path::{ProgramPath, Role, Roles};
+use super::unbundlable::Reason;
 use super::{absent, known_imports, loaders, main_file, metafile, native, native_layout};
 use nub_core::compile::{NameRules, is_safe_relative_name_for};
 
@@ -389,29 +390,15 @@ fn bundle_inner(
     entry_abs: &Path,
     opts: &BundleOptions,
     launch_root: Option<&Path>,
-    own_installs: &BTreeMap<PathBuf, String>,
+    moved: &BTreeMap<PathBuf, Reason>,
     ships_files: bool,
 ) -> Result<BundleResult> {
     let known = known_imports_plugin(entry_abs, opts, known_imports::Scope::All);
-    let built = bundle_once(
-        entry_abs,
-        opts,
-        launch_root,
-        own_installs,
-        ships_files,
-        &known,
-    );
+    let built = bundle_once(entry_abs, opts, launch_root, moved, ships_files, &known);
     // See `known_imports`: what it follows beyond the refused forms builds as written.
     if built.is_err() && known.followed_optional.load(AtomicOrdering::Relaxed) {
         let known = known_imports_plugin(entry_abs, opts, known_imports::Scope::Refused);
-        return bundle_once(
-            entry_abs,
-            opts,
-            launch_root,
-            own_installs,
-            ships_files,
-            &known,
-        );
+        return bundle_once(entry_abs, opts, launch_root, moved, ships_files, &known);
     }
     built
 }
@@ -438,7 +425,7 @@ fn bundle_once(
     entry_abs: &Path,
     opts: &BundleOptions,
     launch_root: Option<&Path>,
-    own_installs: &BTreeMap<PathBuf, String>,
+    moved: &BTreeMap<PathBuf, Reason>,
     ships_files: bool,
     known: &Arc<known_imports::KnownImports>,
 ) -> Result<BundleResult> {
@@ -625,7 +612,7 @@ fn bundle_once(
             opts.unbundled.clone(),
             opts.bundled.clone(),
             opts.external.clone(),
-            own_installs.clone(),
+            moved.clone(),
         ))
     });
     let external_plugin = launch_root
@@ -751,18 +738,10 @@ fn bundle_once(
     // one package, and nothing has been written or reported yet. A tree that needs this
     // pays for it; every other one finds nothing to move.
     if let Some(plugin) = &native_plugin {
-        let moved = plugin.out_of_reach(entry_abs);
-        if !moved.is_empty() {
-            let mut own_installs = own_installs.clone();
-            own_installs.extend(moved);
-            return bundle_once(
-                entry_abs,
-                opts,
-                launch_root,
-                &own_installs,
-                ships_files,
-                known,
-            );
+        let mut more = plugin.out_of_reach(entry_abs);
+        if !more.is_empty() {
+            more.extend(moved.clone());
+            return bundle_once(entry_abs, opts, launch_root, &more, ships_files, known);
         }
     }
 
@@ -946,8 +925,9 @@ fn bundle_once(
         let external = external_plugin
             .as_ref()
             .map(|plugin| Arc::clone(plugin) as SharedPluginable);
-        plugin.plan_survivors(
+        let planned = plugin.plan_survivors(
             &mut files,
+            &emitted,
             entry_abs,
             external.as_ref(),
             super::closure::Shape {
@@ -955,7 +935,14 @@ fn bundle_once(
                 keep_names: opts.keep_names,
                 target_node: opts.target_node,
             },
-        )?
+        )?;
+        match planned {
+            native::Planned::Ready(planned) => planned,
+            native::Planned::Move(mut more) => {
+                more.extend(moved.clone());
+                return bundle_once(entry_abs, opts, launch_root, &more, true, known);
+            }
+        }
     } else {
         native::PlannedNative::none()
     };
@@ -974,7 +961,7 @@ fn bundle_once(
     let module_dirs = mirror.claimed();
     let ships = !assets.is_empty() || !planned_native.files.is_empty();
     if ships && !mirror.ships_files && !module_dirs.is_empty() {
-        return bundle_once(entry_abs, opts, launch_root, own_installs, true, known);
+        return bundle_once(entry_abs, opts, launch_root, moved, true, known);
     }
     let module_dirs = if mirror.ships_files {
         module_dirs
