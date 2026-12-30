@@ -41,12 +41,6 @@
     throw new Error("nub: the compiled executable's path was not published to its own process");
   }
 
-  // Node's own argv under `-e` is [execPath, ...userArgs]: there is no script, so
-  // the first USER argument lands where every program expects its own path. Splice
-  // the artifact in, which is both the fix and an improvement on the extracted
-  // shape, where argv[1] leaked the cache directory.
-  process.argv.splice(1, 0, selfPath);
-
   // `-e` puts the whole script into execArgv. The launcher publishes what the flags
   // actually were, so a program that reads execArgv — or forwards it to a Worker,
   // which is where a bogus entry becomes a crash — sees the real set.

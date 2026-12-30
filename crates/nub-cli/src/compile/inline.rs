@@ -116,6 +116,8 @@ pub enum Decline {
     /// exactly `Manifest::sealed_module_graph` being false. Each hands the real
     /// module loader a path at run time, and an inline payload has no paths.
     UnsealedGraph,
+    /// A module opens its own file or directory, which only an unpacked payload has.
+    OwnPath,
     /// A statically traced `new Worker(...)`. Its chunk is loaded by URL from inside
     /// the program rather than imported by another chunk, and `new Worker` does not
     /// take a `data:` URL.
@@ -136,13 +138,6 @@ pub enum Decline {
     /// another needs a topological order and a cycle has none. Rolldown's manual
     /// CommonJS boundary makes this reachable rather than theoretical.
     CyclicChunks,
-    /// The payload reaches the `cluster` builtin. `cluster.fork()` defaults the
-    /// child's module to `process.argv[1]`, and an inline artifact publishes the
-    /// EXECUTABLE there — so the fork hands a Mach-O/ELF/PE to the real Node, which
-    /// parses it as JavaScript and dies. Declining is the answer rather than a
-    /// re-entry fixup because an inline payload writes nothing to disk, so no
-    /// JavaScript file exists to point the child at; the extracted tree has one.
-    ClusterReentry,
     /// The artifact embeds a Node, so it extracts that to the cache to exec it
     /// whatever this module decides — and then serving the app from memory buys
     /// nothing, while costing a measurable amount. Measured on an identical
@@ -191,19 +186,6 @@ pub enum Decline {
     /// finds (`sea.rs`: "`EVAL_GLOBAL_CLEANUP` has no counterpart here"). So its
     /// maps still describe its code, and only `linked` is out of reach.
     SourceMap,
-    /// The payload names `child_process`, so the bootstrap installs its `fork()`
-    /// identity fix-up — which sets the fork's executable to the Node the artifact
-    /// runs on. A single-executable artifact IS that Node, and Node ignores a
-    /// single-executable's `argv[1]`, so such a fork re-runs the application
-    /// rather than the requested module, and an application that forks forks
-    /// itself without end. Measured, not reasoned: a two-line `fork()` fixture
-    /// printed its first line until it was killed.
-    ///
-    /// A launcher artifact has a real Node path to hand the child, so this is a
-    /// [`Mode::Sea`] decline only. [`Self::ClusterReentry`] is the same hazard
-    /// reached through `node:cluster` and is refused for both shapes, because
-    /// `cluster` re-executes the entry rather than forking a named module.
-    ChildProcessReentry,
 }
 
 impl Decline {
@@ -211,13 +193,12 @@ impl Decline {
     pub fn reason(self) -> &'static str {
         match self {
             Self::UnsealedGraph => "it resolves modules at run time",
+            Self::OwnPath => "it opens its own file or directory",
             Self::StaticWorker => "it carries a worker chunk",
             Self::NonChunkFile => "it carries a file that is not a compiled chunk",
             Self::CyclicChunks => "its chunks import each other in a cycle",
             Self::EmbeddedNode => "it extracts its embedded Node anyway",
-            Self::ClusterReentry => "it uses node:cluster, which re-runs the executable",
             Self::SourceMap => "it was built with source maps",
-            Self::ChildProcessReentry => "it forks child processes, which re-run the executable",
         }
     }
 }
@@ -226,6 +207,7 @@ impl Decline {
 pub struct Inputs<'a> {
     /// `Manifest::sealed_module_graph`, computed by the caller.
     pub sealed_module_graph: bool,
+    pub opens_its_own_path: bool,
     /// Statically traced worker roots, plus the public wrappers written for them.
     pub worker_roots: usize,
     pub worker_wrappers: usize,
@@ -235,8 +217,6 @@ pub struct Inputs<'a> {
     pub sourcemap: bundle::SourcemapMode,
     /// Whether the artifact carries a Node of its own — everything but `--smol`.
     pub embeds_node: bool,
-    /// `BundleResult::app_computes_module_specifier`.
-    pub computes_module_specifier: bool,
     /// The entry chunk's payload name.
     pub entry: &'a str,
 }
@@ -296,11 +276,11 @@ pub fn rewrite(files: AppFiles, inputs: &Inputs<'_>) -> Result<Rewritten> {
                     if file.name == bootstrap_name {
                         // Wrapped, because this pair is handed to Node as `-e`, where
                         // a top-level function declaration becomes a GLOBAL. The
-                        // bootstrap has one — `installCompiledForkIdentity` — and it
-                        // showed up in `a-global-parity`'s diff beside the builtins
+                        // bootstrap has several, and they showed up in
+                        // `a-global-parity`'s diff beside the builtins
                         // `EVAL_GLOBAL_CLEANUP` removes. Under `--require`, which is
                         // how the extracted shape loads the same file, CJS module
-                        // scope already contained it, so only this path needs it.
+                        // scope already contained them, so only this path needs it.
                         // Nothing here reads top-level `this` or exports anything;
                         // the bootstrap publishes through `process[Symbol.for(…)]`,
                         // which an arrow body reaches unchanged.
@@ -330,6 +310,9 @@ pub fn classify(
 ) -> Result<Result<BTreeSet<String>, Decline>> {
     if !inputs.sealed_module_graph {
         return Ok(Err(Decline::UnsealedGraph));
+    }
+    if inputs.opens_its_own_path {
+        return Ok(Err(Decline::OwnPath));
     }
     if mode == Mode::Inline && (inputs.worker_roots != 0 || inputs.worker_wrappers != 0) {
         return Ok(Err(Decline::StaticWorker));
@@ -380,29 +363,6 @@ pub fn classify(
         );
     }
 
-    let any_chunk_reaches = |is_target: fn(&str) -> bool| {
-        files
-            .iter()
-            .filter(|file| file.name.ends_with(".mjs"))
-            .any(|file| {
-                std::str::from_utf8(&file.bytes)
-                    .is_ok_and(|source| reaches_builtin(source, is_target))
-            })
-    };
-
-    if any_chunk_reaches(is_cluster) {
-        return Ok(Err(Decline::ClusterReentry));
-    }
-
-    // A computed specifier is checked FIRST because it is the case the scan cannot
-    // answer: a module that builds its specifier resolves something this pass
-    // never sees, so the only safe reading is that it might be `child_process`.
-    if mode == Mode::Sea
-        && (inputs.computes_module_specifier || any_chunk_reaches(is_child_process))
-    {
-        return Ok(Err(Decline::ChildProcessReentry));
-    }
-
     // The chunk graph, read the way the loader will read it: a chunk depends on
     // another when it names it in a relative specifier. Textual on both sides on
     // purpose — the loader has no bundler metadata, so a graph derived from anything
@@ -422,293 +382,6 @@ pub fn classify(
         return Ok(Err(Decline::CyclicChunks));
     }
     Ok(Ok(chunk_names))
-}
-
-/// `node:cluster` under both spellings the emitted bundle can carry.
-///
-/// The authored ESM `node:cluster` keeps its prefix, and the interop shim Rolldown
-/// writes around it is a bare `require("cluster")`.
-fn is_cluster(specifier: &str) -> bool {
-    matches!(specifier, "cluster" | "node:cluster")
-}
-
-/// `node:child_process`, likewise.
-fn is_child_process(specifier: &str) -> bool {
-    matches!(specifier, "child_process" | "node:child_process")
-}
-
-/// Whether a chunk names a builtin `is_target` accepts as a module specifier.
-///
-/// Import syntax is not the only route — a chunk can also take the module from
-/// `createRequire(import.meta.url)(…)`, from `process.getBuiltinModule(…)`, or from
-/// the renamed `__require` a bundler emits — and every one of them ends in the same
-/// re-entry crash, so the callee shapes in `resolves_builtin` count too. AST rather
-/// than a substring search because both builtins this is asked about are spelled
-/// with ordinary English words: a payload logging "cluster failed", or one whose
-/// dependency ships a `clusterApiUrl` export, resolves nothing and must still take
-/// the no-extract container. A chunk that fails to parse yields false: the bundler
-/// already emitted it, so a parse failure here is this pass being wrong about the
-/// syntax, and it must never be what fails or degrades a build.
-///
-/// What it cannot see is a COMPUTED specifier, and nothing reading the emitted
-/// chunks can. `Inputs::computes_module_specifier` carries that case, from a scan
-/// of the application's own modules before they were bundled.
-fn reaches_builtin(source: &str, is_target: fn(&str) -> bool) -> bool {
-    use oxc_allocator::Allocator;
-    use oxc_ast::ast::{
-        AssignmentExpression, AssignmentTarget, CallExpression, ExportAllDeclaration,
-        ExportNamedDeclaration, Expression, IdentifierReference, ImportDeclaration,
-        MemberExpression, VariableDeclarator,
-    };
-    use oxc_ast_visit::{Visit, walk};
-    use oxc_parser::Parser;
-    use oxc_semantic::{Scoping, SemanticBuilder, SymbolId};
-    use oxc_span::SourceType;
-    use std::collections::HashSet;
-
-    /// A no-substitution template literal is as static as a string literal, and
-    /// the minifier emits both.
-    fn literal_specifier<'a>(expr: &'a Expression<'_>) -> Option<&'a str> {
-        match expr.get_inner_expression() {
-            Expression::StringLiteral(s) => Some(s.value.as_str()),
-            Expression::TemplateLiteral(t) if t.expressions.is_empty() => t
-                .quasis
-                .first()
-                .map(|q| q.value.cooked.as_ref().unwrap_or(&q.value.raw).as_str()),
-            _ => None,
-        }
-    }
-
-    /// Whether an identifier NAMES a require.
-    ///
-    /// Case-insensitive and a substring, which is wider than it looks and has to
-    /// be. The suffix test this replaced missed nub's OWN emitted helper: a
-    /// CommonJS wrapper opens `const require = __nubCjsRequire`, and
-    /// `__nubCjsRequire` ends in a capital R, so `ends_with("require")` was false
-    /// for every CommonJS payload the compiler produces. Minification then renames
-    /// the wrapper's own `require` binding, leaving `let e = __nubCjsRequire` and a
-    /// call site reading `e("node:cluster")` with nothing left to match on. A
-    /// suffix test also misses `require$1`, which the comment it carried claimed
-    /// it caught.
-    ///
-    /// The cost of the width is a payload whose `requireAuth("cluster")` resolves
-    /// nothing and extracts anyway. That is the direction this pass is documented
-    /// to err in, and the call must additionally pass one of four exact builtin
-    /// specifiers as its first argument.
-    fn names_require(name: &str) -> bool {
-        name.to_ascii_lowercase().contains("require")
-    }
-
-    /// Whether a callee is a plausible way to obtain a builtin module by name.
-    ///
-    /// Targeted on purpose: an unnecessary decline costs a real optimization, so
-    /// this matches the shapes that hand back the module — a name containing
-    /// `require` under any casing, a name bound to one of those, the three property
-    /// names that stand in for one, and the require a `createRequire` call returns —
-    /// and leaves `logger.info("cluster")` alone.
-    fn resolves_builtin(callee: &Expression<'_>, aliases: &Aliases<'_>) -> bool {
-        match callee.get_inner_expression() {
-            // `aliases` is what closes the one shape the name test cannot reach:
-            // `const load = require` rebinds it under a name that says nothing, and
-            // the emitted chunk then reads `load("child_process")`. See
-            // [`require_aliases`].
-            Expression::Identifier(id) => names_require(&id.name) || aliases.contains(id),
-            // `createRequire(import.meta.url)("cluster")`: the require is the value a
-            // call produced, so the callee is itself a call. ANY call, deliberately.
-            // Requiring the inner callee to name `createRequire` was tried and
-            // reverted: minification is on by default and renames the import, so the
-            // emitted chunk reads `i(import.meta.url)(`cluster`)` and the narrower
-            // rule let a real cluster payload inline — measured, and it crashes at
-            // `fork()`. A local rule cannot do better: the emitted binding is
-            // imported from the runtime chunk, so the name `createRequire` is not in
-            // this file to match on, minified or not.
-            //
-            // Both directions can break a build, so the choice is which failure to
-            // take. Over-declining `makeLogger()("cluster")` extracts a payload that
-            // did not need to — which is not merely a lost optimization, since a
-            // `--smol` artifact built FOR a read-only HOME then has nowhere to
-            // extract to and will not start there. Under-declining ships a binary
-            // whose `cluster.fork()` hands the real Node a Mach-O/ELF/PE and dies,
-            // for every user, in every environment. The second is unconditional and
-            // the first is confined to one deployment shape, so this over-declines.
-            Expression::CallExpression(_) => true,
-            other => other
-                .as_member_expression()
-                .and_then(MemberExpression::static_property_name)
-                .is_some_and(|property| {
-                    matches!(property, "require" | "getBuiltinModule" | "createRequire")
-                }),
-        }
-    }
-
-    struct Visitor<'s> {
-        is_target: fn(&str) -> bool,
-        aliases: &'s Aliases<'s>,
-        found: bool,
-    }
-
-    impl<'a> Visit<'a> for Visitor<'_> {
-        fn visit_import_declaration(&mut self, it: &ImportDeclaration<'a>) {
-            self.found |= (self.is_target)(it.source.value.as_str());
-            walk::walk_import_declaration(self, it);
-        }
-
-        fn visit_export_named_declaration(&mut self, it: &ExportNamedDeclaration<'a>) {
-            if let Some(source) = &it.source {
-                self.found |= (self.is_target)(source.value.as_str());
-            }
-            walk::walk_export_named_declaration(self, it);
-        }
-
-        fn visit_export_all_declaration(&mut self, it: &ExportAllDeclaration<'a>) {
-            self.found |= (self.is_target)(it.source.value.as_str());
-            walk::walk_export_all_declaration(self, it);
-        }
-
-        fn visit_expression(&mut self, expr: &Expression<'a>) {
-            if let Expression::ImportExpression(import) = expr
-                && let Some(specifier) = literal_specifier(&import.source)
-            {
-                self.found |= (self.is_target)(specifier);
-            }
-            walk::walk_expression(self, expr);
-        }
-
-        fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
-            if resolves_builtin(&call.callee, self.aliases)
-                && let Some(argument) = call.arguments.first().and_then(|a| a.as_expression())
-                && let Some(specifier) = literal_specifier(argument)
-            {
-                self.found |= (self.is_target)(specifier);
-            }
-            walk::walk_call_expression(self, call);
-        }
-    }
-
-    fn symbol_of(scoping: &Scoping, id: &IdentifierReference<'_>) -> Option<SymbolId> {
-        id.reference_id
-            .get()
-            .and_then(|reference| scoping.get_reference(reference).symbol_id())
-    }
-
-    /// The bindings this chunk makes a require. See [`require_aliases`].
-    struct Aliases<'s> {
-        scoping: &'s Scoping,
-        symbols: HashSet<SymbolId>,
-        /// A name assigned with no declaration in scope has no symbol to key on.
-        globals: BTreeSet<String>,
-    }
-
-    impl Aliases<'_> {
-        fn contains(&self, id: &IdentifierReference<'_>) -> bool {
-            match symbol_of(self.scoping, id) {
-                Some(symbol) => self.symbols.contains(&symbol),
-                None => self.globals.contains(id.name.as_str()),
-            }
-        }
-    }
-
-    /// Every binding this chunk makes a require, directly or through another such
-    /// binding.
-    ///
-    /// `resolves_builtin` recognizes a require by its NAME, which covers every
-    /// renaming that keeps the word — `__require`, `require$1`, `__nubCjsRequire`.
-    /// An alias keeps nothing: `const load = require` produces a call
-    /// site reading `load("child_process")`, where neither the callee nor anything
-    /// else in the expression says what `load` is. That shape reached the emitted
-    /// chunk from ordinary authored CommonJS, and before the scan replaced a
-    /// substring search it was caught by accident, because the specifier's own
-    /// letters were in the file.
-    ///
-    /// Keyed by SYMBOL, not by name, because the minifier reuses short names in
-    /// every scope. Each CommonJS wrapper opens `let e = __nubCjsRequire`, and a
-    /// setter elsewhere in the same chunk read `function (e) { La = e }`; keyed by
-    /// name, that made every `La` in the chunk a require, Nub's own bundled
-    /// `getBuiltin("node:child_process")` included, and an edit that moved the
-    /// minifier's names was enough to decline the single-executable container.
-    ///
-    /// One pass in source order is enough for the chained case. A binding can only
-    /// alias a name declared before it — the reverse is a temporal-dead-zone error
-    /// at run time — so `const a = require; const b = a;` adds `a` before `b` is
-    /// reached, and nothing needs a second pass.
-    fn require_aliases<'s>(
-        program: &oxc_ast::ast::Program<'_>,
-        scoping: &'s Scoping,
-    ) -> Aliases<'s> {
-        struct Collect<'s> {
-            aliases: Aliases<'s>,
-        }
-
-        impl Collect<'_> {
-            /// Whether an initializer hands back a require: the builtin under any
-            /// name the bundler gave it, one of the property spellings, or a
-            /// binding already known to be one.
-            fn is_require(&self, expr: &Expression<'_>) -> bool {
-                match expr.get_inner_expression() {
-                    Expression::Identifier(id) => {
-                        names_require(&id.name) || self.aliases.contains(id)
-                    }
-                    other => other
-                        .as_member_expression()
-                        .and_then(MemberExpression::static_property_name)
-                        .is_some_and(|property| matches!(property, "require" | "createRequire")),
-                }
-            }
-
-            fn add(&mut self, symbol: Option<SymbolId>, name: &str) {
-                match symbol {
-                    Some(symbol) => self.aliases.symbols.insert(symbol),
-                    None => self.aliases.globals.insert(name.to_string()),
-                };
-            }
-        }
-
-        impl<'a> Visit<'a> for Collect<'_> {
-            fn visit_variable_declarator(&mut self, it: &VariableDeclarator<'a>) {
-                if let Some(init) = &it.init
-                    && self.is_require(init)
-                    && let Some(binding) = it.id.get_binding_identifier()
-                {
-                    self.add(binding.symbol_id.get(), &binding.name);
-                }
-                walk::walk_variable_declarator(self, it);
-            }
-
-            fn visit_assignment_expression(&mut self, it: &AssignmentExpression<'a>) {
-                if self.is_require(&it.right)
-                    && let AssignmentTarget::AssignmentTargetIdentifier(id) = &it.left
-                {
-                    self.add(symbol_of(self.aliases.scoping, id), &id.name);
-                }
-                walk::walk_assignment_expression(self, it);
-            }
-        }
-
-        let mut collect = Collect {
-            aliases: Aliases {
-                scoping,
-                symbols: HashSet::new(),
-                globals: BTreeSet::new(),
-            },
-        };
-        collect.visit_program(program);
-        collect.aliases
-    }
-
-    let allocator = Allocator::default();
-    let parsed = Parser::new(&allocator, source, SourceType::mjs()).parse();
-    if parsed.panicked {
-        return false;
-    }
-    let semantic = SemanticBuilder::new().build(&parsed.program).semantic;
-    let aliases = require_aliases(&parsed.program, semantic.scoping());
-    let mut visitor = Visitor {
-        is_target,
-        aliases: &aliases,
-        found: false,
-    };
-    visitor.visit_program(&parsed.program);
-    visitor.found
 }
 
 /// Every spelling Rolldown can emit for a sibling chunk's specifier.
@@ -855,11 +528,11 @@ mod tests {
     fn sealed(entry: &str) -> Inputs<'_> {
         Inputs {
             sealed_module_graph: true,
+            opens_its_own_path: false,
             worker_roots: 0,
             worker_wrappers: 0,
             sourcemap: bundle::SourcemapMode::None,
             embeds_node: false,
-            computes_module_specifier: false,
             entry,
         }
     }
@@ -877,27 +550,6 @@ mod tests {
             Rewritten::Extract(_, why) => Some(why),
             Rewritten::Inline(_) => None,
         }
-    }
-
-    /// Classify the same one-chunk payload for a single-executable container.
-    fn sea_decline_of(source: &str) -> Option<Decline> {
-        sea_decline_with(source, false)
-    }
-
-    /// As above, with the caller's "this payload can compute a specifier" signal.
-    fn sea_decline_with(source: &str, computes_module_specifier: bool) -> Option<Decline> {
-        let files = vec![
-            AppFile::plain(
-                nub_core::compile::COMPILE_BOOTSTRAP_NAME.to_string(),
-                b"// bootstrap\n".to_vec(),
-            ),
-            AppFile::plain("main.mjs".to_string(), source.as_bytes().to_vec()),
-        ];
-        let mut inputs = sealed("main.mjs");
-        inputs.computes_module_specifier = computes_module_specifier;
-        classify(&files, &inputs, Mode::Sea)
-            .expect("classification succeeds")
-            .err()
     }
 
     /// Only the no-extract launcher declines a worker chunk.
@@ -1019,204 +671,31 @@ mod tests {
         }
     }
 
-    /// A single-executable artifact's `process.execPath` is the artifact, and Node
-    /// ignores a single-executable's `argv[1]`, so the bootstrap's `fork()` fix-up
-    /// would point every fork back at the application. Only that container is
-    /// affected: a launcher artifact hands the child a real Node path, which is why
-    /// the same payload stays eligible for the inline shape.
+    /// A child process that runs one of the program's files works from memory, so
+    /// neither builtin that starts one decides the shape. A program that opens its
+    /// own file still needs that file on disk.
     #[test]
-    fn a_payload_that_forks_declines_the_sea_shape_only() {
-        let source = "import{fork}from\"node:child_process\";fork(\"./w.js\");";
-        assert_eq!(sea_decline_of(source), Some(Decline::ChildProcessReentry));
-        assert_eq!(
-            decline_of(source),
-            None,
-            "the inline shape keeps a real Node to fork, so it must stay eligible"
-        );
-    }
+    fn a_program_extracts_for_a_file_it_opens_and_not_for_a_child_it_starts() {
+        for source in [
+            "import{fork}from\"node:child_process\";fork(\"./w.js\");",
+            "import cluster from\"node:cluster\";cluster.fork();",
+        ] {
+            assert_eq!(decline_of(source), None, "{source}");
+        }
 
-    /// The routes are the ones `Decline::ClusterReentry` already covers, because
-    /// both declines read the emitted chunks through the same scan — and the last
-    /// two cases are the reason that scan replaced a substring search. `cluster` and
-    /// `child_process` are both spellings a payload can carry without resolving
-    /// anything: `clusterApiUrl` is a real export of a published package, and a
-    /// message naming either builtin is ordinary.
-    #[test]
-    fn the_fork_decline_reads_what_a_chunk_resolves_rather_than_what_it_spells() {
-        assert_eq!(
-            sea_decline_of("const cp = require(\"child_process\");cp.fork(m);"),
-            Some(Decline::ChildProcessReentry),
-            "the interop shim requires the bare builtin name"
-        );
-        assert_eq!(
-            sea_decline_of("process.getBuiltinModule(\"node:child_process\").fork(m);"),
-            Some(Decline::ChildProcessReentry),
-            "getBuiltinModule hands back the builtin with no import at all"
-        );
-        assert_eq!(
-            sea_decline_with("export default 1;", true),
-            Some(Decline::ChildProcessReentry),
-            "a payload that can build its own specifier resolves something this scan \
-             never sees, so the only safe reading is that it might fork"
-        );
-        assert_eq!(
-            sea_decline_of("import{clusterApiUrl}from\"./rpc.mjs\";clusterApiUrl(\"devnet\");"),
-            None,
-            "a published export whose NAME contains the word resolves no builtin"
-        );
-        assert_eq!(
-            sea_decline_of("console.log(\"child_process spawn failed\");"),
-            None,
-            "and neither does a message naming one"
-        );
-    }
-
-    /// The one shape a name test cannot reach, and the one the replaced substring
-    /// search caught by accident: an alias keeps none of the letters that identify
-    /// a require, so the call site says nothing about what it resolves. Both
-    /// builtins go through the same scan, so both are covered here.
-    #[test]
-    fn a_require_reached_through_an_alias_still_declines() {
-        assert_eq!(
-            sea_decline_of("const load = require;load(\"node:child_process\").fork(m);"),
-            Some(Decline::ChildProcessReentry),
-            "a plain rebinding is the shape authored CommonJS produces"
-        );
-        assert_eq!(
-            sea_decline_of("const r = __require;const load = r;load(\"child_process\").fork(m);"),
-            Some(Decline::ChildProcessReentry),
-            "and it chains, from the name the bundler emitted"
-        );
-        assert_eq!(
-            sea_decline_of("let load;load = require;load(\"child_process\").fork(m);"),
-            Some(Decline::ChildProcessReentry),
-            "an assignment binds it as surely as a declaration"
-        );
-        assert_eq!(
-            decline_of("const load = require;load(\"cluster\").fork();"),
-            Some(Decline::ClusterReentry),
-            "the cluster decline reads the same aliases, for both containers"
-        );
-        assert_eq!(
-            sea_decline_of("const load = makeLoader;load(\"child_process\");"),
-            None,
-            "a name bound to something that is not a require resolves nothing"
-        );
-        assert_eq!(
-            sea_decline_of("load = require;load(\"child_process\").fork(m);"),
-            Some(Decline::ChildProcessReentry),
-            "a global assigned with no declaration is an alias too"
-        );
-    }
-
-    /// The minifier reuses short names in every scope, so an alias is a binding and
-    /// never a letter. Nub's own bundled runtime has this shape: `e` is a require in
-    /// one CommonJS wrapper and a parameter in another, and the `La` the second
-    /// assigns is not the `La` the third calls.
-    #[test]
-    fn an_alias_is_a_binding_and_not_a_name_the_minifier_reused() {
-        assert_eq!(
-            sea_decline_of(
-                "var a=(function(){let e=__nubCjsRequire;return e(`node:fs`)});\
-                 var b=(function(){let La=null;function s(e){La=e}return s});\
-                 var c=(function(){let La=g;La(`node:child_process`)});"
-            ),
-            None,
-            "a require bound in one scope makes nothing else of its name a require"
-        );
-        assert_eq!(
-            sea_decline_of(
-                "var a=(function(){let e=__nubCjsRequire;\
-                 return function(){let La=e;La(`node:child_process`).fork(m)}});"
-            ),
-            Some(Decline::ChildProcessReentry),
-            "an alias of the require in a scope nested inside it still declines"
-        );
-    }
-
-    /// The shape the compiler emits for its OWN CommonJS wrapper, minified, which
-    /// is what every CommonJS payload actually carries. Written out rather than
-    /// paraphrased: `__nubCjsRequire` ends in a capital R, so a suffix test on the
-    /// word was false here, and the minifier had already renamed the wrapper's
-    /// `require` binding to a single letter — which left a real `node:cluster`
-    /// payload with nothing for the scan to match and the wrong container.
-    #[test]
-    fn the_compilers_own_commonjs_require_is_recognized_after_minification() {
-        assert_eq!(
-            sea_decline_of(
-                "var f=(function f(){let e=__nubCjsRequire;\
-                 return(R??=__commonJSMin(((t,n)=>{let r=e(`node:child_process`);r.fork(n)}))).\
-                 apply(this,arguments)});"
-            ),
-            Some(Decline::ChildProcessReentry),
-            "the emitted CommonJS wrapper, minified, is the common case and not a corner"
-        );
-        assert_eq!(
-            decline_of("let e=__nubCjsRequire;e(`cluster`).fork();"),
-            Some(Decline::ClusterReentry),
-            "and the cluster decline reads the same binding, for both containers"
-        );
-        assert_eq!(
-            decline_of("const cluster = require$1(\"cluster\");cluster.fork();"),
-            Some(Decline::ClusterReentry),
-            "a suffixed rename resolves the builtin as surely as a prefixed one"
-        );
-    }
-
-    /// `cluster.fork()` re-runs `process.argv[1]`, which an inline artifact
-    /// publishes as the executable — so the child feeds the binary to Node and dies
-    /// on the first byte. Every route to the module ends there, import syntax or
-    /// not, and the word on its own decides nothing: a substring search would
-    /// decline a payload that only mentions clusters in a message.
-    #[test]
-    fn a_payload_that_reaches_the_cluster_builtin_declines_but_a_mere_mention_does_not() {
-        assert_eq!(
-            decline_of("import cluster from\"node:cluster\";cluster.fork();"),
-            Some(Decline::ClusterReentry),
-            "the authored ESM spelling keeps its node: prefix"
-        );
-        assert_eq!(
-            decline_of("const cluster = require(\"cluster\");cluster.fork();"),
-            Some(Decline::ClusterReentry),
-            "the interop shim requires the bare builtin name"
-        );
-        assert_eq!(
-            decline_of("const cluster = __require(\"cluster\");cluster.fork();"),
-            Some(Decline::ClusterReentry),
-            "a bundler renames the require binding and the call still resolves"
-        );
-        assert_eq!(
-            decline_of(
-                "import{createRequire}from\"node:module\";\
-                 createRequire(import.meta.url)(\"cluster\").fork();"
-            ),
-            Some(Decline::ClusterReentry),
-            "the callee is the require a createRequire call returned"
-        );
-        assert_eq!(
-            decline_of("process.getBuiltinModule(\"node:cluster\").fork();"),
-            Some(Decline::ClusterReentry),
-            "getBuiltinModule hands back the builtin with no import at all"
-        );
-        assert_eq!(
-            decline_of("const make = () => (n) => n;make()(\"cluster\");"),
-            Some(Decline::ClusterReentry),
-            "an immediately-invoked call result is accepted without proving it is a \
-             require, because minification renames the createRequire binding out of \
-             reach — deliberately over-declining, which costs the no-write launch and \
-             so a read-only deployment, against under-declining, which ships a binary \
-             that crashes at fork() for everyone"
-        );
-        assert_eq!(
-            decline_of("const msg = \"cluster failed\";console.log(msg);"),
-            None,
-            "the word in a string literal resolves nothing, so the payload still inlines"
-        );
-        assert_eq!(
-            decline_of("logger.info(\"cluster\");"),
-            None,
-            "an unrelated call passing the word resolves nothing either"
-        );
+        let files = vec![AppFile::plain(
+            "main.mjs".to_string(),
+            b"console.log(1);\n".to_vec(),
+        )];
+        let mut inputs = sealed("main.mjs");
+        inputs.opens_its_own_path = true;
+        for mode in [Mode::Sea, Mode::Inline] {
+            assert_eq!(
+                classify(&files, &inputs, mode).expect("classification succeeds"),
+                Err(Decline::OwnPath),
+                "{mode:?}"
+            );
+        }
     }
 
     /// `assemble_app` puts a root `package.json` in EVERY payload, so a decline on

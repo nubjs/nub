@@ -44,7 +44,7 @@ Nothing is extracted and no second process is created. The artifact's `process.e
 
 Nub writes that blob and that container itself rather than calling `node --experimental-sea-config`, which would require a host Node of the target's exact version for every cross-build. The format is Node's, and two of its fields move between releases: the header's `mainFormat` byte arrives in 25.7, and blob `execArgv` landed as three separate backports whose bands leave the whole 23.x line without it.
 
-`execArgv` is what decides the container. Nub's runtime flags reach a compiled artifact through that field, and an artifact that could not carry them would diverge from `nub <file>` on the first program that uses one — so a target Node below the backport bands keeps the launcher, as does any payload that needs real filesystem paths (`--external` packages, a retained computed `import()`, `--include`d files, native addons, a linked source map). A payload that re-enters its own executable keeps it too: `node:cluster` re-runs the entry, and `child_process.fork` names a module that Node discards for a single-executable, so both need the real Node a launcher extracts. Which payloads those are is read off the emitted chunks as resolved module specifiers rather than as text, because `cluster` and `child_process` are both ordinary enough words to appear in a message or an unrelated export name. `--smol` is never a single-executable application: one *is* a Node, and the sub-1 MB shape embeds none.
+`execArgv` is what decides the container. Nub's runtime flags reach a compiled artifact through that field, and an artifact that could not carry them would diverge from `nub <file>` on the first program that uses one — so a target Node below the backport bands keeps the launcher, as does any payload that needs real filesystem paths (`--external` packages, a retained computed `import()`, `--include`d files, native addons, a linked source map). A module that opens its own file or directory keeps it too, as `fs.watch(__filename)` or a child started with `{ cwd: __dirname }` does, because neither exists where nothing is unpacked. A program that starts child processes needs no launcher: [[compile-architecture#Forks and workers]] says how a child of it reaches Node. `--smol` is never a single-executable application: one *is* a Node, and the sub-1 MB shape embeds none.
 
 Two consequences follow the shape. An artifact's Node flags are fixed at build time, where the launcher recomputed them per run — `NODE_OPTIONS` still reaches the process, since the blob's `execArgvExtension` is Node's own `env` default, but a `--no-…` in it no longer subtracts a flag Nub injects, because argv beats the environment. And `--icu` no longer changes the size on disk: the trim rewrites ICU's package in place without shortening it, and the compression pass that used to turn that into a smaller artifact is gone. It still pays on the wire, where the zero-filled remainder compresses away.
 
@@ -191,16 +191,19 @@ A module that asks whether it is the program compares its own location with `pro
 
 In a launcher artifact the compile preamble rewrites `process.execPath` and `process.argv[0]`. No script can set `process.argv0`, so the launcher starts Node by the name it was itself started by, which `ps` shows too. A program installed under several names tells them apart by it. Two cases keep another name: Windows, where a process can't be given one and both values are the path of `node.exe`, and a version manager's shim that a `--smol` artifact found on `PATH`. The shim reads its name to know which tool to run, so it gets `node`. A single-executable artifact needs no rewrite of those: Node's native values already name the artifact, because it is the Node. Node leaves `process.argv[1]` as the command was typed, so the loader makes it the artifact's path.
 
-Code written for Node starts `process.execPath` to run Node. Rollup asks it for a report with `-p` on Windows, and `update-notifier` starts its check script in the background a day after the first run. The program in Node's place would repeat the call in its own copy, and that one in the next, without end. `child_process.spawn`, `spawnSync`, `execFile` and `execFileSync` therefore read the arguments when a program names its own executable:
+Code written for Node starts `process.execPath` to run Node. Rollup asks it for a report with `-p` on Windows, and `update-notifier` starts its check script in the background a day after the first run. The program in Node's place would repeat the call in its own copy, and that one in the next, without end. `child_process.spawn`, `spawnSync`, `execFile` and `execFileSync` therefore read the arguments when a program names its own executable, with `process.execPath` or `process.argv0`:
 
 | Arguments | What starts |
 | --- | --- |
 | `-e` or `-p` with source that calls something or reads `process.`, or `--v8-options` | the underlying Node |
-| the absolute path of a `.js`, `.cjs` or `.mjs` file, or of a file with a Node shebang | the underlying Node |
+| a JavaScript or TypeScript file, by its ending | the underlying Node |
+| a path to a file with a Node shebang, or to `name` where `name.js` is there | the underlying Node |
 | the program's own path from `process.argv[1]`, then any arguments | the program, with those arguments |
 | anything else | the program, with every argument |
 
-Node's own options may come first in the first three, with their values. A bare `-p 3000`, a relative path and an option Node does not have stay the program's, because a program may take them itself. `--input-type` makes any source after `-e` Node's.
+Node's own options may come first in the first four, with their values. A path is absolute or starts with `./` or `../`, and `options.cwd` is where a relative one begins. A bare `-p 3000`, a word like `build` and an option Node does not have stay the program's, because a program may take them itself, and a file with that name changes nothing. `--input-type` makes any source after `-e` Node's.
+
+Such a call gets the program's path in place of `process.argv0`, which is the name as it was typed and finds nothing from another folder. That name can be `node`, so a call whose arguments are the program's own is left as it is.
 
 The path of a script alone means Node, also when the program was given that path as an argument, and a program starts itself with `process.argv[1]` first, as it does under Node.
 
@@ -210,9 +213,19 @@ The `process.execArgv` array truthfully exposes the flags passed to the underlyi
 
 ## Forks and workers
 
-The compiled preamble patches both CommonJS and named ESM access to `child_process.fork()`. When `options.execPath` is omitted or falsy, the fork uses the captured underlying Node. A truthy explicit `execPath` remains authoritative.
+A child process of a compiled program is Node, although `process.execPath` names the program. `fork` is replaced for that, and so are the functions that start an executable by its path. How the child gets its Node depends on the container.
 
-Each fork prepends the canonical private bootstrap exactly once. Missing or falsy `execArgv` otherwise inherits the parent's actual Node flags; an explicit `execArgv` array retains its authored relative order after the bootstrap. The requested module must still exist at a runtime path because bundling does not preserve its source-tree path.
+**A launcher artifact** has the underlying Node as a file. A fork uses it when `options.execPath` is omitted, falsy or the program's own path. Any other `execPath` remains authoritative.
+
+**A `--smol` program that runs from memory** has that file too, but no entry to give it. When a program forks `process.argv[1]`, as `cluster` does, the child gets the `-e` script this process was started with.
+
+**A single executable** is its own Node, and Node gives it no way to run anything else: it drops the script from the command line and reads no flags there. So the program starts its own file again, with a note in the environment that says what the child is. The child's loader takes the note out before anything else runs. Then it runs the script, evaluates the source, or starts the program. Node's flags travel in `NODE_OPTIONS`, and V8's, which `NODE_OPTIONS` refuses, are set by the loader. `process.argv`, `process.execArgv` and `NODE_OPTIONS` read as they do under Node.
+
+A script that runs this way can start `process.execPath` through a shell, which carries no note. That child finds only a mark it inherited, and reads its arguments by the rule for [[compile-architecture#Process identity]]. It does so if the command is the program's path. A command by the program's name is the program.
+
+In a single executable the functions are replaced when the program first asks for `child_process` or `cluster`, because loading them costs almost two milliseconds. Three things stay different there. `--import` in front of `-e` is not run. An option that Node takes only on its command line, like `--test`, has no effect in a child. A preload from `NODE_OPTIONS` that loads `cluster` before the program does leaves it with Node's own `fork`.
+
+In a launcher artifact each fork prepends the canonical private bootstrap exactly once. Missing or falsy `execArgv` otherwise inherits the parent's actual Node flags; an explicit `execArgv` array retains its authored relative order after the bootstrap. The requested module must still exist at a runtime path because bundling does not preserve its source-tree path.
 
 For native `node:worker_threads.Worker`, an explicit `execArgv` retains Node's replacement semantics. A compiled static worker uses a generated wrapper that installs the bootstrap independently, so replacing native worker flags does not remove compiled initialization. The global `Worker` compatibility API merges explicit flags after inherited flags and normalizes the bootstrap to one leading copy.
 

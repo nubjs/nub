@@ -428,7 +428,7 @@ Anyone who genuinely needs the answer already has it, and the correct form is an
 const standalone = process.env.__NUB_COMPILED_EXEC_PATH === process.execPath;
 ```
 
-Presence alone is wrong because the variable is inherited: a `child_process.fork` child sees the parent's value while its own `execPath` is the extracted Node, so it would claim to be a standalone executable. Comparing the two is `true` only in the binary's own process. The variable stays underscore-prefixed and undocumented on purpose — it is the launcher's private identity channel, carrying semantics beyond a boolean (an empty string means explicitly-not-compiled, and a `Worker` recovers it from cloned state instead), and publishing it would freeze all of that as a compatibility contract to serve a need nobody has yet reported.
+Presence alone is wrong because the variable is inherited: a `child_process.fork` child of a launcher artifact sees the parent's value while its own `execPath` is the extracted Node, so it would claim to be a standalone executable. Comparing the two is `true` only in a process that runs from the binary's own file. A child of a single executable is one, whatever script it runs. The variable stays underscore-prefixed and undocumented on purpose — it is the launcher's private identity channel, carrying semantics beyond a boolean (an empty string means explicitly-not-compiled, and a `Worker` recovers it from cloned state instead), and publishing it would freeze all of that as a compatibility contract to serve a need nobody has yet reported.
 
 ### Strict compilation
 

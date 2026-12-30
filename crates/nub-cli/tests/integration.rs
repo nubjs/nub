@@ -454,173 +454,74 @@ fn sea_container_is_available(target: &str) -> bool {
     version >= (24, 7, 0) || (version >= (22, 20, 0) && major < 23)
 }
 
-/// The single-executable container refuses `child_process.fork`, because a fork
-/// there would re-run the whole application rather than the named module.
-///
-/// The container is chosen by reading the emitted chunks for what they RESOLVE,
-/// and a payload that reaches `child_process` keeps the launcher, which has a real
-/// Node to hand a fork. That scan is syntactic and so a heuristic: the fixture
-/// below stores the require on an object and calls it through a property, which it
-/// cannot follow, and the artifact really is a single-executable as a result.
-///
-/// So this pins what happens when the scan is WRONG. Without the guard the child
-/// re-runs the application and forks again — unbounded. The fixture stops itself at
-/// generation three, and the shared runner kills the process tree at ten seconds,
-/// so a regression fails here rather than running away.
+/// A program that starts child processes is one file that unpacks nothing. Node ignores the
+/// script a single executable is started with, so without the loader's part in it each child
+/// would be the program again.
 #[cfg(feature = "compile")]
 #[test]
-fn a_single_executable_refuses_a_fork_the_container_scan_could_not_see() {
+fn a_single_executable_starts_child_processes() {
     let runtime = compile_test_runtime();
     let work = unique_test_cache();
-    let cache = work.join("cache");
-    let entry = work.join("app.js");
-    let artifact = work.join(format!("fork-guard{}", std::env::consts::EXE_SUFFIX));
+    let artifact = work.join(format!("children{}", std::env::consts::EXE_SUFFIX));
     std::fs::create_dir_all(&work).expect("create the work dir");
-    // CommonJS, because `require` is what the scan follows and this has to reach it
-    // by a route the scan cannot. No `"type": "module"` for the same reason.
-    std::fs::write(
-        work.join("package.json"),
-        "{ \"name\": \"fork-guard\", \"version\": \"1.0.0\", \"private\": true }\n",
-    )
-    .expect("write the fixture manifest");
-    std::fs::write(
-        &entry,
-        r#"const GEN = Number(process.env.GEN || "0");
-if (GEN > 2) { console.log("gen", GEN, "STOPPING"); process.exit(9); }
-globalThis.__holder = { r: require };
-const cp = globalThis.__holder.r("node:child_process");
-const cluster = globalThis.__holder.r("node:cluster");
-try {
-  cp.fork(__filename, [], { env: { ...process.env, GEN: String(GEN + 1) } });
-  console.log("FORKED");
-} catch (error) {
-  console.log("REFUSED:", error.message);
-}
-try {
-  cluster.fork({ GEN: String(GEN + 1) });
-  console.log("CLUSTER-FORKED");
-} catch (error) {
-  console.log("CLUSTER-REFUSED:", error.message);
-}
-"#,
-    )
-    .expect("write entry");
-    // A PASSIVE preload: it loads the module and does nothing else. That is enough,
-    // because loading is what hands `internal/cluster/primary` its own `fork`.
-    let preload = work.join("preload.cjs");
-    std::fs::write(
-        &preload,
-        "require(\"node:cluster\");\nconsole.log(\"PRELOADED-CLUSTER\");\n",
-    )
-    .expect("write the preload");
+    let entry = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/compile-augmentation/fixtures/a-child-process.mjs");
 
     let compiled = scratch::nub()
         .args(["compile", "--target", &runtime.node_target, "--out"])
         .arg(&artifact)
         .arg(&entry)
         .current_dir(&work)
-        .env("XDG_CACHE_HOME", &cache)
         .env("__NUB_LAUNCHER_TEMPLATE", &runtime.launcher)
         .output()
         .expect("spawn nub compile");
-    assert!(
-        compiled.status.success(),
-        "compile failed: {}",
-        String::from_utf8_lossy(&compiled.stderr)
-    );
-
-    // BOTH streams: which one carries the summary is the renderer's business, and
-    // reading stdout alone reported the premise broken while the build really was
-    // producing a single-executable artifact.
     let summary = format!(
         "{}{}",
         String::from_utf8_lossy(&compiled.stdout),
         String::from_utf8_lossy(&compiled.stderr)
     );
-    if !summary.contains("a single-executable application") {
-        // Two very different reasons land here, and only one of them is this
-        // test's business.
-        //
-        // A target Node below the bands the container needs gets no
-        // single-executable at all, whatever the payload looks like. That is the
-        // host, not the code, so it returns rather than failing — otherwise the
-        // test is red for everyone on an older Node.
-        //
-        // Anything else means the payload DECLINED, which is the premise breaking,
-        // and a silent pass there is the trap this test exists to avoid: the scan
-        // learning to follow the holder shape is a fix, but the guard is still
-        // needed for the flows it has not learned, and a test that quietly stops
-        // exercising it reads as coverage while covering nothing. So it fails, and
-        // whoever taught the scan this shape has to find one it still misses.
-        assert!(
-            !sea_container_is_available(&runtime.node_target),
-            "the payload declined the single-executable container, so this test stopped \
-             exercising the fork guard. The scan has learned this fixture's shape — replace it \
-             with one the scan still misses rather than deleting the case, because the guard \
-             still covers every flow the scan has not learned. Compile summary:\n{summary}"
-        );
-        return;
-    }
+    assert!(compiled.status.success(), "compile failed: {summary}");
+    // Below a certain Node no program is a single executable.
+    assert_eq!(
+        summary.contains("a single-executable application"),
+        sea_container_is_available(&runtime.node_target),
+        "{summary}"
+    );
 
-    // Twice, because the two refusals are reached by different mechanisms and only
-    // the second needs a preload to bring it about.
-    //
-    // Plain: the application loads cluster itself, AFTER the loader has replaced
-    // `child_process.fork`, so `internal/cluster/primary` captures the replacement
-    // and both calls end in it.
-    //
-    // Preloaded: a `NODE_OPTIONS` preload loads cluster BEFORE the blob's main, so
-    // that same const holds the ORIGINAL and nothing can reach it. Only the
-    // loader's separate patch of `cluster.fork` refuses the second call, which is
-    // the branch this half exists to exercise — without it the case passes on the
-    // first half alone.
-    for preloaded in [false, true] {
+    let mut command = scratch::command(&artifact);
+    command.current_dir(&work);
+    // As a shell starts what it finds on `PATH`. This name finds nothing here.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::arg0(&mut command, "children");
+    let ran =
+        run_compiled_artifact_command_with_timeout(command, std::time::Duration::from_secs(20));
+    assert_eq!(
+        String::from_utf8_lossy(&ran.stdout).trim(),
+        "script=script(a b) function true, 42, script(last) undefined false:0 \
+         | program=program(c d):0 | worker=worker():0 | source=function | named=7",
+        "stderr: {}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+
+    // The mark that a script run as Node hands on. By its own name the program is itself.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let artifact = artifact.canonicalize().expect("resolve the artifact");
         let mut command = scratch::command(&artifact);
-        command.current_dir(&work);
-        if preloaded {
-            command.env("NODE_OPTIONS", format!("--require={}", preload.display()));
-        }
+        command
+            .arg0("children")
+            .arg("build.js")
+            .env("MARK", "1")
+            .env("__NUB_COMPILED_NODE", "1")
+            .env("__NUB_COMPILED_EXEC_PATH", &artifact);
         let ran =
             run_compiled_artifact_command_with_timeout(command, std::time::Duration::from_secs(20));
-        let stdout = String::from_utf8_lossy(&ran.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&ran.stderr).into_owned();
-        let case = if preloaded {
-            "preloaded cluster"
-        } else {
-            "plain"
-        };
-
-        // Restored from the script this replaced: without it a run can refuse the
-        // fork, die on something else, and still satisfy every assertion below.
-        assert!(
-            ran.status.success(),
-            "{case}: the artifact exited {:?}\nstdout: {stdout}\nstderr: {stderr}",
-            ran.status.code()
-        );
-        if preloaded {
-            // The premise of this half. A preload that silently failed to run would
-            // leave the branch untested while the case still passed.
-            assert!(
-                stdout.contains("PRELOADED-CLUSTER"),
-                "{case}: the preload did not run, so cluster was not loaded before the \
-                 main and this half tested nothing\nstdout: {stdout}\nstderr: {stderr}"
-            );
-        }
-        assert!(
-            stdout.contains("REFUSED:"),
-            "{case}: the artifact did not refuse child_process.fork; it printed {stdout:?}"
-        );
-        assert!(
-            stdout.contains("CLUSTER-REFUSED:"),
-            "{case}: the artifact did not refuse cluster.fork; it printed {stdout:?}"
-        );
-        assert!(
-            !stdout.contains("FORKED\n") && !stdout.contains("CLUSTER-FORKED"),
-            "{case}: a fork succeeded, so the child re-ran the application: {stdout:?}"
-        );
-        assert!(
-            !stdout.contains("gen 1"),
-            "{case}: a second generation started, which is the re-entry this guards: {stdout:?}"
+        assert_eq!(
+            String::from_utf8_lossy(&ran.stdout).trim(),
+            "program(build.js)",
+            "stderr: {}",
+            String::from_utf8_lossy(&ran.stderr)
         );
     }
 }
