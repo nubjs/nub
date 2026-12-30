@@ -12,12 +12,9 @@ fn main() {
     if target("CARGO_CFG_TARGET_OS") == "macos" {
         println!("cargo:rustc-link-arg=-Wl,-headerpad,0x1000");
     }
-    // The payload goes into the file at the address it is loaded at, so a gap between two
-    // segments becomes zeros in every compiled program. The binutils in `cross`'s images
-    // aligns x86-64 segments to 2 MB, and that was 2 MB in each `--smol` program, which
-    // Node then read at every start. x86-64 pages are 4 KB; arm64 keeps its 64 KB, which
-    // some arm64 kernels use as their page.
-    if target("CARGO_CFG_TARGET_OS") == "linux" && target("CARGO_CFG_TARGET_ARCH") == "x86_64" {
-        println!("cargo:rustc-link-arg=-Wl,-z,max-page-size=4096");
+    // The payload goes behind the notes of the segment this one gets, and a musl link has
+    // no other.
+    if target("CARGO_CFG_TARGET_OS") == "linux" {
+        println!("cargo:rustc-link-arg=-Wl,--build-id");
     }
 }

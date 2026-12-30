@@ -1344,36 +1344,22 @@ impl<'a> Elf<'a> {
         Self { data }
     }
 
-    /// Append `sectdata` to the ELF as a `.note.sui` note, leaving every
-    /// original byte of the file untouched.
+    /// Append `sectdata` to the ELF as a `.note.sui` note, for [`find_section`] to read.
     ///
-    /// The previous implementation round-tripped the whole binary through
-    /// `object::build::elf::Builder`, which rebuilds the file purely from its
-    /// section table. That is lossy for modern relocatable executables:
-    /// `object` (0.36) has no `SHT_RELR` support, and any segment bytes not
-    /// covered by a surviving section (e.g. `.relr.dyn` relative relocations
-    /// in a binary whose section headers have been stripped) are silently
-    /// dropped — leaving startup relocations un-applied and the program
-    /// deadlocking in C++ static-init guards.
+    /// The image is not rebuilt from its section table. That loses what no section covers:
+    /// `object` (0.36) has no `SHT_RELR` support, so `.relr.dyn` was dropped from a binary
+    /// with stripped section headers, and the program then deadlocked in its startup code.
+    /// Instead every byte is kept, and
+    ///   1. the last `PT_LOAD` grows over its `.bss`, which becomes zeros in the file, and
+    ///      over the note after it;
+    ///   2. the `PT_NOTE` that the linker wrote moves there, over a copy of its own notes
+    ///      and the new one;
+    ///   3. what the file holds after that segment, such as the symbol table, moves back by
+    ///      whole pages.
     ///
-    /// Instead we keep the original image verbatim and graft the note on the
-    /// end, in the style of `patchelf --add-note`:
-    ///   1. Append the note payload and a fresh, enlarged copy of the program
-    ///      header table at a page-aligned offset past EOF.
-    ///   2. Add a `PT_LOAD` that maps that appended region, and a `PT_NOTE`
-    ///      that points at the note within it, so `find_section`'s
-    ///      `dl_iterate_phdr` scan can see it at runtime.
-    ///   3. Repoint `e_phoff`/`e_phnum` (and `PT_PHDR`, if present) at the new
-    ///      table. Every original byte is preserved, so relocations,
-    ///      `.relr.dyn`, and everything else survive unchanged.
-    ///
-    /// The section header TABLE is extended, though, whenever the input still
-    /// has a usable one: `.sui.phdrs` and `.note.sui` are appended and
-    /// `.shstrtab` is copied and relocated to carry their names. That is not
-    /// bookkeeping — both sections exist so a later `strip` cannot discard what
-    /// it cannot see, and the comments on each name the stripper it defends
-    /// against. A fully stripped input has no table to extend and keeps the
-    /// note through `PT_NOTE` alone.
+    /// No program header is added, because that would mean moving their table to the end of
+    /// the file. `strip` and `objcopy` misplace a segment that holds a table there, and some
+    /// loaders (gVisor's) look for the table at the first segment's distance.
     pub fn append<W: Write>(
         &self,
         name: &str,
@@ -1390,10 +1376,7 @@ impl<'a> Elf<'a> {
     /// note, whose descriptor carries a length-prefixed section name. A Node
     /// single-executable blob cannot use that shape: the reader is postject's
     /// `postject_find_resource`, which matches the note's own `n_name` and takes
-    /// the descriptor as the blob with nothing in front of it. So the note is
-    /// built by the caller and this method only places it — the PT_LOAD, the
-    /// relocated program header table, the PT_NOTE entry and the strip-proofing
-    /// sections are identical either way.
+    /// the descriptor as the blob with nothing in front of it.
     pub fn append_note<W: Write>(
         &self,
         note: &[u8],
@@ -1401,313 +1384,147 @@ impl<'a> Elf<'a> {
         writer: &mut W,
     ) -> Result<(), Error> {
         const PAGE: usize = 0x1000;
-        // Program/segment header type and flag constants (ELF64).
         const PT_LOAD: u32 = 1;
         const PT_NOTE: u32 = 4;
-        const PT_PHDR: u32 = 6;
-        const PF_R: u32 = 4;
-        const PHENTSIZE64: usize = 56;
+        const PHDR_SIZE: usize = 56;
+        const SHDR_SIZE: usize = 64;
+        const SHT_NOTE: u32 = 7;
+        const SHF_ALLOC: u64 = 2;
+
+        fn u16_at(b: &[u8], at: usize) -> usize {
+            u16::from_le_bytes(b[at..at + 2].try_into().unwrap()) as usize
+        }
+        fn u32_at(b: &[u8], at: usize) -> u32 {
+            u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
+        }
+        fn u64_at(b: &[u8], at: usize) -> usize {
+            u64::from_le_bytes(b[at..at + 8].try_into().unwrap()) as usize
+        }
+        fn put(b: &mut [u8], at: usize, value: usize) {
+            b[at..at + 8].copy_from_slice(&(value as u64).to_le_bytes());
+        }
 
         let data = self.data;
         if data.len() < 64 || data[0..4] != *b"\x7fELF" {
             return Err(Error::InvalidObject("Not an ELF file"));
         }
-        if data[4] != 2 {
-            return Err(Error::InvalidObject("Only 64-bit ELF is supported"));
+        if data[4] != 2 || data[5] != 1 {
+            return Err(Error::InvalidObject(
+                "Only 64-bit little-endian ELF is supported",
+            ));
         }
-        let le = match data[5] {
-            1 => true,
-            2 => false,
-            _ => return Err(Error::InvalidObject("Invalid ELF data encoding")),
-        };
 
-        // Endian-aware scalar readers/writers for the header fields we touch.
-        let r16 = |b: &[u8]| -> u16 {
-            let a = [b[0], b[1]];
-            if le {
-                u16::from_le_bytes(a)
-            } else {
-                u16::from_be_bytes(a)
-            }
-        };
-        let r32 = |b: &[u8]| -> u32 {
-            let a = [b[0], b[1], b[2], b[3]];
-            if le {
-                u32::from_le_bytes(a)
-            } else {
-                u32::from_be_bytes(a)
-            }
-        };
-        let r64 = |b: &[u8]| -> u64 {
-            let mut a = [0u8; 8];
-            a.copy_from_slice(&b[..8]);
-            if le {
-                u64::from_le_bytes(a)
-            } else {
-                u64::from_be_bytes(a)
-            }
-        };
-        let w16 = |b: &mut [u8], v: u16| {
-            let a = if le { v.to_le_bytes() } else { v.to_be_bytes() };
-            b[..2].copy_from_slice(&a);
-        };
-        let w32 = |b: &mut [u8], v: u32| {
-            let a = if le { v.to_le_bytes() } else { v.to_be_bytes() };
-            b[..4].copy_from_slice(&a);
-        };
-        let w64 = |b: &mut [u8], v: u64| {
-            let a = if le { v.to_le_bytes() } else { v.to_be_bytes() };
-            b[..8].copy_from_slice(&a);
-        };
-
-        let e_phoff = r64(&data[0x20..0x28]) as usize;
-        let e_phentsize = r16(&data[0x36..0x38]) as usize;
-        let e_phnum = r16(&data[0x38..0x3a]) as usize;
-
-        if e_phentsize < PHENTSIZE64 {
+        let phoff = u64_at(data, 0x20);
+        let phentsize = u16_at(data, 0x36);
+        let phnum = u16_at(data, 0x38);
+        if phentsize < PHDR_SIZE {
             return Err(Error::InvalidObject("Unexpected program header size"));
         }
-        if e_phnum == 0
-            || e_phoff == 0
-            || e_phoff
-                .checked_add(e_phnum * e_phentsize)
-                .map(|end| end > data.len())
-                .unwrap_or(true)
-        {
+        let table_end = phoff.saturating_add(phnum * phentsize);
+        if phoff == 0 || table_end > data.len() {
             return Err(Error::InvalidObject("Invalid program header table"));
         }
-
-        // Scan existing program headers: find the highest mapped virtual
-        // address (so the note lands above everything), the PT_PHDR entry, and
-        // the first PT_LOAD's `p_vaddr - p_offset` bias.
-        let mut max_vaddr_end = 0u64;
-        let mut pt_phdr_index = None;
-        let mut first_load_bias: Option<i64> = None;
-        for i in 0..e_phnum {
-            let off = e_phoff + i * e_phentsize;
-            let p = &data[off..off + PHENTSIZE64];
-            match r32(&p[0..4]) {
-                PT_LOAD => {
-                    let p_offset = r64(&p[8..16]);
-                    let p_vaddr = r64(&p[16..24]);
-                    let end = p_vaddr.saturating_add(r64(&p[40..48]));
-                    max_vaddr_end = max_vaddr_end.max(end);
-                    // The kernel derives `AT_PHDR` from the first PT_LOAD's bias
-                    // (see below); capture it in program-header order.
-                    if first_load_bias.is_none() {
-                        first_load_bias = Some(p_vaddr as i64 - p_offset as i64);
-                    }
-                }
-                PT_PHDR => pt_phdr_index = Some(i),
-                _ => {}
-            }
-        }
-        if max_vaddr_end == 0 {
-            return Err(Error::InvalidObject("No PT_LOAD segments"));
-        }
-        let first_load_bias = first_load_bias.unwrap_or(0);
-
-
-        // Layout of the appended region, all within one new PT_LOAD:
-        //   [page-aligned] new program header table | note
-        //
-        // The relocated program header table must stay reachable through
-        // `AT_PHDR`. Loaders that recompute it from the file's segment table
-        // (the kernel, ld.so via an explicit interpreter) cope with any
-        // placement, but a loader that trusts the classic invariant
-        //   AT_PHDR = load_bias + (first_load.p_vaddr - first_load.p_offset) + e_phoff
-        // (e.g. gVisor / Cloud Run) only finds the table when the new segment
-        // carries the *same* file-offset-to-vaddr bias as the first PT_LOAD. So
-        // pin `load_vaddr = new_phoff + first_load_bias` rather than packing the
-        // segment right above `max_vaddr_end`. `new_phoff` is bumped as needed
-        // so the resulting vaddr still clears every existing segment.
-        let new_phnum = e_phnum + 2;
-        let phdr_table_size = new_phnum * e_phentsize;
-        let mut new_phoff = align_up(data.len(), PAGE);
-        // Keep the note's vaddr past the last mapped page (including .bss).
-        let min_load_vaddr = align_up(max_vaddr_end as usize, PAGE) as i64;
-        if new_phoff as i64 + first_load_bias < min_load_vaddr {
-            // `min_load_vaddr` and `first_load_bias` are both page-aligned, so
-            // the adjusted `new_phoff` stays page-aligned (and past EOF).
-            new_phoff = (min_load_vaddr - first_load_bias) as usize;
-        }
-        let note_file_off = align_up(new_phoff + phdr_table_size, 4);
-        let load_vaddr = (new_phoff as i64 + first_load_bias) as u64;
-        let note_vaddr = load_vaddr + (note_file_off - new_phoff) as u64;
-        let region_filesz = (note_file_off + note.len() - new_phoff) as u64;
-
-        // Builds one program header entry of `e_phentsize` bytes (trailing
-        // bytes, if the entry is larger than 56, stay zeroed).
-        let make_phdr = |p_type: u32,
-                         p_flags: u32,
-                         p_offset: u64,
-                         p_vaddr: u64,
-                         p_filesz: u64,
-                         p_memsz: u64,
-                         p_align: u64|
-         -> Vec<u8> {
-            let mut e = vec![0u8; e_phentsize];
-            w32(&mut e[0..4], p_type);
-            w32(&mut e[4..8], p_flags);
-            w64(&mut e[8..16], p_offset);
-            w64(&mut e[16..24], p_vaddr);
-            w64(&mut e[24..32], p_vaddr); // p_paddr = p_vaddr
-            w64(&mut e[32..40], p_filesz);
-            w64(&mut e[40..48], p_memsz);
-            w64(&mut e[48..56], p_align);
-            e
+        let headers = |kind: u32| {
+            (0..phnum)
+                .map(move |i| phoff + i * phentsize)
+                .filter(move |&p| u32_at(data, p) == kind)
         };
+        let offset = |p: usize| u64_at(data, p + 8);
+        let vaddr = |p: usize| u64_at(data, p + 16);
+        let filesz = |p: usize| u64_at(data, p + 32);
+        let memsz = |p: usize| u64_at(data, p + 40);
 
-        // New program header table = verbatim copy of the originals + the two
-        // new segments. Copying raw preserves any per-entry padding.
-        let mut table = data[e_phoff..e_phoff + e_phnum * e_phentsize].to_vec();
-        // PT_PHDR, if present, must describe the (relocated) table and lie
-        // inside a PT_LOAD — the new PT_LOAD below covers it.
-        if let Some(i) = pt_phdr_index {
-            let e = &mut table[i * e_phentsize..i * e_phentsize + PHENTSIZE64];
-            w64(&mut e[8..16], new_phoff as u64);
-            w64(&mut e[16..24], load_vaddr);
-            w64(&mut e[24..32], load_vaddr);
-            w64(&mut e[32..40], phdr_table_size as u64);
-            w64(&mut e[40..48], phdr_table_size as u64);
+        let load = headers(PT_LOAD)
+            .max_by_key(|&p| vaddr(p).saturating_add(memsz(p)))
+            .ok_or(Error::InvalidObject("No PT_LOAD segments"))?;
+        let file_end = offset(load).saturating_add(filesz(load));
+        if file_end > data.len()
+            || table_end > file_end
+            || headers(PT_LOAD).any(|p| offset(p).saturating_add(filesz(p)) > file_end)
+        {
+            return Err(Error::InvalidObject(
+                "The last segment in memory is not the last one in the file",
+            ));
         }
-        table.extend_from_slice(&make_phdr(
-            PT_LOAD,
-            PF_R,
-            new_phoff as u64,
-            load_vaddr,
-            region_filesz,
-            region_filesz,
-            PAGE as u64,
-        ));
-        table.extend_from_slice(&make_phdr(
-            PT_NOTE,
-            PF_R,
-            note_file_off as u64,
-            note_vaddr,
-            note.len() as u64,
-            note.len() as u64,
-            4,
-        ));
+        let (note_header, notes) = headers(PT_NOTE)
+            .filter(|&p| u64_at(data, p + 48) == 4)
+            .find_map(|p| Some((p, data.get(offset(p)..offset(p).checked_add(filesz(p))?)?)))
+            .ok_or(Error::InvalidObject("No PT_NOTE segment"))?;
 
-        let mut out = data.to_vec();
-        out.resize(new_phoff, 0);
-        out.extend_from_slice(&table);
-        out.resize(note_file_off, 0);
-        out.extend_from_slice(&note);
+        let mut out = data[..file_end].to_vec();
+        out.resize(align_up(offset(load) + memsz(load), 4), 0);
+        let notes_offset = out.len();
+        let notes_vaddr = vaddr(load) + (notes_offset - offset(load));
+        out.extend_from_slice(notes);
+        out.resize(align_up(out.len(), 4), 0);
+        out.extend_from_slice(note);
+        let notes_size = out.len() - notes_offset;
 
-        // If the input still has a section header table, add a real allocated
-        // SHT_NOTE section for the note as well. The PT_NOTE above is what the
-        // runtime reads, but a section is what `strip` (and other BFD-based
-        // tools, which rebuild the file from its sections) preserve — without
-        // it a later strip would discard the note bytes. A fully stripped
-        // binary has no section table to extend, and keeps the note via
-        // PT_NOTE alone.
-        const SHENTSIZE64: usize = 64;
-        const SHT_PROGBITS: u32 = 1;
-        const SHT_NOTE: u32 = 7;
-        const SHF_ALLOC: u64 = 2;
-        const SHN_XINDEX: usize = 0xffff;
+        let load_size = out.len() - offset(load);
+        put(&mut out, load + 32, load_size);
+        put(&mut out, load + 40, load_size);
+        put(&mut out, note_header + 8, notes_offset);
+        put(&mut out, note_header + 16, notes_vaddr);
+        put(&mut out, note_header + 24, notes_vaddr);
+        put(&mut out, note_header + 32, notes_size);
+        put(&mut out, note_header + 40, notes_size);
 
-        let e_shoff = r64(&data[0x28..0x30]) as usize;
-        let e_shentsize = r16(&data[0x3a..0x3c]) as usize;
-        let e_shnum = r16(&data[0x3c..0x3e]) as usize;
-        let e_shstrndx = r16(&data[0x3e..0x40]) as usize;
+        let moved_by = align_up(out.len() - file_end, PAGE);
+        out.resize(file_end + moved_by, 0);
+        out.extend_from_slice(&data[file_end..]);
 
-        let mut new_shoff = e_shoff as u64;
-        let mut new_shnum = e_shnum as u16;
-
-        let shstr_range = (e_shoff != 0
-            && e_shentsize >= SHENTSIZE64
-            && e_shnum != 0
-            && e_shstrndx != 0
-            && e_shstrndx < e_shnum
-            && e_shstrndx != SHN_XINDEX
-            && e_shoff
-                .checked_add(e_shnum * e_shentsize)
-                .map(|end| end <= data.len())
-                .unwrap_or(false))
-        .then(|| {
-            let hdr = &data[e_shoff + e_shstrndx * e_shentsize..];
-            (r64(&hdr[24..32]) as usize, r64(&hdr[32..40]) as usize)
-        })
-        .filter(|&(off, size)| {
-            off.checked_add(size)
-                .map(|end| end <= data.len())
-                .unwrap_or(false)
+        // `strip` rebuilds the file from its sections and drops what none covers. A binary
+        // without a section table keeps the note through `PT_NOTE` alone.
+        let shoff = u64_at(data, 0x28);
+        let shentsize = u16_at(data, 0x3a);
+        let shnum = u16_at(data, 0x3c);
+        let shstrndx = u16_at(data, 0x3e);
+        let sections = (shoff != 0 && shentsize >= SHDR_SIZE && shstrndx < shnum)
+            .then(|| data.get(shoff..shoff.checked_add(shnum * shentsize)?))
+            .flatten();
+        let names = sections.and_then(|sections| {
+            let header = shstrndx * shentsize;
+            let start = u64_at(sections, header + 24);
+            data.get(start..start.checked_add(u64_at(sections, header + 32))?)
         });
-
-        if let Some((shstr_off, shstr_size)) = shstr_range {
-            // Relocate and grow .shstrtab so it carries the new section names.
-            let mut new_shstr = data[shstr_off..shstr_off + shstr_size].to_vec();
-            let note_name_index = new_shstr.len() as u32;
-            new_shstr.extend_from_slice(note_section_name.as_bytes());
-            new_shstr.push(0);
-            let phdr_name_index = new_shstr.len() as u32;
-            new_shstr.extend_from_slice(b".sui.phdrs\0");
-
-            // .shstrtab and the section header table are non-allocated
-            // metadata: place them past the note, outside the new PT_LOAD.
-            let shstr_new_off = out.len();
-            out.extend_from_slice(&new_shstr);
-            let sht_new_off = align_up(out.len(), 8);
-            out.resize(sht_new_off, 0);
-
-            // Copy the original section headers, repoint the relocated
-            // .shstrtab entry, then append the new section headers.
-            let mut sht = data[e_shoff..e_shoff + e_shnum * e_shentsize].to_vec();
-            {
-                let e = &mut sht[e_shstrndx * e_shentsize..e_shstrndx * e_shentsize + SHENTSIZE64];
-                w64(&mut e[24..32], shstr_new_off as u64);
-                w64(&mut e[32..40], new_shstr.len() as u64);
+        if let (Some(sections), Some(names)) = (sections, names) {
+            let mut sections = sections.to_vec();
+            for header in (0..shnum).map(|i| i * shentsize) {
+                let at = u64_at(&sections, header + 24);
+                if u64_at(&sections, header + 8) as u64 & SHF_ALLOC == 0 && at >= file_end {
+                    put(&mut sections, header + 24, at + moved_by);
+                }
             }
 
-            // The relocated program header table lives past the original EOF,
-            // in the file gap before the note. Cover it with an allocated
-            // section so section-based strip tools that keep the file's byte
-            // layout preserve it. `eu-strip` in particular lays the output out
-            // with ELF_F_LAYOUT and zero-fills every file gap that lies between
-            // two allocated sections; without a section spanning the program
-            // header table it treats those bytes as dead space and clobbers
-            // them, leaving a binary with all-zero program headers that
-            // segfaults on exec. This must be a plain PROGBITS section, not part
-            // of the note: BFD `strip` parses SHT_NOTE contents, so folding the
-            // (non-note) program header bytes into `.note.sui` corrupts the note
-            // on strip and loses it.
-            let mut phdr_sh = vec![0u8; e_shentsize];
-            w32(&mut phdr_sh[0..4], phdr_name_index); // sh_name
-            w32(&mut phdr_sh[4..8], SHT_PROGBITS); // sh_type
-            w64(&mut phdr_sh[8..16], SHF_ALLOC); // sh_flags
-            w64(&mut phdr_sh[16..24], load_vaddr); // sh_addr
-            w64(&mut phdr_sh[24..32], new_phoff as u64); // sh_offset
-            w64(&mut phdr_sh[32..40], (note_file_off - new_phoff) as u64); // sh_size
-            w64(&mut phdr_sh[48..56], PAGE as u64); // sh_addralign
-            sht.extend_from_slice(&phdr_sh);
+            let names_header = shstrndx * shentsize;
+            put(&mut sections, names_header + 24, out.len());
+            put(
+                &mut sections,
+                names_header + 32,
+                names.len() + note_section_name.len() + 1,
+            );
+            out.extend_from_slice(names);
+            out.extend_from_slice(note_section_name.as_bytes());
+            out.push(0);
 
-            // The allocated SHT_NOTE section keeps the note reachable through the
-            // section table (what BFD-based tools rebuild from); the runtime
-            // reads it through its PT_NOTE program header regardless.
-            let mut note_sh = vec![0u8; e_shentsize];
-            w32(&mut note_sh[0..4], note_name_index); // sh_name
-            w32(&mut note_sh[4..8], SHT_NOTE); // sh_type
-            w64(&mut note_sh[8..16], SHF_ALLOC); // sh_flags
-            w64(&mut note_sh[16..24], note_vaddr); // sh_addr
-            w64(&mut note_sh[24..32], note_file_off as u64); // sh_offset
-            w64(&mut note_sh[32..40], note.len() as u64); // sh_size
-            w64(&mut note_sh[48..56], 4); // sh_addralign
-            sht.extend_from_slice(&note_sh);
-            out.extend_from_slice(&sht);
+            let mut header = vec![0u8; shentsize];
+            header[0..4].copy_from_slice(&(names.len() as u32).to_le_bytes());
+            header[4..8].copy_from_slice(&SHT_NOTE.to_le_bytes());
+            put(&mut header, 8, SHF_ALLOC as usize);
+            put(&mut header, 16, notes_vaddr);
+            put(&mut header, 24, notes_offset);
+            put(&mut header, 32, notes_size);
+            put(&mut header, 48, 4); // sh_addralign
+            sections.extend_from_slice(&header);
 
-            new_shoff = sht_new_off as u64;
-            new_shnum = (e_shnum + 2) as u16;
+            out.resize(align_up(out.len(), 8), 0);
+            let table = out.len();
+            put(&mut out, 0x28, table);
+            out[0x3c..0x3e].copy_from_slice(&(shnum as u16 + 1).to_le_bytes());
+            out.extend_from_slice(&sections);
+        } else if shoff >= file_end {
+            put(&mut out, 0x28, shoff + moved_by);
         }
-
-        // Point the ELF header at the relocated, enlarged program header table
-        // (and section header table, if one was added).
-        w64(&mut out[0x20..0x28], new_phoff as u64);
-        w16(&mut out[0x38..0x3a], new_phnum as u16);
-        w64(&mut out[0x28..0x30], new_shoff);
-        w16(&mut out[0x3c..0x3e], new_shnum);
 
         writer.write_all(&out)?;
         Ok(())
