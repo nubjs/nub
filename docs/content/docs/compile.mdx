@@ -410,12 +410,14 @@ Relative distances survive that either way, which is the point of rooting it the
 
 The output is an ES module, but a CommonJS dependency bundled into it still has `__dirname` and `__filename`. Your own code gets the mirrored directory described above. A dependency does not: bundling dissolves its `node_modules` directory, so there is nothing to mirror, and both names resolve against the entry's directory instead.
 
+A dependency that names one of its own files this way ships unbundled, with the file beside it:
+
 ```js
 // node_modules/legacy/index.js, a CommonJS package
 module.exports.config = () => join(__dirname, "config.json");
 ```
 
-Reading that gives `ENOENT` — an error the code can catch, rather than the crash it used to be. `--include` does not help here, because it embeds the file at its own source-tree path rather than beside the entry. A package that reads a file it ships this way needs [`--external`](#--external), which leaves it installed and unbundled.
+When Nub can't tell from the source which file a path leads to, reading it can fail with `ENOENT`. Name the package with [`--unbundled`](#--unbundled).
 
 An ES module is left alone. Node gives ESM no `__dirname`, so code that throws `ReferenceError` under `node` throws the same error in the compiled binary.
 

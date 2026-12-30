@@ -155,32 +155,28 @@ The list matches exact names. A prefix or substring match would quietly unbundle
 
 ### Files a package reads beside its own source
 
-A package that ships a data file next to its source — a lookup table, a WebAssembly module, a font — declares nothing unusual, so it is bundled. Whether that works depends on how it names the file, not on what the file is:
+A package can look for a file it ships: a lookup table, a stylesheet it serves, the script of a worker it starts. It declares none of that. Whether it can be bundled depends on how it names the file, not on what the file is:
 
 | in the package's source | outcome |
 | --- | --- |
 | `new URL('./table.txt', import.meta.url)` | the file is emitted into the payload and the reference rewritten |
-| `path.join(__dirname, 'table.txt')` | bundled, and `__dirname` is now the payload root — the read fails |
+| `path.join(__dirname, 'table.txt')`, and there is a `table.txt` | the package ships as files |
+| `path.join(__dirname, name)` | the package ships as files when it has a file that is not code |
 
-The first form is a static reference the bundler resolves; the second is a path computed at run time, the same thing that defeats detection for native addons. Verified with the identical text file in both forms, and a WebAssembly module through the first.
+The first form is a static reference the bundler resolves. The others are paths the package puts together when it runs, from where its module is. In a bundle that is the bundle's own folder, and the file isn't there. Shipped as files, the package keeps its installed layout and the path leads where its author expected.
 
-The failure is at run time, on a clean build:
+[[crates/nub-cli/src/compile/own_files.rs#looks|The second rule]] works the path out from the source, through `join`, `resolve`, `dirname`, `fileURLToPath`, `new URL` and the variables that hold a part of it. A file or folder has to be there, in the package and outside any `node_modules`, because a path that leads nowhere is mostly a file the package writes. When the source tells only the start of the path, as in `path.join(__dirname, 'locales', name)`, something has to be there that starts the same. What kind of file it is makes no difference. shelljs starts `exec-child.js` from such a path, and `swagger-ui-dist` tells the application which folder to serve. Two paths don't count:
 
-```
-Error: ENOENT: no such file or directory, open '.../compile-app/64119dd9/table.txt'
-```
+- One that is only the module's own folder, or a folder around it, unless the package lists what is in there. It is mostly there to be printed or compared.
+- The package's own `package.json`, read inside a `try`. That is a version number the package can do without.
 
-Bun has the same limitation and fails less usefully: its `__dirname` still points at the build machine's `node_modules`, so the artifact works where it was built and fails everywhere else.
-
-`--unbundled` is the remedy — the package ships in its installed layout with its files beside it, and `__dirname` points where its author expected.
-
-This form IS detected, and it is the one case where reading the package tree earns its cost. The rule convicts on two facts together: the package builds a path at run time, AND it ships a file that is not code. Either alone is ordinary — plenty of packages mention `__dirname` without reading anything, and every package ships a README — so neither is a signal by itself.
+[[crates/nub-cli/src/compile/unbundlable.rs#computed_asset_read|The third rule]] has no file to check, so it needs two facts together: the package builds a path at run time, AND it ships a file that is not code. Either alone is ordinary — plenty of packages mention `__dirname` without reading anything, and every package ships a README — so neither is a signal by itself.
 
 Only files an import of the package can load count as evidence. [[crates/nub-cli/src/compile/unbundlable.rs#reached|The reach]] starts at the manifest's entry points and follows every relative specifier the package writes, so a release script, an unpublished-source copy or an integration test under the package root convicts nobody. A computed specifier reaches everything it could name, and where the entry points cannot be read every file stays in.
 
 A package without `exports` has more ways in than its manifest names: a dependent can import any file it ships. When an unbundled package does that, [[crates/nub-cli/src/compile/unbundlable.rs#subpath_reads_an_asset|the reach starts again]] at the file it names, and a read behind it ships the whole closure as files.
 
-Requiring both to meet is what keeps it precise. Measured: `openai` (2710 files, 1210 of them not code) and `rxjs` (2277 / 1022) are bundled untouched, and a three-way control confirms the discrimination — a package that only mentions `__dirname` is left alone, a package that only ships a data file is left alone, and only the one doing both is ejected.
+Requiring both facts to meet is what keeps the third rule precise. Measured: `openai` (2710 files, 1210 of them not code) and `rxjs` (2277 / 1022) are bundled untouched, and a three-way control confirms the discrimination — a package that only mentions `__dirname` is left alone, a package that only ships a data file is left alone, and only the one doing both is ejected.
 
 It costs nothing when it is not needed. The manifest rules run first because they are free; the tree is read only for a package no declaration has already settled. The diagnostic names both halves, so a wrong verdict says what convinced it: ``index.js`` builds a path at run time and it ships ``table.dat``, which is not code.
 

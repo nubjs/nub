@@ -484,6 +484,13 @@ pub fn subpath_reads_an_asset(root: &Path, subpath: &str) -> bool {
     asset_read(root, &entries, &subpath).is_some()
 }
 
+/// A file `root` ships that is not code, for code that builds a path to read.
+pub fn first_asset(root: &Path) -> Option<String> {
+    let mut asset = None;
+    collect(root, root, 0, &mut 0, &mut Vec::new(), &mut asset)?;
+    asset
+}
+
 /// The first file behind `entries` that builds a path, in a package with an asset for it
 /// to read. `fallback` is what an import gets when none of them names a file.
 fn asset_read(root: &Path, entries: &[&str], fallback: &str) -> Option<Reason> {
@@ -866,7 +873,7 @@ fn is_asset(name: &str) -> bool {
 /// Two forms, both measured against the corpus: the base expression sits inside a
 /// path builder's argument list, or it is concatenated with a leading separator
 /// (`__dirname + "/data"`, `` `${__dirname}/data` ``).
-fn builds_a_path(text: &str) -> bool {
+pub fn builds_a_path(text: &str) -> bool {
     let bytes = text.as_bytes();
     for base in BASES {
         let mut from = 0;
