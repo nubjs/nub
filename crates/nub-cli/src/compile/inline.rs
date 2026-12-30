@@ -154,6 +154,9 @@ pub enum Decline {
     /// summary would have claimed "nothing is written to disk" beside a 28 MB Node
     /// being unpacked.
     EmbeddedNode,
+    /// `--node-options` holds one that a single executable can't keep, see
+    /// [`super::needs_a_started_node`].
+    NodeOption,
     /// The build asked for a source map this container cannot honour. Which maps
     /// those are is per container and per mode, and the answer is measured rather
     /// than argued — the same throwing `app.ts`, compiled six ways on Node 26.8:
@@ -198,6 +201,7 @@ impl Decline {
             Self::NonChunkFile => "it carries a file that is not a compiled chunk",
             Self::CyclicChunks => "its chunks import each other in a cycle",
             Self::EmbeddedNode => "it extracts its embedded Node anyway",
+            Self::NodeOption => "an option in --node-options needs it",
             Self::SourceMap => "it was built with source maps",
         }
     }
