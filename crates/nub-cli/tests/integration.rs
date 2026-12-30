@@ -599,6 +599,58 @@ fn a_program_that_never_ends_by_itself_saves_its_code_cache() {
     assert!(own && nodes, "found only {:?}", files(&cache));
 }
 
+/// Left to itself, Node would pick a folder under the temporary directory.
+#[cfg(feature = "compile")]
+#[test]
+fn a_program_started_without_a_home_keeps_no_code_cache() {
+    let runtime = compile_test_runtime();
+    let work = unique_test_cache();
+    let temporary = work.join("tmp");
+    let artifact = work.join(format!("homeless{}", std::env::consts::EXE_SUFFIX));
+    std::fs::create_dir_all(&temporary).expect("create the work dir");
+    let source = "const { getCompileCacheDir } = process.getBuiltinModule('node:module');\n\
+                  console.log('cache:', getCompileCacheDir());\n";
+    std::fs::write(work.join("app.mjs"), source).expect("write the program");
+    let compiled = scratch::nub()
+        .args(["compile", "--target", &runtime.node_target, "--out"])
+        .arg(&artifact)
+        .arg("app.mjs")
+        .current_dir(&work)
+        .env("__NUB_LAUNCHER_TEMPLATE", &runtime.launcher)
+        .output()
+        .expect("spawn nub compile");
+    assert!(
+        compiled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    if !sea_container_is_available(&runtime.node_target) {
+        return;
+    }
+
+    let run = |cache: Option<&Path>| {
+        let mut command = scratch::command(&artifact);
+        for home in [
+            "HOME",
+            "USERPROFILE",
+            "XDG_CACHE_HOME",
+            "NODE_COMPILE_CACHE",
+        ] {
+            command.env_remove(home);
+        }
+        for name in ["TMPDIR", "TEMP", "TMP"] {
+            command.env(name, &temporary);
+        }
+        command.envs(cache.map(|cache| ("XDG_CACHE_HOME", cache)));
+        let ran = command.output().expect("start the program");
+        String::from_utf8_lossy(&ran.stdout).trim().to_string()
+    };
+    assert_eq!(run(None), "cache: undefined");
+    let cache = work.join("cache");
+    let used = run(Some(&cache));
+    assert!(used.contains(&*cache.to_string_lossy()), "{used}");
+}
+
 /// A statically traced `new Worker(...)` runs inside the single-executable
 /// container, on both spellings that reach the constructor.
 ///

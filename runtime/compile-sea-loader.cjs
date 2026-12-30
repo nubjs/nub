@@ -135,28 +135,17 @@
   }
   process.env.__NUB_COMPILED_EXEC_PATH = PROGRAM;
 
-  if (COMPILE_CACHE_KEY) {
-    try {
-      // nub's cache root, as `node::discovery::cache_dir` resolves it: the XDG
-      // variable when set, else `~/.cache/nub` — which is also what the Windows
-      // branch uses for an ordinary user profile. Deliberately NOT a full mirror
-      // of that function: its remaining branch is the Windows SYSTEM-account
-      // fallback, and reproducing it here would put a second copy of a rule that
-      // only exists to pick a WRITABLE directory. Passing `undefined` when the
-      // root cannot be determined hands Node its own default under `os.tmpdir()`,
-      // and an unwritable directory throws into the catch below — so every way
-      // this can be wrong costs milliseconds and nothing else. Forward slashes
-      // are accepted on Windows, so one join serves both.
-      const root = process.env.XDG_CACHE_HOME
-        ? `${process.env.XDG_CACHE_HOME}/nub`
-        : process.env.HOME || process.env.USERPROFILE
-          ? `${process.env.HOME || process.env.USERPROFILE}/.cache/nub`
-          : undefined;
-      Module.enableCompileCache(root === undefined ? undefined : `${root}/${COMPILE_CACHE_KEY}`);
-    } catch {
-      // An unwritable cache directory is not a reason to refuse to start: every
-      // chunk still compiles from source, exactly as a first run does.
-    }
+  // nub's cache root, as `node::discovery::cache_dir` resolves it: the XDG variable when
+  // set, else `~/.cache/nub`. Its Windows fallback for a system account is left out: that
+  // one only picks a directory that can be written, and here a directory that can't be
+  // costs milliseconds. Without a home the cache stays off, because Node's own default is a
+  // folder under the temporary directory and a cache belongs to one user. Forward slashes
+  // are accepted on Windows, so one join serves both.
+  const { XDG_CACHE_HOME, HOME, USERPROFILE } = process.env;
+  const caches = XDG_CACHE_HOME || ((HOME || USERPROFILE) && `${HOME || USERPROFILE}/.cache`);
+  if (COMPILE_CACHE_KEY && caches) {
+    // Reports a directory it can't use as a status, and the chunks then compile from source.
+    Module.enableCompileCache(`${caches}/nub/${COMPILE_CACHE_KEY}`);
   }
 
   // Everything a realm needs to reach the payload, written as ONE function because
