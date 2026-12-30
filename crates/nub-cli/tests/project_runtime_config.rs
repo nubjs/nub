@@ -2351,7 +2351,7 @@ fn a_relative_node_executable_anchors_to_its_config_file() {
     std::os::unix::fs::symlink(&fixture.node, &linked).unwrap();
     #[cfg(windows)]
     if std::fs::hard_link(&fixture.node, &linked).is_err() {
-        nub_core::test_support::copy_executable(&fixture.node, &linked);
+        nub_core::test_support::copy_executable(fixture.node.as_ref(), &linked);
     }
     fixture.write_config("./tools/node");
 
@@ -2378,7 +2378,7 @@ fn a_relative_node_executable_anchors_to_its_config_file() {
     std::os::unix::fs::symlink(&fixture.node, &nested_node).unwrap();
     #[cfg(windows)]
     if std::fs::hard_link(&fixture.node, &nested_node).is_err() {
-        nub_core::test_support::copy_executable(&fixture.node, &nested_node);
+        nub_core::test_support::copy_executable(fixture.node.as_ref(), &nested_node);
     }
     fixture.write_config(&NodeExecutableFixture::print_command(&format!(
         "./node{}",
