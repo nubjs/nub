@@ -230,6 +230,34 @@ test('an error in a graph leaves nothing of the graph in the host\'s code', asyn
   }
 });
 
+// Below Node 24, Node takes the context from the running code when it reports the error.
+test('code that goes on after an error keeps what it opens in its graph', { skip: !since(24) }, async (t) => {
+  const errors = [];
+  const graph = newGraph({
+    parentURL: project({
+      'main.mjs': `
+        import { createServer } from 'node:net';
+        import { promiseHooks } from 'node:v8';
+        export const listen = () => {
+          // With more than one hook, Node reports an error while the code below is still running.
+          const stops = [() => {}, () => { throw new Error('hook'); }].map(promiseHooks.onInit);
+          new Promise(() => {});
+          for (const stop of stops) stop();
+          return createServer((socket) => socket.end()).listen(0, '127.0.0.1');
+        };`,
+    }),
+    onError: (error) => errors.push(error.message),
+  });
+  const { listen } = await graph.import('./main.mjs');
+  const server = graph.run(listen);
+  t.after(() => server.close());
+  await once(server, 'listening');
+  const { port } = server.address();
+  assert.deepEqual(errors, ['hook']);
+  graph.dispose();
+  await assert.rejects(once(net.connect(port, '127.0.0.1'), 'connect'), { code: 'ECONNREFUSED' });
+});
+
 test('an error that no graph takes is the process\'s', () => {
   const parentURL = project({
     'app.mjs': `setTimeout(() => { throw new Error('from the graph'); });`,

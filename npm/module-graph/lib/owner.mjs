@@ -9,6 +9,7 @@
 import { AsyncLocalStorage, createHook } from 'node:async_hooks';
 import cluster from 'node:cluster';
 import { setMaxListeners } from 'node:events';
+import util from 'node:util';
 import { Worker } from 'node:worker_threads';
 
 import { disposedError } from './errors.mjs';
@@ -65,6 +66,10 @@ const KINDS = {
 // Whether V8 keeps the context, as it does from Node 24 on unless Node was started with
 // `--no-async-context-frame`. Before that, each async resource carries its own.
 const hasFrames = !('_enable' in AsyncLocalStorage.prototype);
+// Where Node reports an uncaught error, on the main thread and in a worker.
+const REPORTERS = ['node:internal/process/execution', 'node:internal/main/worker_thread'];
+/** Whether the code that threw is gone. A native addon or a promise hook can report an error to code that goes on. */
+const unwound = () => REPORTERS.includes(util.getCallSites(200).at(-1)?.scriptName);
 const kOwner = Symbol('module graph');
 /** For timers that no graph's disposal may stop. */
 const asHost = (fn) => context.run(undefined, fn);
@@ -377,7 +382,7 @@ function install() {
       } finally {
         // After an error in a `process.nextTick` callback, V8 keeps its context, and would give
         // it to the next connection that anybody's server accepts.
-        if (hasFrames && kind === args[1]) context.enterWith(undefined);
+        if (hasFrames && kind === args[1] && unwound()) context.enterWith(undefined);
       }
     },
   });
