@@ -556,8 +556,8 @@ fn node_options_grammar() -> Result<String> {
 
 /// The compile cache's per-artifact subdirectory, resolved against nub's cache
 /// root by the loader. Matches what the launcher passes as `NODE_COMPILE_CACHE`
-/// for the extracted shape, so the two containers do not each grow their own tree.
-fn compile_cache_key(app_sha: &str) -> String {
+/// for the extracted shape, so the containers do not each grow their own tree.
+pub(super) fn compile_cache_key(app_sha: &str) -> String {
     format!("compile-v8/{}", &app_sha[..16.min(app_sha.len())])
 }
 

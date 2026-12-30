@@ -363,6 +363,88 @@ fn a_smol_payload_records_whether_it_needs_the_register_hooks_shim() {
     );
 }
 
+/// A program that runs from memory gets the parts of its bundle through module hooks, and
+/// from `data:` URLs on a Node that has none. It can't tell which, except by the time.
+#[cfg(feature = "compile")]
+#[test]
+fn a_program_that_runs_from_memory_loads_its_parts_with_and_without_module_hooks() {
+    let runtime = compile_test_runtime();
+    let work = unique_test_cache();
+    std::fs::create_dir_all(&work).expect("create the work dir");
+    for (name, source) in [
+        ("package.json", "{ \"name\": \"app\" }\n"),
+        (
+            "app.mjs",
+            "import common from './common.cjs';\n\
+             const late = await import('./late.mjs');\n\
+             const later = await import('./later.mjs');\n\
+             console.log(common.sum(2, 3), late.value, later.value, late === (await import('./late.mjs')));\n\
+             console.log(import.meta.url, import.meta.filename);\n\
+             console.log(typeof common.fs.readFileSync, typeof require);\n\
+             throw new RangeError('at the end');\n",
+        ),
+        (
+            "common.cjs",
+            "exports.sum = (a, b) => a + b;\nexports.fs = require('node:fs');\n",
+        ),
+        // The two share a module that the main file doesn't have, so they import a part.
+        (
+            "late.mjs",
+            "import { half } from './shared.mjs';\nexport const value = half(84);\n",
+        ),
+        (
+            "later.mjs",
+            "import { half } from './shared.mjs';\nexport const value = half(14);\n",
+        ),
+        ("shared.mjs", "export const half = (whole) => whole / 2;\n"),
+        (
+            "without-hooks.cjs",
+            "require('node:module').registerHooks = undefined;\n",
+        ),
+    ] {
+        std::fs::write(work.join(name), source).expect("write the program");
+    }
+    let artifact = work.join(format!("app{}", std::env::consts::EXE_SUFFIX));
+    let entry = work.join("app.mjs");
+    let compiled = compile_smol_artifact(&runtime, &work, &work.join("cache"), &entry, &artifact);
+    let said = String::from_utf8_lossy(&compiled.stderr);
+    assert!(compiled.status.success(), "compile failed: {said}");
+
+    let run = |caches: &str, options: &str| {
+        let mut cmd = scratch::command(&artifact);
+        cmd.current_dir(&work)
+            .env("XDG_CACHE_HOME", work.join(caches))
+            .env("NODE_OPTIONS", options);
+        let output =
+            run_compiled_artifact_command_with_timeout(cmd, std::time::Duration::from_secs(20));
+        assert!(
+            !work.join(caches).join("nub/compile-app").exists(),
+            "the program runs from memory: {said}"
+        );
+        (
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).contains("RangeError: at the end"),
+        )
+    };
+    let with = run("with", "");
+    assert_eq!(with.0, Some(1), "{with:?}");
+    assert!(with.1.starts_with("5 42 7 true\nfile:///"), "{with:?}");
+    assert!(with.1.ends_with("function undefined\n"), "{with:?}");
+    assert!(with.2, "the error is reported as Node reports it");
+    let without = run("without", "--require ./without-hooks.cjs");
+    assert_eq!(with, without);
+
+    let hooks = scratch::command("node")
+        .args(["-p", "typeof require('node:module').registerHooks"])
+        .output()
+        .expect("ask Node for its hooks");
+    let hooks = String::from_utf8_lossy(&hooks.stdout).trim() == "function";
+    let kept = |caches: &str| work.join(caches).join("nub/compile-v8").exists();
+    assert_eq!(kept("with"), hooks, "the compiled code is kept for later");
+    assert!(!kept("without"));
+}
+
 /// An `--external` package resolves on the machine that RUNS the artifact, and a
 /// missing one stops it with the shim's "Cannot find" error.
 ///

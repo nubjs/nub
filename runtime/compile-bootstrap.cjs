@@ -137,6 +137,21 @@ if (!validExisting) {
   }
 }
 
+// Has Node keep the program's compiled code for the next start, in a folder `key` of Nub's
+// cache. That is found as `node::discovery::cache_dir` finds it: the XDG variable when set,
+// else `~/.cache/nub`. Its Windows fallback for a system account is left out: that one only
+// picks a directory that can be written, and here a directory that can't be costs
+// milliseconds. Without a home the cache stays off, because Node's own default is a folder
+// under the temporary directory and a cache belongs to one user. Forward slashes are accepted
+// on Windows, so one join serves both.
+function keepCompiledCode(key, Module) {
+  const { XDG_CACHE_HOME, HOME, USERPROFILE } = process.env;
+  const home = HOME || USERPROFILE;
+  const caches = XDG_CACHE_HOME || (home && `${home}/.cache`);
+  // Reports a directory it can't use as a status, and the chunks then compile from source.
+  if (key && caches) Module.enableCompileCache(`${caches}/nub/${key}`);
+}
+
 // Node watches the evaluation of its own main module, and a program that a loader imports
 // isn't that. Unwatched, one that ends in an unsettled top-level await exits 0 rather than
 // 13, and one that throws under `--unhandled-rejections=warn` exits 0 rather than 1.

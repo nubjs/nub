@@ -5,15 +5,11 @@
 // Node runs it as CommonJS through its embedder loader, before any ESM in the
 // process, with the bootstrap's frozen builtin accessors already published.
 //
-// It looks like the inline (`no-extract`) loader and is a different design in the
-// one place that decides the artifact's start time. The inline shape has no
-// choice: with nothing on disk and no hook API on its floor, each chunk has to
-// become a `data:` URL. Inside a SEA there IS a choice, and taking the same one
-// costs 8.3 ms on an 60 KB chunk — a base64 encode of the source, a `data:` URL
-// parse, and a base64 decode back, none of which any cache covers. So the chunks
-// are served through `module.registerHooks` at ordinary `file:` URLs instead, and
-// three things follow, measured on Linux against plain `node` running the same
-// source (baseline spread 1.49 ms):
+// The chunks are served through `module.registerHooks` at ordinary `file:` URLs, as the
+// inline (`no-extract`) loader does where Node has the hooks. Its fallback, a `data:` URL
+// for each chunk, costs 8.3 ms on an 60 KB chunk: a base64 encode of the source, a `data:`
+// URL parse, and a base64 decode back, none of which any cache covers. Measured on Linux
+// against plain `node` running the same source (baseline spread 1.49 ms):
 //
 //   * `data:` URL loader                            +12.14 ms
 //   * hook-served `file:` URLs, `getRawAsset`        +3.81 ms
@@ -24,9 +20,9 @@
 // own — module hooks accept an ArrayBuffer as `source`, so the blob is decoded
 // where it is mapped and never copied into a JavaScript string.
 //
-// A real URL also buys capability the inline shape cannot have: cross-chunk
-// relative specifiers resolve against it, so there is no specifier-substitution
-// pass; a source map can attach to it; and a Worker can be pointed at one.
+// A real URL also buys capability a `data:` one cannot have: cross-chunk relative
+// specifiers resolve against it, so there is no specifier-substitution pass; a source
+// map can attach to it; and a Worker can be pointed at one.
 //
 // The one thing a SEA takes away is the main's own `import()`, which is the
 // EMBEDDER's and resolves builtins only — see the synthetic module at the bottom.
@@ -137,18 +133,7 @@
   }
   process.env.__NUB_COMPILED_EXEC_PATH = PROGRAM;
 
-  // nub's cache root, as `node::discovery::cache_dir` resolves it: the XDG variable when
-  // set, else `~/.cache/nub`. Its Windows fallback for a system account is left out: that
-  // one only picks a directory that can be written, and here a directory that can't be
-  // costs milliseconds. Without a home the cache stays off, because Node's own default is a
-  // folder under the temporary directory and a cache belongs to one user. Forward slashes
-  // are accepted on Windows, so one join serves both.
-  const { XDG_CACHE_HOME, HOME, USERPROFILE } = process.env;
-  const caches = XDG_CACHE_HOME || ((HOME || USERPROFILE) && `${HOME || USERPROFILE}/.cache`);
-  if (COMPILE_CACHE_KEY && caches) {
-    // Reports a directory it can't use as a status, and the chunks then compile from source.
-    Module.enableCompileCache(`${caches}/nub/${COMPILE_CACHE_KEY}`);
-  }
+  keepCompiledCode(COMPILE_CACHE_KEY, Module);
 
   // Everything a realm needs to reach the payload, written as ONE function because
   // a worker is a realm that has to install all of it again. It reinstalls by
