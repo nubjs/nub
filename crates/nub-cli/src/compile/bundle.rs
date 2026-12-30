@@ -729,6 +729,7 @@ fn bundle_once(
         Arc::new(CjsPathGlobals {
             mirror: mirror.clone(),
             tsconfig: opts.tsconfig.clone(),
+            required: Mutex::default(),
         }) as SharedPluginable,
         Arc::new(ReservedNames) as SharedPluginable,
     ]);
@@ -1312,6 +1313,8 @@ struct CjsPathGlobals {
     mirror: ModuleMirror,
     /// `--tsconfig`. See [`emits_commonjs`].
     tsconfig: Option<PathBuf>,
+    /// The `.jsx` and `.tsx` files a `require` names. See [`node_classifies_as_commonjs`].
+    required: Mutex<BTreeSet<String>>,
 }
 
 /// Where a module's authored directory maps to inside the extracted app dir.
@@ -1468,13 +1471,32 @@ impl Plugin for CjsPathGlobals {
         HookUsage::ResolveId | HookUsage::Load | HookUsage::Transform
     }
 
-    fn resolve_id(
+    async fn resolve_id(
         &self,
-        _ctx: &PluginContext,
+        ctx: &PluginContext,
         args: &HookResolveIdArgs<'_>,
-    ) -> impl std::future::Future<Output = HookResolveIdReturn> + Send {
-        let claimed = args.specifier == PATH_GLOBALS_ID;
-        async move { Ok(claimed.then(|| HookResolveIdOutput::from_id(PATH_GLOBALS_ID))) }
+    ) -> HookResolveIdReturn {
+        if args.specifier == PATH_GLOBALS_ID {
+            return Ok(Some(HookResolveIdOutput::from_id(PATH_GLOBALS_ID)));
+        }
+        if args.kind == ImportKind::Require
+            && [".jsx", ".tsx"]
+                .iter()
+                .any(|ext| args.specifier.ends_with(ext))
+        {
+            let options = PluginContextResolveOptions {
+                import_kind: args.kind,
+                ..Default::default()
+            };
+            if let Ok(file) = ctx
+                .resolve(args.specifier, args.importer, Some(options))
+                .await?
+                && let Ok(mut required) = self.required.lock()
+            {
+                required.insert(file.id.as_str().to_owned());
+            }
+        }
+        Ok(None)
     }
 
     fn load(
@@ -1503,7 +1525,14 @@ impl Plugin for CjsPathGlobals {
         );
         let inserts = if scannable {
             let path = clean_url(args.id);
-            commonjs_source_inserts(path, args.code, &self.mirror, self.tsconfig.as_deref())
+            let required = self.required.lock().is_ok_and(|all| all.contains(args.id));
+            commonjs_source_inserts(
+                path,
+                args.code,
+                &self.mirror,
+                self.tsconfig.as_deref(),
+                required,
+            )
         } else {
             Vec::new()
         };
@@ -1535,21 +1564,22 @@ fn commonjs_source_inserts(
     source: &str,
     mirror: &ModuleMirror,
     tsconfig: Option<&Path>,
+    required: bool,
 ) -> Vec<SourceEdit> {
     let mut inserts: Vec<SourceEdit> = concise_arrow_require_inserts(path, source)
         .into_iter()
         .map(|(at, text)| SourceEdit::insert(at, text))
         .collect();
-    if let Some((at, decls)) = cjs_path_globals_edit(path, source, mirror, tsconfig) {
+    if let Some((at, decls)) = cjs_path_globals_edit(path, source, mirror, tsconfig, required) {
         inserts.push(SourceEdit::insert(at, decls));
     } else {
         // Only when the CJS shim did NOT apply, which is nearly but not exactly
         // "this module is an ES module": that shim also declines a module that
-        // never names `__dirname`/`__filename`, one that binds either itself, and
-        // one with no positive CommonJS evidence. So this arm can see a
-        // CommonJS-classified module — but only one that uses `import.meta`, which
-        // Node rejects outright in CommonJS, so there is no valid source it can
-        // reach. The `.cjs`/`.cts` and parse-diagnostic guards below hold the line.
+        // never names `__dirname`/`__filename`, and one that declares them or
+        // `require` itself. So this arm can see a CommonJS-classified module — but
+        // only one that uses `import.meta`, which Node rejects outright in CommonJS,
+        // so there is no valid source it can reach. The `.cjs`/`.cts` and
+        // parse-diagnostic guards below hold the line.
         inserts.extend(esm_meta_dirname_edits(path, source, mirror));
     }
     inserts
@@ -1815,9 +1845,9 @@ fn cjs_path_globals_edit(
     source: &str,
     mirror: &ModuleMirror,
     tsconfig: Option<&Path>,
+    required: bool,
 ) -> Option<(usize, String)> {
     use oxc_allocator::Allocator;
-    use oxc_ast_visit::Visit;
     use oxc_parser::Parser;
     use oxc_span::SourceType;
 
@@ -1826,17 +1856,9 @@ fn cjs_path_globals_edit(
     if !source.contains("__dirname") && !source.contains("__filename") {
         return None;
     }
-    // Node settles these by extension before looking at anything else, and so does
-    // Rolldown (`ModuleDefFormat::from_path`).
-    let ext = Path::new(path).extension().and_then(|e| e.to_str());
-    if matches!(ext, Some("mjs" | "mts")) {
-        return None;
-    }
-    let extension_is_commonjs = matches!(ext, Some("cjs" | "cts"));
-
     let allocator = Allocator::default();
     let source_type = SourceType::from_path(path).unwrap_or_else(|_| SourceType::mjs());
-    let parsed = Parser::new(&allocator, source, source_type).parse();
+    let mut parsed = Parser::new(&allocator, source, source_type).parse();
     if parsed.panicked {
         return None;
     }
@@ -1845,35 +1867,20 @@ fn cjs_path_globals_edit(
     // `require` to splice, and adding an `import` to it changes nothing.
     let syntax = ModuleSyntax::of(&parsed.program);
     let emitted = syntax.is_esm() && emits_commonjs(path, &parsed.program, tsconfig);
-    if syntax.is_esm() && !emitted {
+    let commonjs = !syntax.is_esm() && (required || node_classifies_as_commonjs(path, syntax));
+    if !commonjs && !emitted {
         return None;
     }
 
-    let mut scan = PathGlobalScan::default();
-    scan.visit_program(&parsed.program);
-    // A module that binds either name owns it — a UMD wrapper declaring its own
-    // `var __dirname` is the common shape — and prepending a `const` of the same
-    // name would be a redeclaration the chunk cannot parse. Skipping on a binding
-    // ANYWHERE, not just at the top level, costs only the exotic module that
-    // shadows the name in an inner scope while relying on the global outside it.
-    if scan.binds {
+    let scoping = scoping_in_the_bundle(path, &mut parsed.program);
+    // The splice calls it.
+    if declares_one_of(&scoping, &["require"]) {
         return None;
     }
-    // POSITIVE evidence of CommonJS is required, never merely the absence of ESM
-    // keywords. Absence is not enough because Rolldown's last classification step
-    // reads the package's `"type"` field, which no transform-hook argument carries
-    // — so a `"type": "module"` file with no imports, no exports and no
-    // `module`/`exports` is a genuine ES module that "has no ESM syntax", and
-    // shimming it handed `__dirname` to code plain Node answers with a
-    // `ReferenceError`. The cost of requiring evidence is the mirror-image miss: a
-    // bare `.js` SCRIPT in a CommonJS package that reads `__dirname` and touches
-    // nothing else is left alone. That direction is safe — it is exactly what this
-    // compiler did before — while the other direction invents behavior Node does
-    // not have.
-    if !scan.commonjs && !extension_is_commonjs && !emitted {
-        return None;
-    }
-    if !scan.filename && !scan.dirname {
+    // A name the module declares is its own, where it declares it.
+    let reads = |name| scoping.root_unresolved_references().contains_key(name);
+    let (dirname, filename) = (reads("__dirname"), reads("__filename"));
+    if !filename && !dirname {
         return None;
     }
     let id = &PATH_GLOBALS_ID[1..];
@@ -1897,8 +1904,8 @@ fn cjs_path_globals_edit(
     let decls = match mirror.claim(Path::new(path)) {
         None => {
             let bindings: Vec<(&str, &str)> = [
-                (scan.filename, ("file", "__filename")),
-                (scan.dirname, ("dir", "__dirname")),
+                (filename, ("file", "__filename")),
+                (dirname, ("dir", "__dirname")),
             ]
             .into_iter()
             .filter_map(|(used, binding)| used.then_some(binding))
@@ -1917,13 +1924,13 @@ fn cjs_path_globals_edit(
             // source basename. Neither names a file that exists — the module was
             // bundled away — so the asymmetry costs nothing a real program reads.
             let mut out = load(&[("at", "__nubAt")]);
-            if scan.dirname {
+            if dirname {
                 out.push_str(&format!(
                     ";const __dirname = __nubAt({});",
                     serde_json::to_string(&offset).expect("a path offset serializes")
                 ));
             }
-            if scan.filename {
+            if filename {
                 let base = Path::new(path)
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
@@ -1938,6 +1945,32 @@ fn cjs_path_globals_edit(
         }
     };
     Some((splice_point(&parsed.program, source), decls))
+}
+
+/// The names of a file as Rolldown finds them. It reads every file as JavaScript once its
+/// types are gone: `.cjs` and `.cts` as a sloppy script, where a function declared in a block
+/// is a variable of the whole file, and any other as strict code.
+fn scoping_in_the_bundle(path: &str, program: &mut Program<'_>) -> oxc_semantic::Scoping {
+    program.source_type = match Path::new(path).extension().and_then(|ext| ext.to_str()) {
+        Some("cjs" | "cts") => SourceType::cjs(),
+        _ => SourceType::mjs(),
+    };
+    oxc_semantic::SemanticBuilder::new()
+        .build(program)
+        .semantic
+        .into_scoping()
+}
+
+/// Whether a statement at the top of a module would find one of `names` to be the
+/// module's own. A function's is out of its reach, a UMD factory's parameter for one, and
+/// a `declare` or a type is gone when the module runs.
+fn declares_one_of(scoping: &oxc_semantic::Scoping, names: &[&str]) -> bool {
+    names.iter().any(|name| {
+        scoping
+            .get_root_binding((*name).into())
+            .map(|symbol| scoping.symbol_flags(symbol))
+            .is_some_and(|flags| flags.is_value() && !flags.is_ambient())
+    })
 }
 
 /// The byte offset at which the declarations may be spliced without changing what
@@ -1965,40 +1998,6 @@ pub(super) fn splice_point(program: &Program<'_>, source: &str) -> usize {
     source[end..]
         .find('\n')
         .map_or(source.len(), |i| end + i + 1)
-}
-
-/// Which of the two globals a module reads, whether it binds any of the three names
-/// the splice depends on, and whether it shows evidence of being CommonJS.
-#[derive(Default)]
-struct PathGlobalScan {
-    dirname: bool,
-    filename: bool,
-    binds: bool,
-    /// Reads `module`, `exports` or `require` — the same identifiers Rolldown's own
-    /// classifier treats as proof of CommonJS, one rung above the package `"type"`
-    /// field that a transform hook cannot see.
-    commonjs: bool,
-}
-
-impl<'a> oxc_ast_visit::Visit<'a> for PathGlobalScan {
-    fn visit_identifier_reference(&mut self, it: &oxc_ast::ast::IdentifierReference<'a>) {
-        match it.name.as_str() {
-            "__dirname" => self.dirname = true,
-            "__filename" => self.filename = true,
-            "module" | "exports" | "require" => self.commonjs = true,
-            _ => {}
-        }
-    }
-
-    fn visit_binding_identifier(&mut self, it: &oxc_ast::ast::BindingIdentifier<'a>) {
-        // `require` joins the two globals here because the splice CALLS it. A UMD
-        // factory takes `require` as a parameter, so inside one the name is the
-        // caller's function, not the module loader — splicing a call to it would
-        // hand a browser shim an id it has never heard of.
-        if matches!(it.name.as_str(), "__dirname" | "__filename" | "require") {
-            self.binds = true;
-        }
-    }
 }
 
 // ---- `new URL(…, import.meta.url)` asset embedding -----------------------------
@@ -3707,6 +3706,9 @@ fn rewrite_main_checks(
 /// (`require.main.filename`, `module.id === "."`, `process.mainModule`), and a dependency
 /// that looks the program up, read the module object, and the bundler's wrapper gives a
 /// root a bare one that nothing calls main.
+///
+/// The `try` is for a program that never asks: it must not stop because the answer could
+/// not be given.
 fn name_the_main_module(path: &str, source: &str, tsconfig: Option<&Path>) -> Option<String> {
     use oxc_allocator::Allocator;
     use oxc_parser::Parser;
@@ -3714,7 +3716,7 @@ fn name_the_main_module(path: &str, source: &str, tsconfig: Option<&Path>) -> Op
 
     let allocator = Allocator::default();
     let source_type = SourceType::from_path(path).unwrap_or_else(|_| SourceType::mjs());
-    let parsed = Parser::new(&allocator, source, source_type).parse();
+    let mut parsed = Parser::new(&allocator, source, source_type).parse();
     if parsed.panicked {
         return None;
     }
@@ -3726,21 +3728,17 @@ fn name_the_main_module(path: &str, source: &str, tsconfig: Option<&Path>) -> Op
     {
         return None;
     }
-    let semantic = oxc_semantic::SemanticBuilder::new()
-        .build(&parsed.program)
-        .semantic;
-    let scoping = semantic.scoping();
-    if ["module", "process", "Object", "__filename"]
-        .into_iter()
-        .any(|name| scoping.get_root_binding(name.into()).is_some())
-    {
+    let scoping = scoping_in_the_bundle(path, &mut parsed.program);
+    // [`cjs_path_globals_edit`] declares `__filename` for the line, and calls `require` to.
+    let reads = ["module", "process", "Object", "__filename", "require"];
+    if declares_one_of(&scoping, &reads) {
         return None;
     }
     Some(apply_source_inserts(
         source,
         vec![SourceEdit::insert(
             splice_point(&parsed.program, source),
-            ";process.mainModule = Object.assign(module, { id: \".\", filename: __filename });"
+            ";try { process.mainModule = Object.assign(module, { id: \".\", filename: __filename }); } catch {}"
                 .into(),
         )],
     ))
@@ -3776,7 +3774,7 @@ fn settle_module_kind(
     let extension = Path::new(path).extension().and_then(|ext| ext.to_str());
     let script = matches!(
         extension,
-        Some("js" | "jsx" | "ts" | "tsx" | "mjs" | "mts" | "cts")
+        None | Some("js" | "jsx" | "ts" | "tsx" | "mjs" | "mts" | "cts")
     );
     // Both read `.cjs` as CommonJS. A module that is not a script by its extension is
     // one Nub wrote (a native addon's shim) or data.
@@ -4055,11 +4053,19 @@ pub(super) fn is_commonjs_file(path: &str) -> bool {
 }
 
 /// Node's module kind for a file: its extension, then its package, then its syntax.
+///
+/// An extension Node has no kind for is refused by `import` and read as CommonJS by
+/// `require`, whatever the package says. `.jsx` and `.tsx` are among those, but Nub runs
+/// them by the package's type, as it does `.ts`; [`CjsPathGlobals::required`] has the ones
+/// a `require` names.
 pub(super) fn node_classifies_as_commonjs(path: &str, syntax: ModuleSyntax) -> bool {
     match Path::new(path).extension().and_then(|ext| ext.to_str()) {
         Some("cjs" | "cts") => true,
         Some("mjs" | "mts") => false,
-        _ => !syntax.is_esm() && package_type(path) != PackageType::Module,
+        Some("js" | "ts" | "jsx" | "tsx") | None => {
+            !syntax.is_esm() && package_type(path) != PackageType::Module
+        }
+        Some(_) => !syntax.is_esm(),
     }
 }
 
@@ -8600,14 +8606,14 @@ mod tests {
         // The generated text, so the offset is provably reaching the splice and not
         // merely computed. `dirname(__filename)` must equal `__dirname`.
         let src = "module.exports = () => [__dirname, __filename];\n";
-        let (_, decls) = cjs_path_globals_edit("/p/sub/reader.js", src, &flat, None)
+        let (_, decls) = cjs_path_globals_edit("/p/sub/reader.js", src, &flat, None, false)
             .expect("a CJS shim applies");
         assert!(
             decls.contains("__nubAt(\"sub\")") && decls.contains("__nubAt(\"sub/reader.js\")"),
             "the splice must carry the offset for both names, got:\n{decls}"
         );
-        let (_, root) =
-            cjs_path_globals_edit("/p/index.js", src, &flat, None).expect("a CJS shim applies");
+        let (_, root) = cjs_path_globals_edit("/p/index.js", src, &flat, None, false)
+            .expect("a CJS shim applies");
         assert!(
             !root.contains("__nubAt"),
             "an unmoved module must keep the plain destructuring, got:\n{root}"
@@ -8693,8 +8699,9 @@ mod tests {
     #[test]
     fn the_declarations_splice_after_a_directive_prologue_and_after_a_hashbang() {
         let splice = |src: &str| {
-            let (at, decls) = cjs_path_globals_edit("dep.js", src, &ModuleMirror::default(), None)
-                .expect("a CJS shim applies");
+            let (at, decls) =
+                cjs_path_globals_edit("dep.js", src, &ModuleMirror::default(), None, false)
+                    .expect("a CJS shim applies");
             format!("{}{decls}{}", &src[..at], &src[at..])
         };
 
@@ -8733,10 +8740,10 @@ mod tests {
     // The three cases that must NOT be shimmed, and they fail differently. An ES
     // module has no `__dirname` on Node, so handing it one would make nub run code
     // plain Node rejects. A module that declares the name itself already owns it,
-    // and a second `const` of the same name would not parse. A UMD factory takes
-    // `require` as a PARAMETER, so the splice's own call would land on the caller's
-    // function rather than the loader. In all three a successful bundle is itself
-    // half the assertion, since `reject_invalid_chunks` re-parses what is emitted.
+    // and a second `const` of the same name would not parse. A module can declare a
+    // `require` of its own, and the splice's call would land on it rather than on the
+    // loader. In all three a successful bundle is itself half the assertion, since
+    // `reject_invalid_chunks` re-parses what is emitted.
     #[test]
     fn the_path_global_shim_skips_esm_and_modules_that_bind_the_names_it_uses() {
         let cases = [
@@ -8755,15 +8762,10 @@ mod tests {
             (
                 "own-require",
                 r#"{"name":"dep","version":"1.0.0","main":"index.js"}"#,
-                "(function (require) { module.exports.dir = () => __dirname; })(null);\n",
-                "a module that shadows require must not have a require call spliced in",
+                "var require = null;\nmodule.exports.dir = () => __dirname;\n",
+                "a module that declares require must not have a call of it spliced in",
             ),
-            // The case that proves the rule needs POSITIVE CommonJS evidence rather
-            // than merely the absence of ESM keywords: a `"type": "module"` file
-            // with no imports, no exports and no `module`/`exports` is a genuine ES
-            // module, and the package `"type"` is invisible to a transform hook.
-            // Detecting CommonJS by absence shimmed it, so the binary answered a
-            // `__dirname` that plain Node answers with a ReferenceError.
+            // The package's `"type"` says it when the file doesn't.
             (
                 "esm-no-keywords",
                 r#"{"name":"dep","version":"1.0.0","main":"index.js","type":"module"}"#,
@@ -8772,16 +8774,18 @@ mod tests {
             ),
         ];
         for (tag, pkg_json, body, why) in cases {
-            assert!(
-                cjs_path_globals_edit(
-                    "node_modules/dep/index.js",
-                    body,
-                    &ModuleMirror::default(),
-                    None
-                )
-                .is_none(),
-                "{why}"
+            let dir = fixture_dir(tag);
+            std::fs::write(dir.join("package.json"), pkg_json).unwrap();
+            let file = dir.join("index.js");
+            let edit = cjs_path_globals_edit(
+                &file.to_string_lossy(),
+                body,
+                &ModuleMirror::default(),
+                None,
+                false,
             );
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(edit.is_none(), "{why}");
             // The real bundle is the second half of the assertion: a duplicate
             // declaration or a shim call bound to the module's own `require`
             // would fail Rolldown or the emitted-chunk parse gate.
@@ -10460,6 +10464,103 @@ mod tests {
                 prints,
                 "{entry}"
             );
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// What the wrapper gives a file can be the name of something else in it: a UMD factory
+    /// calls its parameter `require`, and TypeScript code without Node's types declares one.
+    #[test]
+    fn a_program_can_have_names_of_its_own_beside_the_wrappers() {
+        let dir = fixture_dir("own-names-in-the-program");
+        let asks = "console.log(require.main === module, require.main.filename === __filename);\n";
+        let umd = format!(
+            "(function (factory) {{ factory(exports, require); }})(function (exports, require) {{\n\
+             {asks}}});\n"
+        );
+        let parameter = |name: &str| {
+            format!("console.log((({name}) => {name})('own'), typeof {name}, module.id);\n")
+        };
+        for (file, source, printed) in [
+            ("umd.cjs", umd, "true true\n"),
+            ("dirname.cjs", parameter("__dirname"), "own string .\n"),
+            ("filename.cjs", parameter("__filename"), "own string .\n"),
+            (
+                "require.cts",
+                format!("declare const require: any;\n{asks}"),
+                "true true\n",
+            ),
+            (
+                "filename.cts",
+                "declare const __filename: string;\nconsole.log('runs');\n".into(),
+                "runs\n",
+            ),
+            (
+                "module.js",
+                "var module = { exports: 'own' };\nconsole.log(module.exports, typeof __dirname);\n"
+                    .into(),
+                "own string\n",
+            ),
+            (
+                "script.js",
+                "console.log(typeof __dirname, typeof __filename);\n".into(),
+                "string string\n",
+            ),
+            (
+                "block.cts",
+                "{ function require() {} }\nconsole.log('runs');\n".into(),
+                "runs\n",
+            ),
+            (
+                "block.js",
+                "{ function module() {} }\nconsole.log(module.id);\n".into(),
+                ".\n",
+            ),
+            (
+                "variable.cjs",
+                "'use strict';\nvar require = 'own';\nconsole.log(require);\n".into(),
+                "own\n",
+            ),
+            (
+                "function.cjs",
+                "console.log(require());\nfunction require() { return 'own'; }\n".into(),
+                "own\n",
+            ),
+        ] {
+            let entry = dir.join(file);
+            std::fs::write(&entry, source).unwrap();
+            let ran = run_bundled(&entry, &dir.join("out"), &opts());
+            assert_eq!(ran, printed, "{file}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `require` reads a file whose extension Node has no kind for as CommonJS, whatever the
+    /// package says. Everything else in this package is an ES module.
+    #[test]
+    fn a_required_file_is_commonjs_when_node_does_not_know_its_extension() {
+        let dir = fixture_dir("unknown-extensions");
+        std::fs::write(dir.join("package.json"), r#"{"type":"module"}"#).unwrap();
+        for file in ["own.es5", "own.jsx"] {
+            let source = "var module = 'own';\nconsole.log(module, typeof __dirname);\n";
+            std::fs::write(dir.join(file), source).unwrap();
+        }
+        std::fs::write(
+            dir.join("tool"),
+            "console.log(typeof module, typeof __dirname);\n",
+        )
+        .unwrap();
+        for (entry, source, printed) in [
+            (
+                "main.cjs",
+                "require('./own.es5');\nrequire('./own.jsx');\nrequire('./tool');\n",
+                "own string\nown string\nundefined undefined\n",
+            ),
+            ("main.mjs", "import './own.jsx';\n", "own undefined\n"),
+        ] {
+            let entry = dir.join(entry);
+            std::fs::write(&entry, source).unwrap();
+            assert_eq!(run_bundled(&entry, &dir.join("out"), &opts()), printed);
         }
         let _ = std::fs::remove_dir_all(dir);
     }
