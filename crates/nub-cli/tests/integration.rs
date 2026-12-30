@@ -3612,6 +3612,80 @@ fn a_script_a_compiled_program_starts_by_path_gets_what_it_needs() {
     }
 }
 
+/// A package that imports whatever it is told to finds what it finds under Node: a dependency
+/// of its own, a file of its own, one of the user's. A package that happens to be installed
+/// above the binary's cache folder is not among them. `tidy` has such an import too, in a file
+/// that the program doesn't use.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compiled_package_imports_by_a_name_it_works_out() {
+    let files = [
+        (
+            "node_modules/loader/package.json",
+            r#"{"name":"loader","version":"1.0.0","main":"index.js","dependencies":{"part":"*"}}"#,
+        ),
+        (
+            "node_modules/loader/index.js",
+            "const { join } = require('node:path');\nconst { pathToFileURL } = require('node:url');\n\
+             exports.load = (name) => import(name);\n\
+             exports.own = (name) => import(pathToFileURL(join(__dirname, name)).href);\n\
+             exports.needs = async (name) => require(name);\n",
+        ),
+        ("node_modules/loader/own.mjs", "export default 'own';\n"),
+        (
+            "node_modules/part/package.json",
+            r#"{"name":"part","version":"1.0.0","main":"index.js"}"#,
+        ),
+        ("node_modules/part/index.js", "module.exports = 'part';\n"),
+        (
+            "node_modules/tidy/package.json",
+            r#"{"name":"tidy","version":"1.0.0","exports":"./index.mjs","sideEffects":false}"#,
+        ),
+        (
+            "node_modules/tidy/index.mjs",
+            "export { tidy } from './tidy.mjs';\nexport { load } from './load.mjs';\n",
+        ),
+        (
+            "node_modules/tidy/tidy.mjs",
+            "export const tidy = 'tidy';\n",
+        ),
+        (
+            "node_modules/tidy/load.mjs",
+            "export const load = (name) => import(name);\n",
+        ),
+        (
+            "run-cache/node_modules/stray/package.json",
+            r#"{"name":"stray","version":"1.0.0","main":"index.js"}"#,
+        ),
+        (
+            "run-cache/node_modules/stray/index.js",
+            "module.exports = 'stray';\n",
+        ),
+        ("config.mjs", "export default 'config';\n"),
+        (
+            "app.mjs",
+            "import { resolve } from 'node:path';\nimport { pathToFileURL } from 'node:url';\n\
+             import { load, needs, own } from 'loader';\nimport { tidy } from 'tidy';\n\
+             const told = await Promise.allSettled([\n  \
+             load('part'), own('own.mjs'), load(pathToFileURL(resolve('config.mjs')).href),\n  \
+             load('stray'), needs('part'), needs('stray'),\n]);\n\
+             console.log(tidy, ...told.map(({ value, reason }) => reason?.code ?? value.default ?? value));\n",
+        ),
+    ];
+    for flags in [&["--smol"][..], &[]] {
+        let said = assert_compiled_in(
+            &unique_test_cache(),
+            &format!("a name worked out {flags:?}"),
+            &files,
+            "app.mjs",
+            flags,
+            "tidy part own config ERR_MODULE_NOT_FOUND part MODULE_NOT_FOUND",
+        );
+        assert!(said.contains("  loader/index.js:3 import(name)"), "{said}");
+        assert!(!said.contains("tidy"), "{said}");
+    }
+}
+
 /// `langs` looks its files up by a name it builds, so the bundler can't follow it and the
 /// package has to ship as files. `views` builds a name that says nothing about whose file it
 /// is, and stays in the bundle. `umd` names its file, to a `require` it is handed, and

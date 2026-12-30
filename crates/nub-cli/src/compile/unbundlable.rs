@@ -202,12 +202,25 @@ pub enum Reason {
     /// A dependency of the program that nothing imports and its source names. Found from the
     /// finished chunks — see `NativeAddons::named_by_the_program`.
     NamedByTheProgram,
+    /// Imports modules by a name it works out when it runs, at these places in its files.
+    /// Found in the modules that shipped — see `bundle::computed_imports`.
+    ComputedImport(Vec<ImportSite>),
     /// Named by the user, not by any rule.
     ///
     /// No detector reaches every package — a pure-JS package handing a worker a
     /// path built at run time carries no manifest signal at all — so the flag is
     /// part of the design rather than an admission of one.
     Forced,
+}
+
+/// An `import()` in an installed package.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportSite {
+    /// The file, relative to its package.
+    pub code: String,
+    pub line: usize,
+    /// As it is written.
+    pub call: String,
 }
 
 impl Reason {
@@ -240,6 +253,9 @@ impl Reason {
                 format!("`{package}` picks it by name when it runs")
             }
             Reason::NamedByTheProgram => "your program names it and imports it nowhere".to_string(),
+            Reason::ComputedImport(_) => {
+                "it works out the name of a module it imports when it runs".to_string()
+            }
             Reason::Forced => "you asked for it with --unbundled".to_string(),
         }
     }

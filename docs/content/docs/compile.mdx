@@ -723,7 +723,18 @@ const csv = await load("./plugins/csv.js");  // bundled
 
 The build fails by default because deferring it moves the same crash to the machine you ship to, where it is far harder to diagnose. Two flags override that, and both trade self-containment for it.
 
-When the offending import is inside a dependency you cannot edit, take the whole package out of the bundle with [`--external`](#--external). Its source is never read, so its unanalyzable imports never enter the build — at the cost of that package having to exist on the machine you ship to.
+In an installed package, such an import doesn't fail the build. Nub ships the package [as installed](#--unbundled) and names the import:
+
+```console wide
+$ nub compile server.js
+nub 0.11.9 · compiling server.js → server
+note: imports whose name is worked out when the program runs (--include ships a file of your own that one loads):
+  umzug/lib/umzug.js:395 import(fileUrl)
+```
+
+A path or a `file:` URL loads what it does with `node`. A package name finds what is in the binary, and is never looked up on the machine. If the import needs a package that nothing else imports, add it with [`--unbundled`](#--unbundled).
+
+This takes Node 22.15 or newer, other than 23.0 through 23.4. The build fails for an older one.
 
 A dependency can also ask for a file of its own that was never published, often one it only uses in development. Nub names the flag that ships the package as installed, where a missing file matters only when it is asked for:
 
@@ -929,12 +940,7 @@ Leave a package out of the bundle and resolve it when the executable runs. Repea
 nub compile app.ts --external better-sqlite3 --external prettier
 ```
 
-Two cases justify it:
-
-- A dependency whose own dynamic imports are unanalyzable and whose source you cannot change.
-- A native addon whose path is only known at runtime, which the build cannot find and embed (see [Native addons](#native-addons)).
-
-Bundle everything else.
+Use it for a native addon whose path is only known at runtime, which the build cannot find and embed (see [Native addons](#native-addons)). Bundle everything else.
 
 An externalized package must be installed on the machine that runs the binary — the executable is no longer self-contained, and that is the trade. Resolution preserves the lookup base of the source module that imported it, rather than using one launch-directory base for every external. That also applies to a package shipped unbundled, and the binary carries no copy of the external even when one is installed at build time. A package that came from a global store counts as installed in the launch directory's `node_modules`. A package that cannot be found there fails at startup, naming it:
 
@@ -1003,7 +1009,7 @@ Bare, the flag excuses every computed import in the program. Give it a glob and 
 nub compile app.ts --allow-dynamic-import 'src/plugins/**'
 ```
 
-Repeat it for more than one directory. The glob is matched against the path of the file the `import()` is written in, relative to the directory you run the command from — the same anchor `--include` uses. A file outside that directory, a dependency in particular, matches no relative glob and stays refused.
+Repeat it for more than one directory. The glob is matched against the path of the file the `import()` is written in, relative to the directory you run the command from — the same anchor `--include` uses. A file outside that directory matches no relative glob.
 
 Scoping by the importing file rather than by the specifier is deliberate. A computed specifier has no shape to match on — that is what makes it computed, and what the flag is for — while the file it is written in is always known, and is the part you can vouch for.
 

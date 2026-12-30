@@ -205,7 +205,9 @@ What is left ships the package as files. That is a name with too little fixed te
 - The name starts with `./` or `../`, in the call itself, in the variable the call uses, or in what the module gives a function that passes it to `require`.
 - It leads to something the package ships, outside any `node_modules`.
 
-A name that starts any other way says nothing about whose file it is. Express calls `require(mod)` with the extension of a view, to find an engine the application chose, and nearly every program that uses Express never gets there. One that does names the engine: see [[design/compiled-executables#Compiled executables#Bundle everything possible, and no more#What travels with a package that ships as files]]. The build stays silent about such a call, because a line about it would appear for programs that work.
+An `import()` of a name the package works out ships it whatever the name starts with. The bundler can't follow the call, and in a bundle it would be right from no folder (see [[commands/compile-architecture]]).
+
+For a `require`, a name that starts any other way says nothing about whose file it is. Express calls `require(mod)` with the extension of a view, to find an engine the application chose, and nearly every program that uses Express never gets there. One that does names the engine: see [[design/compiled-executables#Compiled executables#Bundle everything possible, and no more#What travels with a package that ships as files]]. The build stays silent about such a call, because a line about it would appear for programs that work.
 
 The question is asked of the modules that reached the output. A command-line tool that a package ships and the program never imports doesn't count.
 

@@ -1800,8 +1800,14 @@ pub struct Early {
     entry: PathBuf,
     external: Option<SharedPluginable>,
     shape: super::closure::Shape,
+    computed: ComputedImports,
     found: Mutex<Option<Found>>,
 }
+
+/// The packages that some of a bundle's modules make leave it for an `import()`: see
+/// `bundle::computed_imports`.
+pub type ComputedImports =
+    Box<dyn Fn(&BTreeSet<String>) -> BTreeMap<PathBuf, Reason> + Send + Sync>;
 
 pub enum Found {
     /// The bundler was stopped: these have to leave the bundle.
@@ -1821,12 +1827,14 @@ impl Early {
         entry: &Path,
         external: Option<SharedPluginable>,
         shape: super::closure::Shape,
+        computed: ComputedImports,
     ) -> Self {
         Self {
             addons,
             entry: entry.to_path_buf(),
             external,
             shape,
+            computed,
             found: Mutex::default(),
         }
     }
@@ -1839,6 +1847,7 @@ impl Early {
     fn ask(&self, modules: BTreeSet<String>) -> Result<Found> {
         let mut leave = self.addons.look_beside(modules.iter().map(String::as_str));
         leave.extend(self.addons.out_of_reach(&self.entry));
+        leave.extend((self.computed)(&modules));
         if !leave.is_empty() {
             return Ok(Found::Move(leave));
         }
