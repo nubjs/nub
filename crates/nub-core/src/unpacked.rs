@@ -401,6 +401,16 @@ pub fn set_age(dir: &Path, age: Duration) {
     open_directory(dir).unwrap().set_modified(date).unwrap();
 }
 
+/// End a [`hold`] as the end of its program does. A drop alone can leave the lock for a
+/// moment: a program that another test starts has a copy of the handle until its `exec`.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn release(held: File) {
+    #[cfg(unix)]
+    held.unlock().unwrap();
+    drop(held);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -443,14 +453,6 @@ mod tests {
             .collect();
         names.sort();
         names
-    }
-
-    /// Ends a hold as the end of its program does. A drop alone can leave the lock for a
-    /// moment: a program that another test starts has a copy of the handle until its `exec`.
-    fn release(held: File) {
-        #[cfg(unix)]
-        held.unlock().unwrap();
-        drop(held);
     }
 
     #[test]

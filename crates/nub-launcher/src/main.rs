@@ -4686,7 +4686,7 @@ mod tests {
             unpacked::set_age(&tmp, Duration::from_secs(60 * 60));
             unpacked::clean_compiled(&base, &[]);
             assert_eq!(tmp.exists(), stays);
-            drop(held);
+            held.into_iter().for_each(unpacked::release);
         }
         let _ = fs::remove_dir_all(&base);
     }
