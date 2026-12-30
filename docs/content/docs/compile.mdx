@@ -657,6 +657,13 @@ const mod = await import(pluginName);     // cannot be resolved
 const mod = await import("./plugins/csv.js");  // bundled
 ```
 
+A function that only imports its argument is followed when every call passes a literal:
+
+```ts
+const load = (name) => import(name);
+const csv = await load("./plugins/csv.js");  // bundled
+```
+
 The build fails by default because deferring it moves the same crash to the machine you ship to, where it is far harder to diagnose. Two flags override that, and both trade self-containment for it.
 
 When the offending import is inside a dependency you cannot edit, take the whole package out of the bundle with [`--external`](#--external). Its source is never read, so its unanalyzable imports never enter the build — at the cost of that package having to exist on the machine you ship to.

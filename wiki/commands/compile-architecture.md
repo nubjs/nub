@@ -307,6 +307,8 @@ A specifier with a value in it is still settled at build time when it fixes the 
 
 A fixed name called through `createRequire(import.meta.url)`, directly or through a variable, is resolved as a plain `require` of it is. When every use of the function was such a call, the call to `createRequire` and its import are taken out as well, because a module that still names it counts as one that can load anything by name, and that rules out the single-executable shape. One that resolves to nothing stays refused, and so does a relative call through any other local function named `require`. The native-addon transform separately removes the narrow generated-loader rebinding it can prove safe to remove.
 
+A function that does nothing but `import()` its one parameter, as in `const load = (name) => import(name)`, is written to keep a bundler for browsers away from what it loads. When the function stays inside its module and every use of it is a call with a fixed name, each call becomes the `import()` it stands for. A use that passes it a value, exports it or hands it on leaves it refused as computed, and so does a name that leads nowhere. [[crates/nub-cli/src/compile/known_imports.rs#Wrapper]] is the shape.
+
 A variable that only ever holds the `require` of a CommonJS module counts as that `require`.
 
 A computed `require`, and a `createRequire` function under another name, are not refused as written, so following them must not fail a build. If the files they lead to do not bundle, the build runs again and leaves the calls as written, to be resolved where the program runs. Calls in installed packages are left first, and those in the program's own source only if that isn't enough.
