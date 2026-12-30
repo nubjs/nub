@@ -76,6 +76,7 @@ use super::own_folder::Found;
 use super::own_programs::{Programs, Started, programs};
 use super::program_path::{ProgramPath, Role, Roles};
 use super::unbundlable::Reason;
+use super::uri_checks::UriChecks;
 use super::{
     absent, assets, known_imports, loaders, main_file, metafile, native, native_layout, own_folder,
     own_path, own_shipment,
@@ -818,6 +819,7 @@ fn bundle_once(
             required: Mutex::default(),
         }) as SharedPluginable,
         Arc::new(ReservedNames) as SharedPluginable,
+        Arc::new(UriChecks) as SharedPluginable,
     ]);
     if let Some(plugin) = &native_plugin {
         plugins.push(Arc::clone(plugin) as SharedPluginable);
@@ -11016,6 +11018,24 @@ mod tests {
         let entry = dir.join("main.js");
         std::fs::write(&entry, "console.log(require('./data.json').ok);\n").unwrap();
         assert_eq!(run_bundled(&entry, &dir.join("out"), &opts()), "true\n");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_check_for_a_malformed_uri_still_throws() {
+        let dir = fixture_dir("uri-checks");
+        let checks = [
+            ("decodeURI", "%"),
+            ("decodeURIComponent", "%"),
+            ("encodeURI", "\\ud800"),
+            ("encodeURIComponent", "\\ud800"),
+        ]
+        .map(|(check, bad)| {
+            format!("try {{ {check}('{bad}'); console.log('{check}'); }} catch {{}}\n")
+        });
+        let entry = dir.join("main.mjs");
+        std::fs::write(&entry, checks.concat()).unwrap();
+        assert_eq!(run_bundled(&entry, &dir.join("out"), &opts()), "");
         let _ = std::fs::remove_dir_all(dir);
     }
 

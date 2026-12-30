@@ -68,6 +68,7 @@ mod own_uses;
 mod program_path;
 mod sea;
 mod unbundlable;
+mod uri_checks;
 mod version_info;
 
 pub use bundle::{BundleOptions, SourcemapMode};
