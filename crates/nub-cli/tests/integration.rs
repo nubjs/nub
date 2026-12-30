@@ -3836,6 +3836,47 @@ fn a_compiled_tool_from_node_modules_finds_what_it_ships() {
     }
 }
 
+/// The program is in `bin`, and the command it loads in `commands` imports the package that
+/// loads it. The package has to be where both look, whether or not `--include` ships it too.
+#[cfg(feature = "compile")]
+#[test]
+fn a_file_that_a_compiled_program_loads_finds_the_packages_it_has() {
+    let files = [
+        (
+            "bin/run.mjs",
+            "import core from 'core';\nimport { join } from 'node:path';\n\
+             const file = join(import.meta.dirname, '..', 'commands', `${process.argv[2] ?? 'hello'}.mjs`);\n\
+             console.log(await core.load(file), core.loaded);\n",
+        ),
+        (
+            "commands/hello.mjs",
+            "import core from 'core';\ncore.loaded = 'once';\nexport default 'hello';\n",
+        ),
+        (
+            "node_modules/core/package.json",
+            r#"{"name":"core","version":"1.0.0"}"#,
+        ),
+        (
+            "node_modules/core/index.js",
+            "const { pathToFileURL } = require('node:url');\n\
+             exports.load = async (file) => (await import(pathToFileURL(file).href)).default;\n",
+        ),
+    ];
+    for flags in [
+        &["--smol", "--include", "commands"][..],
+        &["--include", "commands", "--include", "node_modules/core"],
+    ] {
+        assert_compiled_in(
+            &unique_test_cache(),
+            &format!("a command beside the program {flags:?}"),
+            &files,
+            "bin/run.mjs",
+            flags,
+            "hello once",
+        );
+    }
+}
+
 /// `orm` loads the driver it is told to. One isn't installed, and the other has no such file.
 /// The program runs until it asks for one of them, and then gets the error that Node throws.
 #[cfg(feature = "compile")]
