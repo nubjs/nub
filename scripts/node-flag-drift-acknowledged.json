@@ -10,6 +10,13 @@
       "why": "Node added the FileReader, FileReaderSync and ProgressEvent globals (nodejs/node#67277). Without the flag Node deletes all three at startup. Nub never injects the flag and defines none of these globals.",
       "removeWhen": "The snapshot moves to a released Node that carries the flag."
     },
+    "--experimental-json5": {
+      "shape": "kBoolean, env=0, default=off",
+      "firstSeen": "v28.0.0-nightly20261229d96d70a642",
+      "vetted": "2026-12-30",
+      "why": "Node added node:formats/json5 for reading and writing JSON5 (nodejs/node#68422). The flag does not enable .json5 file imports. Nub handles those separately and never injects this flag.",
+      "removeWhen": "The snapshot moves to a released Node that carries the flag."
+    },
     "--experimental-jsonc": {
       "shape": "kBoolean, env=0, default=off",
       "firstSeen": "v28.0.0-nightly20261214fadd16c20f",
@@ -37,6 +44,13 @@
       "vetted": "2026-12-22",
       "why": "Node's test runner can run each test a given number of times (nodejs/node#68082). The flag only affects `node --test` runs that pass it, and nub never injects it.",
       "removeWhen": "The snapshot moves to a released Node that carries the flag. Then add it to the value-taking flags in crates/nub-core/src/node/argv.rs, so `nub --experimental-test-repeat 100 --test` finds its file."
+    },
+    "--experimental-toml": {
+      "shape": "kBoolean, env=0, default=off",
+      "firstSeen": "v28.0.0-nightly20261229d96d70a642",
+      "vetted": "2026-12-30",
+      "why": "Node added node:formats/toml for reading and writing TOML (nodejs/node#67874). The flag does not enable .toml file imports. Nub handles those separately and never injects this flag.",
+      "removeWhen": "The snapshot moves to a released Node that carries the flag."
     },
     "--experimental-yaml": {
       "shape": "kBoolean, env=0, default=off",
