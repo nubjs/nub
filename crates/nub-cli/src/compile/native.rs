@@ -42,10 +42,10 @@ use anyhow::{Result, bail};
 use nub_core::compile::{TargetArch, TargetOs, TargetPlatform};
 use rolldown::plugin::__inner::SharedPluginable;
 use rolldown::plugin::{
-    HookLoadArgs, HookLoadOutput, HookLoadReturn, HookResolveIdArgs, HookResolveIdOutput,
-    HookResolveIdReturn, HookTransformArgs, HookTransformOutput, HookTransformOutputMap,
-    HookTransformReturn, HookUsage, Plugin, PluginContext, SharedLoadPluginContext,
-    SharedTransformPluginContext,
+    HookLoadArgs, HookLoadOutput, HookLoadReturn, HookRenderChunkArgs, HookRenderChunkReturn,
+    HookResolveIdArgs, HookResolveIdOutput, HookResolveIdReturn, HookTransformArgs,
+    HookTransformOutput, HookTransformOutputMap, HookTransformReturn, HookUsage, Plugin,
+    PluginContext, SharedLoadPluginContext, SharedTransformPluginContext,
 };
 use rolldown_common::ModuleType;
 use rolldown_common::ResolvedExternal;
@@ -1164,25 +1164,15 @@ impl NativeAddons {
         Ok((payload, bundled))
     }
 
-    /// Plan only islands whose fixed-width seed token survived into emitted
-    /// JavaScript. Replacing it with the equal-length content digest does not
-    /// move generated lines or columns, so source-map geometry stays valid.
-    ///
-    /// `in_bundle` is every module those chunks hold.
-    pub fn plan_survivors(
+    /// Place every package that ships beside the bundle, or say which ones have to leave
+    /// the bundle first. `in_bundle` is every module the bundle holds.
+    fn place(
         &self,
-        chunks: &mut [super::bundle::BundledFile],
         in_bundle: &BTreeSet<&str>,
         entry: &Path,
         external: Option<&SharedPluginable>,
         shape: super::closure::Shape,
-    ) -> Result<Planned> {
-        let seeds = self
-            .seeds
-            .lock()
-            .map_err(|_| anyhow::anyhow!("the native-addon seed collector was poisoned"))?
-            .clone();
-        let mut summaries = BTreeSet::new();
+    ) -> Result<Placed> {
         let peers = self.picked_by_name(in_bundle.iter().copied());
         if let Ok(mut unbundled) = self.unbundled.lock() {
             let held: Vec<PathBuf> = unbundled.keys().map(|root| real_path(root)).collect();
@@ -1204,14 +1194,10 @@ impl NativeAddons {
                 .map(|seen| seen.clone())
                 .unwrap_or_default(),
         };
-        let look = self.look_beside(in_bundle.iter().copied());
-        if !look.is_empty() {
-            return Ok(Planned::Move(look));
-        }
         // Again from the top each time a bundled package turns out to need shipping as
         // files, since that moves whatever it depends on. Each round adds a package,
         // and a closure with none left to add has no chunks to get wrong.
-        let (mut payload, closure_files) = loop {
+        loop {
             let (payload, bundled) = self.plan_closures(&selected, entry, external, shape)?;
             let stranded = payload.stranded_by(&bundled.imports);
             let in_closures = || bundled.modules.iter().flatten().map(String::as_str);
@@ -1224,7 +1210,7 @@ impl NativeAddons {
                 .map(|(package, _)| (package.clone(), Reason::Shared))
                 .collect();
             if !shared.is_empty() {
-                return Ok(Planned::Move(shared));
+                return Ok(Placed::Move(shared));
             }
             let (Ok(mut known), Ok(mut hoisted)) = (self.stranded.lock(), self.hoisted.lock())
             else {
@@ -1248,10 +1234,29 @@ impl NativeAddons {
                     );
                 }
                 payload.reject_shadowed_imports()?;
-                break (payload, bundled.files);
+                return Ok(Placed::Ready(payload, bundled.files));
             }
-        };
+        }
+    }
 
+    /// Plan only islands whose fixed-width seed token survived into emitted
+    /// JavaScript. Replacing it with the equal-length content digest does not
+    /// move generated lines or columns, so source-map geometry stays valid.
+    pub fn plan_survivors(
+        &self,
+        chunks: &mut [super::bundle::BundledFile],
+        placed: Placed,
+    ) -> Result<Planned> {
+        let (mut payload, closure_files) = match placed {
+            Placed::Ready(payload, files) => (payload, files),
+            Placed::Move(packages) => return Ok(Planned::Move(packages)),
+        };
+        let seeds = self
+            .seeds
+            .lock()
+            .map_err(|_| anyhow::anyhow!("the native-addon seed collector was poisoned"))?
+            .clone();
+        let mut summaries = BTreeSet::new();
         let mut dropped = Vec::new();
         for seed in seeds.values() {
             let token = seed.token.as_bytes();
@@ -1415,7 +1420,7 @@ impl NativeAddons {
     /// A package that is not an installed one, such as a workspace member shipping
     /// source, cannot move. It stays, and both installs then claim the one directory,
     /// which fails the build naming them.
-    pub fn out_of_reach(&self, entry: &Path) -> BTreeMap<PathBuf, Reason> {
+    fn out_of_reach(&self, entry: &Path) -> BTreeMap<PathBuf, Reason> {
         let edges = self
             .external_edges
             .lock()
@@ -1654,6 +1659,107 @@ impl NativeAddons {
     }
 }
 
+/// The packages that ship beside a bundle.
+pub enum Placed {
+    Ready(Payload, Vec<IslandFile>),
+    /// As [`Planned::Move`].
+    Move(BTreeMap<PathBuf, Reason>),
+}
+
+/// Asks what the packages in a bundle need as soon as its modules are known. The bundler
+/// has only half of its work done then, since it minifies last. So a bundle that has to be
+/// made again without some package stops there, and the packages beside one that goes on are
+/// placed in the meantime.
+pub struct Early {
+    addons: Arc<NativeAddons>,
+    entry: PathBuf,
+    external: Option<SharedPluginable>,
+    shape: super::closure::Shape,
+    found: Mutex<Option<Found>>,
+}
+
+pub enum Found {
+    /// The bundler was stopped: these have to leave the bundle.
+    Move(BTreeMap<PathBuf, Reason>),
+    Placing(std::thread::JoinHandle<Result<Placed>>),
+}
+
+impl std::fmt::Debug for Early {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Early")
+    }
+}
+
+impl Early {
+    pub fn new(
+        addons: Arc<NativeAddons>,
+        entry: &Path,
+        external: Option<SharedPluginable>,
+        shape: super::closure::Shape,
+    ) -> Self {
+        Self {
+            addons,
+            entry: entry.to_path_buf(),
+            external,
+            shape,
+            found: Mutex::default(),
+        }
+    }
+
+    /// What was found, once the bundler is done.
+    pub fn take(&self) -> Option<Found> {
+        self.found.lock().ok()?.take()
+    }
+
+    fn ask(&self, modules: BTreeSet<String>) -> Result<Found> {
+        let mut leave = self.addons.look_beside(modules.iter().map(String::as_str));
+        leave.extend(self.addons.out_of_reach(&self.entry));
+        if !leave.is_empty() {
+            return Ok(Found::Move(leave));
+        }
+        let addons = Arc::clone(&self.addons);
+        let entry = self.entry.clone();
+        let external = self.external.clone();
+        let shape = self.shape;
+        // The bundler runs on this thread too, so it gets as much stack as a main thread.
+        let thread = std::thread::Builder::new().stack_size(8 << 20);
+        let placing = thread.spawn(move || {
+            let modules = modules.iter().map(String::as_str).collect();
+            addons.place(&modules, &entry, external.as_ref(), shape)
+        })?;
+        Ok(Found::Placing(placing))
+    }
+}
+
+impl Plugin for Early {
+    fn name(&self) -> Cow<'static, str> {
+        Cow::Borrowed("nub:early")
+    }
+
+    fn register_hook_usage(&self) -> HookUsage {
+        HookUsage::RenderChunk
+    }
+
+    async fn render_chunk(
+        &self,
+        _ctx: &PluginContext,
+        args: &HookRenderChunkArgs<'_>,
+    ) -> HookRenderChunkReturn {
+        let Ok(mut found) = self.found.lock() else {
+            return Ok(None);
+        };
+        // Called for each chunk, with every chunk.
+        if found.is_none() {
+            let modules = args.chunks.values().flat_map(|chunk| &chunk.modules.keys);
+            *found = Some(self.ask(modules.map(ToString::to_string).collect())?);
+        }
+        if let Some(Found::Move(_)) = &*found {
+            bail!("the bundle is made again");
+        }
+        Ok(None)
+    }
+}
+
 /// What came of planning a bundle's packages.
 pub enum Planned {
     Ready(PlannedNative),
@@ -1886,7 +1992,7 @@ fn same_files(a: &Path, b: &Path) -> bool {
 /// closure stub of it. Never the other way round — a stub answers only the
 /// subpaths the scan saw, where the package's own files answer every one.
 #[derive(Default)]
-struct Payload {
+pub struct Payload {
     files: BTreeMap<String, (Vec<u8>, bool)>,
     holders: BTreeMap<String, Holder>,
     /// Each package a verbatim one names: where it lands, the name, and the install

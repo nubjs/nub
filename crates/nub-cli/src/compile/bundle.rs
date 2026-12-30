@@ -666,6 +666,26 @@ fn bundle_once(
     // `__dirname`/`__filename` from the virtual `\0nub-path-globals` module), and its
     // rewrite blanks bytes in place without moving any position.
     let mut plugins: Vec<SharedPluginable> = Vec::new();
+    let early = native_plugin.as_ref().map(|addons| {
+        Arc::new(native::Early::new(
+            Arc::clone(addons),
+            entry_abs,
+            external_plugin
+                .as_ref()
+                .map(|plugin| Arc::clone(plugin) as SharedPluginable),
+            super::closure::Shape {
+                minify: opts.minify,
+                keep_names: opts.keep_names,
+                target_node: opts.target_node,
+            },
+        ))
+    });
+    // Ahead of whatever else looks at a finished chunk, since it can end the run.
+    plugins.extend(
+        early
+            .iter()
+            .map(|plugin| Arc::clone(plugin) as SharedPluginable),
+    );
     // FIRST, ahead of every resolver: a plugin that claims an edge returns before
     // the ones behind it are asked, so an observer placed later never sees what
     // `ExternalImports` or `NativeAddons` resolved. It rewrites nothing and always
@@ -747,6 +767,24 @@ fn bundle_once(
             )
         })
     });
+    // Excluding a module is a resolve-time answer, and the packages that have to leave
+    // the bundle are known only once every importer has been seen, by which time their
+    // modules are in it. So the bundle runs again without them. Each run moves at least
+    // one package, and nothing has been written or reported yet. A tree that needs this
+    // pays for it; every other one finds nothing to move.
+    let again = |mut more: BTreeMap<PathBuf, Reason>| {
+        more.extend(moved.clone());
+        bundle_once(entry_abs, opts, launch_root, &more, true, known)
+    };
+    let placed = match early.and_then(|plugin| plugin.take()) {
+        Some(native::Found::Move(more)) => return again(more),
+        Some(native::Found::Placing(placing)) => Some(
+            placing
+                .join()
+                .map_err(|_| anyhow!("placing the packages beside the bundle failed"))?,
+        ),
+        None => None,
+    };
     // A case-mismatched extension fails inside Rolldown with a diagnostic that
     // names neither loaders nor the flag that fixes it, and a plugin cannot
     // improve that from the hook — Rolldown replaces a plugin error with its own
@@ -773,19 +811,6 @@ fn bundle_once(
     // while scanning, then refuse here so the author sees the source and the
     // precise v1 boundary rather than merely a plugin name.
     new_urls.reject_unsupported_workers()?;
-
-    // Excluding a module is a resolve-time answer, and the packages that have to leave
-    // the bundle are known only once every importer has been seen, by which time their
-    // modules are in it. So the bundle runs again without them. Each run moves at least
-    // one package, and nothing has been written or reported yet. A tree that needs this
-    // pays for it; every other one finds nothing to move.
-    if let Some(plugin) = &native_plugin {
-        let mut more = plugin.out_of_reach(entry_abs);
-        if !more.is_empty() {
-            more.extend(moved.clone());
-            return bundle_once(entry_abs, opts, launch_root, &more, ships_files, known);
-        }
-    }
 
     // `preload-common.cjs` is bundled whole, and two of its functions reach a
     // preload chain through a specifier built at run time. In an artifact they are
@@ -963,27 +988,10 @@ fn bundle_once(
     // The load hook only collected cheap `.node` seeds. Package traversal and
     // copying starts here, after tree-shaking: a foreign optional variant whose
     // wrapper disappeared cannot affect this target's payload or fail the build.
-    let planned_native = if let Some(plugin) = &native_plugin {
-        let external = external_plugin
-            .as_ref()
-            .map(|plugin| Arc::clone(plugin) as SharedPluginable);
-        let planned = plugin.plan_survivors(
-            &mut files,
-            &emitted,
-            entry_abs,
-            external.as_ref(),
-            super::closure::Shape {
-                minify: opts.minify,
-                keep_names: opts.keep_names,
-                target_node: opts.target_node,
-            },
-        )?;
-        match planned {
+    let planned_native = if let (Some(plugin), Some(placed)) = (&native_plugin, placed) {
+        match plugin.plan_survivors(&mut files, placed?)? {
             native::Planned::Ready(planned) => planned,
-            native::Planned::Move(mut more) => {
-                more.extend(moved.clone());
-                return bundle_once(entry_abs, opts, launch_root, &more, true, known);
-            }
+            native::Planned::Move(more) => return again(more),
         }
     } else {
         native::PlannedNative::none()

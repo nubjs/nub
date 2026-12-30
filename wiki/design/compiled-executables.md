@@ -467,7 +467,11 @@ The compressed bytes are cached under the hash already computed for them, and a 
 
 Lowering the compression level is the obvious alternative and is not taken. It would compress several times faster for about a tenth more artifact, and decompression is level-independent so it would cost nothing at run time — but artifact size is what this design is best at, and caching wins the build time without spending any of it.
 
+No cache helps with the program's own files, which change from build to build. They get zstd 18, or Brotli 9 when a `--smol` program runs from memory. zstd 19 takes up to a third longer and makes an executable at most 0.6% smaller. zstd 17 makes a `--smol` one with large addons or data files 2% to 14% larger. Brotli 11 makes one at most 1.5% smaller and takes 15 times as long, which for a program with a few large packages was most of the build.
+
 Preparing the Node costs over a second more: it is hashed, stripped, and started to see that it still works. The result is the same each time, so [[crates/nub-cli/src/compile/kept_node.rs#dir|a build keeps it for the next one]], under a name that covers the version, the target, the kept languages, the installed Node, the strip tool, and the version of Nub. A build checks its hash before using it, and prepares the Node again if it doesn't match.
+
+A package that has to ship as files is sometimes found only once the bundler knows which modules the program uses, and then the bundle is made again without it. [[crates/nub-cli/src/compile/native.rs#Early|That question is asked]] before the bundler minifies its output, so the first bundle is never finished. When the answer is that nothing has to leave, the packages beside the bundle are placed while the bundler minifies it.
 
 ### The first run is the expensive one
 
