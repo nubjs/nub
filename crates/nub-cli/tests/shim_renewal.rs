@@ -26,8 +26,10 @@ fn shim(name: &str) -> PathBuf {
 fn put(program: &Path, path: &Path, written: SystemTime) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     let staged = path.with_extension("staged");
-    fs::copy(program, &staged).unwrap();
-    let file = fs::File::options().write(true).open(&staged).unwrap();
+    nub_core::test_support::copy_executable(program, &staged);
+    // Windows asks for a handle that can write, and Unix doesn't.
+    let mut open = fs::File::options();
+    let file = open.read(true).write(cfg!(windows)).open(&staged).unwrap();
     file.set_modified(written).unwrap();
     drop(file);
     fs::rename(&staged, path).unwrap();

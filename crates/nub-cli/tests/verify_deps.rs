@@ -58,7 +58,7 @@ fn nubx_binary() -> PathBuf {
     #[cfg(unix)]
     std::os::unix::fs::symlink(scratch::nub_binary(), &nubx).unwrap();
     #[cfg(windows)]
-    std::fs::copy(scratch::nub_binary(), &nubx).unwrap();
+    nub_core::test_support::copy_executable(&scratch::nub_binary(), &nubx);
     nubx
 }
 

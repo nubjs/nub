@@ -149,6 +149,12 @@ function unscratched(text: string): string[] {
   ].map(([line]) => line.trim());
 }
 
+/** The places in a Rust test that copy the Nub under test with a handle of the test program's own. */
+function openCopies(text: string): string[] {
+  const code = text.split(/\r?\n/).map((l) => (COMMENT.test(l) ? "" : l)).join("\n");
+  return [...code.matchAll(/\bfs::copy\([^;]*?\bnub_binary\(\)/g)].map(([call]) => call.replace(/\s+/g, " "));
+}
+
 /** The folder and file names in a Rust test that hold a value as `{:?}` prints it: in quotes, which Windows has in no name. */
 function quotedNames(text: string): string[] {
   return [...text.matchAll(/\bjoin\(\s*&?format!\(\s*"[^"]*\{[^}"]*:\?\}/g)].map(([name]) => name.replace(/\s+/g, " "));
@@ -266,6 +272,18 @@ void test("every program a Rust integration test starts has a home and a temp fo
     `start the program with scratch::nub() or scratch::command() (${RUST_SCRATCH}), follow .env_clear() with ` +
       ".envs(scratch::user_env()), and make folders in scratch::dir(), or add the file to RUST_UNSCRATCHED with " +
       "the reason it can't start Nub",
+  );
+});
+
+void test("a Rust integration test copies the Nub it starts without keeping the copy open", () => {
+  assert.deepEqual(openCopies("std::fs::copy(\n    &scratch::nub_binary(),\n    &nubx,\n);\n// fs::copy(nub_binary())"), ["fs::copy( &scratch::nub_binary()"]);
+  assert.deepEqual(openCopies("fs::copy(a, b).unwrap();\nstart(scratch::nub_binary());"), []);
+  const found = rustTests().flatMap((f) => openCopies(readFileSync(join(ROOT, f), "utf8")).map((l) => `${f}: ${l}`));
+  assert.deepEqual(
+    found,
+    [],
+    "use nub_core::test_support::copy_executable: a program that another test starts has the copy open for a moment, " +
+      'and Linux refuses to run it meanwhile ("Text file busy")',
   );
 });
 

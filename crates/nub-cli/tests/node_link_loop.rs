@@ -44,7 +44,7 @@ fn a_hard_link_of_nub_named_node_is_skipped_for_the_next_node_on_path() {
     // A hard link cannot cross volumes (a CI checkout and its temp dir can sit on
     // different ones); a copy is the same shape to every check nub makes.
     if std::fs::hard_link(scratch::nub_binary(), &link).is_err() {
-        std::fs::copy(scratch::nub_binary(), &link).unwrap();
+        nub_core::test_support::copy_executable(&scratch::nub_binary(), &link);
     }
     std::fs::write(root.join("package.json"), r#"{"name":"p","private":true}"#).unwrap();
 
