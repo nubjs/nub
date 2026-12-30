@@ -5,7 +5,7 @@
  */
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { cp, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, copyFile, cp, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -240,6 +240,34 @@ function parseProof(output, phase) {
   return proof;
 }
 
+// An image is built as root, and its program then runs as somebody else on a file system
+// nobody can write. The second run has nowhere to unpack, so it passes only when it takes
+// everything from what root's run left.
+async function runAsAnotherUser(artifact, workspace) {
+  const image = await mkdtemp(join(tmpdir(), "nub-compile-image-"));
+  const program = join(image, "app");
+  const cache = join(image, "cache");
+  const nowhere = join(image, "nowhere");
+  try {
+    await chmod(image, 0o755);
+    await copyFile(artifact, program);
+    await chmod(program, 0o755);
+    const env = {
+      ...runtimeEnvironment(workspace, ""),
+      HOME: nowhere,
+      TMPDIR: nowhere,
+      XDG_CACHE_HOME: cache,
+    };
+    delete env.__NUB_COMPILE_CACHE_DIR;
+    parseProof(command("artifact run as root", program, [], { cwd: "/", env }).stdout, "root");
+    command("open the cache for reading", "chmod", ["-R", "go+rX", cache], { cwd: "/", env });
+    const nobody = { uid: 65534, gid: 65534 };
+    parseProof(command("artifact run as nobody", program, [], { cwd: "/", env, ...nobody }).stdout, "nobody");
+  } finally {
+    await discardWorkspace(image);
+  }
+}
+
 async function main() {
   const options = args(process.argv.slice(2));
   if (!existsSync(options.nub)) usage(`candidate does not exist: ${options.nub}`);
@@ -315,6 +343,7 @@ async function main() {
 
     const warm = command("warm artifact run", artifact, [], { cwd: foreign, env });
     const warmProof = parseProof(warm.stdout, "warm");
+    if (process.platform === "linux" && process.getuid() === 0) await runAsAnotherUser(artifact, workspace);
     await writeFile(proofPath, `${JSON.stringify({
       artifact: { path: artifact, sha256: await digest(artifact), bytes: (await stat(artifact)).size },
       artifactRename,

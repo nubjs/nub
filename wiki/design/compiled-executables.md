@@ -30,6 +30,8 @@ Code is loaded from the cache, so nobody but the user and root may be able to re
 
 It checks every directory from the root down, because whoever can write a parent can swap the directory below it. A directory that fails is passed over, and the next candidate is the per-user directory under the system's temporary one.
 
+The last directory has to be the user's own where Nub writes. A compiled program may also read from one that root owns, because an image is built as root and its program then often runs as another user. It takes everything it needs from there or nothing: if a file is missing, it unpacks into the next candidate.
+
 A mode of 775 passes only if the group is the user's own and holds nobody else. Debian and Ubuntu create such a group for every account and set a umask of 002, so there `~/.cache` has that mode whenever an ordinary tool makes it first. The group is looked up in `/etc/passwd` and `/etc/group`: it has to be the user's primary group, carry the user's name, list no other member, and be nobody else's primary group. A file that can't be read, an account missing from it, a NIS line, or an access list on the directory all mean no. macOS puts every account in one group, so the case doesn't arise there.
 
 ## The payload goes in a section, not on the end
