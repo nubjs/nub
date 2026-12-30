@@ -1623,6 +1623,91 @@ impl NativeAddons {
             .collect()
     }
 
+    /// The installed packages whose path the project's own `modules` ask for. Under Node the
+    /// path leads into the package, so its files have to be where that code looks.
+    fn asked_for<'m>(&self, modules: impl Iterator<Item = &'m str>) -> BTreeMap<PathBuf, Reason> {
+        let there: BTreeSet<PathBuf> = self
+            .unbundled
+            .lock()
+            .map(|roots| roots.keys().map(|root| real_path(root)).collect())
+            .unwrap_or_default();
+        let mut asked: BTreeMap<PathBuf, Vec<(String, String)>> = BTreeMap::new();
+        for (module, specifier) in self.own_files.asked_by_the_project(modules) {
+            if self.is_external(&specifier)
+                || super::bundle::flagged(&self.forced_bundled, &specifier).is_some()
+            {
+                continue;
+            }
+            let package = super::closure::package_of(&specifier);
+            let root = resolve_package_root(Path::new(&module), package);
+            let Some(real) = root.map(|root| real_path(&root)) else {
+                continue;
+            };
+            if !there.contains(&real) && install_tree_root(&real).is_some() {
+                asked.entry(real).or_default().push((module, specifier));
+            }
+        }
+        asked
+            .into_iter()
+            .map(|(package, by)| (package, Reason::AskedFor(by)))
+            .collect()
+    }
+
+    /// Where bundled `modules` ask for the path of an installed package and find none, as
+    /// lines for the build's note: `files` has no such package for them.
+    pub fn finds_nothing<'m>(
+        &self,
+        modules: impl Iterator<Item = &'m str>,
+        files: &[IslandFile],
+        cwd: &Path,
+    ) -> Vec<String> {
+        let there = |package: &str| {
+            let manifest = format!("node_modules/{package}/package.json");
+            files.iter().any(|file| file.name == manifest)
+        };
+        let mut lines = Vec::new();
+        for (module, ask) in self.own_files.open(modules) {
+            let asked = super::closure::package_of(&ask.specifier);
+            if there(asked) || self.is_external(&ask.specifier) {
+                continue;
+            }
+            // A package finds what it asks for from its own files. For the project's own
+            // code, the other one has to be there.
+            let owner = super::absent::owning_package(&module);
+            let (place, ships) = match &owner {
+                Some((name, root)) => {
+                    let code = Path::new(&module).strip_prefix(root).unwrap_or(root);
+                    (format!("{name}/{}", payload_path(code)), name.as_str())
+                }
+                None => {
+                    let file = Path::new(&module);
+                    (payload_path(file.strip_prefix(cwd).unwrap_or(file)), asked)
+                }
+            };
+            let (line, call) = (ask.line, &ask.call);
+            lines.push(format!("  {place}:{line} {call} (--unbundled {ships})"));
+        }
+        lines.sort();
+        lines.dedup();
+        lines
+    }
+
+    /// Ship the packages that [`Self::asked_for`] named in the run before, which nothing
+    /// may import.
+    pub fn ship_asked_for(&self) {
+        for reason in self.moved.values() {
+            let Reason::AskedFor(asked) = reason else {
+                continue;
+            };
+            for (module, specifier) in asked {
+                let package = super::closure::package_of(specifier);
+                if let Some(root) = resolve_package_root(Path::new(module), package) {
+                    self.record_external(package, specifier, module, root, reason);
+                }
+            }
+        }
+    }
+
     /// The optional peers that bundled `modules` load through a `require` that can be given
     /// any name, as sequelize loads the driver of the database it is told to use. Each by
     /// the directory it is found in, with its line for the build's output.
@@ -1774,7 +1859,7 @@ impl NativeAddons {
             return true;
         };
         code.is_empty()
-            || builds_its_own_require(dir, &code)
+            || looks_for_packages(dir, &code)
             || self.cannot_bundle(dir, manifest).is_some()
     }
 
@@ -1883,6 +1968,9 @@ impl Early {
     fn ask(&self, modules: BTreeSet<String>) -> Result<Found> {
         let mut leave = self.addons.look_beside(modules.iter().map(String::as_str));
         leave.extend(self.addons.out_of_reach(&self.entry));
+        for (package, reason) in self.addons.asked_for(modules.iter().map(String::as_str)) {
+            leave.entry(package).or_insert(reason);
+        }
         let computed = (self.computed)(&modules);
         if let Some(package) = &self.started {
             // A tool that runs from the bundle stays there, so it takes a file that the
@@ -2003,9 +2091,12 @@ impl PlannedNative {
 /// same hazard exists for a package imported directly and is older than this
 /// code, but widening a detector that landed hours ago on evidence gathered here
 /// is a separate change with its own precision budget.
-fn builds_its_own_require(dir: &Path, code: &[String]) -> bool {
+fn looks_for_packages(dir: &Path, code: &[String]) -> bool {
     code.iter().any(|file| {
-        std::fs::read_to_string(dir.join(file)).is_ok_and(|text| text.contains("createRequire"))
+        let file = dir.join(file);
+        std::fs::read_to_string(&file).is_ok_and(|text| {
+            text.contains("createRequire") || super::own_files::asks_where(&file, &text)
+        })
     })
 }
 

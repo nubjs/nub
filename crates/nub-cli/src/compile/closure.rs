@@ -141,7 +141,9 @@ pub fn boundary_specifiers(
     }
     for file in files {
         let text = std::fs::read_to_string(root.join(&file)).ok()?;
-        if super::own_files::may_hide_an_import(&text) {
+        if super::own_files::may_hide_an_import(&text)
+            || super::own_files::asks_where(&root.join(&file), &text)
+        {
             return None;
         }
         scan(&text, &mut found)?;

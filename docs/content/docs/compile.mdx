@@ -289,14 +289,19 @@ Error: ENOENT: no such file or directory, open
 
 A package that names the same file statically, with `new URL('./table.txt', import.meta.url)`, needs no flag — Nub carries it into the binary and rewrites the reference.
 
-Your own code reaching into a package for an asset needs the flag as well, for a different reason: `require.resolve` answers at run time, against whatever the binary extracted. A package left bundled has no directory there to find, so the call throws even though the build said nothing.
+A package that your own code finds with `require.resolve` ships unbundled too:
 
 ```ts
 const wasm = readFileSync(require.resolve("yoga-wasm-web/dist/yoga.wasm"));
 ```
 
-```bash
-nub compile app.ts --unbundled yoga-wasm-web
+In a `try`, or inside a function of a dependency, the build only names the lookup, and the flag that ships the package:
+
+```console wide
+$ nub compile app.ts
+nub 0.11.9 · compiling app.ts → app
+note: lookups that find nothing, since the package is not there as files:
+  app.ts:4 require.resolve("yoga-wasm-web/dist/yoga.wasm") (--unbundled yoga-wasm-web)
 ```
 
 A package nothing imports ships too, as long as the entry can resolve it. A pino transport is the usual case: pino names it as a string and loads it in a worker, so no import reaches it.

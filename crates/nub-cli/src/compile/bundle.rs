@@ -734,6 +734,9 @@ fn bundle_once(
             prelude.runtime_dir.clone(),
         ))
     });
+    if let Some(addons) = &native_plugin {
+        addons.ship_asked_for();
+    }
     let holder = EntryPackage::of(entry_abs);
     let start = holder.as_ref().zip(native_plugin.as_ref());
     let start = start.and_then(|(package, addons)| {
@@ -1242,7 +1245,11 @@ fn bundle_once(
     if !deferred.is_empty() {
         warn_deferred_imports(&deferred);
     }
-    let computed_in_packages = report_computed_imports(moved) || unseen;
+    let unfound = native_plugin.as_ref().map(|plugin| {
+        let modules = emitted.iter().copied();
+        plugin.finds_nothing(modules, &planned_native.files, &working_dir)
+    });
+    let computed_in_packages = report_left_to_run(moved, &unfound.unwrap_or_default()) || unseen;
     planned_native.warn_dropped();
     let native_files = planned_native.files;
     let native_addons = planned_native.summaries;
@@ -6858,8 +6865,9 @@ fn computed_imports(
         .collect()
 }
 
-/// Name each `import()` that made a package ship as installed. Whether there is one.
-fn report_computed_imports(moved: &BTreeMap<PathBuf, Reason>) -> bool {
+/// Name each `import()` that made a package ship as installed, and the lookups in
+/// `unfound`. Whether there is one of the first.
+fn report_left_to_run(moved: &BTreeMap<PathBuf, Reason>, unfound: &[String]) -> bool {
     const MAX: usize = 6;
     let sites: Vec<String> = moved
         .iter()
@@ -6876,17 +6884,31 @@ fn report_computed_imports(moved: &BTreeMap<PathBuf, Reason>) -> bool {
             })
         })
         .collect();
-    if sites.is_empty() {
-        return false;
+    let mut lines = Vec::new();
+    for (what, found) in [
+        (
+            "imports whose name is worked out when the program runs (--include ships a file of your own that one loads):",
+            &sites[..],
+        ),
+        (
+            "lookups that find nothing, since the package is not there as files:",
+            unfound,
+        ),
+    ] {
+        if found.is_empty() {
+            continue;
+        }
+        let start = if lines.is_empty() { "note: " } else { "" };
+        lines.push(format!("{start}{what}"));
+        lines.extend(found.iter().take(MAX).cloned());
+        if found.len() > MAX {
+            lines.push(format!("  and {} more", found.len() - MAX));
+        }
     }
-    let mut lines =
-        vec!["note: imports whose name is worked out when the program runs (--include ships a file of your own that one loads):".to_string()];
-    lines.extend(sites.iter().take(MAX).cloned());
-    if sites.len() > MAX {
-        lines.push(format!("  and {} more", sites.len() - MAX));
+    if !lines.is_empty() {
+        super::note(&lines.join("\n"));
     }
-    super::note(&lines.join("\n"));
-    true
+    !sites.is_empty()
 }
 
 impl Plugin for DynamicImportScan {
