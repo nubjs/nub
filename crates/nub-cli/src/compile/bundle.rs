@@ -3985,14 +3985,13 @@ fn settle_module_kind(
     }
 
     let package = package_type(path);
+    let module = matches!(extension, Some("mjs" | "mts"));
     let settled = if !unbound.is_empty() {
         // An explicit `"type": "commonjs"` with an `import` is a file only TypeScript's
         // CommonJS output makes run, and Rolldown's wrapper is what that needs.
-        syntax.import && package == PackageType::CommonJs
+        syntax.import && !module && package == PackageType::CommonJs
     } else {
-        syntax.import
-            || (!root
-                && (matches!(extension, Some("mjs" | "mts")) || package == PackageType::Module))
+        syntax.import || (!root && (module || package == PackageType::Module))
     };
     // A dependency that assigns the global `module.exports` outright is CommonJS by
     // construction: run as an ES module the statement throws the first time, so no
@@ -11309,6 +11308,15 @@ mod tests {
         let entry = dir.join("all.mjs");
         std::fs::write(&entry, imports).unwrap();
         assert_eq!(run_bundled(&entry, &dir.join("out/all"), &o), expected);
+
+        // The extension goes before the package's `"type"`.
+        std::fs::write(dir.join("package.json"), r#"{"type":"commonjs"}"#).unwrap();
+        let entry = dir.join("extension.mjs");
+        std::fs::write(&entry, format!("import 'node:path';\n{kinds};\n")).unwrap();
+        assert_eq!(
+            run_bundled(&entry, &dir.join("out/extension"), &o),
+            "undefined undefined undefined\n"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
