@@ -125,8 +125,11 @@ pub const COMPILED_APPS: &str = "compile-app";
 pub const COMPILED_NODES: &str = "compile-node";
 pub const COMPILED_CODE: &str = "compile-v8";
 
-/// [`clean`] everything that programs built by `nub compile` unpack into the cache at
-/// `base`.
+/// Where `nub compile` keeps each Node that it stripped for an executable.
+pub const KEPT_NODES: &str = "compile-node-ready";
+
+/// [`clean`] everything that `nub compile` keeps in the cache at `base` and that the programs
+/// it built unpack there.
 pub fn clean_compiled(base: &Path, current: &[PathBuf]) {
     let hash = |name: &str| name.len() == 16 && name.bytes().all(|b| b.is_ascii_hexdigit());
     let node = |name: &str| {
@@ -143,6 +146,7 @@ pub fn clean_compiled(base: &Path, current: &[PathBuf]) {
     });
     clean(&base.join(COMPILED_APPS), current, |n| entry(hash(n), n));
     clean(&base.join(COMPILED_NODES), current, |n| entry(node(n), n));
+    clean(&base.join(KEPT_NODES), current, |n| entry(node(n), n));
     // A single-executable program unpacks nothing and has only this one, so it goes by
     // its own date. Nobody holds it, because Node starts just as well without it.
     clean(&base.join(COMPILED_CODE), current, |n| entry(hash(n), n));
@@ -564,6 +568,7 @@ mod tests {
         for name in [
             format!("compile-app/{app}"),
             format!("compile-node/22.15.0-{app}"),
+            format!("compile-node-ready/22.15.0-{app}"),
             format!("compile-v8/{app}"),
         ] {
             cache.entry(&name, 40 * DAY);
@@ -572,7 +577,13 @@ mod tests {
         clean_compiled(base, &[]);
 
         let mut left = Vec::new();
-        for parent in ["compile-app", "compile-node", "compile-v8", "node"] {
+        for parent in [
+            "compile-app",
+            "compile-node",
+            "compile-node-ready",
+            "compile-v8",
+            "node",
+        ] {
             left.extend(
                 names(&base.join(parent))
                     .iter()

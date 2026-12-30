@@ -229,9 +229,7 @@ fn flip_fuse(image: &mut [u8]) -> Result<()> {
 }
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
+    memchr::memmem::find(haystack, needle)
 }
 
 /// The ELF note postject reads: `n_name` is the resource name itself and the

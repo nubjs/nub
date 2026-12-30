@@ -2751,6 +2751,7 @@ dependencies = [
  "jsonc-parser",
  "libc",
  "libsui",
+ "memchr",
  "miette",
  "mimalloc",
  "node-semver",
