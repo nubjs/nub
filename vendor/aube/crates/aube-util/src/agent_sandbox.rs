@@ -56,7 +56,7 @@ pub fn network_disabled() -> bool {
 /// Help for a request the registry client classified as a network deny.
 /// Names the agent sandbox when one is detected — "check auth" is advice an
 /// agent may act on by poking at credentials — and outside one still blames
-/// policy (a firewall, a network namespace), never the registry.
+/// policy (a firewall, a seccomp filter), never the registry.
 pub fn network_denied_help() -> String {
     network_denied_help_for(detect())
 }
@@ -69,31 +69,38 @@ pub fn network_denied_help_for(sandbox: Option<AgentSandbox>) -> String {
             "network access is blocked by the {} sandbox — rerun the command outside the sandbox, or use `--offline` to install from what the store already holds",
             sandbox.label()
         ),
-        None => "the connection was refused by policy, not by the registry — a sandbox, firewall, or network namespace is blocking it; allow the registry there, or use `--offline` to install from what the store already holds".to_string(),
+        None => "the connection was refused by policy, not by the registry — a sandbox or firewall is blocking it; allow the registry there, or use `--offline` to install from what the store already holds".to_string(),
     }
 }
 
 /// Whether a transport error is a hard network deny that no retry can fix.
 ///
 /// Always hard: the sandbox said network is off, or the OS refused the socket
-/// outright (`EPERM`/`EACCES` from Seatbelt or seccomp, `ENETUNREACH` /
-/// `EHOSTUNREACH` from an empty network namespace). Hard only inside a
-/// detected agent sandbox: a refused connection or a refused proxy tunnel,
-/// which is how an allowlisting proxy says no — outside a sandbox those can
-/// be a registry mirror mid-restart and stay retriable.
+/// outright (`EPERM`/`EACCES` from Seatbelt or seccomp). Hard only inside a
+/// detected agent sandbox: a refused connection, a refused proxy tunnel, which
+/// is how an allowlisting proxy says no, and `ENETUNREACH`/`EHOSTUNREACH` from
+/// its empty network namespace. Outside one they can pass: a registry mirror
+/// mid-restart, a network that drops for a moment. "Unreachable" says little
+/// there anyway. For a host with an IPv4 and an IPv6 address the client reports
+/// the error of the last one it tried, so on a machine without IPv6 a refused
+/// or lost IPv4 connection can end as `ENETUNREACH`.
 pub fn is_hard_network_deny(err: &(dyn Error + 'static)) -> bool {
-    if network_disabled() {
-        return true;
-    }
-    let sandboxed = detect().is_some();
+    network_disabled() || is_deny(err, detect().is_some())
+}
+
+fn is_deny(err: &(dyn Error + 'static), sandboxed: bool) -> bool {
     let mut cur: Option<&(dyn Error + 'static)> = Some(err);
     while let Some(e) = cur {
         if let Some(io) = e.downcast_ref::<std::io::Error>() {
             match io.kind() {
-                ErrorKind::PermissionDenied
-                | ErrorKind::NetworkUnreachable
-                | ErrorKind::HostUnreachable => return true,
-                ErrorKind::ConnectionRefused if sandboxed => return true,
+                ErrorKind::PermissionDenied => return true,
+                ErrorKind::NetworkUnreachable
+                | ErrorKind::HostUnreachable
+                | ErrorKind::ConnectionRefused
+                    if sandboxed =>
+                {
+                    return true;
+                }
                 _ => {}
             }
         }
@@ -126,26 +133,23 @@ mod tests {
         }
     }
 
-    // Env-free classification only: the env-dependent branches read process
-    // globals that would race sibling tests.
     #[test]
-    fn os_level_denies_are_hard_through_the_source_chain() {
-        for kind in [
-            ErrorKind::PermissionDenied,
-            ErrorKind::NetworkUnreachable,
-            ErrorKind::HostUnreachable,
-        ] {
-            assert!(is_hard_network_deny(&Wrapped(io(kind))), "{kind:?}");
-        }
+    fn a_refused_socket_is_a_deny_anywhere() {
+        let refused = Wrapped(io(ErrorKind::PermissionDenied));
+        assert!(is_deny(&refused, false));
+        assert!(is_deny(&refused, true));
     }
 
     #[test]
-    fn refused_and_timeouts_stay_retriable_outside_a_sandbox() {
-        if detect().is_some() || network_disabled() {
-            return; // the test process itself is sandboxed; the premise does not hold
+    fn a_failed_connection_is_a_deny_only_in_a_sandbox() {
+        for kind in [
+            ErrorKind::NetworkUnreachable,
+            ErrorKind::HostUnreachable,
+            ErrorKind::ConnectionRefused,
+        ] {
+            assert!(is_deny(&Wrapped(io(kind)), true), "{kind:?}");
+            assert!(!is_deny(&Wrapped(io(kind)), false), "{kind:?}");
         }
-        for kind in [ErrorKind::ConnectionRefused, ErrorKind::TimedOut] {
-            assert!(!is_hard_network_deny(&Wrapped(io(kind))), "{kind:?}");
-        }
+        assert!(!is_deny(&Wrapped(io(ErrorKind::TimedOut)), true));
     }
 }

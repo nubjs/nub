@@ -488,7 +488,7 @@ impl RegistryClient {
                     continue;
                 }
                 Ok(resp) => resp,
-                Err(_) if !is_last => {
+                Err(err) if !is_last && !aube_util::agent_sandbox::is_hard_network_deny(&err) => {
                     let wait = self.fetch_policy.backoff_for_attempt(attempt + 1);
                     tokio::time::sleep(wait).await;
                     continue;
