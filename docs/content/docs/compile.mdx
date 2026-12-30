@@ -983,14 +983,14 @@ The embedded or provisioned runtime is official, unpatched Node. The launcher st
 
 ### Process identity
 
-The application sees the outer artifact as its executable while retaining Node's native process name:
+The application sees the outer artifact as its executable:
 
 ```js
 process.execPath  // the outer compiled executable
 process.argv[0]   // the outer compiled executable
 process.argv[1]   // the extracted bundled entry
-process.argv0     // the underlying Node argv0
-process.title     // the underlying Node process title
+process.argv0     // on macOS and Linux, the name the artifact was started by
+process.title     // the same
 process.execArgv  // the actual underlying Node CLI flags
 ```
 

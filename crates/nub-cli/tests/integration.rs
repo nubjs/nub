@@ -1458,6 +1458,37 @@ fn a_compiled_program_takes_an_argument_that_is_not_utf8() {
     let _ = std::fs::remove_dir_all(&work);
 }
 
+/// One executable under several names asks `process.argv0` which of them it is.
+#[cfg(all(unix, feature = "compile"))]
+#[test]
+fn a_compiled_program_knows_the_name_it_was_called_by() {
+    let runtime = compile_test_runtime();
+    let work = unique_test_cache();
+    std::fs::create_dir_all(&work).unwrap();
+    let entry = work.join("app.mjs");
+    std::fs::write(&entry, "console.log(process.argv0, process.title);\n").unwrap();
+    let artifact = work.join("app");
+    let compiled = compile_smol_artifact(&runtime, &work, &work.join("cache"), &entry, &artifact);
+    assert!(
+        compiled.status.success(),
+        "compile failed: {}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    std::os::unix::fs::symlink("app", work.join("other")).unwrap();
+    let mut command = scratch::command("./other");
+    command
+        .current_dir(&work)
+        .env("XDG_CACHE_HOME", work.join("run-cache"));
+    let ran =
+        run_compiled_artifact_command_with_timeout(command, std::time::Duration::from_secs(10));
+    assert_eq!(
+        String::from_utf8_lossy(&ran.stdout),
+        "./other ./other\n",
+        "{ran:?}"
+    );
+    let _ = std::fs::remove_dir_all(&work);
+}
+
 /// What `app.mjs` prints under Node, and what it prints compiled with each package in
 /// `unbundled` left out of the bundle. The installed tree is gone by the second run.
 #[cfg(feature = "compile")]
@@ -3732,16 +3763,14 @@ fn assert_compiled_bootstrap_first_once(args: &[String], bootstrap: &str, contex
 }
 
 #[cfg(feature = "compile")]
-fn assert_native_node_identity(value: &str, context: &str) {
-    let basename = value
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(value)
-        .to_ascii_lowercase();
-    assert!(
-        basename == "node" || basename == "node.exe",
-        "{context} must retain native Node identity, got {value:?}"
-    );
+fn assert_called_by_name(value: &str, artifact: &str, context: &str) {
+    // Windows has no channel for a name, so the value is the path of the Node.
+    if cfg!(windows) {
+        let name = value.rsplit(['/', '\\']).next().unwrap_or(value);
+        assert!(name.eq_ignore_ascii_case("node.exe"), "{context}: {value}");
+    } else {
+        assert_compile_path_eq(value, artifact, context);
+    }
 }
 
 #[cfg(feature = "compile")]
@@ -4471,18 +4500,16 @@ if (process.env.COMPILE_SELF_CHILD === "1") {
             identity["argv1"].as_str(),
             Some(expected_artifact_path.as_str())
         );
-        assert_native_node_identity(
-            identity["argvOriginal"]
-                .as_str()
-                .expect("process.argv0 must be a string"),
-            &format!("{context} process.argv0"),
-        );
-        assert_native_node_identity(
-            identity["title"]
-                .as_str()
-                .expect("process.title must be a string"),
-            &format!("{context} process.title"),
-        );
+        for (key, name) in [
+            ("argvOriginal", "process.argv0"),
+            ("title", "process.title"),
+        ] {
+            assert_called_by_name(
+                identity[key].as_str().expect("a string"),
+                &expected_artifact_path,
+                &format!("{context} {name}"),
+            );
+        }
         let args = compiled_json_string_array(&identity["execArgv"]);
         assert_eq!(args, root_args, "{context} must retain honest Node flags");
     }
