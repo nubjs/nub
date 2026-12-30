@@ -199,6 +199,9 @@ pub enum Reason {
     /// An optional peer of this bundled package, which loads it by a name it is given.
     /// Found from the finished chunks — see `NativeAddons::picked_by_name`.
     PickedByName(String),
+    /// A dependency of the program that nothing imports and its source names. Found from the
+    /// finished chunks — see `NativeAddons::named_by_the_program`.
+    NamedByTheProgram,
     /// Named by the user, not by any rule.
     ///
     /// No detector reaches every package — a pure-JS package handing a worker a
@@ -236,6 +239,7 @@ impl Reason {
             Reason::PickedByName(package) => {
                 format!("`{package}` picks it by name when it runs")
             }
+            Reason::NamedByTheProgram => "your program names it and imports it nowhere".to_string(),
             Reason::Forced => "you asked for it with --unbundled".to_string(),
         }
     }

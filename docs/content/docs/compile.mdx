@@ -305,7 +305,7 @@ A package nothing imports ships too, as long as the entry can resolve it. A pino
 nub compile app.ts --unbundled pino-pretty
 ```
 
-When the target is a string literal, as in `pino({ transport: { target: "pino-pretty" } })`, Nub ships it without the flag.
+When the target is a string literal, as in `pino({ transport: { target: "pino-pretty" } })`, Nub ships it without the flag. The same goes for a dependency that your program only names, such as `hbs` for Express in `app.set("view engine", "hbs")`.
 
 The flag also names a dependency of a package that is already shipping unbundled. Nub asks the same question of every package in that dependency's closure and bundles the ones that come back clean, so `--unbundled` is how you overrule it for one of them:
 
