@@ -236,7 +236,7 @@ fn launch(view: &PayloadView<'_>, launcher_path: &Path) -> Result<ExitStatus> {
             // half of that probe.
             let resolved = cache::resolve(cache_use, &|dir: &Path| {
                 if external_smol.is_some() {
-                    app_cache_is_ready(&view.manifest, &app_cache_dir(dir, &view.manifest))
+                    app_cache_is_ready(view, &app_cache_dir(dir, &view.manifest))
                         .then_some(CacheWarm::AppOnly)
                 } else {
                     verify_warm_cache(view, dir).map(CacheWarm::Managed)
@@ -279,12 +279,13 @@ fn launch(view: &PayloadView<'_>, launcher_path: &Path) -> Result<ExitStatus> {
                 _ => bail!("cache warm state did not match the selected Node source"),
             };
             // Held before the last look at them. Another program's cleanup that was
-            // already removing one leaves it missing here, and it is unpacked again.
+            // already removing one leaves it missing here, and it is unpacked again. A
+            // cleanup takes a whole directory in one step, so its marker tells.
             in_use = hold_unpacked(&base, &node.0, app_dir.as_deref());
             if !node.0.is_file()
                 || app_dir
                     .as_deref()
-                    .is_some_and(|dir| !app_cache_is_ready(&view.manifest, dir))
+                    .is_some_and(|dir| !completion_marker_is_ready(dir))
             {
                 node = acquire_node(view, &base, &notice)?;
                 app_dir = ensure_app_unless_inline(view, &base)?;
@@ -797,8 +798,7 @@ struct VerifiedWarmCache {
 ///
 /// The two conditions mirror the early returns in `acquire_embedded_node` and
 /// `ensure_app` — via the same path helpers, so a warm verdict and extraction
-/// cannot disagree. A published app needs no tree walk; the marker and launch-file
-/// checks below are independent of the number of extracted files.
+/// cannot disagree.
 ///
 /// An already provisioned official Node needs no compile-cache marker because
 /// its own store is the complete artifact and `acquire_embedded_node` returns it
@@ -812,7 +812,7 @@ fn verify_warm_cache(view: &PayloadView<'_>, dir: &Path) -> Option<VerifiedWarmC
     }
     // An inline payload has no app directory to verify — its chunks never leave the
     // executable — so the embedded Node is the whole warm check.
-    if !m.inline_app && !app_cache_is_ready(m, &app_dir) {
+    if !m.inline_app && !app_cache_is_ready(view, &app_dir) {
         return None;
     }
 
@@ -838,8 +838,7 @@ fn verify_warm_cache(view: &PayloadView<'_>, dir: &Path) -> Option<VerifiedWarmC
 }
 
 /// Publication seals and validates the staged tree before atomically moving it
-/// to its final key. A marker there allows later runs to reuse the app without
-/// inspecting every extracted file again.
+/// to its final key. The marker there says that the tree was whole once.
 const CACHE_COMPLETE_MARKER: &str = ".nub-complete";
 
 fn completion_marker_is_ready(cache_dir: &Path) -> bool {
@@ -896,41 +895,119 @@ enum Extracted<'a> {
     Bytes(Cow<'a, [u8]>),
 }
 
-/// Reuse a published extraction without enumerating its contents. Publication
-/// already validated the tree, and the content-keyed private directory prevents
-/// other principals from changing it. Same-user changes within a completed tree
-/// are not proactively repaired; removing its marker requests re-extraction.
-fn app_cache_is_ready(manifest: &Manifest, cache_dir: &Path) -> bool {
-    if !cache_artifact_directory_is_trusted(cache_dir) {
-        phase("  app_cache: NOT READY (directory not trusted)");
-        return false;
+/// Whether a program can start from the app at `cache_dir`, by what a look at each file
+/// tells without reading it.
+///
+/// Files in a cache can go one by one, since a tool that cleans up takes the old ones and
+/// leaves the rest. The payload has the length of every file, so nothing else has to be
+/// kept to compare with. A date would tell more, but a cache that was copied into an image
+/// has other dates.
+fn app_cache_is_ready(view: &PayloadView<'_>, cache_dir: &Path) -> bool {
+    let dirs = &view.manifest.app_dirs;
+    let ready = damaged_app_files(view, cache_dir).is_some_and(|files| files.is_empty())
+        && dirs.iter().all(|dir| cache_dir.join(dir).is_dir());
+    if !ready {
+        phase("  app_cache: NOT READY");
     }
-    if !completion_marker_is_ready(cache_dir) {
-        phase("  app_cache: NOT READY (completion marker)");
-        return false;
-    }
+    ready
+}
 
-    // Check both paths handed to Node, regardless of how many other files the
-    // payload holds. The bootstrap is also needed by standalone preambles.
-    if !is_safe_relative_name(&manifest.entry) || manifest.entry == CACHE_COMPLETE_MARKER {
-        return false;
+/// The files of the app at `cache_dir` that have to be written again. `None` where the
+/// directory can't be trusted or was never complete.
+fn damaged_app_files<'v, 'p>(
+    view: &'v PayloadView<'p>,
+    cache_dir: &Path,
+) -> Option<Vec<&'v AppFile<&'p [u8]>>> {
+    if !cache_artifact_directory_is_trusted(cache_dir) || !completion_marker_is_ready(cache_dir) {
+        return None;
     }
-    [manifest.entry.as_str(), compile::COMPILE_BOOTSTRAP_NAME]
-        .iter()
-        .all(|name| {
-            let path = cache_dir.join(name);
-            fs::symlink_metadata(&path)
+    // Node gets the paths of these two. The bootstrap is also needed by standalone
+    // preambles.
+    let launched = [
+        view.manifest.entry.as_str(),
+        compile::COMPILE_BOOTSTRAP_NAME,
+    ];
+    if !view.app_files.iter().any(|file| file.name == launched[0]) {
+        return None;
+    }
+    let is_untrusted = |file: &AppFile<&[u8]>| {
+        launched.contains(&file.name.as_str()) && {
+            let path = cache_dir.join(&file.name);
+            !fs::symlink_metadata(&path)
                 .is_ok_and(|metadata| metadata_is_trusted_regular_file(&path, &metadata))
+        }
+    };
+
+    let fits = app_files_fit(&view.app_files, cache_dir)?;
+    let damaged = view
+        .app_files
+        .iter()
+        .zip(fits)
+        .filter(|(file, fits)| !fits || is_untrusted(file));
+    Some(damaged.map(|(file, _)| file).collect())
+}
+
+/// Whether `file` is code. Anything else is data that a program may write to.
+fn app_file_is_code(file: &AppFile<&[u8]>) -> bool {
+    let extension = Path::new(&file.name)
+        .extension()
+        .and_then(|ext| ext.to_str());
+    file.executable || matches!(extension, Some("js" | "cjs" | "mjs" | "node" | "wasm"))
+}
+
+/// For each file whether it can be the payload's still. Code has the length it was unpacked
+/// with. Data only has to be there.
+fn app_files_fit(files: &[AppFile<&[u8]>], cache_dir: &Path) -> Option<Vec<bool>> {
+    let fits = |file: &AppFile<&[u8]>, is_file, is_executable, len: u64| {
+        !app_file_is_code(file)
+            || (is_file
+                && (!file.executable || is_executable)
+                && file.plain_size.is_none_or(|size| len == size))
+    };
+
+    // From the directory itself: a walk from the root costs as much again for each file.
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+
+        let dir = fs::File::open(cache_dir).ok()?;
+        in_parallel(files, |file| {
+            let name = std::ffi::CString::new(file.name.as_str()).ok()?;
+            let mut found = std::mem::MaybeUninit::<libc::stat>::uninit();
+            // SAFETY: a NUL-terminated name, an open directory and room for one `stat`,
+            // which is read only after the call filled it.
+            let found = unsafe {
+                (libc::fstatat(
+                    dir.as_raw_fd(),
+                    name.as_ptr(),
+                    found.as_mut_ptr(),
+                    libc::AT_SYMLINK_NOFOLLOW,
+                ) == 0)
+                    .then(|| found.assume_init())
+            };
+            Some(found.is_some_and(|found| {
+                let is_file = found.st_mode & libc::S_IFMT == libc::S_IFREG;
+                fits(
+                    file,
+                    is_file,
+                    found.st_mode & 0o111 != 0,
+                    found.st_size as u64,
+                )
+            }))
         })
+    }
+    #[cfg(not(unix))]
+    {
+        in_parallel(files, |file| {
+            let found = fs::symlink_metadata(cache_dir.join(&file.name));
+            Some(found.is_ok_and(|found| fits(file, found.is_file(), true, found.len())))
+        })
+    }
 }
 
 /// Validate the staged app against the payload before publication: exact names,
 /// lengths and executable bits, with no symlinks, special files or extra inputs.
 fn app_cache_matches_payload(view: &PayloadView<'_>, cache_dir: &Path) -> bool {
-    if !app_cache_is_ready(&view.manifest, cache_dir) {
-        return false;
-    }
-
     let mut expected = std::collections::BTreeMap::new();
     for file in &view.app_files {
         if !is_safe_relative_name(&file.name) || file.name == CACHE_COMPLETE_MARKER {
@@ -1044,45 +1121,52 @@ fn collect_tree_paths(
     true
 }
 
-/// `symlink_metadata` for every collected path, fanned out across threads.
+/// `look` for every item, fanned out across threads, or nothing where one answers nothing.
 ///
-/// Publication validation is syscall-bound here and the calls are independent.
-/// Each thread owns a disjoint slice and returns its own results, so nothing is shared mutably:
-/// there is no lock to contend and no ordering to get wrong. Below the
-/// threshold the threads cost more than the stats they would save.
-fn stat_paths(paths: &[PathBuf]) -> Option<Vec<fs::Metadata>> {
+/// Each look is a system call or two and independent of the others. Each thread owns a
+/// disjoint slice and returns its own results, so nothing is shared mutably: there is no
+/// lock to contend and no ordering to get wrong. Below the threshold the threads cost
+/// more than the looks they would save.
+fn in_parallel<T: Sync, R: Send>(
+    items: &[T],
+    look: impl Fn(&T) -> Option<R> + Sync,
+) -> Option<Vec<R>> {
     const SERIAL_BELOW: usize = 256;
 
-    let threads = if paths.len() < SERIAL_BELOW {
+    let threads = if items.len() < SERIAL_BELOW {
         1
     } else {
         std::thread::available_parallelism().map_or(1, |n| n.get().min(8))
     };
     if threads <= 1 {
-        return paths
-            .iter()
-            .map(|path| fs::symlink_metadata(path).ok())
-            .collect();
+        return items.iter().map(look).collect();
     }
 
-    let parts: Vec<Vec<Option<fs::Metadata>>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = paths
-            .chunks(paths.len().div_ceil(threads))
+    let look = &look;
+    let parts: Vec<Option<Vec<R>>> = std::thread::scope(|scope| {
+        let started: Vec<_> = items
+            .chunks(items.len().div_ceil(threads))
             .map(|slice| {
-                scope.spawn(move || {
-                    slice
-                        .iter()
-                        .map(|path| fs::symlink_metadata(path).ok())
-                        .collect::<Vec<_>>()
-                })
+                let part = move || slice.iter().map(look).collect::<Option<Vec<R>>>();
+                // A container can be out of threads.
+                std::thread::Builder::new()
+                    .spawn_scoped(scope, part)
+                    .map_err(|_| part)
             })
             .collect();
-        handles
+        started
             .into_iter()
-            .map(|handle| handle.join().ok())
-            .collect::<Option<Vec<_>>>()
-    })?;
-    parts.into_iter().flatten().collect()
+            .map(|part| match part {
+                Ok(handle) => handle.join().ok().flatten(),
+                Err(part) => part(),
+            })
+            .collect()
+    });
+    let mut all = Vec::with_capacity(items.len());
+    for part in parts {
+        all.append(&mut part?);
+    }
+    Some(all)
 }
 
 fn app_cache_tree_matches(
@@ -1095,7 +1179,7 @@ fn app_cache_tree_matches(
     if !collect_tree_paths(root, dir, expected, dirs, &mut paths) {
         return false;
     }
-    let Some(all_metadata) = stat_paths(&paths) else {
+    let Some(all_metadata) = in_parallel(&paths, |path| fs::symlink_metadata(path).ok()) else {
         return false;
     };
 
@@ -2428,11 +2512,11 @@ fn smol_mirror_base() -> String {
 // ---- app extraction -----------------------------------------------------------
 
 /// Extract the bundled app files into `<cache>/compile-app/<app-key>/`. A warm
-/// run accepts only a completed extraction; an older or interrupted directory is
-/// repaired through the same staged publication as the embedded Node.
+/// run accepts only a completed extraction. A damaged file in one is written again, and
+/// an interrupted one is replaced through the same staged publication as the embedded Node.
 fn ensure_app(view: &PayloadView<'_>, base: &Path) -> Result<PathBuf> {
     let app_dir = app_cache_dir(base, &view.manifest);
-    if app_cache_is_ready(&view.manifest, &app_dir) {
+    if app_cache_is_ready(view, &app_dir) || restore_app_files(view, base, &app_dir)? {
         return Ok(app_dir);
     }
 
@@ -2441,15 +2525,76 @@ fn ensure_app(view: &PayloadView<'_>, base: &Path) -> Result<PathBuf> {
     create_staging_dir(&tmp)?;
     // A partial tree goes now rather than waiting out the orphan sweep's age
     // limit; `publish_cache_dir` owns the staging directory from here on.
-    extract_app_files(view, &tmp).inspect_err(|_| {
-        let _ = fs::remove_dir_all(&tmp);
-    })?;
-    publish_cache_dir(&tmp, &app_dir, |dir| app_cache_matches_payload(view, dir))?;
+    extract_app_files(view, &view.app_files, &tmp)
+        .and_then(|()| match app_cache_matches_payload(view, &tmp) {
+            true => Ok(()),
+            false => Err(failed_validation(&tmp)),
+        })
+        .inspect_err(|_| {
+            let _ = fs::remove_dir_all(&tmp);
+        })?;
+    publish_cache_dir(&tmp, &app_dir, |dir| app_cache_is_ready(view, dir))?;
     Ok(app_dir)
 }
 
-/// Write every payload file into the staging directory `tmp`.
-fn extract_app_files(view: &PayloadView<'_>, tmp: &Path) -> Result<()> {
+/// Write the damaged files of the app at `app_dir` again and leave everything else there
+/// alone, since what its program saved has no other copy. The directory is named by what is
+/// in the payload, so files from two unpackings fit together. False where only a new
+/// directory helps.
+fn restore_app_files(view: &PayloadView<'_>, base: &Path, app_dir: &Path) -> Result<bool> {
+    // A first start has nothing to restore, and needs no lock.
+    if !completion_marker_is_ready(app_dir) {
+        return Ok(false);
+    }
+    let _lock = lock_cache_publication(app_dir)?;
+    let Some(damaged) = damaged_app_files(view, app_dir) else {
+        return Ok(false);
+    };
+    phase_with(|| format!("  writing {} files again", damaged.len()));
+
+    let tmp = base.join(unpacked::staging_name(unpacked::COMPILED_APPS));
+    create_staging_dir(&tmp)?;
+    let restored = extract_app_files(view, damaged.iter().copied(), &tmp)
+        .and_then(|()| kept::sync_tree(&tmp))
+        .and_then(|()| move_app_files(view, &damaged, &tmp, app_dir));
+    let _ = fs::remove_dir_all(&tmp);
+    restored
+}
+
+/// Move `files` from `tmp` to their places in the app at `app_dir`. False if something else
+/// is in the way, such as a link where a directory belongs.
+fn move_app_files(
+    view: &PayloadView<'_>,
+    files: &[&AppFile<&[u8]>],
+    tmp: &Path,
+    app_dir: &Path,
+) -> Result<bool> {
+    let dests: Vec<_> = files.iter().map(|file| app_dir.join(&file.name)).collect();
+    let empty_dirs = view.manifest.app_dirs.iter().map(|dir| app_dir.join(dir));
+    let parents = dests.iter().filter_map(|dest| dest.parent());
+    let mut dirs = empty_dirs.chain(parents.map(Path::to_path_buf));
+    if dests.iter().any(|dest| is_real_directory(dest))
+        || !dirs.all(|dir| create_staging_subdirs(app_dir, &dir).is_ok())
+    {
+        return Ok(false);
+    }
+    for (file, dest) in files.iter().zip(&dests) {
+        fs::rename(tmp.join(&file.name), dest).map_err(|error| {
+            match cache_path_is_in_use(&error, dest) {
+                true => cache_is_in_use(dest),
+                false => anyhow!(error).context(format!("writing {} again", dest.display())),
+            }
+        })?;
+    }
+    Ok(true)
+}
+
+/// Write `files` of the payload into the staging directory `tmp`.
+fn extract_app_files<'v, 'p: 'v>(
+    view: &PayloadView<'_>,
+    files: impl IntoIterator<Item = &'v AppFile<&'p [u8]>>,
+    tmp: &Path,
+) -> Result<()> {
     let mut split = ExtractSplit::default();
     // One decompressor for the whole payload, and one pass per DIRECTORY rather
     // than per file. Both exist because this loop runs per file and a payload is
@@ -2464,7 +2609,9 @@ fn extract_app_files(view: &PayloadView<'_>, tmp: &Path) -> Result<()> {
         }
         create_staging_subdirs(tmp, &tmp.join(name))?;
     }
-    for file in &view.app_files {
+    let mut count = 0;
+    for file in files {
+        count += 1;
         let name = &file.name;
         // Refuse a payload file name that could escape the extraction dir — a
         // corrupted/hostile section must not write outside `tmp` via `..`, an
@@ -2501,7 +2648,7 @@ fn extract_app_files(view: &PayloadView<'_>, tmp: &Path) -> Result<()> {
             set_app_file_executable(&dest)?;
         }
     }
-    split.report(view.app_files.len());
+    split.report(count);
     Ok(())
 }
 
@@ -2755,10 +2902,7 @@ where
     phase("   publish: sealed");
     if !is_complete(tmp) {
         let _ = fs::remove_dir_all(tmp);
-        bail!(
-            "staged cache failed integrity validation at {}",
-            tmp.display()
-        );
+        return Err(failed_validation(tmp));
     }
     let parent = dest
         .parent()
@@ -2834,6 +2978,13 @@ where
     #[cfg(unix)]
     let _ = kept::sync_folder(parent);
     Ok(())
+}
+
+fn failed_validation(staged: &Path) -> anyhow::Error {
+    anyhow!(
+        "staged cache failed integrity validation at {}",
+        staged.display()
+    )
 }
 
 fn ensure_trusted_cache_parent(path: &Path) -> Result<()> {
@@ -2975,10 +3126,7 @@ where
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             Ok(ExistingCachePath::Missing)
         }
-        Err(error) if cache_path_is_in_use(&error, path) => bail!(
-            "cannot repair cache at {} because it is in use by another process; close the running compiled application and retry (the existing tree was left untouched)",
-            path.display()
-        ),
+        Err(error) if cache_path_is_in_use(&error, path) => Err(cache_is_in_use(path)),
         Err(error) => Err(anyhow::Error::new(error))
             .with_context(|| format!("moving incomplete cache path aside from {}", path.display())),
     }
@@ -2995,6 +3143,13 @@ fn cache_path_is_in_use(error: &std::io::Error, path: &Path) -> bool {
 #[cfg(not(windows))]
 fn cache_path_is_in_use(_error: &std::io::Error, _path: &Path) -> bool {
     false
+}
+
+fn cache_is_in_use(path: &Path) -> anyhow::Error {
+    anyhow!(
+        "cannot repair cache at {} because it is in use by another process; close the running compiled application and retry",
+        path.display()
+    )
 }
 
 /// A moved old target can theoretically be a regular file from a corrupted
@@ -3984,7 +4139,7 @@ mod tests {
             file.bytes = &b"not a zstd frame"[..];
         }
         assert!(
-            app_cache_is_ready(&view.manifest, &app_dir),
+            app_cache_is_ready(&view, &app_dir),
             "warm readiness must not read or decompress the payload's file bodies"
         );
         let _ = fs::remove_dir_all(&base);
@@ -4003,7 +4158,7 @@ mod tests {
         std::os::unix::fs::symlink(&attacker, &entry).unwrap();
 
         assert!(
-            !app_cache_is_ready(&view.manifest, &app_dir),
+            !app_cache_is_ready(&view, &app_dir),
             "matching names reached through symlinks are not payload files"
         );
 
@@ -4075,14 +4230,14 @@ mod tests {
         let mut view = test_view();
         let app_dir = materialize_test_app(&view, &base);
         let marker = app_dir.join(CACHE_COMPLETE_MARKER);
-        assert!(app_cache_is_ready(&view.manifest, &app_dir));
+        assert!(app_cache_is_ready(&view, &app_dir));
 
         fs::write(&marker, b"incomplete").unwrap();
-        assert!(!app_cache_is_ready(&view.manifest, &app_dir));
+        assert!(!app_cache_is_ready(&view, &app_dir));
         fs::remove_file(&marker).unwrap();
-        assert!(!app_cache_is_ready(&view.manifest, &app_dir));
+        assert!(!app_cache_is_ready(&view, &app_dir));
         fs::create_dir(&marker).unwrap();
-        assert!(!app_cache_is_ready(&view.manifest, &app_dir));
+        assert!(!app_cache_is_ready(&view, &app_dir));
         fs::remove_dir(&marker).unwrap();
         write_file(&marker, b"").unwrap();
 
@@ -4092,19 +4247,19 @@ mod tests {
         ] {
             let path = app_dir.join(name);
             fs::remove_file(&path).unwrap();
-            assert!(!app_cache_is_ready(&view.manifest, &app_dir), "{name}");
+            assert!(!app_cache_is_ready(&view, &app_dir), "{name}");
             assert_eq!(ensure_app(&view, &base).unwrap(), app_dir);
             assert!(app_cache_matches_payload(&view, &app_dir));
             fs::remove_file(&path).unwrap();
             fs::create_dir(&path).unwrap();
-            assert!(!app_cache_is_ready(&view.manifest, &app_dir), "{name}");
+            assert!(!app_cache_is_ready(&view, &app_dir), "{name}");
             assert_eq!(ensure_app(&view, &base).unwrap(), app_dir);
             assert!(app_cache_matches_payload(&view, &app_dir));
         }
 
         for name in ["../outside.js", "/outside.js", CACHE_COMPLETE_MARKER] {
             view.manifest.entry = name.to_string();
-            assert!(!app_cache_is_ready(&view.manifest, &app_dir), "{name}");
+            assert!(!app_cache_is_ready(&view, &app_dir), "{name}");
         }
         let _ = fs::remove_dir_all(&base);
     }
@@ -4126,9 +4281,9 @@ mod tests {
         ] {
             let permissions = fs::metadata(&path).unwrap().permissions();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o777)).unwrap();
-            assert!(!app_cache_is_ready(&view.manifest, &app_dir), "{path:?}");
+            assert!(!app_cache_is_ready(&view, &app_dir), "{path:?}");
             fs::set_permissions(&path, permissions).unwrap();
-            assert!(app_cache_is_ready(&view.manifest, &app_dir));
+            assert!(app_cache_is_ready(&view, &app_dir));
         }
         for name in [
             CACHE_COMPLETE_MARKER,
@@ -4139,15 +4294,24 @@ mod tests {
             let moved = base.join("moved");
             fs::rename(&path, &moved).unwrap();
             symlink(&moved, &path).unwrap();
-            assert!(!app_cache_is_ready(&view.manifest, &app_dir), "{name}");
+            assert!(!app_cache_is_ready(&view, &app_dir), "{name}");
             fs::remove_file(&path).unwrap();
             fs::rename(&moved, &path).unwrap();
         }
+
+        // Nothing is written through a link that is in the way.
+        let (nested, elsewhere) = (app_dir.join("nested"), base.join("elsewhere"));
+        fs::rename(&nested, &elsewhere).unwrap();
+        fs::remove_file(elsewhere.join("data.json")).unwrap();
+        symlink(&elsewhere, &nested).unwrap();
+        ensure_app(&view, &base).unwrap();
+        assert!(!elsewhere.join("data.json").exists());
+        assert!(app_cache_matches_payload(&view, &app_dir));
         let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
-    fn app_publication_validates_the_whole_tree_even_when_the_entry_is_ready() {
+    fn an_app_that_misses_a_file_is_never_published() {
         let base = fresh_cache_dir("app-incomplete-stage");
         let view = test_view();
         let staged = base.join("staged");
@@ -4156,50 +4320,50 @@ mod tests {
         write_file(&staged.join(&view.manifest.entry), b"app").unwrap();
         write_file(&staged.join(compile::COMPILE_BOOTSTRAP_NAME), b"bootstrap").unwrap();
 
-        let error = publish_cache_dir(&staged, &dest, |dir| {
-            // The entry and marker exist, but nested/data.json is absent.
-            assert!(app_cache_is_ready(&view.manifest, dir));
-            app_cache_matches_payload(&view, dir)
-        })
-        .unwrap_err();
+        // The entry exists, but nested/data.json doesn't.
+        let error =
+            publish_cache_dir(&staged, &dest, |dir| app_cache_is_ready(&view, dir)).unwrap_err();
         assert!(error.to_string().contains("staged cache failed integrity"));
         assert!(!dest.exists(), "an incomplete tree must never be published");
         assert!(!staged.exists());
         let _ = fs::remove_dir_all(&base);
     }
 
+    /// What its program writes to its own folder has no other copy, so nothing but the
+    /// damaged file is written again.
     #[test]
-    fn ensure_app_reuses_a_completed_tree_until_its_marker_is_removed() {
+    fn a_damaged_file_is_unpacked_again_and_what_the_program_wrote_stays() {
         let base = fresh_cache_dir("app-repair");
         let view = test_view();
-        let app_dir = materialize_test_app(&view, &base);
-        fs::write(
-            app_dir.join(&view.manifest.entry),
-            b"attacker-controlled JavaScript",
-        )
-        .unwrap();
-        write_file(&app_dir.join("package.json"), br#"{"type":"commonjs"}"#).unwrap();
-        fs::remove_file(app_dir.join("nested/data.json")).unwrap();
+        let app_dir = ensure_app(&view, &base).unwrap();
+        let (data, log) = (app_dir.join("nested/data.json"), app_dir.join("log.txt"));
+        fs::write(&data, b"").unwrap();
+        fs::write(&log, b"started").unwrap();
 
-        assert_eq!(ensure_app(&view, &base).unwrap(), app_dir);
-        assert_eq!(
-            fs::read(app_dir.join(&view.manifest.entry)).unwrap(),
-            b"attacker-controlled JavaScript",
-            "reuse must not silently rewrite a completed extraction"
-        );
-        assert!(app_dir.join("package.json").exists());
-        assert!(!app_dir.join("nested/data.json").exists());
-        assert!(app_cache_is_ready(&view.manifest, &app_dir));
-        assert!(!app_cache_matches_payload(&view, &app_dir));
-        fs::remove_file(app_dir.join(CACHE_COMPLETE_MARKER)).unwrap();
+        for (name, damaged) in [
+            ("main.js", Some("")),
+            ("main.js", Some("longer than it was")),
+            (compile::COMPILE_BOOTSTRAP_NAME, Some("boot")),
+            (compile::COMPILE_BOOTSTRAP_NAME, None),
+        ] {
+            let path = app_dir.join(name);
+            let whole = fs::read(&path).unwrap();
+            match damaged {
+                Some(content) => fs::write(&path, content).unwrap(),
+                None => fs::remove_file(&path).unwrap(),
+            }
+            assert!(!app_cache_is_ready(&view, &app_dir), "{name}: {damaged:?}");
+            assert_eq!(ensure_app(&view, &base).unwrap(), app_dir);
+            assert_eq!(fs::read(&path).unwrap(), whole, "{name}: {damaged:?}");
+            assert_eq!(fs::read(&data).unwrap(), b"", "it is the program's own");
+            assert!(log.exists());
+        }
 
-        assert_eq!(ensure_app(&view, &base).unwrap(), app_dir);
-        assert_eq!(
-            fs::read(app_dir.join(&view.manifest.entry)).unwrap(),
-            b"app"
-        );
-        assert!(!app_dir.join("package.json").exists());
-        assert!(app_cache_matches_payload(&view, &app_dir));
+        fs::remove_dir_all(app_dir.join("nested")).unwrap();
+        ensure_app(&view, &base).unwrap();
+        assert_eq!(fs::read(&data).unwrap(), br#"{"ok":true}"#);
+        assert!(log.exists());
+        assert!(app_cache_is_ready(&view, &app_dir));
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -4284,16 +4448,13 @@ mod tests {
         assert_eq!(mode("nested/data.json"), 0o600);
         assert!(app_cache_matches_payload(&view, &app_dir));
 
-        // Publication rejects a missing executable bit. Once published, changing
-        // a helper's mode does not trigger a scan; remove the marker to repair it.
+        // A helper that lost the bit can't be started, so it is unpacked again.
         fs::set_permissions(
             app_dir.join("bin/helper"),
             fs::Permissions::from_mode(0o600),
         )
         .unwrap();
         assert!(!app_cache_matches_payload(&view, &app_dir));
-        assert!(app_cache_is_ready(&view.manifest, &app_dir));
-        fs::remove_file(app_dir.join(CACHE_COMPLETE_MARKER)).unwrap();
         assert_eq!(ensure_app(&view, &base).unwrap(), app_dir);
         assert_eq!(mode("bin/helper"), 0o700);
         let _ = fs::remove_dir_all(&base);
@@ -4483,7 +4644,7 @@ mod tests {
             assert!(!gone.exists(), "unused: {}", gone.display());
         }
         assert!(
-            app_cache_is_ready(&running.manifest, &app(&running)) && running_node.is_dir(),
+            app_cache_is_ready(&running, &app(&running)) && running_node.is_dir(),
             "a running program keeps its files, however long ago it started"
         );
         assert!(
