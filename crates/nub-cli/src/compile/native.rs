@@ -1118,7 +1118,7 @@ impl NativeAddons {
         selected: &Selected,
         entry: &Path,
         external: Option<&SharedPluginable>,
-        shape: super::closure::Shape,
+        shape: &super::closure::Shape,
     ) -> Result<(Payload, super::closure::Bundled)> {
         if let Ok(mut unbundled) = self.unbundled.lock() {
             unbundled.clone_from(&selected.roots);
@@ -1187,7 +1187,7 @@ impl NativeAddons {
         in_bundle: &BTreeSet<&str>,
         entry: &Path,
         external: Option<&SharedPluginable>,
-        shape: super::closure::Shape,
+        shape: &super::closure::Shape,
     ) -> Result<Placed> {
         let peers = self.picked_by_name(in_bundle.iter().copied());
         if let Ok(mut unbundled) = self.unbundled.lock() {
@@ -1736,12 +1736,12 @@ impl Early {
         let addons = Arc::clone(&self.addons);
         let entry = self.entry.clone();
         let external = self.external.clone();
-        let shape = self.shape;
+        let shape = self.shape.clone();
         // The bundler runs on this thread too, so it gets as much stack as a main thread.
         let thread = std::thread::Builder::new().stack_size(8 << 20);
         let placing = thread.spawn(move || {
             let modules = modules.iter().map(String::as_str).collect();
-            addons.place(&modules, &entry, external.as_ref(), shape)
+            addons.place(&modules, &entry, external.as_ref(), &shape)
         })?;
         Ok(Found::Placing(placing))
     }
