@@ -476,7 +476,7 @@ fn verbatim_install(
         return None;
     }
     let root = super::native::resolve_package_root(Path::new(importer), package_of(specifier))?;
-    let real = std::fs::canonicalize(root).ok()?;
+    let real = super::bundle::canonicalize(&root).ok()?;
     verbatim.contains(&real).then_some(real)
 }
 

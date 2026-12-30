@@ -52,6 +52,7 @@ use rolldown_common::ResolvedExternal;
 use rolldown_common::side_effects::HookSideEffects;
 use rolldown_utils::url::clean_url;
 
+use super::bundle::canonicalize;
 use super::native_layout::{DroppedEdge, IslandFile, Seed};
 use super::own_files::OwnFiles;
 use super::unbundlable::Reason;
@@ -755,9 +756,9 @@ impl NativeAddons {
         // buried under a sibling.
         let mut queue: VecDeque<(PathBuf, String, Option<String>)> =
             VecDeque::from([(root.to_path_buf(), seed_at.to_string(), None)]);
-        // Dependencies are found from a package's real path, which on Windows is spelled in
-        // the verbatim form, so the install they are in has to be spelled the same way.
-        let anchor = std::fs::canonicalize(anchor).unwrap_or_else(|_| anchor.to_path_buf());
+        // Dependencies are found from a package's real path, so the install they are in has
+        // to be one too.
+        let anchor = canonicalize(anchor).unwrap_or_else(|_| anchor.to_path_buf());
         let mut seen: BTreeMap<String, PathBuf> = BTreeMap::new();
         // A different package reaching a placement already taken in this walk.
         let mut shadowed: Vec<(String, PathBuf, String)> = Vec::new();
@@ -783,7 +784,7 @@ impl NativeAddons {
             // Keyed on the REAL directory: an isolated store reaches one package
             // through several symlinks, so the paths differ while the package does
             // not, and keying on the link left every copy looking distinct.
-            let identity = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+            let identity = canonicalize(&dir).unwrap_or_else(|_| dir.clone());
             // Already placed where this dependent can reach it: nothing to copy.
             if let (Some(ats), Some(from)) = (placed.get(&identity), dependent.as_deref()) {
                 if ats.iter().any(|at| reachable_from(from, at)) {
@@ -908,7 +909,7 @@ impl NativeAddons {
                 };
                 let real_rel = next.strip_prefix(&anchor).ok().map(payload_path);
                 let hoisted = self.hoisted.lock().is_ok_and(|hoisted| {
-                    std::fs::canonicalize(&next).is_ok_and(|real| hoisted.contains(&real))
+                    canonicalize(&next).is_ok_and(|real| hoisted.contains(&real))
                 });
                 let at = if hoisted {
                     format!("node_modules/{name}")
@@ -1017,7 +1018,7 @@ impl NativeAddons {
         // Placement -> (real directory, the path it was found at, who named it).
         let mut wanted: BTreeMap<String, (PathBuf, PathBuf, String)> = BTreeMap::new();
         let mut want = |at: String, root: PathBuf, caller: String| -> Result<()> {
-            let real = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+            let real = canonicalize(&root).unwrap_or_else(|_| root.clone());
             if let Some((other, _, first)) = wanted.get(&at) {
                 if !same_instance(other, &real) {
                     bail!(
@@ -1058,7 +1059,7 @@ impl NativeAddons {
             .map(|members| members.clone())
             .unwrap_or_default();
         for (rel, dir) in verbatim {
-            let real = std::fs::canonicalize(&dir).unwrap_or(dir);
+            let real = canonicalize(&dir).unwrap_or(dir);
             for file in super::unbundlable::loadable_code(&real).unwrap_or_default() {
                 let Ok(text) = std::fs::read_to_string(real.join(&file)) else {
                     continue;
@@ -1074,7 +1075,7 @@ impl NativeAddons {
                     let Some(root) = resolve_package_root(&real.join(&file), name) else {
                         continue;
                     };
-                    if std::fs::canonicalize(&root).is_ok_and(|target| target == real) {
+                    if canonicalize(&root).is_ok_and(|target| target == real) {
                         continue;
                     }
                     let real_rel = install_tree_root(&root)
@@ -1137,10 +1138,10 @@ impl NativeAddons {
         let mut shipped: BTreeSet<PathBuf> = selected
             .roots
             .keys()
-            .map(|root| std::fs::canonicalize(root).unwrap_or_else(|_| root.clone()))
+            .map(|root| canonicalize(root).unwrap_or_else(|_| root.clone()))
             .collect();
         for (root, summary) in self.unreached_forced_roots(entry) {
-            if !shipped.insert(std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone())) {
+            if !shipped.insert(canonicalize(&root).unwrap_or_else(|_| root.clone())) {
                 continue;
             }
             if let Ok(mut unbundled) = self.unbundled.lock() {
@@ -1333,7 +1334,7 @@ impl NativeAddons {
         let forced_bundled = super::bundle::flagged(&self.forced_bundled, specifier).is_some();
         if !self.moved.is_empty() && !forced_bundled && super::closure::is_code(specifier) {
             let moved = resolve_package_root(Path::new(importer), package).and_then(|root| {
-                let real = std::fs::canonicalize(&root).ok()?;
+                let real = canonicalize(&root).ok()?;
                 let reason = self.moved.get(&real)?;
                 Some((root, reason))
             });
@@ -1390,7 +1391,7 @@ impl NativeAddons {
             specifier[package.len()..].strip_prefix('/'),
             self.reached_subpaths.lock(),
         ) {
-            let real = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+            let real = canonicalize(&root).unwrap_or_else(|_| root.clone());
             reached.entry(real).or_default().insert(subpath.to_string());
         }
         if let Ok(mut roots) = self.unbundled.lock() {
@@ -1433,7 +1434,7 @@ impl NativeAddons {
             let Some(owner) = owning_package(Path::new(importer)) else {
                 continue;
             };
-            let Ok(real) = std::fs::canonicalize(&owner) else {
+            let Ok(real) = canonicalize(&owner) else {
                 continue;
             };
             if real
@@ -1489,7 +1490,7 @@ impl NativeAddons {
             };
             let Some(real) = installed
                 .entry(root)
-                .or_insert_with_key(|root| std::fs::canonicalize(root).ok())
+                .or_insert_with_key(|root| canonicalize(root).ok())
             else {
                 continue;
             };
@@ -1599,9 +1600,11 @@ impl NativeAddons {
         if super::bundle::flagged(&self.forced_bundled, name).is_some() {
             return false;
         }
-        if self.stranded.lock().is_ok_and(|stranded| {
-            std::fs::canonicalize(dir).is_ok_and(|real| stranded.contains(&real))
-        }) {
+        if self
+            .stranded
+            .lock()
+            .is_ok_and(|stranded| canonicalize(dir).is_ok_and(|real| stranded.contains(&real)))
+        {
             return true;
         }
         // Node reads no `exports` for a name that starts with a dot, so no stub can stand
@@ -1746,7 +1749,7 @@ struct Selected {
 
 /// `path` with its links resolved, or as it is when it can't be read.
 fn real_path(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 fn read_package_json(package: &Path) -> Option<serde_json::Value> {
@@ -1829,7 +1832,7 @@ struct Holder {
 /// without such a pair reads none.
 fn same_instance(a: &Path, b: &Path) -> bool {
     fn compare(a: &Path, b: &Path, seen: &mut BTreeSet<(PathBuf, PathBuf)>) -> bool {
-        let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.into());
+        let real = |path: &Path| canonicalize(path).unwrap_or_else(|_| path.into());
         let (a, b) = (real(a), real(b));
         // A pair already being compared is a dependency cycle, and answers true so
         // that the rest of the walk decides.
@@ -2114,7 +2117,7 @@ fn plan_closure(
         // builtin, a devDependency named in a test file) is left alone, as is a package
         // outside the closure.
         let Some(wanted) = resolve_package_root(&from.real.join("x"), package)
-            .and_then(|root| std::fs::canonicalize(root).ok())
+            .and_then(|root| canonicalize(&root).ok())
         else {
             continue;
         };

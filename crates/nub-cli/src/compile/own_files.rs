@@ -36,7 +36,7 @@ use rolldown_utils::url::clean_url;
 
 use super::absent::owning_package;
 use super::assets::normalize;
-use super::bundle::{slash_path, static_specifier};
+use super::bundle::{canonicalize, slash_path, static_specifier};
 use super::known_imports::{Makers, computes_a_name, hands_on_require};
 use super::unbundlable::{Reason, builds_a_path, first_asset};
 
@@ -70,7 +70,7 @@ impl OwnFiles {
                 }
                 let (name, root) = owning_package(module)?;
                 let code = slash_path(Path::new(clean_url(module)).strip_prefix(&root).ok()?);
-                let root = std::fs::canonicalize(root).ok()?;
+                let root = canonicalize(&root).ok()?;
                 let reason = if let Some(file) = file {
                     let file = file.clone();
                     Reason::OwnFile { code, file }

@@ -154,8 +154,8 @@ pub fn run(mut opts: CompileOptions) -> Result<i32> {
     let from_files = read_define_files(&opts.define_file)?;
     opts.bundle.define.extend(from_files);
 
-    let entry_abs =
-        fs::canonicalize(entry_path).with_context(|| format!("resolving entry {}", opts.entry))?;
+    let entry_abs = bundle::canonicalize(entry_path)
+        .with_context(|| format!("resolving entry {}", opts.entry))?;
     let stem = entry_abs
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
@@ -199,22 +199,16 @@ pub fn run(mut opts: CompileOptions) -> Result<i32> {
     let layout = assets::plan(entry_dir, &cwd, &opts.include, &opts.exclude)?;
     // A bundled CommonJS module's `__dirname` has to land where the extraction dir
     // actually puts that module's directory, which only the layout knows.
-    //
-    // Both paths are `canonicalize`d, which on Windows yields the VERBATIM
-    // `\\?\C:\...` spelling while rolldown's module ids carry the ordinary one.
-    // `Path::strip_prefix` compares prefixes by variant and `VerbatimDisk != Disk`,
-    // so leaving them verbatim makes every offset silently `None` on a Windows
-    // build host. `canonicalize_for_bundler` exists for the same mismatch.
     opts.bundle.module_mirror = bundle::ModuleMirror::new(
-        bundle::strip_verbatim_prefix(layout.anchor.clone(), cfg!(windows)),
-        bundle::strip_verbatim_prefix(entry_dir.to_path_buf(), cfg!(windows)),
+        layout.anchor.clone(),
+        entry_dir.to_path_buf(),
         !layout.assets.is_empty(),
         Some(target.name_rules()),
     );
     opts.bundle.module_mirror.included = layout
         .assets
         .iter()
-        .map(|asset| bundle::strip_verbatim_prefix(asset.source.clone(), cfg!(windows)))
+        .map(|asset| asset.source.clone())
         .collect();
 
     // The exact target Node must be known BEFORE bundling: it decides which
@@ -2152,7 +2146,7 @@ fn paths_alias(entry: &Path, out: &Path) -> Result<bool> {
     if out == entry {
         return Ok(true);
     }
-    if fs::canonicalize(&out).is_ok_and(|resolved| resolved == entry) {
+    if bundle::canonicalize(&out).is_ok_and(|resolved| resolved == entry) {
         return Ok(true);
     }
     #[cfg(unix)]
@@ -4595,7 +4589,7 @@ mod tests {
         let dir = fresh_dir("entry-output-default");
         let source = dir.join("app");
         fs::write(&source, "console.log('source')").unwrap();
-        let source = fs::canonicalize(&source).unwrap();
+        let source = bundle::canonicalize(&source).unwrap();
         let target = TargetPlatform::parse("linux-x64").unwrap();
         assert_eq!(default_output_path("app", &target), PathBuf::from("app"));
         assert!(reject_entry_output_alias(&source, &source).is_err());
@@ -4607,7 +4601,7 @@ mod tests {
         let dir = fresh_dir("entry-output-alias");
         let source = dir.join("app.js");
         fs::write(&source, "console.log('source')").unwrap();
-        let source = fs::canonicalize(&source).unwrap();
+        let source = bundle::canonicalize(&source).unwrap();
         let normalized = dir.join("nested").join("..").join("app.js");
         assert!(paths_alias(&source, &normalized).unwrap());
 
