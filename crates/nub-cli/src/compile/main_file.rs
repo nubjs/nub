@@ -14,14 +14,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use rolldown::plugin::{
-    HookResolveIdArgs, HookResolveIdOutput, HookResolveIdReturn, HookUsage, Plugin, PluginContext,
+    HookResolveIdArgs, HookResolveIdReturn, HookUsage, Plugin, PluginContext,
     PluginContextResolveOptions,
 };
 use rolldown_common::ImportKind;
 use rolldown_utils::url::clean_url;
 
 use super::absent::package_of;
-use super::bundle::{canonicalize_for_bundler, requires_through_a_parameter};
+use super::bundle::{answer_with, canonicalize_for_bundler, requires_through_a_parameter};
 use super::native::resolve_package_root;
 
 /// What the bundler's own resolver reads. [`MainFile`] holds the rest of the rule, so a
@@ -135,6 +135,6 @@ impl Plugin for MainFile {
             return Ok(None);
         }
         let module = resolve(&module.to_string_lossy()).await?;
-        Ok(module.ok().map(HookResolveIdOutput::from_resolved_id))
+        Ok(module.ok().map(answer_with))
     }
 }

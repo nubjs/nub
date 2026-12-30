@@ -3224,8 +3224,10 @@ fn a_project_is_one_program_however_its_folder_is_spelled() {
 }
 
 /// `both` exports a function from `main` and an object holding it from `module`, so the
-/// type says which file was loaded. `umd` is the shape whose `main` a bundle can't hold: it
-/// answers from `module`, and a build that took `main` is refused.
+/// type says which file was loaded. `umd` and `quiet` are the shape whose `main` a bundle
+/// can't hold: they answer from `module`, and a build that took `main` is refused. The
+/// folder of that file has a `"type"` of its own, which gives `mark` Node's meaning, and
+/// `sideEffects` is still the package's.
 #[cfg(feature = "compile")]
 #[test]
 fn a_compiled_program_loads_the_file_main_names() {
@@ -3262,12 +3264,34 @@ fn a_compiled_program_loads_the_file_main_names() {
         ),
         (
             "node_modules/umd/umd/part.js",
-            "exports.wrap = (text) => `<${text}>`;\n",
+            "exports.wrap = (text) => require('mark').default(text);\n",
         ),
+        ("node_modules/umd/esm/package.json", r#"{"type":"module"}"#),
         (
             "node_modules/umd/esm/main.js",
-            "export const format = (text) => `<${text}>`;\n",
+            "import mark from 'mark';\nexport const format = (text) => mark.default(text);\n",
         ),
+        ("node_modules/mark/package.json", r#"{"name":"mark"}"#),
+        (
+            "node_modules/mark/index.js",
+            "Object.defineProperty(exports, '__esModule', { value: true });\n\
+             exports.default = (text) => `<${text}>`;\n",
+        ),
+        (
+            "node_modules/quiet/package.json",
+            r#"{"name":"quiet","main":"main.js","module":"esm/main.js","sideEffects":false}"#,
+        ),
+        (
+            "node_modules/quiet/main.js",
+            "(function (factory) {\n  factory(require);\n})(function (require) {\n  \
+             require('./part');\n});\n",
+        ),
+        ("node_modules/quiet/part.js", ""),
+        (
+            "node_modules/quiet/esm/package.json",
+            r#"{"type":"module"}"#,
+        ),
+        ("node_modules/quiet/esm/main.js", "console.log('kept');\n"),
         (
             "node_modules/host/package.json",
             r#"{"name":"host","version":"1.0.0","main":"index.js","dependencies":{"both":"*","umd":"*"}}"#,
@@ -3278,7 +3302,7 @@ fn a_compiled_program_loads_the_file_main_names() {
         ),
         (
             "app.mjs",
-            "import both from 'both';\nimport { format } from 'umd';\nimport host from 'host';\n\
+            "import both from 'both';\nimport { format } from 'umd';\nimport 'quiet';\nimport host from 'host';\n\
              console.log(typeof both, format('a'), host());\n",
         ),
     ];

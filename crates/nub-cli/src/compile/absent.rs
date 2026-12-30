@@ -41,7 +41,7 @@ use rolldown_common::side_effects::HookSideEffects;
 use rolldown_common::{ExportsKind, ImportKind, ModuleInfo, ModuleType, NormalModule};
 use rolldown_utils::url::clean_url;
 
-use super::bundle::is_package_specifier;
+use super::bundle::{answer_with, is_package_specifier};
 
 /// How the import is written, which decides the error Node gives it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -365,7 +365,7 @@ impl Plugin for AbsentImports {
                 .resolve(&record.specifier, importer.as_deref(), Some(options))
                 .await?
             {
-                return Ok(Some(HookResolveIdOutput::from_resolved_id(resolved)));
+                return Ok(Some(answer_with(resolved)));
             }
             let id = format!(
                 "{ID_PREFIX}{:?}:{}:{}",

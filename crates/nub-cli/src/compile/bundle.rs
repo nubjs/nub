@@ -54,11 +54,12 @@ use rolldown::plugin::{
 };
 use rolldown::{BundlerBuilder, BundlerOptions, InputItem};
 use rolldown_common::bundler_options::{BundlerTransformOptions, Either, JsxOptions};
+use rolldown_common::side_effects::HookSideEffects;
 use rolldown_common::{
-    EmittedChunk, ImportKind, InnerOptions, IsExternal, ModuleType, Output, OutputFormat, Platform,
-    RawCompressOptions, RawMangleOptions, RawMinifyOptions, RawMinifyOptionsDetailed,
-    ResolveOptions, ResolvedExternal, SourceMapPathTransform, SourceMapType, StrOrBytes,
-    TreeshakeOptions, TsConfig,
+    EmittedChunk, ImportKind, InnerOptions, IsExternal, ModuleDefFormat, ModuleType, Output,
+    OutputFormat, Platform, RawCompressOptions, RawMangleOptions, RawMinifyOptions,
+    RawMinifyOptionsDetailed, ResolveOptions, ResolvedExternal, ResolvedId, SourceMapPathTransform,
+    SourceMapType, StrOrBytes, TreeshakeOptions, TsConfig,
 };
 use rolldown_error::{BuildDiagnostic, DiagnosticOptions, EventKind};
 use rolldown_utils::indexmap::FxIndexMap;
@@ -3239,7 +3240,7 @@ impl Plugin for CompilePreamble {
                 .lock()
                 .map_err(|_| anyhow!("the compile-prelude graph was poisoned by an earlier panic"))?
                 .insert(resolved.id.to_string());
-            Ok(Some(HookResolveIdOutput::from_resolved_id(resolved)))
+            Ok(Some(answer_with(resolved)))
         }
     }
 
@@ -4091,6 +4092,53 @@ fn emits_commonjs(path: &str, program: &Program<'_>, tsconfig: Option<&Path>) ->
         .is_some_and(|module| module.eq_ignore_ascii_case("commonjs"))
         && package_type(path) != PackageType::Module
         && !evaluates_as_esm(program)
+}
+
+/// `found` as the answer of a plugin that looked it up.
+///
+/// An answer has no place for the module kind, which the bundler then reads from the
+/// manifest that comes with it: the outermost one of an installed package. A folder inside
+/// can have a `"type"` of its own, as `tslib/modules` has, and then the file gets that
+/// folder's manifest.
+pub(super) fn answer_with(found: ResolvedId) -> HookResolveIdOutput {
+    let named = match found.module_def_format {
+        ModuleDefFormat::EsmPackageJson => Some("module"),
+        ModuleDefFormat::CjsPackageJson => Some("commonjs"),
+        ModuleDefFormat::Unknown => None,
+        _ => return HookResolveIdOutput::from_resolved_id(found),
+    };
+    if found.package_json.as_ref().and_then(|outer| outer.r#type()) == named {
+        return HookResolveIdOutput::from_resolved_id(found);
+    }
+    let mut folders = Path::new(clean_url(&found.id)).ancestors().skip(1);
+    let nearest = folders.find_map(|folder| {
+        let manifest = folder.join("package.json");
+        manifest.is_file().then_some(manifest)
+    });
+    match nearest {
+        Some(manifest) => answer_from(found, &manifest),
+        None => HookResolveIdOutput::from_resolved_id(found),
+    }
+}
+
+/// `found` as an answer that comes with another manifest. What its package says of side
+/// effects stays.
+pub(super) fn answer_from(found: ResolvedId, manifest: &Path) -> HookResolveIdOutput {
+    let unused_may_go = found.package_json.as_ref().is_some_and(|package| {
+        package.realpath().parent().is_some_and(|folder| {
+            let inside = slash_path(&found.id.relative_path(folder));
+            package.check_side_effects_for(&inside) == Some(false)
+        })
+    });
+    let mut answer = HookResolveIdOutput::from_resolved_id(found);
+    answer.package_json_path = Some(manifest.to_string_lossy().into_owned());
+    // `True` leaves it to what the file does, as a manifest that says nothing would.
+    answer.side_effects.get_or_insert(if unused_may_go {
+        HookSideEffects::False
+    } else {
+        HookSideEffects::True
+    });
+    answer
 }
 
 /// The `"type"` of the package a file belongs to.

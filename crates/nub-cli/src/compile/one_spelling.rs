@@ -13,11 +13,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use rolldown::plugin::{
-    HookResolveIdArgs, HookResolveIdOutput, HookResolveIdReturn, HookUsage, Plugin, PluginContext,
+    HookResolveIdArgs, HookResolveIdReturn, HookUsage, Plugin, PluginContext,
     PluginContextResolveOptions,
 };
 
-use super::bundle::canonicalize_for_bundler;
+use super::bundle::{answer_with, canonicalize_for_bundler};
 
 #[derive(Debug, Default)]
 pub struct OneSpelling {
@@ -75,7 +75,7 @@ impl Plugin for OneSpelling {
         let Some(real) = self.respell(Path::new(resolved.id.as_str())) else {
             return Ok(None);
         };
-        let mut output = HookResolveIdOutput::from_resolved_id(resolved);
+        let mut output = answer_with(resolved);
         output.id = real.to_string_lossy().into();
         // `sideEffects` patterns are matched against the module's path from its manifest.
         output.package_json_path = output.package_json_path.map(|manifest| {
