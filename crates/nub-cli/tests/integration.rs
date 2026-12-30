@@ -1420,6 +1420,44 @@ fn two_unbundled_packages_share_a_stub_of_their_dependency() {
     );
 }
 
+/// A file name can hold any bytes, so `./app *` hands a program arguments that aren't UTF-8.
+#[cfg(all(feature = "compile", unix))]
+#[test]
+fn a_compiled_program_takes_an_argument_that_is_not_utf8() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let runtime = compile_test_runtime();
+    let work = unique_test_cache();
+    std::fs::create_dir_all(&work).unwrap();
+    let entry = work.join("app.mjs");
+    std::fs::write(
+        &entry,
+        "console.log(JSON.stringify(process.argv.slice(2)));\n",
+    )
+    .unwrap();
+    let artifact = work.join("app");
+    let compiled = compile_smol_artifact(&runtime, &work, &work.join("cache"), &entry, &artifact);
+    assert!(
+        compiled.status.success(),
+        "compile failed: {}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let printed = |mut command: Command| {
+        command
+            .arg(std::ffi::OsStr::from_bytes(b"x\xff"))
+            .current_dir(&work)
+            .env("XDG_CACHE_HOME", work.join("run-cache"));
+        let ran =
+            run_compiled_artifact_command_with_timeout(command, std::time::Duration::from_secs(10));
+        assert!(ran.status.success(), "{ran:?}");
+        String::from_utf8(ran.stdout).unwrap()
+    };
+    let mut node = scratch::command("node");
+    node.arg(&entry);
+    assert_eq!(printed(scratch::command(&artifact)), printed(node));
+    let _ = std::fs::remove_dir_all(&work);
+}
+
 /// What `app.mjs` prints under Node, and what it prints compiled with each package in
 /// `unbundled` left out of the bundle. The installed tree is gone by the second run.
 #[cfg(feature = "compile")]
