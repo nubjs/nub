@@ -301,9 +301,11 @@ readFile(join(import.meta.dirname, "pages", `${name}.html`));   // pages/*.html
 
 A module that is named this way by a `require` comes from the bundle, and its file ships only for what lists, checks or resolves it: see [[compile-architecture#Build-time and runtime resolution]].
 
+The bundle embeds a file named by `new URL("./x", import.meta.url)` as a copy beside the chunks, and points the URL there. A script that imports something or asks where it is would find nothing from there, so [[crates/nub-cli/src/compile/own_shipment.rs#keeps_its_place]] leaves the URL as it is and the script ships like one that is named by a path. `new Worker(new URL(…))` is neither: it's bundled.
+
 Nobody asked for these files, so [[crates/nub-cli/src/compile/own_shipment.rs#Rules]] holds back what may not belong in a program. Each case prints a note with the `--include` that ships it:
 
-- A folder with a file in it that can hold a secret stays out whole, because the next file in it can hold one under an ordinary name. A secret in a file with an ordinary name isn't recognized, which is what the printed list is for. A `.pem` goes by its content, since the list of the CAs a client trusts is one too: it is a secret unless it is PEM text with only certificates and public keys. This rule, and no other of these, also holds for a file named by `new URL("./x", import.meta.url)`, which the bundle embeds otherwise.
+- A folder with a file in it that can hold a secret stays out whole, because the next file in it can hold one under an ordinary name. A secret in a file with an ordinary name isn't recognized, which is what the printed list is for. A `.pem` goes by its content, since the list of the CAs a client trusts is one too: it is a secret unless it is PEM text with only certificates and public keys. This rule, and no other of these, also holds for a file named by `new URL("./x", import.meta.url)`.
 - A database, a log or a dotfile is this machine's own data. A folder ships without them.
 - A path outside the project, directly or through a link. The project is the folder of the outermost `package.json` in the repository.
 - A folder of more than 1000 files or 20 MB is a dataset or a build output that the program happens to point at.

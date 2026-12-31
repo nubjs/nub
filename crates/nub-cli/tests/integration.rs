@@ -4454,6 +4454,57 @@ fn a_compiled_program_runs_scripts_that_it_started_in_other_ways() {
     }
 }
 
+/// A script that a URL names runs with what is around it, whoever starts it. One that is only
+/// read ships alone.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compiled_program_runs_a_script_where_a_url_names_it() {
+    let files = [
+        ("package.json", r#"{"name":"app","type":"module"}"#),
+        (
+            "src/main.js",
+            "import { readFileSync } from 'node:fs';\nimport { fileURLToPath } from 'node:url';\n\
+             import { Worker } from 'node:worker_threads';\n\
+             class Pool {\n  constructor(options) { this.options = options; }\n  \
+             run() {\n    const { filename } = this.options;\n    \
+             const file = String(filename).startsWith('file:') ? new URL(filename) : filename;\n    \
+             return new Promise((ok, no) => new Worker(file).once('message', ok).once('error', no));\n  }\n}\n\
+             const pools = [\n  \
+             new Pool({ filename: new URL('./lib/pooled.js', import.meta.url) }),\n  \
+             new Pool({ filename: new URL('./lib/pooled.js', import.meta.url).href }),\n  \
+             new Pool({ filename: fileURLToPath(new URL('./lib/pooled.js', import.meta.url)) }),\n];\n\
+             const all = await Promise.all(pools.map((pool) => pool.run()));\n\
+             const page = readFileSync(new URL('./page.js', import.meta.url), 'utf8');\n\
+             console.log(...all, page.trim());\n",
+        ),
+        (
+            "src/lib/pooled.js",
+            "import { readFileSync } from 'node:fs';\nimport { join } from 'node:path';\n\
+             import { parentPort } from 'node:worker_threads';\nimport { say } from '../say.js';\n\
+             parentPort.postMessage(say(readFileSync(join(import.meta.dirname, 'name.txt'), 'utf8')));\n",
+        ),
+        ("src/lib/name.txt", "pooled"),
+        ("src/say.js", "export const say = (it) => it + '!';\n"),
+        ("src/page.js", "import './view.js';\n"),
+        ("src/view.js", "document.title = 'app';\n"),
+    ];
+    let said = assert_compiled_in(
+        &unique_test_cache(),
+        "a pool given a URL",
+        &files,
+        "src/main.js",
+        &[],
+        "pooled! pooled! pooled! import './view.js';",
+    );
+    for (file, ships) in [
+        ("src/lib/pooled.js", true),
+        ("src/say.js", true),
+        ("src/view.js", false),
+    ] {
+        assert_eq!(said.contains(file), ships, "{file}: {said}");
+    }
+}
+
 /// A script starts from its own file only when Node can load all of it. What the build makes a
 /// module of, or compiles, comes with the script in a bundle, whatever else it asks for.
 #[cfg(feature = "compile")]

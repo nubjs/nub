@@ -28,7 +28,7 @@ use super::assets::normalize;
 use super::bundle::{has_url_scheme, percent_decode, slash_path, static_specifier};
 use super::known_imports::{exported_as_default, exported_by, only_return};
 use super::own_links::Links;
-use super::own_shipment::is_secret;
+use super::own_shipment::keeps_its_place;
 use super::program_path::own_member;
 
 /// As much of a string as the source tells.
@@ -688,8 +688,7 @@ impl<'m, 's> Names<'m, 's> {
         })
     }
 
-    /// Whether `new` is a URL of a file for the bundle to place, which one that can hold a
-    /// secret isn't.
+    /// Whether `new` is a URL of a file for the bundle to place.
     fn is_placed(&self, new: &NewExpression<'_>) -> bool {
         let argument = |at: usize| new.arguments.get(at).and_then(Argument::as_expression);
         let base = argument(1).and_then(own_member);
@@ -701,7 +700,7 @@ impl<'m, 's> Names<'m, 's> {
                     let own = self.own("dirname");
                     own.first()?.then_text("/").then(&name).path()
                 })
-                .is_some_and(|path| path.is_file() && !is_secret(self.module, &path))
+                .is_some_and(|path| path.is_file() && !keeps_its_place(self.module, &path))
     }
 
     /// What `files[id].path` or `folders.views` can be, when the object is written out.

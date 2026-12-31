@@ -260,6 +260,22 @@ pub fn is_secret(module: &Path, path: &Path) -> bool {
     has_secret_name(path) || named.any(has_secret_name) || holds_private_key(&real)
 }
 
+/// Whether a file that one of the program's own modules names with
+/// `new URL("./x", import.meta.url)` ships to where it is, and not as a copy beside the chunks.
+///
+/// One that can hold a secret only ships when a flag says so. A script that asks for what is
+/// around it finds nothing around a copy.
+pub fn keeps_its_place(module: &Path, file: &Path) -> bool {
+    is_secret(module, file)
+        || is_module_extension(file) && normalize(file) != *module && looks_around(file)
+}
+
+fn looks_around(script: &Path) -> bool {
+    let source = std::fs::read_to_string(script).unwrap_or_default();
+    let own = ["import.meta", "__dirname", "__filename"];
+    own.iter().any(|it| source.contains(it)) || !imports(script, &source).is_empty()
+}
+
 /// By its name, except for a `.pem`: that is as often the list of the CAs a client trusts,
 /// so what is in it decides.
 fn has_secret_name(path: &Path) -> bool {

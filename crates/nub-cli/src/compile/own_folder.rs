@@ -175,6 +175,7 @@ fn look(
             exported: None,
             runs: true,
             required: None,
+            by_url: false,
             shared: None,
         });
         used.extend(named.map(|it| (script.as_path(), it)));
@@ -226,7 +227,7 @@ fn look(
     };
     let mut found = Found::default();
     for (module, it) in &used {
-        if !matches!(it.how, How::Needed | How::Spared) {
+        if !matches!(it.how, How::Needed | How::Spared) && !it.by_url {
             continue;
         }
         let mut scripts = BTreeSet::new();
@@ -250,6 +251,17 @@ fn look(
             (None, Some(_)) => rules_of_shared.judge(module, &it.named),
             (None, None) => rules.judge(module, &it.named),
         };
+        // A copy of any other file that a URL names is in the bundle, wherever it is.
+        verdict = match verdict {
+            Verdict::Hold(why) if it.by_url && !matches!(why, Held::Secret(_)) => {
+                Verdict::Ship(Shipment {
+                    named: it.named.clone(),
+                    files: vec![it.named.path.clone()],
+                    left_out: Vec::new(),
+                })
+            }
+            verdict => verdict,
+        };
         if let (Some(_), Verdict::Ship(shipment)) = (bundled, &mut verdict) {
             let files = &mut shipment.files;
             files.retain(|file| !is_bundled(file) || is_asked_for(file));
@@ -264,7 +276,9 @@ fn look(
                 if bundled.is_some_and(|files| {
                     files.iter().any(|file| file.starts_with(&it.named.path))
                 }) => {}
-            Verdict::Ship(_) if !needed.contains(&it.named.path) && tops.have(&it.named.path) => {
+            Verdict::Ship(_)
+                if !it.by_url && !needed.contains(&it.named.path) && tops.have(&it.named.path) =>
+            {
                 found.held.insert(it.named.path.clone(), Held::Optional);
             }
             Verdict::Ship(shipment) => {

@@ -21,10 +21,11 @@ use oxc_semantic::ScopeFlags;
 use oxc_span::{GetSpan, SourceType, Span};
 use rustc_hash::FxHashMap;
 
-use super::bundle::{is_module_extension, loads_as_commonjs, static_specifier};
+use super::bundle::{is_module_extension, loads_as_commonjs, static_specifier, url_files};
 use super::own_links::Links;
 use super::own_path::{Known, Named, Names};
 use super::own_programs::programs;
+use super::own_shipment::keeps_its_place;
 use super::scope;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,6 +54,8 @@ pub struct Use {
     pub runs: bool,
     /// The bundled module gives it to `require`, whose argument starts here.
     pub required: Option<usize>,
+    /// The module has it from `new URL("./x", import.meta.url)`, so it always ships.
+    pub by_url: bool,
     /// The place in a global variable that it starts from. See [`Known::shared`].
     pub shared: Option<PathBuf>,
 }
@@ -109,6 +112,8 @@ const READS: &[&str] = &[
     "readFile",
     "readFileSync",
     "sendFile",
+    "serveFile",
+    "serveStatic",
     "stat",
     "statSync",
 ];
@@ -147,7 +152,13 @@ pub fn uses(module: &Path, source: &str, links: &Links<'_>, as_written: bool) ->
         true => (BTreeSet::new(), started.chain(programs.files).collect()),
         false => (started.collect(), programs.files.into_iter().collect()),
     };
+    let is_kept = |file: &PathBuf| is_module_extension(file) && keeps_its_place(module, file);
+    let urls = match as_written {
+        true => BTreeSet::new(),
+        false => url_files(module, source).filter(is_kept).collect(),
+    };
     let mut scan = Scan {
+        urls,
         names: Names::read(
             &parsed.program,
             module,
@@ -192,6 +203,8 @@ enum Takes {
 
 struct Scan<'m, 's> {
     names: Names<'m, 's>,
+    /// The scripts for [`Use::by_url`].
+    urls: BTreeSet<PathBuf>,
     /// Where the path of a script starts that is bundled, which leaves no path to it.
     bundled: BTreeSet<usize>,
     /// The same, of a script that starts from its own file.
@@ -255,8 +268,10 @@ impl<'a> Scan<'_, '_> {
             let made = self.made.iter().find(|(made, _)| made == path);
             let at = made.map_or(at, |(_, at)| *at);
             let is_script = named.pattern.is_none() && is_module_extension(&named.path);
+            let by_url = named.pattern.is_none() && self.urls.contains(&named.path);
             self.uses.push(Use {
                 named,
+                by_url,
                 computed: path.path().is_none(),
                 how,
                 at: (at.start as usize, at.end as usize),
@@ -535,9 +550,14 @@ impl<'a> Visit<'a> for Scan<'_, '_> {
         self.call(name.as_deref(), object.as_deref(), arguments);
     }
 
-    // In the bundle, the bundler follows it, or refuses to build.
     fn visit_import_expression(&mut self, it: &ImportExpression<'a>) {
-        if self.folder.is_some() && !self.load(&it.source) {
+        // In the bundle, the bundler follows it or refuses to build. A flag allows one of a
+        // URL.
+        let of_a_url = || {
+            let mut paths = self.names.of(&it.source).into_iter();
+            paths.any(|it| it.path().is_some_and(|path| self.urls.contains(&path)))
+        };
+        if (self.folder.is_some() || of_a_url()) && !self.load(&it.source) {
             self.visit_expression(&it.source);
         }
     }
