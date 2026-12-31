@@ -10478,6 +10478,177 @@ mod tests {
         assert_eq!(actual, expected);
     }
 
+    /// What the build tools write in a CommonJS file for `import.meta.url` and for an import
+    /// of `node:module`, and the other ways to name a place in the module's own folder.
+    #[test]
+    fn a_require_made_from_a_modules_own_place_in_any_form_is_followed() {
+        let page = "document.currentScript && document.currentScript.src || \
+                    new URL('main.js', document.baseURI).href";
+        let tsup = format!(
+            "const getUrl = () => typeof document === 'undefined' ? \
+             new URL(`file:${{__filename}}`).href : {page};\n\
+             const url = /* @__PURE__ */ getUrl();"
+        );
+        let below = format!(
+            "var url = getUrl();\n\
+             function getUrl() {{ return typeof document === 'undefined' ? \
+             new URL('file:' + __filename).href : {page}; }}"
+        );
+        let minified = "var a=()=>typeof document>\"u\"?new URL(`file:${__filename}`).href:\
+                        document.baseURI,url=a();";
+        let rollup = format!(
+            "const url = (typeof document === 'undefined' && typeof location === 'undefined' ? \
+             require('u' + 'rl').pathToFileURL(__filename).href : ({page}));"
+        );
+        let compiled = "(0, module_1.createRequire)(url)";
+        let forms: &[(&str, &str, &str)] = &[
+            ("tsup", &tsup, compiled),
+            ("below", &below, compiled),
+            ("minified", minified, compiled),
+            ("rollup", &rollup, compiled),
+            (
+                "terser",
+                "const url = \"undefined\" == typeof document && \"u\" < typeof location ? \
+                 require(\"url\").pathToFileURL(__filename).href : document.baseURI;",
+                compiled,
+            ),
+            (
+                "rolldown",
+                "const url = require('url').pathToFileURL(__filename).href;",
+                compiled,
+            ),
+            (
+                "text",
+                "const url = require('url').pathToFileURL(__filename).toString();",
+                compiled,
+            ),
+            ("folder", "", "module_1.createRequire(__dirname + '/')"),
+            (
+                "beside",
+                "const { join } = require('path');",
+                "module_1.createRequire(join(__dirname, 'package.json'))",
+            ),
+            (
+                "wrapped",
+                "const wrapped = { default: module_1 };",
+                "wrapped.default.createRequire(__filename)",
+            ),
+            (
+                "path",
+                "const url = process.getBuiltinModule('url').fileURLToPath('file://' + __filename);",
+                "module_1.createRequire(url)",
+            ),
+        ];
+        let mut files = vec![
+            (
+                "lib/data.json".to_string(),
+                r#"{ "from": "lib" }"#.to_string(),
+            ),
+            (
+                "node_modules/dep/package.json".to_string(),
+                r#"{ "main": "index.js" }"#.to_string(),
+            ),
+            (
+                "node_modules/dep/index.js".to_string(),
+                "module.exports = 'dep';".to_string(),
+            ),
+        ];
+        let mut entry = String::new();
+        for (name, before, made) in forms {
+            files.push((
+                format!("lib/{name}.cjs"),
+                format!(
+                    "const module_1 = require('module');\n{before}\nconst load = {made};\n\
+                     module.exports = [load('dep'), load('./data.json').from];"
+                ),
+            ));
+            entry.push_str(&format!(
+                "import {name} from './lib/{name}.cjs';\nconsole.log('{name}', ...{name});\n"
+            ));
+        }
+        files.push((
+            "lib/esm.mjs".to_string(),
+            "import { createRequire } from 'node:module';\n\
+             import { fileURLToPath } from 'node:url';\n\
+             const load = createRequire(fileURLToPath(import.meta.url));\n\
+             export default [load('dep'), load('./data.json').from];"
+                .to_string(),
+        ));
+        entry.push_str("import esm from './lib/esm.mjs';\nconsole.log('esm', ...esm);\n");
+        files.push(("entry.mjs".to_string(), entry));
+        let files: Vec<_> = files.iter().map(|(at, body)| (&**at, &**body)).collect();
+        let Some((expected, actual)) = run_source_and_bundle("own-place", &files) else {
+            return;
+        };
+        assert_eq!(
+            expected.matches(" dep lib\n").count(),
+            forms.len() + 1,
+            "the fixture itself, under Node: {expected}"
+        );
+        assert_eq!(actual, expected);
+    }
+
+    /// The folder that a caller gives can have another version of the package.
+    #[test]
+    fn a_require_made_for_a_place_that_a_caller_can_give_is_left_alone() {
+        let forms: &[(&str, &str, &str)] = &[
+            // `(given = __filename) => …` as TypeScript compiles it for ES5.
+            (
+                "missing",
+                "given",
+                "if (given === void 0) { given = __filename; }",
+            ),
+            ("minified", "given", "given || (given = __filename);"),
+            ("nullish", "given", "given ??= __filename;"),
+            (
+                "object",
+                "all.base",
+                "const all = { base: __filename, ...{ base: given } };",
+            ),
+        ];
+        let mut files = vec![
+            (
+                "node_modules/dep/package.json".to_string(),
+                r#"{ "main": "index.js" }"#.to_string(),
+            ),
+            (
+                "node_modules/dep/index.js".to_string(),
+                "module.exports = 'own';".to_string(),
+            ),
+        ];
+        let mut entry = "import { mkdirSync, writeFileSync } from 'node:fs';\n\
+             const theirs = process.cwd() + '/theirs/';\n\
+             mkdirSync(theirs + 'node_modules/dep', { recursive: true });\n\
+             writeFileSync(theirs + 'node_modules/dep/index.js', 'module.exports = \"theirs\";');\n"
+            .to_string();
+        for (name, place, before) in forms {
+            files.push((
+                format!("lib/{name}.cjs"),
+                format!(
+                    "const module_1 = require('module');\n\
+                     module.exports = function (given) {{\n{before}\n\
+                     const load = module_1.createRequire({place});\n\
+                     return load('dep');\n}};"
+                ),
+            ));
+            entry.push_str(&format!(
+                "import {name} from './lib/{name}.cjs';\n\
+                 console.log('{name}', {name}(theirs));\n"
+            ));
+        }
+        files.push(("entry.mjs".to_string(), entry));
+        let files: Vec<_> = files.iter().map(|(at, body)| (&**at, &**body)).collect();
+        let Some((expected, actual)) = run_source_and_bundle("given-place", &files) else {
+            return;
+        };
+        assert_eq!(
+            expected.matches(" theirs\n").count(),
+            forms.len(),
+            "the fixture itself, under Node: {expected}"
+        );
+        assert_eq!(actual, expected);
+    }
+
     /// Following one call renames the binding, and what the build settles about an absent
     /// package still has to reach the calls that kept it.
     #[test]

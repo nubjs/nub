@@ -25,6 +25,7 @@ use rustc_hash::FxHashMap;
 
 use super::assets::normalize;
 use super::bundle::{has_url_scheme, percent_decode, static_specifier};
+use super::known_imports::only_return;
 use super::own_links::Links;
 use super::own_shipment::is_secret;
 use super::program_path::own_member;
@@ -61,7 +62,13 @@ impl Known {
     }
 
     pub fn then(&self, next: &Self) -> Self {
-        if self.from.is_none() && self.is_whole() && self.start().is_empty() {
+        // `file:${__filename}` is the module's URL as tsup writes it.
+        let adds_nothing = match self.start() {
+            "" => true,
+            "file:" | "file://" => next.is_placed(),
+            _ => false,
+        };
+        if self.from.is_none() && self.is_whole() && adds_nothing {
             return next.clone();
         }
         let mut both = self.clone();
@@ -151,6 +158,16 @@ impl Known {
     /// The folder it is in.
     fn parent(&self) -> Option<Self> {
         Some(Self::place(self.path()?.parent()?))
+    }
+
+    /// The folder a `require` that `createRequire` makes for this place looks from.
+    pub fn required_from(&self) -> Option<PathBuf> {
+        let path = self.path()?;
+        if self.start().ends_with('/') {
+            Some(path)
+        } else {
+            path.parent().map(Path::to_path_buf)
+        }
     }
 
     /// The folder that a URL's relative references start from.
@@ -338,6 +355,11 @@ pub struct Around<'l> {
     /// A parameter holds what the module calls the function with, though another module can
     /// call it with something else.
     pub calls: bool,
+    /// Tell only what holds whoever calls the module. Where files are looked for, a place
+    /// too many does no harm, but a `require` followed from the wrong folder loads another
+    /// version of a package. So a parameter, a variable that is assigned to or declared
+    /// twice, and what is in an object all count as unknown.
+    pub settled: bool,
 }
 
 /// What the variables of a module are given, for those that hold a name or a part of one.
@@ -350,6 +372,8 @@ pub struct Names<'m, 's> {
     held: FxHashMap<SymbolId, Vec<Known>>,
     /// What an object written out in full holds, by the names that lead to it.
     tables: BTreeMap<SymbolId, Table>,
+    /// What a function returns that takes nothing and does nothing else.
+    results: BTreeMap<SymbolId, Vec<Known>>,
     /// The exports it imports, as the import names the module.
     pub taken: BTreeSet<(String, String)>,
     /// What the reading that is under way has found so far.
@@ -374,6 +398,7 @@ impl<'m, 's> Names<'m, 's> {
             renamed: BTreeMap::new(),
             held: FxHashMap::default(),
             tables: BTreeMap::new(),
+            results: BTreeMap::new(),
             taken: BTreeSet::new(),
             seen: FxHashMap::default(),
             giving: None,
@@ -395,7 +420,9 @@ impl<'m, 's> Names<'m, 's> {
                 names.take_in(it);
             }
             let seen = std::mem::take(&mut names.seen);
-            let nothing = names.tables.is_empty() && seen.values().all(Vec::is_empty);
+            let nothing = names.tables.is_empty()
+                && names.results.is_empty()
+                && seen.values().all(Vec::is_empty);
             let settled = nothing || seen == names.held;
             names.held = seen;
             if settled {
@@ -442,7 +469,9 @@ impl<'m, 's> Names<'m, 's> {
         if let Some((name, _)) = own_member(expr) {
             return self.own(name);
         }
-        if let Some(listed) = self.listed(expr) {
+        if !self.around.settled
+            && let Some(listed) = self.listed(expr)
+        {
             return listed;
         }
         match expr.get_inner_expression() {
@@ -463,11 +492,15 @@ impl<'m, 's> Names<'m, 's> {
             Expression::BinaryExpression(sum) if sum.operator.as_str() == "+" => {
                 joined(of(&sum.left), of(&sum.right))
             }
-            Expression::ConditionalExpression(it) => either(of(&it.consequent), of(&it.alternate)),
+            Expression::ConditionalExpression(it) => match self.holds_in_node(&it.test) {
+                Some(true) => of(&it.consequent),
+                Some(false) => of(&it.alternate),
+                None => either(of(&it.consequent), of(&it.alternate)),
+            },
             Expression::LogicalExpression(both) if both.operator.is_and() => of(&both.right),
             Expression::LogicalExpression(it) => either(of(&it.left), of(&it.right)),
             Expression::Identifier(id) => match self.symbol(id) {
-                Some(symbol) if self.giving == Some(symbol) => Vec::new(),
+                Some(symbol) if self.giving == Some(symbol) || self.is_open(symbol) => Vec::new(),
                 symbol @ Some(_) => self.held(symbol),
                 None if self.around.commonjs && id.name == "__dirname" => self.own("dirname"),
                 None if self.around.commonjs && id.name == "__filename" => self.own("filename"),
@@ -535,9 +568,55 @@ impl<'m, 's> Names<'m, 's> {
                 Some(name) if SAME_PATH.contains(&name) => {
                     placed(argument(&call.arguments, 0), same)
                 }
-                _ => Vec::new(),
+                _ => match call.callee.get_inner_expression() {
+                    Expression::Identifier(id) => self
+                        .symbol(id)
+                        .and_then(|function| self.results.get(&function))
+                        .cloned()
+                        .unwrap_or_default(),
+                    _ => Vec::new(),
+                },
             },
             _ => Vec::new(),
+        }
+    }
+
+    /// Whether `typeof document === "undefined"`, which a build for CommonJS writes ahead of
+    /// a module's address, and which a minifier makes `typeof document > "u"`.
+    fn holds_in_node(&self, test: &Expression<'_>) -> Option<bool> {
+        let test = match test.get_inner_expression() {
+            Expression::BinaryExpression(test) => test,
+            Expression::LogicalExpression(both) if both.operator.is_and() => {
+                return Some(self.holds_in_node(&both.left)? && self.holds_in_node(&both.right)?);
+            }
+            _ => return None,
+        };
+        let operator = test.operator.as_str();
+        let (asked, operator, kind) = match (&test.left, &test.right) {
+            (Expression::UnaryExpression(asked), Expression::StringLiteral(kind)) => {
+                (asked, operator, kind)
+            }
+            // Terser writes the text first.
+            (Expression::StringLiteral(kind), Expression::UnaryExpression(asked)) => {
+                let turned = match operator {
+                    "<" => ">",
+                    ">" => "<",
+                    same => same,
+                };
+                (asked, turned, kind)
+            }
+            _ => return None,
+        };
+        let of_a_page = matches!(&asked.argument, Expression::Identifier(id)
+            if matches!(id.name.as_str(), "document" | "location" | "window")
+                && self.symbol(id).is_none());
+        if !asked.operator.is_typeof() || !of_a_page {
+            return None;
+        }
+        match (operator, kind.value.as_str()) {
+            ("===" | "==", "undefined") | (">", "u") => Some(true),
+            ("!==" | "!=", "undefined") | ("<", "u") => Some(false),
+            _ => None,
         }
     }
 
@@ -628,6 +707,13 @@ impl<'m, 's> Names<'m, 's> {
         }
     }
 
+    /// Whether a variable can hold what isn't seen here. See [`Around::settled`].
+    fn is_open(&self, symbol: SymbolId) -> bool {
+        self.around.settled
+            && (self.scoping.symbol_is_mutated(symbol)
+                || !self.scoping.symbol_redeclarations(symbol).is_empty())
+    }
+
     /// `import.meta.<name>`.
     fn own(&self, name: &str) -> Vec<Known> {
         self.location(self.module, name)
@@ -685,6 +771,7 @@ impl<'m, 's> Names<'m, 's> {
     fn take_in(&mut self, it: &AstKind<'_>) {
         match it {
             AstKind::VariableDeclarator(it) => self.declare(it),
+            AstKind::Function(it) => self.returns(it.id.as_ref(), result_of(it)),
             AstKind::ImportDeclaration(it) => {
                 for specifier in it.specifiers.iter().flatten() {
                     if let ImportDeclarationSpecifier::ImportSpecifier(one) = specifier {
@@ -723,6 +810,13 @@ impl<'m, 's> Names<'m, 's> {
                     Expression::StaticMemberExpression(member) => {
                         self.rename(id, &member.property.name);
                     }
+                    Expression::ArrowFunctionExpression(it)
+                        if it.params.is_empty() && !it.r#async =>
+                    {
+                        let result = it.get_expression().or_else(|| only_return(&it.body));
+                        self.returns(Some(id), result);
+                    }
+                    Expression::FunctionExpression(it) => self.returns(Some(id), result_of(it)),
                     Expression::ObjectExpression(object) => {
                         let mut table = Vec::new();
                         self.list(object, &mut Vec::new(), &mut table);
@@ -744,6 +838,17 @@ impl<'m, 's> Names<'m, 's> {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Note what a call of the function `id` gives, when it is always the same.
+    fn returns(&mut self, id: Option<&BindingIdentifier<'_>>, result: Option<&Expression<'_>>) {
+        let values = result.map_or_else(Vec::new, |result| self.of(result));
+        if let Some(function) = id.and_then(|id| id.symbol_id.get())
+            && !values.is_empty()
+            && !self.scoping.symbol_is_mutated(function)
+        {
+            self.results.insert(function, values);
         }
     }
 
@@ -781,6 +886,16 @@ pub fn called<'e>(callee: &'e Expression<'_>) -> Option<&'e str> {
     }
 }
 
+/// What `function` returns, when it takes nothing and does nothing else.
+fn result_of<'b, 'a>(function: &'b Function<'a>) -> Option<&'b Expression<'a>> {
+    let plain = function.params.is_empty() && !function.r#async && !function.generator;
+    function
+        .body
+        .as_deref()
+        .filter(|_| plain)
+        .and_then(only_return)
+}
+
 /// Everything in a module that can give a variable something, in the order it is written.
 struct Giving<'a> {
     /// A call can, to a parameter. See [`Around::calls`].
@@ -794,6 +909,7 @@ impl<'a> Visit<'a> for Giving<'a> {
             AstKind::VariableDeclarator(_)
             | AstKind::ImportDeclaration(_)
             | AstKind::AssignmentExpression(_) => true,
+            AstKind::Function(it) => it.is_declaration(),
             AstKind::CallExpression(_) => self.calls,
             _ => false,
         };

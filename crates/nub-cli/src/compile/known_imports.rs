@@ -60,6 +60,7 @@ use super::bundle::{
     argument_is_one_static_string, dynamic_import_allowed, is_package_specifier,
     node_classifies_as_commonjs, slash_path, static_specifier,
 };
+use super::own_path::{Around, Names as Paths};
 use super::own_programs::run_as_files;
 use super::parsed::Parsed;
 
@@ -419,7 +420,7 @@ impl<'s> Wrappers<'s> {
 }
 
 /// What a body returns, when that is all it does.
-fn only_return<'b, 'a>(body: &'b FunctionBody<'a>) -> Option<&'b Expression<'a>> {
+pub(super) fn only_return<'b, 'a>(body: &'b FunctionBody<'a>) -> Option<&'b Expression<'a>> {
     match body.statements.as_slice() {
         [Statement::ReturnStatement(it)] => it.argument.as_ref(),
         _ => None,
@@ -1241,7 +1242,7 @@ impl KnownImports {
         };
         let (program, scoping) = (parsed.program(), parsed.names());
 
-        let mut makers = Makers::imported(program, scoping, path);
+        let mut makers = Makers::imported(program, scoping, path, source);
         makers.visit_program(program);
         let mut calls = Calls {
             makers,
@@ -1293,6 +1294,9 @@ struct Made {
 /// The names a module has for `createRequire`, and the variables it made with it.
 pub(super) struct Makers<'s> {
     scoping: &'s Scoping,
+    /// The folder the module is in, and what its variables hold. For a module that names
+    /// `createRequire`.
+    places: Option<(&'s Path, Paths<'s, 's>)>,
     /// Node loads the module as CommonJS, so it is given a `require`.
     pub(super) commonjs: bool,
     /// Each name for it, and where it is named.
@@ -1311,10 +1315,24 @@ pub(super) struct Makers<'s> {
 }
 
 impl<'s> Makers<'s> {
-    pub(super) fn imported(program: &Program<'_>, scoping: &'s Scoping, path: &str) -> Self {
+    pub(super) fn imported(
+        program: &Program<'_>,
+        scoping: &'s Scoping,
+        path: &'s str,
+        source: &str,
+    ) -> Self {
+        let commonjs = node_classifies_as_commonjs(path, ModuleSyntax::of(program), false);
+        let around = Around {
+            commonjs,
+            settled: true,
+            ..Around::default()
+        };
+        let module = Path::new(path);
+        let folder = module.parent().filter(|_| source.contains("createRequire"));
         let mut makers = Self {
             scoping,
-            commonjs: node_classifies_as_commonjs(path, ModuleSyntax::of(program), false),
+            places: folder.map(|it| (it, Paths::read(program, module, scoping, around))),
+            commonjs,
             create_require: BTreeMap::new(),
             module: BTreeSet::new(),
             made: BTreeMap::new(),
@@ -1480,31 +1498,34 @@ impl<'s> Makers<'s> {
         let Expression::CallExpression(call) = expr.get_inner_expression() else {
             return false;
         };
-        let named = match call.callee.get_inner_expression() {
+        let named = match called_as(call) {
             Expression::Identifier(id) => self
                 .symbol(id)
                 .is_some_and(|symbol| self.create_require.contains_key(&symbol)),
-            Expression::StaticMemberExpression(member) => {
-                member.property.name == "createRequire" && self.is_module(&member.object)
-            }
+            // Of whatever holds `node:module`, which each compiler wraps in its own way.
+            Expression::StaticMemberExpression(member) => member.property.name == "createRequire",
             _ => false,
         };
-        named
-            && call.arguments.len() == 1
-            && match call.arguments[0]
-                .as_expression()
-                .map(Expression::get_inner_expression)
-            {
-                Some(Expression::Identifier(id)) => {
-                    id.name == "__filename" && self.symbol(id).is_none()
-                }
-                Some(Expression::StaticMemberExpression(member)) => {
-                    matches!(member.property.name.as_str(), "url" | "filename")
-                        && matches!(&member.object, Expression::MetaProperty(meta)
-                            if meta.meta.name == "import")
-                }
-                _ => false,
-            }
+        let [place] = call.arguments.as_slice() else {
+            return false;
+        };
+        named && place.as_expression().is_some_and(|it| self.is_here(it))
+    }
+
+    /// Whether `createRequire(place)` finds what the module's own `require` does. That goes by
+    /// the folder alone.
+    fn is_here(&self, place: &Expression<'_>) -> bool {
+        // An ES module has none, except for TypeScript that compiles to CommonJS.
+        if matches!(place.get_inner_expression(), Expression::Identifier(id)
+            if id.name == "__filename" && self.symbol(id).is_none())
+        {
+            return true;
+        }
+        let Some((folder, paths)) = &self.places else {
+            return false;
+        };
+        matches!(paths.of(place).as_slice(), [known]
+            if known.required_from().as_deref() == Some(*folder))
     }
 
     /// Everything known about each variable that a call can be followed through. One
@@ -1539,6 +1560,17 @@ impl<'s> Makers<'s> {
                 (*symbol, binding)
             })
             .collect()
+    }
+}
+
+/// What `call` calls, which a compiled import wraps: `(0, node_module_1.createRequire)(…)`.
+fn called_as<'b, 'a>(call: &'b CallExpression<'a>) -> &'b Expression<'a> {
+    match call.callee.get_inner_expression() {
+        Expression::SequenceExpression(sequence) => sequence
+            .expressions
+            .last()
+            .map_or(&call.callee, Expression::get_inner_expression),
+        callee => callee,
     }
 }
 
@@ -1736,13 +1768,15 @@ impl Calls<'_, '_> {
                 let Expression::CallExpression(maker) = callee else {
                     return None;
                 };
-                let id = match maker.callee.get_inner_expression() {
-                    Expression::Identifier(id) => id,
-                    Expression::StaticMemberExpression(member) => match &member.object {
-                        Expression::Identifier(id) => id,
+                let mut at = called_as(maker);
+                let id = loop {
+                    at = match at {
+                        Expression::Identifier(id) => break id,
+                        Expression::StaticMemberExpression(member) => {
+                            member.object.get_inner_expression()
+                        }
                         _ => return None,
-                    },
-                    _ => return None,
+                    }
                 };
                 let reference = self.makers.scoping.get_reference(id.reference_id.get()?);
                 (None, reference.scope_id())
