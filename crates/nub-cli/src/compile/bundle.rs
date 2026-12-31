@@ -73,6 +73,7 @@ use string_wizard::{Hires, MagicString, SourceMapOptions};
 
 use super::absent_types::{self, AbsentTypes};
 use super::dropped::Dropped;
+use super::import_calls::ImportCalls;
 use super::loads::{Loads, untyped};
 use super::module_parent::ModuleParent;
 use super::module_place::ModulePlace;
@@ -874,6 +875,7 @@ fn bundle_once(
         Arc::new(RequiredModules) as SharedPluginable,
         Arc::new(UriChecks) as SharedPluginable,
         Arc::new(StarExports) as SharedPluginable,
+        Arc::new(ImportCalls::default()) as SharedPluginable,
     ]);
     if !opts.absent_types.is_empty() {
         plugins.push(Arc::new(opts.absent_types.clone()) as SharedPluginable);
@@ -11547,6 +11549,49 @@ mod tests {
         assert_eq!(
             run_bundled(&dir.join("main.mjs"), &dir.join("out"), &opts()),
             "one\ntwo\na package\nthree\nmain 1 2\n"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_import_call_finds_the_names_a_module_passes_on_from_commonjs() {
+        let dir = fixture_dir("names-passed-on");
+        for (name, body) in [
+            (
+                "main.mjs",
+                "import { load } from './load.ts';\n\
+                 const { size, own } = await import('./all.mjs');\nconsole.log(size, own);\n\
+                 const all = await import('./all.mjs');\n\
+                 console.log(all === (await import('./all.mjs')), Object.keys(all).sort().join());\n\
+                 console.log(await load(), (await import('./plain.mjs')).plain);\n",
+            ),
+            (
+                "load.ts",
+                "export const load = (): Promise<number> =>\n\
+                 \x20 import('wrapper').then(({ width }) => width);\n",
+            ),
+            (
+                "all.mjs",
+                "export * from './named.mjs';\nexport const own = 1;\n",
+            ),
+            ("named.mjs", "export * from './size.cjs';\n"),
+            ("size.cjs", "console.log('once');\nexports.size = 2;\n"),
+            ("plain.mjs", "export * from './plainer.mjs';\n"),
+            ("plainer.mjs", "export const plain = 4;\n"),
+            (
+                "node_modules/wrapper/package.json",
+                r#"{"name":"wrapper","exports":"./index.mjs","sideEffects":false}"#,
+            ),
+            ("node_modules/wrapper/index.mjs", "export * from 'core';\n"),
+            ("node_modules/core/index.js", "exports.width = 3;\n"),
+        ] {
+            let path = dir.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        }
+        assert_eq!(
+            run_bundled(&dir.join("main.mjs"), &dir.join("out"), &opts()),
+            "once\n2 1\ntrue own,size\n3 4\n"
         );
         let _ = std::fs::remove_dir_all(dir);
     }

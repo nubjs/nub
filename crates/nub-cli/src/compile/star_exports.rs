@@ -73,7 +73,7 @@ impl Plugin for StarExports {
 }
 
 /// Where each `export * from` ends, and what it names.
-fn passed_on(path: &str, source: &str) -> Vec<(usize, String)> {
+pub(super) fn passed_on(path: &str, source: &str) -> Vec<(usize, String)> {
     let written = (source.match_indices("export"))
         .any(|(at, export)| source[at + export.len()..].trim_start().starts_with('*'));
     if !written {

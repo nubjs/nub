@@ -403,6 +403,7 @@ fn build(
             Arc::new(super::names::ReservedNames) as SharedPluginable,
             Arc::new(super::required_modules::RequiredModules) as SharedPluginable,
             Arc::new(super::star_exports::StarExports) as SharedPluginable,
+            Arc::new(super::import_calls::ImportCalls::default()) as SharedPluginable,
             Arc::new(main_file) as SharedPluginable,
         ])
         .chain(

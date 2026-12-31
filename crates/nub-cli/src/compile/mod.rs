@@ -47,6 +47,7 @@ mod external;
 mod handed_require;
 mod http_import;
 mod icu;
+mod import_calls;
 mod inject;
 mod inline;
 mod kept_node;
