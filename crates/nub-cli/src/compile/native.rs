@@ -1223,13 +1223,35 @@ impl NativeAddons {
         shape: &super::closure::Shape,
     ) -> Result<Placed> {
         self.ship(self.picked_by_name(in_bundle.iter().copied()));
-        let named = self.named_by_the_program(in_bundle.iter().copied(), entry);
+        let mut named = self.named_by_the_program(in_bundle.iter().copied(), entry);
         if named.is_empty() {
             return self.place_shipped(in_bundle, entry, external, shape);
         }
+        let before = self.shipping();
+        if !self.loads_by_name(in_bundle.iter().copied()) {
+            let placed = self.place_shipped(in_bundle, entry, external, shape)?;
+            let Placed::Ready(_, bundled) = &placed else {
+                return Ok(placed);
+            };
+            let modules = bundled.modules.iter().flatten().map(String::as_str);
+            if !self.loads_by_name(modules) && !self.ships_a_loader() {
+                return Ok(placed);
+            }
+            // It is there already, for another package to load.
+            let shipped = self.verbatim_members.lock().map(|it| it.clone());
+            let shipped: BTreeSet<PathBuf> = shipped
+                .unwrap_or_default()
+                .iter()
+                .map(|(_, dir)| real_path(dir))
+                .collect();
+            named.retain(|root, _| !shipped.contains(&real_path(root)));
+            if named.is_empty() {
+                return Ok(placed);
+            }
+            self.set_shipping(before.clone());
+        }
         // One of them may be unable to ship, such as an addon for another platform. The
         // program may well not load it, so the build goes on without them.
-        let before = self.shipping();
         self.ship(named);
         self.place_shipped(in_bundle, entry, external, shape)
             .or_else(|_| {
@@ -1337,7 +1359,7 @@ impl NativeAddons {
                     );
                 }
                 payload.reject_shadowed_imports()?;
-                return Ok(Placed::Ready(payload, bundled.files));
+                return Ok(Placed::Ready(payload, bundled));
             }
         }
     }
@@ -1351,7 +1373,7 @@ impl NativeAddons {
         placed: Placed,
     ) -> Result<Planned> {
         let (mut payload, closure_files) = match placed {
-            Placed::Ready(payload, files) => (payload, files),
+            Placed::Ready(payload, bundled) => (payload, bundled.files),
             Placed::Move(packages) => return Ok(Planned::Move(packages)),
         };
         let seeds = self
@@ -1722,7 +1744,13 @@ impl NativeAddons {
         modules: impl Iterator<Item = &'m str> + Clone,
     ) -> BTreeMap<PathBuf, String> {
         let mut picked = BTreeMap::new();
-        for ((package, dir), own) in self.own_files.loading_by_name(modules.clone()) {
+        let loading = self.own_files.loading_by_name(modules.clone());
+        if loading.is_empty() {
+            return picked;
+        }
+        let there = packages_of(modules);
+        for ((package, dir), own) in loading {
+            let own = Sources::of(own);
             let manifest = read_package_json(&dir).unwrap_or_default();
             let Some(peers) = manifest["peerDependenciesMeta"].as_object() else {
                 continue;
@@ -1731,9 +1759,8 @@ impl NativeAddons {
                 if peer["optional"] != true {
                     continue;
                 }
-                let own = own.iter().copied();
                 let from = real_path(&dir).join("x");
-                if let Some(root) = self.named_and_left_out(name, &from, own, modules.clone()) {
+                if let Some(root) = self.named_and_left_out(name, &from, &own, &there) {
                     let reason = Reason::PickedByName(package.clone()).describe();
                     picked.insert(root, format!("{name} — {reason}"));
                 }
@@ -1742,24 +1769,20 @@ impl NativeAddons {
         picked
     }
 
-    /// The program's own dependencies that nothing imports and whose name its source holds,
-    /// when something in the bundle loads what it is told to: Express loads the engine named
-    /// in `app.set("view engine", "hbs")`, and a program can go through a list of plugins.
+    /// The program's own dependencies that nothing imports and whose name its source holds.
+    /// [`Self::place`] ships them when something in the program loads what it is told to:
+    /// Express loads the engine named in `app.set("view engine", "hbs")`, and a program can
+    /// go through a list of plugins.
     ///
     /// The name can be there for another reason, as `"debug"` is where a log level is meant.
     /// Then the program carries a package it doesn't load. It must never fail to build over
-    /// that: see [`Self::place`].
+    /// that.
     fn named_by_the_program<'m>(
         &self,
         modules: impl Iterator<Item = &'m str> + Clone,
         entry: &Path,
     ) -> BTreeMap<PathBuf, String> {
         let mut named = BTreeMap::new();
-        let modules =
-            modules.filter(|module| !Path::new(clean_url(module)).starts_with(&self.runtime_dir));
-        if !self.own_files.loads_by_name(modules.clone()) {
-            return named;
-        }
         let lists = ["dependencies", "optionalDependencies"];
         let mut manifests = entry.ancestors().skip(1).filter_map(read_package_json);
         let Some(manifest) =
@@ -1767,15 +1790,19 @@ impl NativeAddons {
         else {
             return named;
         };
-        let own = modules
-            .clone()
-            .filter(|module| super::absent::owning_package(module).is_none());
+        let there = packages_of(modules.clone());
+        let own = Sources::of(
+            modules
+                .filter(|module| super::absent::owning_package(module).is_none())
+                .filter(|module| !Path::new(clean_url(module)).starts_with(&self.runtime_dir))
+                .collect(),
+        );
         for name in lists
             .iter()
             .filter_map(|list| manifest[list].as_object())
             .flat_map(|it| it.keys())
         {
-            if let Some(root) = self.named_and_left_out(name, entry, own.clone(), modules.clone()) {
+            if let Some(root) = self.named_and_left_out(name, entry, &own, &there) {
                 let reason = Reason::NamedByTheProgram.describe();
                 named.insert(root, format!("{name} — {reason}"));
             }
@@ -1783,29 +1810,46 @@ impl NativeAddons {
         named
     }
 
+    /// Whether one of `modules` has a `require` that loads what it is told to.
+    fn loads_by_name<'m>(&self, modules: impl Iterator<Item = &'m str>) -> bool {
+        self.own_files.loads_by_name(
+            modules.filter(|module| !Path::new(clean_url(module)).starts_with(&self.runtime_dir)),
+        )
+    }
+
+    /// Whether a package that ships as files loads what it is told to, by `require` or by
+    /// `import()`. The Express of a NestJS program is one.
+    fn ships_a_loader(&self) -> bool {
+        let verbatim = self.verbatim_members.lock().map(|it| it.clone());
+        verbatim.unwrap_or_default().into_iter().any(|(_, dir)| {
+            let dir = canonicalize(&dir).unwrap_or(dir);
+            let code = super::unbundlable::loadable_code(&dir).unwrap_or_default();
+            code.into_iter().any(|file| {
+                let file = dir.join(file);
+                std::fs::read_to_string(&file)
+                    .is_ok_and(|source| super::own_files::loads_any_name(&dir, &file, &source))
+            })
+        })
+    }
+
     /// Where `importer` finds the package `name`, when one of `own` holds that name as a
-    /// value and none of `modules` is from the package.
-    fn named_and_left_out<'m>(
+    /// value and it isn't one of the packages `there`.
+    fn named_and_left_out(
         &self,
         name: &str,
         importer: &Path,
-        own: impl Iterator<Item = &'m str>,
-        mut modules: impl Iterator<Item = &'m str>,
+        own: &Sources<'_>,
+        there: &BTreeMap<String, BTreeSet<PathBuf>>,
     ) -> Option<PathBuf> {
         if self.is_external(name) || super::bundle::flagged(&self.forced_bundled, name).is_some() {
             return None;
         }
         let root = resolve_package_root(importer, name)?;
         let real = real_path(&root);
-        let bundled = modules.any(|module| {
-            super::absent::owning_package(module)
-                .is_some_and(|(owner, at)| owner == name && real_path(&at) == real)
-        });
-        let named = !bundled
-            && own.map(|id| Path::new(clean_url(id))).any(|module| {
-                std::fs::read_to_string(module)
-                    .is_ok_and(|source| super::own_files::holds_as_a_value(module, &source, name))
-            });
+        let bundled = there
+            .get(name)
+            .is_some_and(|roots| roots.iter().any(|root| real_path(root) == real));
+        let named = !bundled && own.hold_as_a_value(name);
         let holds_code = || {
             super::unbundlable::loadable_code(&real).is_none_or(|code| !code.is_empty())
                 || first_addon(&real).is_some()
@@ -1898,9 +1942,42 @@ impl NativeAddons {
     }
 }
 
+/// The packages that `modules` are from, by name.
+fn packages_of<'m>(modules: impl Iterator<Item = &'m str>) -> BTreeMap<String, BTreeSet<PathBuf>> {
+    let mut packages: BTreeMap<String, BTreeSet<PathBuf>> = BTreeMap::new();
+    for (name, root) in modules.filter_map(super::absent::owning_package) {
+        packages.entry(name).or_default().insert(root);
+    }
+    packages
+}
+
+/// The text of some modules, read when it is first asked for.
+struct Sources<'m> {
+    modules: Vec<&'m str>,
+    read: std::cell::OnceCell<Vec<(&'m Path, String)>>,
+}
+
+impl<'m> Sources<'m> {
+    fn of(modules: Vec<&'m str>) -> Self {
+        let read = std::cell::OnceCell::new();
+        Self { modules, read }
+    }
+
+    fn hold_as_a_value(&self, name: &str) -> bool {
+        let sources = self.read.get_or_init(|| {
+            let paths = self.modules.iter().map(|id| Path::new(clean_url(id)));
+            let read = |path: &'m Path| Some((path, std::fs::read_to_string(path).ok()?));
+            paths.filter_map(read).collect()
+        });
+        sources
+            .iter()
+            .any(|(module, source)| super::own_files::holds_as_a_value(module, source, name))
+    }
+}
+
 /// The packages that ship beside a bundle.
 pub enum Placed {
-    Ready(Payload, Vec<IslandFile>),
+    Ready(Payload, super::closure::Bundled),
     /// As [`Planned::Move`].
     Move(BTreeMap<PathBuf, Reason>),
 }

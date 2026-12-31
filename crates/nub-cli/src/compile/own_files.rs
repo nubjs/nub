@@ -327,6 +327,13 @@ pub fn asks_where(module: &Path, source: &str) -> bool {
         })
 }
 
+/// Whether `source` loads another module by a name that can be anything, with `require` or
+/// with `import()`.
+pub fn loads_any_name(package: &Path, module: &Path, source: &str) -> bool {
+    computes_a_name(source, &["require(", "import("])
+        && looks(package, module, source).is_some_and(|looks| looks.by_name || looks.imports)
+}
+
 /// Whether `source` holds `name` as a value, which it can hand to a `require` that takes
 /// any. The name in a plain `require` or `import` is no such value: the bundler follows it.
 pub fn holds_as_a_value(module: &Path, source: &str, name: &str) -> bool {
@@ -404,6 +411,8 @@ struct Looks {
     own_file: Option<String>,
     /// Something whose name can be anything.
     by_name: bool,
+    /// The same with `import()`.
+    imports: bool,
     /// A `package.json`, and not by a path from where the module is.
     manifest: bool,
     asks: Vec<Ask>,
@@ -663,10 +672,13 @@ impl<'a> Visit<'a> for Calls<'_, '_, '_> {
         if self.only_loads {
             return walk::walk_expression(self, it);
         }
-        if let Expression::ImportExpression(import) = it
-            && let Some(name) = static_specifier(&import.source)
-        {
-            self.looks.loads.insert(package_of(&name).to_string());
+        if let Expression::ImportExpression(import) = it {
+            if let Some(name) = static_specifier(&import.source) {
+                self.looks.loads.insert(package_of(&name).to_string());
+            } else {
+                let mut known = self.names.of(&import.source).into_iter();
+                self.looks.imports |= !known.any(|it| it.is_placed() || it.is_relative());
+            }
         }
         let mut placed = false;
         if !matches!(it, Expression::Identifier(_)) {
