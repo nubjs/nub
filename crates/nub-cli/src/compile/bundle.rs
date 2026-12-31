@@ -5279,7 +5279,7 @@ fn node_builtin_import_bindings(
 ///
 /// An invalid escape is left verbatim, matching the WHATWG URL parser. Bytes that
 /// do not reassemble into UTF-8 yield `None` rather than a lossy path.
-fn percent_decode(spec: &str) -> Option<String> {
+pub(super) fn percent_decode(spec: &str) -> Option<String> {
     if !spec.contains('%') {
         return Some(spec.to_string());
     }
@@ -5308,7 +5308,7 @@ fn percent_decode(spec: &str) -> Option<String> {
 
 /// An RFC 3986 `scheme:` — ALPHA then alphanumerics/`+-.` — which makes a
 /// specifier an absolute URL rather than a reference resolved against the base.
-fn has_url_scheme(spec: &str) -> bool {
+pub(super) fn has_url_scheme(spec: &str) -> bool {
     let mut chars = spec.chars();
     if !chars.next().is_some_and(|c| c.is_ascii_alphabetic()) {
         return false;

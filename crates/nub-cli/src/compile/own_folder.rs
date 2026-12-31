@@ -24,7 +24,7 @@ use oxc_semantic::SemanticBuilder;
 use oxc_span::{GetSpan, SourceType, Span};
 
 use super::bundle::{line_col, node_classifies_as_commonjs, slash_path, snippet};
-use super::own_path::{NITRO_META, Names};
+use super::own_path::{Known, NITRO_META, Names};
 
 /// Say where one of `modules` does this. `working_dir` is what the paths shown are
 /// relative to, and `ours` is Nub's own code.
@@ -85,8 +85,7 @@ fn search(module: &Path, source: &str) -> Option<Search> {
     }
     let semantic = SemanticBuilder::new().build(&parsed.program).semantic;
     let commonjs = node_classifies_as_commonjs(module.to_str()?, ModuleSyntax::of(&parsed.program));
-    let mut names = Names::read(&parsed.program, module, semantic.scoping(), commonjs);
-    names.settle(&parsed.program);
+    let names = Names::read(&parsed.program, module, semantic.scoping(), commonjs);
     let mut scan = Scan { names, found: None };
     scan.visit_program(&parsed.program);
     let (site, folder) = scan.found?;
@@ -116,7 +115,7 @@ impl<'a> Visit<'a> for Scan<'_, '_> {
         // runs, or the text is no path at all.
         if builds
             && self.found.is_none()
-            && let Some(folder) = self.names.of(it).and_then(|known| known.searched())
+            && let Some(folder) = self.names.of(it).iter().find_map(Known::searched)
         {
             self.found = Some((it.span(), folder));
         }
@@ -166,6 +165,10 @@ mod tests {
             (
                 "readFile(__dirname + '/' + name)",
                 Some((1, "__dirname + '/' + name", "src")),
+            ),
+            (
+                "let file = 'a.txt'; if (x) file = x; readFile(join(__dirname, file))",
+                Some((1, "join(__dirname, file)", "src")),
             ),
             // The whole name is there to read.
             (

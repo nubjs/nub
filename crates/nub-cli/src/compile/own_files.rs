@@ -34,7 +34,7 @@ use rolldown_utils::url::clean_url;
 use super::absent::owning_package;
 use super::bundle::{canonicalize, slash_path, static_specifier};
 use super::known_imports::{Makers, computes_a_name, hands_on_require};
-use super::own_path::{Known, Names, called};
+use super::own_path::{Known, Names};
 use super::unbundlable::{Reason, builds_a_path, first_asset};
 
 /// Behind every plugin that turns such a call into something the bundler follows, so
@@ -246,7 +246,10 @@ impl Calls<'_, '_, '_> {
                 path.parent()?.to_path_buf(),
                 path.file_name()?.to_str()?.to_string(),
             ),
-            None => known.split()?,
+            // `import.meta.url + x` is another name than the module's, and leads nowhere.
+            None => known
+                .split()
+                .filter(|(folder, name)| folder.join(name) != self.module)?,
         };
         let within = folder.strip_prefix(self.package).ok()?;
         let around = |path: &Path| self.module.starts_with(path);
@@ -281,11 +284,11 @@ impl Calls<'_, '_, '_> {
     }
 
     /// `./x`, which is beside the module for whatever finds a name as `require` does.
-    fn beside(&self, name: Known) -> Option<Known> {
+    fn beside(&self, name: &Known) -> Option<Known> {
         name.is_relative().then(|| {
             Known::place(self.module.parent().unwrap_or(self.package))
                 .then_text("/")
-                .then(Some(name))
+                .then(name)
         })
     }
 
@@ -301,41 +304,42 @@ impl Calls<'_, '_, '_> {
                     || matches!(&member.object, Expression::MetaProperty(meta) if meta.meta.name == "import")));
         let requires = static_specifier(argument).is_none() && makers.is_require(callee);
         if arguments.len() == 1 && (resolves || requires) {
-            let own = known.and_then(|known| match known.is_placed() {
-                true => Some(known),
-                false => self.beside(known),
-            });
-            match own {
-                Some(own) => self.look(&own, true),
-                None => self.looks.by_name |= requires,
+            let own = known
+                .into_iter()
+                .filter_map(|known| match known.is_placed() {
+                    true => Some(known),
+                    false => self.beside(&known),
+                });
+            let own: Vec<_> = own.collect();
+            self.looks.by_name |= requires && own.is_empty();
+            for own in own {
+                self.look(&own, true);
             }
             return;
         }
-        let Some(path) = known.and_then(|known| known.path()) else {
-            return;
-        };
-        let own = match called(callee) {
-            Some("fork" | "Worker") => path == self.module,
-            Some("readdir" | "readdirSync" | "opendir" | "opendirSync") => {
-                self.module.starts_with(&path) && path.starts_with(self.package)
+        for path in known.iter().filter_map(Known::path) {
+            let own = match self.names.called(callee) {
+                Some("fork" | "Worker") => path == self.module,
+                Some("readdir" | "readdirSync" | "opendir" | "opendirSync") => {
+                    self.module.starts_with(&path) && path.starts_with(self.package)
+                }
+                _ => false,
+            };
+            if own && let Ok(within) = path.strip_prefix(self.package) {
+                let all = if path == self.module { "" } else { "*" };
+                let file = slash_path(&within.join(all));
+                self.looks.own_file.get_or_insert(file);
             }
-            _ => false,
-        };
-        if own && let Ok(within) = path.strip_prefix(self.package) {
-            let all = if path == self.module { "" } else { "*" };
-            let file = slash_path(&within.join(all));
-            self.looks.own_file.get_or_insert(file);
         }
     }
 }
 
 impl<'a> Visit<'a> for Calls<'_, '_, '_> {
     fn visit_expression(&mut self, it: &Expression<'a>) {
-        if !matches!(it, Expression::Identifier(_))
-            && let Some(known) = self.names.of(it)
-            && known.is_placed()
-        {
-            self.look(&known, false);
+        if !matches!(it, Expression::Identifier(_)) {
+            for known in self.names.of(it).iter().filter(|known| known.is_placed()) {
+                self.look(known, false);
+            }
         }
         walk::walk_expression(self, it);
     }
@@ -428,6 +432,46 @@ mod tests {
                 "export default readFileSync(new URL('../data/words.json', import.meta.url))",
                 Some("data/words.json"),
             ),
+            (
+                "readFileSync(new URL('w%6Frds.json', new URL('../data/.', import.meta.url)))",
+                Some("data/words.json"),
+            ),
+            ("path.join(__dirname, '/../data')", Some("data")),
+            // Under another name.
+            (
+                "import { join as j, dirname as d } from 'path';\n\
+                 import { fileURLToPath as f } from 'url';\n\
+                 readFileSync(j(d(f(import.meta.url)), '../data/words.json'))",
+                Some("data/words.json"),
+            ),
+            (
+                "const { resolve: re } = require('path'); re(__dirname, '../data')",
+                Some("data"),
+            ),
+            (
+                "const j = require('path').join; j(__dirname, '../data')",
+                Some("data"),
+            ),
+            // Any of the values it can have.
+            (
+                "path.join(__dirname, dev ? 'missing' : '../data')",
+                Some("data"),
+            ),
+            (
+                "let at = 'missing'; if (built) at = '../data'; path.join(__dirname, at)",
+                Some("data"),
+            ),
+            ("let at = __dirname; at += '/../data';", None),
+            (
+                "let at = __dirname; at += '/../data'; readFileSync(at + '/words.json')",
+                Some("data/words.json"),
+            ),
+            (
+                "function start() { at = root; }\n\
+                 const root = path.dirname(__dirname);\n\
+                 readFileSync(at + '/data/words.json'); var at;",
+                Some("data/words.json"),
+            ),
             ("require(path.join(__dirname, name))", Some("lib/*")),
             ("readdirSync(__dirname)", Some("lib/*")),
             ("new Worker(__filename)", Some("lib/index.js")),
@@ -441,8 +485,10 @@ mod tests {
             ),
             ("path.join(__dirname, '..')", None),
             ("path.join(__dirname, name)", None),
+            ("let at = __filename; at = at.slice(5); at + name", None),
             ("path.join(__dirname, 'words.json')", None),
             ("path.join(process.cwd(), 'data')", None),
+            ("path.resolve(__dirname, '/', '../data')", None),
             ("path.join(__dirname, '../node_modules/x')", None),
             // What a bundler follows, or what is not there.
             ("require('./loader')", None),
