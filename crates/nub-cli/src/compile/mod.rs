@@ -509,7 +509,7 @@ fn build(
         layout
     };
     let mut node_flags = node_flags.to_vec();
-    if gate_version >= flags::MIN_DISABLE_WARNING {
+    if flags::has_disable_warning(&gate_version) {
         // A range leaves open which Node a `--smol` program finds.
         let is_known = !opts.smol || smol_requires_exact_target(pin);
         let node = opts.bundle.target_node.filter(|_| is_known);
