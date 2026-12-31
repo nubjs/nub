@@ -31,8 +31,10 @@ jobs:
   report:
     # Preview deploys are noise — a failed branch preview blocks nothing and is
     # visible on the PR. `pending`/`in_progress`/`queued` carry no verdict yet.
+    # Vercel names the environment `Production – <project>` once the repo has more
+    # than one project, so match the start of the name.
     if: >-
-      github.event.deployment.environment == 'Production' &&
+      startsWith(github.event.deployment.environment, 'Production') &&
       (github.event.deployment_status.state == 'failure' ||
        github.event.deployment_status.state == 'error' ||
        github.event.deployment_status.state == 'success')
