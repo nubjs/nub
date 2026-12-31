@@ -114,7 +114,7 @@ fn look(
     own: &BTreeMap<PathBuf, String>,
     scripts: &BTreeSet<PathBuf>,
 ) -> Found {
-    let links = Links::read(own, program.tsconfig);
+    let links = Links::read(own, program.tsconfig, program.flags);
     let mut used: Vec<(&Path, Use)> = Vec::new();
     let mut taken = BTreeSet::new();
     let read = own
@@ -402,7 +402,13 @@ impl Found {
         }
         let without = self.scripts.iter().filter_map(|script| {
             let mut missing = missing(script, &files);
-            missing.retain(|it| !it.file.as_ref().is_some_and(|it| flags.excludes.cover(it)));
+            missing.retain(|it| match (&it.file, script.parent()) {
+                (Some(file), _) => !flags.excludes.cover(file),
+                (None, Some(folder)) => {
+                    package_of(&it.name).is_none_or(|package| !flags.ship_package(folder, package))
+                }
+                (None, None) => true,
+            });
             let guarded = missing.iter().all(|it| it.guarded);
             let names: BTreeSet<_> = missing.into_iter().map(|it| it.name).collect();
             let some = guarded && !names.is_empty();
@@ -590,6 +596,7 @@ mod tests {
             let flags = Flags {
                 included: layout.assets.iter().map(|it| it.source.clone()).collect(),
                 excludes: Excludes::parse(&self.root, &own(exclude)).unwrap(),
+                unbundled: Vec::new(),
             };
             (layout, flags)
         }
@@ -901,6 +908,14 @@ mod tests {
                 "jobs/url.mjs",
                 "import.meta.main; readFile(new URL('../text/b.txt', import.meta.url))",
             ),
+            (
+                "jobs/asks.js",
+                "require('./two'); const at = require.resolve('./steps/one'); require(at);",
+            ),
+            (
+                "jobs/asks.mjs",
+                "import './two.js'; import.meta.resolve('../text/b.txt')",
+            ),
             ("node_modules/dep/index.js", ""),
             ("text/a.txt", "a"),
             ("text/b.txt", "b"),
@@ -943,6 +958,24 @@ mod tests {
             let said = project.says(source, &[], &[]);
             assert!(ships(&said).contains(&"text/b.txt".to_string()), "{said}");
         }
+        for (script, asked) in [
+            ("jobs/asks.js", "jobs/steps/one.js"),
+            ("jobs/asks.mjs", "text/b.txt"),
+        ] {
+            let said = project.says(&format!("fork(join(__dirname, '../{script}'))"), &[], &[]);
+            let ships = ships(&said);
+            assert!(ships.iter().any(|it| it == script), "{said}");
+            assert!(
+                ships.iter().any(|it| asked.starts_with(it.as_str())),
+                "{said}"
+            );
+        }
+        let said = project.says(
+            "console.log(require(join(__dirname, '../jobs/two')))",
+            &[],
+            &[],
+        );
+        assert!(ships(&said).contains(&"jobs/two.js".to_string()), "{said}");
         // Read, and not run.
         let said = project.says("readFile(join(__dirname, '../jobs/mail.js'))", &[], &[]);
         assert_eq!(ships(&said), ["jobs/mail.js"], "{said}");

@@ -239,10 +239,11 @@ pub fn run(mut opts: CompileOptions) -> Result<i32> {
     // behind the slowest step in the pipeline.
     let cwd = std::env::current_dir().context("resolving the current directory")?;
     let layout = assets::plan(entry_dir, &cwd, &opts.include, &opts.exclude)?;
-    opts.bundle.flags = assets::Flags {
+    opts.bundle.flags = std::sync::Arc::new(assets::Flags {
         included: layout.assets.iter().map(|it| it.source.clone()).collect(),
         excludes: assets::Excludes::parse(&cwd, &opts.exclude)?,
-    };
+        unbundled: opts.bundle.unbundled.clone(),
+    });
 
     // The exact target Node must be known BEFORE bundling: it decides which
     // polyfills the preamble carries, and a static import cannot be tree-shaken

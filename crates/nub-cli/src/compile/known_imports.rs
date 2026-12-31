@@ -32,8 +32,8 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use nub_phantom_core::module_syntax::ModuleSyntax;
 use oxc_ast::ast::{
@@ -55,11 +55,12 @@ use rolldown_utils::url::clean_url;
 use string_wizard::{Hires, MagicString, SourceMapOptions};
 
 use super::absent::{owning_package, package_of};
-use super::assets::normalize;
+use super::assets::{Flags, normalize};
 use super::bundle::{
     argument_is_one_static_string, dynamic_import_allowed, is_package_specifier,
     node_classifies_as_commonjs, slash_path, static_specifier,
 };
+use super::own_programs::run_as_files;
 use super::parsed::Parsed;
 
 /// Which calls to follow. See the module comment.
@@ -99,6 +100,7 @@ pub struct KnownImports {
     pub working_dir: PathBuf,
     /// `--external`: looked up where the program runs, so never followed.
     pub external: Vec<String>,
+    pub flags: Arc<Flags>,
     /// What an importer's path is given relative to in an error message.
     pub root: PathBuf,
     /// Nub's own runtime, whose `createRequire` calls name files the payload carries.
@@ -193,6 +195,13 @@ impl Plugin for KnownImports {
         }
         let mut found = self.find(id, args.code);
         self.keep_what_resolves(&ctx, args.id, &mut found).await;
+        // From the entry's folder, `require` finds the files that ship beside the bundle.
+        if Path::new(id).parent() == Some(&self.root) {
+            found.templates.retain(|template| {
+                let files = template.reached.files.values();
+                template.require.is_none() || !run_as_files(files, &self.flags)
+            });
+        }
         if found.templates.is_empty() && found.fixed.is_empty() && found.wrappers.is_empty() {
             return Ok(None);
         }
