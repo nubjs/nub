@@ -456,6 +456,9 @@ impl<'m, 's> Names<'m, 's> {
             },
             Expression::StaticMemberExpression(member) => match member.property.name.as_str() {
                 "href" | "pathname" => placed(of(&member.object), same),
+                // [`super::module_place`] writes these two as the names above.
+                "filename" if self.is_module(&member.object) => self.own("filename"),
+                "path" if self.is_module(&member.object) => self.own("dirname"),
                 name => match member.object.get_inner_expression() {
                     Expression::StaticMemberExpression(meta)
                         if meta.property.name == NITRO_META =>
@@ -618,6 +621,14 @@ impl<'m, 's> Names<'m, 's> {
             _ => None,
         };
         place.map(Known::place).into_iter().collect()
+    }
+
+    /// The `module` that Node gives a CommonJS file.
+    fn is_module(&self, expr: &Expression<'_>) -> bool {
+        let Expression::Identifier(id) = expr.get_inner_expression() else {
+            return false;
+        };
+        self.around.commonjs && id.name == "module" && self.symbol(id).is_none()
     }
 
     /// What a variable can hold.
