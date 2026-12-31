@@ -144,6 +144,7 @@ fn look(
             at: (0, 0),
             exported: None,
             runs: true,
+            shared: None,
         });
         used.extend(named.map(|it| (script.as_path(), it)));
     }
@@ -152,21 +153,29 @@ fn look(
         let export = it.exported.as_ref();
         export.is_none_or(|name| !taken.contains(&(module.to_path_buf(), name.clone())))
     });
-    let written = used.iter().filter(|(_, it)| it.how == How::Written);
-    let written: BTreeSet<Named> = written.map(|(_, it)| it.named.clone()).collect();
+    let written = |by: fn(&Use) -> bool| -> BTreeSet<Named> {
+        let written = used
+            .iter()
+            .filter(|(_, it)| it.how == How::Written && by(it));
+        written.map(|(_, it)| it.named.clone()).collect()
+    };
+    // Writing through a global variable says nothing against a folder that is named without
+    // one: the program can put a file more into what it serves.
+    let (written, all_written) = (written(|it| it.shared.is_none()), written(|_| true));
     let needed: BTreeSet<&PathBuf> = used
         .iter()
         .filter(|(_, it)| it.how == How::Needed)
         .map(|(_, it)| &it.named.path)
         .collect();
     let (project, package) = project(program.entry);
-    let rules = Rules {
+    let rules = |written| Rules {
         entry: program.entry,
         project: &project,
         flags: program.flags,
-        written: &written,
+        written,
         names: program.names,
     };
+    let (rules, rules_of_shared) = (rules(&written), rules(&all_written));
     let is_users = |path: &Path| {
         path.parent().is_some_and(|folder| {
             [
@@ -183,9 +192,16 @@ fn look(
         if !matches!(it.how, How::Needed | How::Spared) {
             continue;
         }
+        let place = it.shared.as_deref();
+        let around = place.filter(|place| place.starts_with(&it.named.path));
         // One that names its own file, for `createRequire` or to start again, is no script by that.
-        let runs = it.runs && it.named.path != **module;
-        match rules.judge(module, &it.named) {
+        let runs = it.runs && it.named.path != **module && place != Some(it.named.path.as_path());
+        let verdict = match (around, place) {
+            (Some(_), _) => Verdict::Ignore,
+            (None, Some(_)) => rules_of_shared.judge(module, &it.named),
+            (None, None) => rules.judge(module, &it.named),
+        };
+        match verdict {
             Verdict::Ship(_) if !needed.contains(&it.named.path) && is_users(&it.named.path) => {
                 found.held.insert(it.named.path.clone(), Held::Optional);
             }
@@ -204,7 +220,10 @@ fn look(
                 if runs && program.flags.include(path) && is_module_extension(path) {
                     found.scripts.insert(path.clone());
                 }
-                if found.search.is_none() && it.computed && is_in(&it.named, module) {
+                if found.search.is_none()
+                    && it.computed
+                    && is_in(&it.named, around.unwrap_or(*module))
+                {
                     let (start, end) = it.at;
                     let source = &own[*module];
                     found.search = Some(Search {
@@ -217,7 +236,11 @@ fn look(
         }
     }
     let shipped = found.files();
-    found.held.retain(|path, _| !shipped.contains(path));
+    let ships = |path: &PathBuf| {
+        let mut whole = found.ship.iter().filter(|it| it.named.pattern.is_none());
+        shipped.contains(path) || whole.any(|it| it.named.path == *path)
+    };
+    found.held.retain(|path, _| !ships(path));
     found.packages.clone_from(&program.shipped);
     let oclif = program.shipped.contains("@oclif/core");
     found.commands = oclif.then(|| commands(program)).flatten();
@@ -736,9 +759,10 @@ mod tests {
         for (source, shown) in [
             // As Nitro writes it, with a list that isn't in the module.
             (
-                "const dir = dirname(fileURLToPath(globalThis._importMeta_.url));\n\
+                "globalThis._importMeta_={url:import.meta.url};\n\
+                 const dir = dirname(fileURLToPath(globalThis._importMeta_.url));\n\
                  const read = (id) => readFile(resolve(dir, assets[id].path));",
-                Some((2, "resolve(dir, assets[id].path)")),
+                Some((3, "resolve(dir, assets[id].path)")),
             ),
             // As Astro's Node adapter does: up from the module to a folder it knows.
             (
@@ -1267,7 +1291,6 @@ mod tests {
 
     #[test]
     fn a_path_is_followed_to_the_modules_that_import_it() {
-        let nitro = "globalThis._importMeta_={url:import.meta.url,env:process.env};";
         let dir = "export const dir = dirname(fileURLToPath(import.meta.url));";
         for (paths, uses, shipped) in [
             // As SvelteKit's Node adapter writes it.
@@ -1276,12 +1299,93 @@ mod tests {
                 "import { dir, base } from '../lib/paths.mjs'; serve(`${dir}/client${base}`)",
                 "lib/client",
             ),
-            // As Nitro does.
+            // As Nitro 2 does, and Nitro 3.
             (
-                nitro.to_string(),
+                "globalThis._importMeta_={url:import.meta.url,env:process.env};".to_string(),
                 "const assets = { a: { path: './client/a.txt' } };\n\
                  readFile(resolve(dirname(fileURLToPath(globalThis._importMeta_.url)), assets[id].path))",
                 "lib/client/a.txt",
+            ),
+            (
+                "globalThis.__nitro_main__ = import.meta.url;".to_string(),
+                "const assets = { a: { type: 'text/plain', path: './client/a.txt' } };\n\
+                 const file = assets[id], main = globalThis.__nitro_main__;\n\
+                 readFile(main ? resolve(dirname(fileURLToPath(main)), file.path) : file.path)",
+                "lib/client/a.txt",
+            ),
+            // By the name alone, and from an object that has one of its own.
+            (
+                "global.root = import.meta.dirname;".to_string(),
+                "serve(join(root, 'client'))",
+                "lib/client",
+            ),
+            (
+                "const at = { root: import.meta.dirname }; global.app = at;".to_string(),
+                "serve(join(global.app.root, 'client'))",
+                "lib/client",
+            ),
+            (
+                "globalThis.root = join(import.meta.dirname, '..');".to_string(),
+                "readFile(join(root, `lib/client/${name}.txt`))",
+                "lib/client",
+            ),
+            // A variable of that name is another one, and a computed name can be any.
+            (
+                "globalThis.root = import.meta.dirname;".to_string(),
+                "const root = homedir(); serve(join(root, 'client'))",
+                "",
+            ),
+            (
+                "globalThis.root = import.meta.dirname;".to_string(),
+                "serve(join(globalThis[name], 'client'))",
+                "",
+            ),
+            // The folder of the module that sets it holds code, as the module's own does.
+            (
+                "globalThis.root = import.meta.dirname;".to_string(),
+                "readFile(join(root, name)); serve(root)",
+                "",
+            ),
+            (
+                "globalThis.here = new URL('.', import.meta.url);".to_string(),
+                "readFile(new URL('client/a.txt', here))",
+                "lib/client/a.txt",
+            ),
+            // Only as high as it says.
+            (
+                "globalThis.root = import.meta.dirname;\n\
+                 while (up) globalThis.root = dirname(globalThis.root);"
+                    .to_string(),
+                "serve(join(globalThis.root, 'lib/client'))",
+                "",
+            ),
+            // A second copy of a module would have a state of its own.
+            (
+                "globalThis.root = import.meta.dirname;".to_string(),
+                "try { require(join(root, 'paths.mjs')) } catch {}",
+                "",
+            ),
+            (
+                "globalThis.main = import.meta.url;".to_string(),
+                "const load = createRequire(globalThis.main)",
+                "",
+            ),
+            // What the program writes to stays out, unless it is named without the global.
+            (
+                "globalThis.root = import.meta.dirname;".to_string(),
+                "serve(join(root, 'client')); writeFile(join(root, 'client', name), x)",
+                "",
+            ),
+            (
+                "globalThis.root = import.meta.dirname; serve(join(import.meta.dirname, 'client'));"
+                    .to_string(),
+                "serve(join(root, 'client')); writeFile(join(root, 'client', name), x)",
+                "lib/client",
+            ),
+            (
+                "globalThis.data = join(import.meta.dirname, 'client');".to_string(),
+                "serve(globalThis.data); writeFile(join(globalThis.data, name), x)",
+                "lib/client",
             ),
             (
                 dir.to_string(),
@@ -1347,6 +1451,30 @@ mod tests {
         let modules = ["lib/index.ts", "lib/paths.ts", "src/main.mjs"];
         let found = project.found(&modules, &Flags::default());
         assert_eq!(found.files().len(), 1);
+    }
+
+    /// Nitro compresses its public files when it builds, and picks one for each request.
+    #[test]
+    fn the_compressed_copies_of_a_listed_file_ship_with_it() {
+        let project = Project::new(&[
+            ("public/a.js", "x"),
+            ("public/a.js.br", "x"),
+            ("public/a.js.gz", "x"),
+            ("public/other.js", "x"),
+            (
+                "src/main.mjs",
+                "const files = { '/a.js': { path: '../public/a.js' } };\n\
+                 const file = files[id];\n\
+                 const name = file.path + (encoding ? ENDINGS[encoding] : '');\n\
+                 readFile(resolve(import.meta.dirname, name))",
+            ),
+        ]);
+        let found = project.found(&["src/main.mjs"], &Flags::default());
+        let expected = ["public/a.js", "public/a.js.br", "public/a.js.gz"];
+        assert_eq!(
+            found.files(),
+            expected.map(|name| project.path(name)).into()
+        );
     }
 
     /// What a framework builds is a package of its own, in the project's.
