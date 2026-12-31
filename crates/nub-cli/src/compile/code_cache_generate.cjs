@@ -17,7 +17,11 @@ for (const [name, source] of files) {
   v8.setFlagsFromString("--no-lazy");
   let module;
   try {
-    module = new vm.SourceTextModule(source, { identifier: `file:///${name}` });
+    // A property's name is one flat string. The template literal alone gives a pair of
+    // strings, and V8 writes the pair into the cache unless a garbage collection has
+    // replaced it by then, so the size of a cache would depend on when one happens.
+    const [identifier] = Object.keys({ [`file:///${name}`]: 0 });
+    module = new vm.SourceTextModule(source, { identifier });
   } catch (error) {
     // A package shipped as installed brings its own test fixtures, some of them broken
     // on purpose. Nothing that runs loads one, so only it goes without.

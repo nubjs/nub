@@ -18,12 +18,12 @@ const compress = (pack) => zstdCompressSync(pack, { params: { [constants.ZSTD_c_
 
 // Stdin is a file because that is what the build gives the generator (code_cache.rs).
 // spawnSync's `input` also hangs intermittently on macOS, the child blocked reading stdin.
-function generate(root, files) {
+function generate(root, files, flags = []) {
   const sources = path.join(root, "sources.json");
   fs.writeFileSync(sources, JSON.stringify(files));
   const stdin = fs.openSync(sources, "r");
   try {
-    return spawnSync(process.execPath, ["--predictable", "--experimental-vm-modules", generator], {
+    return spawnSync(process.execPath, ["--predictable", "--experimental-vm-modules", ...flags, generator], {
       stdio: [stdin, "pipe", "pipe"], env, maxBuffer: 20 * 1024 * 1024,
     });
   } finally {
@@ -225,4 +225,27 @@ test("identical sources produce identical packs in separate build processes", { 
   });
   assert.deepEqual(builds[0], builds[1]);
   assert.deepEqual(builds[1], builds[2]);
+});
+
+test("a garbage collection during the build does not change a cache", { skip: !supported }, (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nub-code-cache-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  // One for every other file, between compiling it and taking its cache.
+  const collect = path.join(root, "collect.cjs");
+  fs.writeFileSync(collect, `
+    const { prototype } = require("node:vm").SourceTextModule, { createCachedData } = prototype;
+    let taken = 0;
+    prototype.createCachedData = function () {
+      if (taken++ % 2) gc({ type: "minor" });
+      return createCachedData.call(this);
+    };
+  `);
+  // Files that differ in one digit have caches of one size. V8 has a shorter form for 0.
+  const files = [1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => [`file${n}.mjs`, `export const value = ${n};`]);
+  const result = generate(root, files, ["--expose-gc", "--require", collect]);
+  assert.equal(result.status, 0, result.stderr.toString());
+  const pack = result.stdout;
+  const { entries } = JSON.parse(pack.subarray(4, 4 + pack.readUInt32LE(0)));
+  const sizes = entries.map(([, , length]) => length);
+  assert.deepEqual(sizes, files.map(() => sizes[0]));
 });
