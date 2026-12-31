@@ -1983,9 +1983,9 @@ pub enum Placed {
 }
 
 /// Asks what the packages in a bundle need as soon as its modules are known. The bundler
-/// has only half of its work done then, since it minifies last. So a bundle that has to be
-/// made again without some package stops there, and the packages beside one that goes on are
-/// placed in the meantime.
+/// still has to finish its chunks then, and to minify them under `--minify`. So a bundle
+/// that has to be made again without some package stops there, and the packages beside one
+/// that goes on are placed in the meantime.
 pub struct Early {
     addons: Arc<NativeAddons>,
     entry: PathBuf,

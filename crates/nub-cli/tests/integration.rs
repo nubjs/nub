@@ -1263,12 +1263,7 @@ fn a_single_executable_reports_an_uncaught_error_where_it_was_thrown() {
     };
 
     let summary = compile(
-        &[
-            "--sourcemap",
-            "--no-minify",
-            "--target",
-            &runtime.node_target,
-        ],
+        &["--sourcemap", "--target", &runtime.node_target],
         &artifact,
     );
     if !summary.contains("a single-executable application") {
@@ -1305,26 +1300,10 @@ fn a_single_executable_reports_an_uncaught_error_where_it_was_thrown() {
     // The inline map rides inside the chunk, so it is read out of the executable.
     let bytes = std::fs::read(&artifact).expect("read the artifact");
     let text = String::from_utf8_lossy(&bytes);
-    let regions: Vec<&str> = text
-        .lines()
-        .filter_map(|line| line.trim_start().strip_prefix("//#region "))
-        .collect();
-    for name in [
-        "runtime/compile-record.mjs",
-        "node_modules/dup@1.0.0/index.mjs",
-        "node_modules/dup@2.0.0/index.mjs",
-        "node_modules/@scope/solo/lib/index.mjs",
-    ] {
-        assert!(
-            regions.contains(&name),
-            "the chunk should head that module with `//#region {name}`: {regions:?}"
-        );
-    }
     assert_no_machine_path("the executable", &text);
-    let in_store = format!("{store_name}/v1/");
     assert!(
-        !regions.iter().any(|id| id.contains(&in_store)),
-        "a region reaches the store by a relative path: {regions:?}"
+        !text.contains("//#region "),
+        "the bundler names a module by its path"
     );
     let marker = b"sourceMappingURL=data:application/json;charset=utf-8;base64,";
     let start = bytes
@@ -3691,6 +3670,81 @@ fn a_compiled_program_can_read_the_names_of_parameters() {
         let case = format!("{entry} {flags:?}");
         assert_compiled_in(&unique_test_cache(), &case, &files, entry, flags, expected);
     }
+}
+
+/// Node shows the line that threw, and Node 26 also takes the text of a failed `assert` from
+/// it: from the column of the call it reads on until the call is complete. In code on one long
+/// line, the first is the whole program and the second reads past the end of the call.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compiled_program_shows_the_line_that_failed() {
+    let runtime = compile_test_runtime();
+    let work = unique_test_cache();
+    let source = "import assert from \"node:assert\";\n\
+        const orders = process.argv.slice(2);\n\
+        try {\n  assert(orders.length > 0 && orders[0] !== \"none\");\n} catch (error) {\n  \
+        console.log(error.message);\n}\n\
+        function load(id) {\n  if (id !== \"a1\") throw new RangeError(\"no such order\");\n  \
+        return id;\n}\n\
+        console.log(load(orders[0]), /\\u{1f600}|\\x41/u);\n";
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::write(work.join("app.mjs"), source).unwrap();
+    let artifact = work.join(format!("artifact{}", std::env::consts::EXE_SUFFIX));
+    let run = |mut command: Command, path: &std::ffi::OsStr| {
+        command
+            .env("PATH", path)
+            .env("XDG_CACHE_HOME", work.join("run-cache"))
+            .current_dir(&work);
+        let ran =
+            run_compiled_artifact_command_with_timeout(command, std::time::Duration::from_secs(10));
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).replace("\r\n", "\n");
+        (text(&ran.stdout), text(&ran.stderr))
+    };
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let mut nodes = vec![(runtime.node_target.clone(), path.clone())];
+    if let Some(dir) = std::env::var_os("TEST_NODE_BIN_26_5_0") {
+        let dirs = std::iter::once(PathBuf::from(dir)).chain(std::env::split_paths(&path));
+        nodes.push(("26.5.0".to_string(), std::env::join_paths(dirs).unwrap()));
+    }
+    for (version, path) in &nodes {
+        let mut node = scratch::command("node");
+        node.arg("app.mjs");
+        let (message, _) = run(node, path);
+        assert!(message.contains("assert(orders.length > 0"), "{message}");
+        for (flags, whole_lines) in [(&[][..], true), (&["--minify"], false)] {
+            let compiled = scratch::nub()
+                .args(["compile", "--smol", "--target", version, "--out"])
+                .arg(&artifact)
+                .args(flags)
+                .arg("app.mjs")
+                .current_dir(&work)
+                .env("PATH", path)
+                .env("XDG_CACHE_HOME", work.join("cache"))
+                .env("__NUB_LAUNCHER_TEMPLATE", &runtime.launcher)
+                .output()
+                .expect("spawn nub compile");
+            assert!(
+                compiled.status.success(),
+                "{version} {flags:?}: {}",
+                String::from_utf8_lossy(&compiled.stderr)
+            );
+            let (said, errors) = run(scratch::command(&artifact), path);
+            let shown = errors.lines().find(|line| line.contains("no such order"));
+            assert_eq!(
+                shown.map(str::trim)
+                    == Some("if (id !== \"a1\") throw new RangeError(\"no such order\");"),
+                whole_lines,
+                "{version} {flags:?}: {errors}"
+            );
+            // Before Node 26, `--enable-source-maps` takes the code out of the message of a
+            // failed `assert`, and Nub sets it.
+            let major: u32 = version.split('.').next().unwrap().parse().unwrap();
+            if major >= 26 {
+                assert_eq!(said == message, whole_lines, "{version} {flags:?}: {said}");
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&work);
 }
 
 /// `--no-keep-names` shortens every name, in the program and in a package that is bundled for

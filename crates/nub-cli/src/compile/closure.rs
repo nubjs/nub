@@ -45,10 +45,7 @@ use rolldown::plugin::{
     SharedLoadPluginContext,
 };
 use rolldown::{BundlerBuilder, BundlerOptions, InputItem};
-use rolldown_common::{
-    AttachDebugInfo, ExperimentalOptions, IsExternal, ModuleType, Output, OutputFormat, Platform,
-    RawCompressOptions, RawMinifyOptions, ResolveOptions,
-};
+use rolldown_common::{IsExternal, ModuleType, Output, OutputFormat, Platform, ResolveOptions};
 use rolldown_error::{BuildDiagnostic, DiagnosticOptions, EventKind};
 
 use super::native_layout::IslandFile;
@@ -70,8 +67,7 @@ pub struct Uses {
 /// How the chunks are written, from the build's own flags.
 #[derive(Default, Clone)]
 pub struct Shape {
-    pub minify: bool,
-    pub keep_names: bool,
+    pub code: super::bundle::CodeForm,
     /// The oldest Node the artifact runs on.
     pub target_node: Option<(u64, u64, u64)>,
     /// The `exports` conditions the program resolves with.
@@ -333,7 +329,7 @@ fn build(
         failure: Mutex::default(),
     });
     let scan = Arc::clone(&entries);
-    let options = BundlerOptions {
+    let mut options = BundlerOptions {
         input: Some(
             plan.iter()
                 .map(|entry| InputItem {
@@ -369,19 +365,6 @@ fn build(
             )
             .into(),
         ),
-        minify: Some(if shape.minify {
-            super::bundle::minified(shape.keep_names, RawCompressOptions::default())
-        } else {
-            RawMinifyOptions::Bool(false)
-        }),
-        keep_names: Some(shape.keep_names),
-        // Unminified, each module would be headed by a `//#region` comment naming it
-        // relative to this process, through the store on this machine. Nothing reads
-        // them in a chunk that ships third-party code.
-        experimental: Some(ExperimentalOptions {
-            attach_debug_info: Some(AttachDebugInfo::None),
-            ..Default::default()
-        }),
         external: Some(IsExternal::Fn(Some(Arc::new(
             move |specifier: &str, importer: Option<&str>, _resolved: bool| {
                 // Never an entry's own specifier: its chunk is written into a stub
@@ -406,6 +389,7 @@ fn build(
         }),
         ..Default::default()
     };
+    shape.code.apply(&mut options);
     let main_file = super::main_file::MainFile::new(None, shape.target_node);
     let places = super::module_place::ModulePlace {
         loads: Arc::clone(&main_file.loads),

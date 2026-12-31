@@ -102,14 +102,27 @@ error  no Node version could be inferred for this project.
   version must be intentional and reproducible.)
 ```
 
-## `--no-minify`
+## `--minify`
 
-Minification is on by default. Turn it off to keep the bundle readable for debugging.
+Shorten the program's code, for a smaller file:
 
 ```bash
-nub compile app.ts               # minified
-nub compile app.ts --no-minify   # readable bundle
+nub compile app.ts --minify
 ```
+
+By default, code keeps its lines and names, so an error shows the line that threw:
+
+```console
+file:///home/me/.cache/nub/compile-app/eb4cee8dcba26d55/main.mjs:8900
+	if (!order) throw new Error(`no such order: ${id}`);
+	                  ^
+
+Error: no such order: 2
+```
+
+Minified code is one long line, and Node prints all of it. `--no-minify` is the default, and the last of the two flags counts.
+
+Comments are left out either way, except licenses.
 
 ## `--no-keep-names`
 
@@ -120,18 +133,18 @@ class UserService {}
 console.log(UserService.name); // "UserService"
 
 const signup = (db, mailer) => {};
-console.log(signup.toString()); // "(db,mailer)=>{}"
+console.log(signup.toString()); // "(db, mailer) => {}"
 ```
 
-If nothing reads a name, shorten them for a smaller file:
+`--minify` keeps them too. If nothing reads a name, shorten them for an even smaller file:
 
 ```bash
-nub compile app.ts --no-keep-names
+nub compile app.ts --no-keep-names   # implies --minify
 ```
 
 ## `--sourcemap`
 
-A compiled binary runs bundled, minified code, so a stack trace points at a column in one long line. Compiled binaries carry no source map unless you ask for one — a map is source, and a binary is something you ship. Turn it on and the embedded Node consumes it, so traces name your original TypeScript:
+A compiled binary runs bundled code, so a stack trace names lines of the bundle. Compiled binaries carry no source map unless you ask for one — a map is source, and a binary is something you ship. Turn it on and the embedded Node consumes it, so traces name your original TypeScript:
 
 ```console
 $ ./app
@@ -867,8 +880,6 @@ Two categories exist: `console` removes every `console.*()` call, `debugger` eve
 
 A dropped call is not evaluated, so whatever you passed to it goes too — `console.log(buildReport())` takes `buildReport()` with it. Where a call's result is read, the call becomes `undefined`, which is what `console.log` returned anyway.
 
-Dropping rides the minifier, which is on by default. Asking for it alongside `--no-minify` is refused rather than quietly leaving every call in place.
-
 ### `--no-treeshake`
 
 Unreachable code is dropped by default. Turn tree-shaking off when a dependency claims to be side-effect-free and is not, so its module-level work survives:
@@ -977,7 +988,7 @@ With several platforms there is one report for each, such as `report-linux-x64.j
 
 The report is JSON in [esbuild's metafile schema](https://esbuild.github.io/api/#metafile), so it opens in the tools already written for that format — esbuild's own `analyzeMetafile`, esbuild-visualizer, bundle-buddy. It has two keys: `inputs`, every module the bundler read with its source length, module format and imports; and `outputs`, every file the bundler emitted with its size and how many bytes each input contributed to it.
 
-The per-input counts are measured before minification while an output's own `bytes` is the file after it, so with minification on the parts sum higher than the whole. Rank inputs against each other with them; do not expect them to account for the final size. They line up under `--no-minify`, unless the output carries an inline source map — that map counts toward the file and belongs to no input, and it is usually larger than the code it describes.
+The per-input counts are measured before minification while an output's own `bytes` is the file after it, so with `--minify` the parts sum higher than the whole. Rank inputs against each other with them; do not expect them to account for the final size. They line up without `--minify`, unless the output carries an inline source map — that map counts toward the file and belongs to no input, and it is usually larger than the code it describes.
 
 The report covers the bundled JavaScript and nothing else. It says nothing about the embedded Node runtime — usually the largest part of the binary, and what `--smol` leaves out — nor about files added with `--include`, nor about native addons carried unbundled.
 

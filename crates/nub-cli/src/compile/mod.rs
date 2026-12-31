@@ -40,6 +40,7 @@ mod assets;
 pub mod bundle;
 mod closure;
 mod code_cache;
+mod dropped;
 mod entry_script;
 mod external;
 mod handed_require;
