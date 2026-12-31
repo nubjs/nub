@@ -3325,6 +3325,62 @@ fn a_compiled_program_loads_the_file_main_names() {
     }
 }
 
+/// `dep` is in the program's own bundle, and then in that of the files `host` ships with.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compiled_program_gets_from_a_required_es_module_what_node_gives() {
+    let files = [
+        (
+            "node_modules/dep/named.mjs",
+            "export const name = 'named';\n",
+        ),
+        (
+            "node_modules/dep/standard.mjs",
+            "export default 'standard';\nexport const name = 'named';\n",
+        ),
+        (
+            "node_modules/dep/marked.mjs",
+            "export default 'standard';\nexport const __esModule = 'its own';\n",
+        ),
+        (
+            "node_modules/dep/whole.mjs",
+            "const whole = 'whole';\nexport { whole as 'module.exports' };\n",
+        ),
+        (
+            "node_modules/dep/index.js",
+            "const named = require('./named.mjs');\nconst standard = require('./standard.mjs');\n\
+             module.exports = [\n  named.name, named.__esModule,\n  \
+             standard.name, standard.__esModule, standard === require('./standard.mjs'),\n  \
+             require('./marked.mjs').__esModule, require('./whole.mjs'),\n];\n",
+        ),
+        ("node_modules/dep/package.json", r#"{"name":"dep"}"#),
+        (
+            "node_modules/host/package.json",
+            r#"{"name":"host","version":"1.0.0","dependencies":{"dep":"*"}}"#,
+        ),
+        (
+            "node_modules/host/index.js",
+            "module.exports = require('dep');\n",
+        ),
+        (
+            "app.cjs",
+            "console.log(require('host').map(String).join());\n",
+        ),
+    ];
+    for (case, flags) in [
+        ("every package bundled", &[][..]),
+        ("one package as files", &["--unbundled", "host"]),
+    ] {
+        assert_compiled_prints_what_node_prints(
+            case,
+            &files,
+            "app.cjs",
+            flags,
+            "named,undefined,named,true,true,its own,whole",
+        );
+    }
+}
+
 /// `langs` looks its files up by a name it builds, so the bundler can't follow it and the
 /// package has to ship as files. `views` builds a name that says nothing about whose file it
 /// is, and stays in the bundle. `umd` names its file, to a `require` it is handed.
