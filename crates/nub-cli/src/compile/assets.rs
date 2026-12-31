@@ -167,8 +167,8 @@ impl Flags {
             let Some(package) = super::own_shipment::installed(&folder, &name) else {
                 return false;
             };
-            let manifest = package.join("package.json");
-            if !self.include(&manifest) {
+            let manifest = resolve_parent(&package.join("package.json"));
+            if !self.included.contains(&manifest) || !self.has_more_beside(&manifest) {
                 return false;
             }
             if seen.insert(package.clone()) {
@@ -179,6 +179,14 @@ impl Flags {
             }
         }
         true
+    }
+
+    /// A `package.json` can ship alone, for the version in it.
+    fn has_more_beside(&self, manifest: &Path) -> bool {
+        let folder = manifest.parent().unwrap_or(manifest);
+        let inside = self.included.range(folder.to_path_buf()..);
+        let mut inside = inside.take_while(|file| file.starts_with(folder));
+        inside.any(|file| file != manifest)
     }
 
     /// Whether a flag says what happens with `path`, or with something in it.

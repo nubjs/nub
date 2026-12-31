@@ -393,6 +393,14 @@ pub fn installed(folder: &Path, name: &str) -> Option<PathBuf> {
     packages.find(|package| package.is_dir())
 }
 
+/// The file that `require(name)` finds from `folder`.
+pub fn beside(folder: &Path, name: &str) -> Option<PathBuf> {
+    let path = normalize(&folder.join(name));
+    let with = |ending: &&str| PathBuf::from(format!("{}{ending}", path.display()));
+    let mut files = ["", ".js", ".json", ".node", "/index.js"].iter().map(with);
+    files.find(|path| path.is_file())
+}
+
 /// What the script `file` imports by a name that is in it.
 pub fn imports(file: &Path, source: &str) -> Vec<Import> {
     let Some(dir) = file.parent() else {
@@ -402,10 +410,7 @@ pub fn imports(file: &Path, source: &str) -> Vec<Import> {
     all.filter_map(|it| {
         let (file, is_there) = match classify(&it.spec) {
             SpecKind::Relative => {
-                let path = normalize(&dir.join(&it.spec));
-                let with = |ending: &&str| PathBuf::from(format!("{}{ending}", path.display()));
-                let mut files = ["", ".js", ".json", ".node", "/index.js"].iter().map(with);
-                let file = files.find(|path| path.is_file());
+                let file = beside(dir, &it.spec);
                 (file.clone(), file.is_some())
             }
             SpecKind::Bare(_) if is_builtin(&it.spec) => return None,

@@ -23,6 +23,7 @@ use nub_core::compile::NameRules;
 use rayon::prelude::*;
 
 use super::absent::package_of;
+use super::as_written;
 use super::assets::Flags;
 use super::bundle::{is_module_extension, line_col, slash_path, snippet};
 use super::known_imports::is_a_test;
@@ -570,6 +571,16 @@ impl Found {
                 some_of(twice.collect())
             ));
         }
+        let unloadable = self.scripts.iter().filter(|it| !as_written::runs(it));
+        let unloadable: Vec<String> = unloadable.map(|it| shown(it)).collect();
+        if !unloadable.is_empty() {
+            notes.push(format!(
+                "note: these scripts run as the files they are, and Node can't load them like \
+                 that: {}\n  They have TypeScript to compile, or import a file that isn't code. A \
+                 script that `fork` or `new Worker` starts right there is bundled instead",
+                some_of(unloadable)
+            ));
+        }
         for (path, why) in &self.held {
             if !flags.settle(path) {
                 notes.push(held(path, why, shown));
@@ -1071,6 +1082,7 @@ mod tests {
                 "import './two.js'; import.meta.resolve('../text/b.txt')",
             ),
             ("node_modules/dep/index.js", ""),
+            ("jobs/typed.mts", "enum Kind { A }"),
             ("text/a.txt", "a"),
             ("text/b.txt", "b"),
         ]);
@@ -1158,6 +1170,12 @@ mod tests {
         let without =
             "import there: jobs/needs.js (dep, no)\n  To add the packages: --unbundled dep";
         assert!(said.ends_with(without), "{said}");
+        for (source, runs) in [("new Pool", true), ("readFile", false)] {
+            let source = format!("{source}(join(__dirname, '../jobs/typed.mts'))");
+            let said = project.says(&source, &[], &[]);
+            let unloadable = "Node can't load them like that: jobs/typed.mts\n";
+            assert_eq!(said.contains(unloadable), runs, "{said}");
+        }
         // Read, and not run.
         let said = project.says("readFile(join(__dirname, '../jobs/mail.js'))", &[], &[]);
         assert_eq!(ships(&said), ["jobs/mail.js"], "{said}");
