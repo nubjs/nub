@@ -236,14 +236,14 @@ Code written for Node starts `process.execPath` to run Node. Rollup asks it for 
 | `-e` or `-p` with source that calls something or reads `process.`, or `--v8-options` | the underlying Node |
 | a JavaScript or TypeScript file, by its ending | the underlying Node |
 | a path to a file with a Node shebang, or to `name` where `name.js` is there | the underlying Node |
-| the program's own path from `process.argv[1]`, then any arguments | the program, with those arguments |
+| the program's own path, then any arguments | the program, with those arguments |
 | anything else | the program, with every argument |
 
 Node's own options may come first in the first four, with their values. A path is absolute or starts with `./` or `../`, and `options.cwd` is where a relative one begins. A bare `-p 3000`, a word like `build` and an option Node does not have stay the program's, because a program may take them itself, and a file with that name changes nothing. `--input-type` makes any source after `-e` Node's.
 
 Such a call gets the program's path in place of `process.argv0`, which is the name as it was typed and finds nothing from another folder. That name can be `node`, so a call whose arguments are the program's own is left as it is.
 
-The path of a script alone means Node, also when the program was given that path as an argument, and a program starts itself with `process.argv[1]` first, as it does under Node.
+The path of a script alone means Node, also when the program was given that path as an argument, and a program starts itself with its own path first, as it does under Node. That is `process.argv[1]`, or what its file gives as its own location.
 
 With `shell: true` the arguments still come as a list and are read in the same way, and the paths put in are quoted if they need it. A command line in one string, as `exec` takes it, is not read. A limit on how often a program can start itself was not used: it would refuse a daemon that restarts itself, after months, on a start like any other.
 
@@ -257,13 +257,15 @@ A child process of a compiled program is Node, although `process.execPath` names
 
 **A launcher artifact** has the underlying Node as a file. A fork uses it when `options.execPath` is omitted, falsy or the program's own path. Any other `execPath` remains authoritative.
 
-**A `--smol` program that runs from memory** has that file too, but no entry to give it. When a program forks `process.argv[1]`, as `cluster` does, the child gets the `-e` script this process was started with.
+**A `--smol` program that runs from memory** has that file too, but no entry to give it. When a program starts its own file, as `cluster` does, the child gets the `-e` script this process was started with.
 
 **A single executable** is its own Node, and Node gives it no way to run anything else: it drops the script from the command line and reads no flags there. So the program starts its own file again, with a note in the environment that says what the child is. The child's loader takes the note out before anything else runs. Then it runs the script, evaluates the source, or starts the program. Node's flags travel in `NODE_OPTIONS`, and V8's, which `NODE_OPTIONS` refuses, are set by the loader. `process.argv`, `process.execArgv` and `NODE_OPTIONS` read as they do under Node.
 
 A script that runs this way can start `process.execPath` through a shell, which carries no note. That child finds only a mark it inherited, and reads its arguments by the rule for [[compile-architecture#Process identity]]. It does so if the command is the program's path. A command by the program's name is the program.
 
 In a single executable the functions are replaced when the program first asks for `child_process` or `cluster`, because loading them costs almost two milliseconds. Two things stay different there. An option that Node takes only on its command line, like `--test`, has no effect in a child. A preload from `NODE_OPTIONS` that loads `cluster` before the program does leaves it with Node's own `fork`.
+
+A module gives the chunk that holds it as its location, or the place its source has among the files that ship. The first can't always be started, since a script's chunk needs what its wrapper installs, and nothing is at the second. So the build [[crates/nub-cli/src/compile/bundle.rs#own_files|lists]] what each of the program's scripts can call its own file, with the file that starts it, and `spawn`, `fork`, `cluster` and `Worker` start that one. Only the names on the list count, and only as absolute paths, because a word may be the program's own argument. To take any path in the program's folder for the program would start it without end, where a file is missing.
 
 In a launcher artifact each fork prepends the canonical private bootstrap exactly once. Missing or falsy `execArgv` otherwise inherits the parent's actual Node flags; an explicit `execArgv` array retains its authored relative order after the bootstrap. The requested module must still exist at a runtime path because bundling does not preserve its source-tree path.
 

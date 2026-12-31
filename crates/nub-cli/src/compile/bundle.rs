@@ -282,6 +282,8 @@ pub struct BundleResult {
     /// bundled implementation chunk.  Compile writes a tiny public wrapper for
     /// each pair after it knows whether a runtime resolve hook is needed.
     pub worker_roots: Vec<WorkerRoot>,
+    /// See [`own_files`].
+    pub own_files: OwnFiles,
     /// Whether an application module (or native island) can name `Worker`, so the
     /// artifact needs the preamble-only chunk [`bundle_worker_scope`] builds.
     pub uses_worker: bool,
@@ -497,6 +499,50 @@ pub fn configure_bootstrap_worker_scope(bootstrap: &[u8], traced: &[String]) -> 
         filled = filled.replacen(needle, value, 1);
     }
     Ok(filled.into_bytes())
+}
+
+/// Name the file that starts the program in the bootstrap, and what leads to it. `own` has the
+/// names that the bundler gives, and `place` those they have in the payload.
+pub fn configure_bootstrap_own_files(
+    bootstrap: &[u8],
+    program: &str,
+    entry: &str,
+    own: &OwnFiles,
+    place: impl Fn(&str) -> String,
+) -> Result<Vec<u8>> {
+    let mut placed = BTreeMap::new();
+    for (name, start) in own {
+        let start = start.as_deref().map(|start| match start == entry {
+            true => program.to_string(),
+            false => place(start),
+        });
+        placed.insert(normal(&place(name)), start);
+    }
+    let text = std::str::from_utf8(bootstrap).context("the compile bootstrap is not utf-8")?;
+    let mut filled = text.to_string();
+    for (needle, value) in [
+        ("const programFile = \"\";", serde_json::to_string(program)?),
+        ("const ownFiles = {};", serde_json::to_string(&placed)?),
+    ] {
+        if filled.matches(needle).count() != 1 {
+            bail!("the compile bootstrap no longer declares `{needle}`");
+        }
+        let (declaration, _) = needle.split_once(" = ").expect("a declaration");
+        filled = filled.replacen(needle, &format!("{declaration} = {value};"), 1);
+    }
+    Ok(filled.into_bytes())
+}
+
+/// A `/`-separated path without `..`, as far as it stays below where it starts.
+fn normal(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            ".." if parts.last().is_some_and(|it| *it != "..") => drop(parts.pop()),
+            _ => parts.push(part),
+        }
+    }
+    parts.join("/")
 }
 
 /// Give the bootstrap Node's options that take a value. It reads the command line of a
@@ -1404,6 +1450,7 @@ fn bundle_once(
         }
     }
 
+    let own_files = own_files(&output.assets, &prelude, &new_urls, &mirror, &entry);
     Ok(Bundled::Done(Box::new(BundleResult {
         entry,
         files,
@@ -1424,6 +1471,7 @@ fn bundle_once(
         external_imports,
         shipped_sources,
         worker_roots: new_urls.worker_roots(),
+        own_files,
         uses_worker: prelude.app_uses_worker.load(AtomicOrdering::Relaxed),
         deprecations: Arc::clone(&prelude.deprecations),
         opens_its_own_path: output.assets.iter().any(|asset| match asset {
@@ -1439,6 +1487,65 @@ fn bundle_once(
         }),
         metafile,
     })))
+}
+
+/// For each name that the program or a script it carries can have for its own file, the file
+/// that starts it, or `None` in a chunk that several of them share.
+pub type OwnFiles = BTreeMap<String, Option<String>>;
+
+/// `__filename` and `import.meta.url` name the chunk a module is in, or the place its source
+/// has among the shipped files. The one is not always a file that Node can start, and the
+/// other is never there. `compile-bootstrap.cjs` starts what this leads to instead.
+fn own_files(
+    outputs: &[Output],
+    prelude: &CompilePreamble,
+    new_urls: &NewUrlAssets,
+    mirror: &ModuleMirror,
+    entry: &str,
+) -> OwnFiles {
+    let workers = new_urls.workers.lock().expect("no plugin panics");
+    let roots = prelude.roots.lock().expect("no plugin panics");
+    let program = roots.get(COMPILE_ROOT_ID).map(|source| (source, entry));
+    let scripts = workers.iter().map(|(name, it)| (&it.source, name.as_str()));
+    let started: Vec<(&PathBuf, &str)> = program.into_iter().chain(scripts).collect();
+
+    let mut own = OwnFiles::new();
+    for (source, start) in &started {
+        own.insert(start.to_string(), Some(start.to_string()));
+        let place = mirror
+            .ships_files
+            .then(|| mirror.offset_to(source))
+            .flatten();
+        if let Some(place) = place.filter(|place| !place.is_empty())
+            && let Some(name) = source.file_name()
+        {
+            let place = format!("{place}/{}", name.to_string_lossy());
+            own.insert(place, Some(start.to_string()));
+        }
+    }
+    own.extend(
+        workers
+            .iter()
+            .map(|(start, it)| (it.chunk.clone(), Some(start.clone()))),
+    );
+    for output in outputs {
+        let Output::Chunk(chunk) = output else {
+            continue;
+        };
+        let holds = |id: &str| chunk.modules.keys.iter().any(|it| clean_url(it) == id);
+        let mut held = started
+            .iter()
+            .filter(|(source, _)| holds(&source.to_string_lossy()))
+            .map(|(_, start)| start.to_string());
+        let start = match (held.next(), held.next()) {
+            (Some(start), None) => Some(start),
+            // A CommonJS file asks a module that others may share.
+            (None, None) if !holds(PATH_GLOBALS_ID) => continue,
+            _ => None,
+        };
+        own.entry(chunk.filename.to_string()).or_insert(start);
+    }
+    own
 }
 
 /// Drop assets that no emitted chunk names.

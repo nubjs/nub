@@ -39,3 +39,5 @@ tests/compile-hide-console/*.ps1 text eol=crlf
 # same bytes on every platform, a test on Linux says what a Windows build does.
 crates/nub-cli/src/compile/*.cjs  text eol=lf
 crates/nub-cli/src/compile/*.mjs  text eol=lf
+runtime/**/*.cjs  text eol=lf
+runtime/**/*.mjs  text eol=lf
