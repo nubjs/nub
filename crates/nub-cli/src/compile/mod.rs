@@ -938,21 +938,8 @@ fn build(
                             .with_context(|| format!("brotli-compressing {}", file.name))?
                     }
                 } else {
-                    // The cache pack stays compressed after extraction. Another
-                    // high-level pass over it saves little and can dominate a build.
-                    let level = if has_code_cache && file.name == code_cache::PACK_NAME {
-                        1
-                    } else {
-                        APP_LEVEL
-                    };
-                    if file.bytes.len() > 2 * PART {
-                        compress_in_parts(&file.bytes, level)
-                    } else {
-                        compressor
-                            .set_compression_level(level)
-                            .and_then(|()| compressor.compress(&file.bytes))
-                    }
-                    .with_context(|| format!("zstd-compressing {}", file.name))?
+                    compress_file(compressor, &file, opts.smol)
+                        .with_context(|| format!("zstd-compressing {}", file.name))?
                 };
                 let file = nub_core::compile::AppFile {
                     name: file.name,
@@ -3433,7 +3420,7 @@ fn compressed_node(
         "Compressing Node ({:.0} MB) with zstd-19 …",
         bytes.len() as f64 / 1_000_000.0
     ));
-    let blob = compress_in_parts(bytes, 19).context("zstd-19 compressing Node")?;
+    let blob = compress_in_parts(bytes, 19, PART).context("zstd-19 compressing Node")?;
     let frames = frame_lengths(&blob).context("the compressed Node has no whole frames")?;
     // Through a temporary file that is on the disk before it gets the name, so that
     // neither a killed compile nor a power cut leaves a part of it to the next one.
@@ -3448,16 +3435,44 @@ fn compressed_node(
     Ok((blob, frames))
 }
 
+/// A file of the payload as the launcher reads it, one zstd frame or several.
+fn compress_file(
+    compressor: &mut zstd::bulk::Compressor<'_>,
+    file: &AppFile<Vec<u8>>,
+    smol: bool,
+) -> std::io::Result<Vec<u8>> {
+    let is_code = [".mjs", ".cjs", ".js", ".script"]
+        .iter()
+        .any(|end| file.name.ends_with(end));
+    let (level, part) = match file.name.as_str() {
+        // The cache pack stays compressed after extraction. Another high-level pass over it
+        // saves little and can dominate a build.
+        code_cache::PACK_NAME => (1, PART),
+        _ if is_code => (CODE_LEVEL, if smol { PART } else { CODE_PART }),
+        _ => (APP_LEVEL, PART),
+    };
+    if file.bytes.len() > 2 * part {
+        compress_in_parts(&file.bytes, level, part)
+    } else {
+        compressor
+            .set_compression_level(level)
+            .and_then(|()| compressor.compress(&file.bytes))
+    }
+}
+
 /// How much of Node, or of another large file, each zstd frame holds. The launcher unpacks
 /// one frame of Node per thread at a time and keeps what it holds in memory meanwhile.
 /// Smaller parts compress worse.
 const PART: usize = 8 << 20;
 
-/// `bytes` in parts of [`PART`], each a zstd frame of its own. The result does not depend on
+/// The same for JavaScript beside an embedded Node, where it adds 0.5% to the file at most.
+const CODE_PART: usize = 2 << 20;
+
+/// `bytes` in parts of `part`, each a zstd frame of its own. The result does not depend on
 /// how many threads there are, so two machines still produce the same artifact.
-fn compress_in_parts(bytes: &[u8], level: i32) -> std::io::Result<Vec<u8>> {
+fn compress_in_parts(bytes: &[u8], level: i32, part: usize) -> std::io::Result<Vec<u8>> {
     let frames: Vec<Vec<u8>> = bytes
-        .par_chunks(PART)
+        .par_chunks(part)
         .map(|part| zstd::bulk::compress(part, level))
         .collect::<std::io::Result<_>>()?;
     Ok(frames.concat())
@@ -4556,6 +4571,9 @@ fn run_ok(program: impl AsRef<std::ffi::OsStr>, args: &[&std::ffi::OsStr]) -> bo
 /// to 14% larger.
 const APP_LEVEL: i32 = 18;
 
+/// The same for JavaScript, where the last level takes a third longer for less than 1%.
+const CODE_LEVEL: i32 = 17;
+
 /// Brotli, for an inline payload's chunks. Quality 11 makes an executable at most 1.5%
 /// smaller and takes 1.5 seconds for a chunk of 1 MB, where this takes 0.1.
 fn brotli_encode(bytes: &[u8]) -> Result<Vec<u8>> {
@@ -4622,9 +4640,25 @@ mod tests {
     #[test]
     fn a_file_compressed_in_parts_is_whole_again() {
         let file: Vec<u8> = (0..2 * PART as u32 + 1).map(|at| (at >> 9) as u8).collect();
-        let packed = compress_in_parts(&file, 1).unwrap();
+        let packed = compress_in_parts(&file, 1, PART).unwrap();
         assert_eq!(frame_lengths(&packed).unwrap().len(), 3);
         assert!(zstd::bulk::decompress(&packed, file.len()).unwrap() == file);
+    }
+
+    /// In one piece, a program of several megabytes keeps one thread at work after all the
+    /// others.
+    #[test]
+    fn a_large_program_is_compressed_in_parts_where_that_adds_little() {
+        for (name, smol, frames) in [
+            ("main.mjs", false, 3),
+            ("main.mjs", true, 1),
+            ("addon.node", false, 1),
+        ] {
+            let file = AppFile::plain(name, vec![b'a'; 2 * CODE_PART + 1]);
+            let packed = compress_file(&mut Default::default(), &file, smol).unwrap();
+            let found = frame_lengths(&packed).unwrap().len();
+            assert_eq!(found, frames, "{name} with smol {smol}");
+        }
     }
 
     #[test]

@@ -411,6 +411,10 @@ pub fn classify(
         );
     }
 
+    // Only what follows needs the graph, and it takes time for a program of many chunks.
+    if mode == Mode::Sea {
+        return Ok(Ok(chunk_names));
+    }
     // The chunk graph, read the way the loader will read it: a chunk depends on
     // another when it names it in a relative specifier. Textual on both sides on
     // purpose — the loader has no bundler metadata, so a graph derived from anything
@@ -426,7 +430,7 @@ pub fn classify(
             .collect();
         edges.insert(file.name.as_str(), deps);
     }
-    if mode == Mode::Inline && has_cycle(&edges) {
+    if has_cycle(&edges) {
         return Ok(Err(Decline::CyclicChunks));
     }
     Ok(Ok(chunk_names))
