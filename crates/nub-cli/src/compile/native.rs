@@ -2957,7 +2957,7 @@ fn transport_targets(code: &str) -> Vec<String> {
 /// its own `require` is writing to a real local binding and is left alone; a local
 /// function coincidentally named `createRequire` is not evidence that removing its
 /// call preserves the program.
-fn require_rebindings(id: &str, source: &str) -> Vec<(usize, usize)> {
+pub(super) fn require_rebindings(id: &str, source: &str) -> Vec<(usize, usize)> {
     use oxc_ast::ast::{
         AssignmentOperator, AssignmentTarget, BindingPattern, Expression,
         ImportDeclarationSpecifier, ImportOrExportKind, Statement, VariableDeclarationKind,

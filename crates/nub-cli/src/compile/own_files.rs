@@ -38,15 +38,16 @@ use oxc_semantic::SymbolId;
 use oxc_span::{GetSpan, SourceType};
 use rolldown::plugin::{
     HookTransformArgs, HookTransformOutput, HookTransformOutputMap, HookTransformReturn, HookUsage,
-    Plugin, SharedTransformPluginContext,
+    Plugin, PluginContextResolveOptions, SharedTransformPluginContext,
 };
-use rolldown_common::ModuleType;
+use rolldown_common::{ImportKind, ModuleType};
 use rolldown_utils::url::clean_url;
 use string_wizard::{Hires, MagicString, SourceMapOptions};
 
 use super::absent::{installed, owning_package};
 use super::bundle::{canonicalize, line_col, slash_path, snippet, static_specifier};
 use super::closure::{is_bare, package_of};
+use super::handed_require::Handed;
 use super::known_imports::{Makers, OWN_REQUIRE, computes_a_name, hands_on_require};
 use super::own_path::{Around, Known, Names};
 use super::parsed::Parsed;
@@ -243,7 +244,7 @@ impl Plugin for OwnFiles {
 
     async fn transform(
         &self,
-        _ctx: SharedTransformPluginContext,
+        ctx: SharedTransformPluginContext,
         args: &HookTransformArgs<'_>,
     ) -> HookTransformReturn {
         if !matches!(
@@ -254,7 +255,22 @@ impl Plugin for OwnFiles {
         }
         let package = owning_package(args.id);
         let module = Path::new(clean_url(args.id));
-        let mut answered = None;
+        let mut magic = MagicString::new(args.code);
+        if let Some(handed) = Handed::find(clean_url(args.id), args.code) {
+            let mut found = BTreeSet::new();
+            for name in &handed.asked {
+                let options = PluginContextResolveOptions {
+                    import_kind: ImportKind::Require,
+                    ..Default::default()
+                };
+                if let Ok(Ok(_)) = ctx.resolve(name, Some(args.id), Some(options)).await {
+                    found.insert(name.clone());
+                }
+            }
+            if handed.replaced || !found.is_empty() {
+                handed.write(&found, &mut magic)?;
+            }
+        }
         if may_apply(args.code)
             && let Some(root) = package
                 .as_ref()
@@ -278,39 +294,37 @@ impl Plugin for OwnFiles {
                     let package = package_of(&ask.specifier);
                     ask.answered = ask.guarded && ask.unused && looks.loads.contains(package);
                 }
-                answered = answer(args.id, args.code, &looks.asks);
+                answer(&looks.asks, &mut magic);
             }
             if let Ok(mut asks) = self.asks.lock() {
                 asks.insert(id(), looks.asks);
             }
         }
-        Ok(answered)
+        Ok(magic.has_changed().then(|| {
+            let map = magic.source_map(SourceMapOptions {
+                hires: Hires::Boundary,
+                include_content: true,
+                source: args.id.to_string().into(),
+            });
+            HookTransformOutput {
+                code: Some(magic.to_string()),
+                map: HookTransformOutputMap::from(map),
+                ..Default::default()
+            }
+        }))
     }
 }
 
-/// `source`, where a lookup that only asks whether a package is there finds one that the
-/// module goes on to load.
+/// Have a lookup that only asks whether a package is there find one that the module goes on
+/// to load.
 ///
 /// `try { require.resolve("picomatch"); … } catch {}` fails in the bundle, which has the
 /// package and no directory for it. Nothing uses the path, so any will do. One that the
 /// module doesn't load by its name may not be in the program, and stays unfound.
-fn answer(id: &str, source: &str, asks: &[Ask]) -> Option<HookTransformOutput> {
-    let mut magic = MagicString::new(source);
+fn answer(asks: &[Ask], magic: &mut MagicString<'_>) {
     for ask in asks.iter().filter(|ask| ask.answered) {
         magic.prepend_right(ask.argument, "\"node:module\"||");
     }
-    magic.has_changed().then(|| {
-        let map = magic.source_map(SourceMapOptions {
-            hires: Hires::Boundary,
-            include_content: true,
-            source: id.to_string().into(),
-        });
-        HookTransformOutput {
-            code: Some(magic.to_string()),
-            map: HookTransformOutputMap::from(map),
-            ..Default::default()
-        }
-    })
 }
 
 /// Whether `source`, a file of an installed package, asks for the path of another one.
