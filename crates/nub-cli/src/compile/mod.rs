@@ -3655,10 +3655,6 @@ fn prepare_node_bytes(
         return Ok(unchanged(original));
     }
 
-    if !needs_resign && strip.is_some() {
-        notes.push("Stripped the embedded Node".to_string());
-        note(notes.last().unwrap());
-    }
     Ok(PreparedNode {
         bytes: stripped,
         notes: Some(notes),

@@ -140,7 +140,7 @@ mod tests {
             blake3: hash(b"stripped"),
             size: 8,
             license_blake3: hash(b"license"),
-            notes: vec!["Stripped".to_string()],
+            notes: vec!["Trimmed".to_string()],
         };
         assert!(read(&kept).is_none(), "nothing is there yet");
         for damaged in [RECORD, LICENSE, NODE] {
