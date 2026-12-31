@@ -222,7 +222,7 @@ fn own_location(path: &str, source: &str, role: Role, started: &str) -> Option<S
     // `require.main.filename === __filename` has to compare like with like.
     if !scan.module
         && role == Role::Entry
-        && node_classifies_as_commonjs(path, ModuleSyntax::of(&parsed.program))
+        && node_classifies_as_commonjs(path, ModuleSyntax::of(&parsed.program), false)
     {
         declaration.push_str(&format!(
             "module.filename = __nub_own_path__(__filename, {about});"

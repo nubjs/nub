@@ -50,6 +50,7 @@ mod kept_node;
 mod known_imports;
 mod launcher;
 mod loaders;
+mod loads;
 mod main_file;
 mod metafile;
 mod module_parent;

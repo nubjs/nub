@@ -3269,7 +3269,12 @@ fn a_compiled_program_loads_the_file_main_names() {
         ("node_modules/umd/esm/package.json", r#"{"type":"module"}"#),
         (
             "node_modules/umd/esm/main.js",
-            "import mark from 'mark';\nexport const format = (text) => mark.default(text);\n",
+            "import mark from 'mark';\nimport { again } from './again.jsx';\n\
+             export const format = (text) => [mark.default(text), again(text)].sort()[0];\n",
+        ),
+        (
+            "node_modules/umd/esm/again.jsx",
+            "import mark from 'mark';\nexport const again = (text) => mark.default(text);\n",
         ),
         ("node_modules/mark/package.json", r#"{"name":"mark"}"#),
         (

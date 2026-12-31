@@ -1097,7 +1097,7 @@ impl<'s> Makers<'s> {
     pub(super) fn imported(program: &Program<'_>, scoping: &'s Scoping, path: &str) -> Self {
         let mut makers = Self {
             scoping,
-            commonjs: node_classifies_as_commonjs(path, ModuleSyntax::of(program)),
+            commonjs: node_classifies_as_commonjs(path, ModuleSyntax::of(program), false),
             create_require: BTreeMap::new(),
             module: BTreeSet::new(),
             made: BTreeMap::new(),

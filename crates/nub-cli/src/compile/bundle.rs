@@ -68,6 +68,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use string_wizard::{Hires, MagicString, SourceMapOptions};
 
+use super::loads::{Loads, untyped};
 use super::module_parent::ModuleParent;
 use super::module_place::ModulePlace;
 use super::names::{ReservedNames, generated_base};
@@ -677,8 +678,10 @@ fn bundle_once(
         &loader_plan,
         Arc::clone(&collected),
     ));
+    let main_file = main_file::MainFile::new(opts.tsconfig.clone(), opts.target_node);
     let mut prelude = CompilePreamble::new(entry_abs, opts.target_node, opts.eager_startup)?;
     prelude.tsconfig = opts.tsconfig.clone();
+    prelude.loads = Arc::clone(&main_file.loads);
     if options.sourcemap.is_some() || !opts.minify {
         let names = Arc::new(ModuleNames::new(
             &prelude.runtime_dir,
@@ -731,7 +734,6 @@ fn bundle_once(
     // `__dirname`/`__filename` from the virtual `\0nub-path-globals` module), and its
     // rewrite blanks bytes in place without moving any position.
     let mut plugins: Vec<SharedPluginable> = Vec::new();
-    let main_file = main_file::MainFile::new(opts.tsconfig.clone());
     let early = native_plugin.as_ref().map(|addons| {
         Arc::new(native::Early::new(
             Arc::clone(addons),
@@ -769,7 +771,9 @@ fn bundle_once(
     }
     plugins.extend([
         // Ahead of everything that asks for `__filename`.
-        Arc::new(ModulePlace) as SharedPluginable,
+        Arc::new(ModulePlace {
+            loads: Arc::clone(&main_file.loads),
+        }) as SharedPluginable,
         // Ahead of the scan, which refuses the forms this turns into plain imports.
         Arc::clone(known) as SharedPluginable,
         Arc::clone(&scan) as SharedPluginable,
@@ -797,13 +801,12 @@ fn bundle_once(
         Arc::new(ModuleParent {
             roles: Arc::clone(&prelude),
             loads: Arc::clone(&main_file.loads),
-            tsconfig: opts.tsconfig.clone(),
             asking: Mutex::default(),
         }) as SharedPluginable,
         Arc::new(CjsPathGlobals {
             mirror: mirror.clone(),
             tsconfig: opts.tsconfig.clone(),
-            required: Mutex::default(),
+            loads: Arc::clone(&main_file.loads),
         }) as SharedPluginable,
         Arc::new(ReservedNames) as SharedPluginable,
         Arc::new(UriChecks) as SharedPluginable,
@@ -1419,8 +1422,7 @@ struct CjsPathGlobals {
     mirror: ModuleMirror,
     /// `--tsconfig`. See [`emits_commonjs`].
     tsconfig: Option<PathBuf>,
-    /// The `.jsx` and `.tsx` files a `require` names. See [`node_classifies_as_commonjs`].
-    required: Mutex<BTreeSet<String>>,
+    loads: Arc<Mutex<Loads>>,
 }
 
 /// Where a module's authored directory maps to inside the extracted app dir.
@@ -1583,28 +1585,11 @@ impl Plugin for CjsPathGlobals {
 
     async fn resolve_id(
         &self,
-        ctx: &PluginContext,
+        _ctx: &PluginContext,
         args: &HookResolveIdArgs<'_>,
     ) -> HookResolveIdReturn {
         if args.specifier == PATH_GLOBALS_ID {
             return Ok(Some(HookResolveIdOutput::from_id(PATH_GLOBALS_ID)));
-        }
-        if args.kind == ImportKind::Require
-            && [".jsx", ".tsx"]
-                .iter()
-                .any(|ext| args.specifier.ends_with(ext))
-        {
-            let options = PluginContextResolveOptions {
-                import_kind: args.kind,
-                ..Default::default()
-            };
-            if let Ok(file) = ctx
-                .resolve(args.specifier, args.importer, Some(options))
-                .await?
-                && let Ok(mut required) = self.required.lock()
-            {
-                required.insert(file.id.as_str().to_owned());
-            }
         }
         Ok(None)
     }
@@ -1635,13 +1620,12 @@ impl Plugin for CjsPathGlobals {
         );
         let inserts = if scannable {
             let path = clean_url(args.id);
-            let required = self.required.lock().is_ok_and(|all| all.contains(args.id));
             commonjs_source_inserts(
                 path,
                 args.code,
                 &self.mirror,
                 self.tsconfig.as_deref(),
-                required,
+                untyped(&self.loads, args.id),
             )
         } else {
             Vec::new()
@@ -1674,9 +1658,9 @@ fn commonjs_source_inserts(
     source: &str,
     mirror: &ModuleMirror,
     tsconfig: Option<&Path>,
-    required: bool,
+    untyped: bool,
 ) -> Vec<SourceEdit> {
-    let mut inserts = cjs_path_globals_edits(path, source, mirror, tsconfig, required);
+    let mut inserts = cjs_path_globals_edits(path, source, mirror, tsconfig, untyped);
     if inserts.is_empty() {
         // Only when the CJS shim did NOT apply, which is nearly but not exactly
         // "this module is an ES module": that shim also declines a module that
@@ -2008,7 +1992,7 @@ fn cjs_path_globals_edits(
     source: &str,
     mirror: &ModuleMirror,
     tsconfig: Option<&Path>,
-    required: bool,
+    untyped: bool,
 ) -> Vec<SourceEdit> {
     use oxc_allocator::Allocator;
     use oxc_ast::ast::Declaration;
@@ -2031,7 +2015,7 @@ fn cjs_path_globals_edits(
     // `require` to splice, and adding an `import` to it changes nothing.
     let syntax = ModuleSyntax::of(&parsed.program);
     let emitted = syntax.is_esm() && emits_commonjs(path, &parsed.program, tsconfig);
-    let commonjs = !syntax.is_esm() && (required || node_classifies_as_commonjs(path, syntax));
+    let commonjs = node_classifies_as_commonjs(path, syntax, untyped);
     if !commonjs && !emitted {
         return Vec::new();
     }
@@ -2722,6 +2706,7 @@ struct CompilePreamble {
     util_rate_facade: bool,
     /// `--tsconfig`. See [`emits_commonjs`].
     tsconfig: Option<PathBuf>,
+    loads: Arc<Mutex<Loads>>,
 }
 
 /// Whether the target Node ships `util.debounce` and `util.throttle`: from 26.10,
@@ -2978,6 +2963,7 @@ impl CompilePreamble {
             eager: false,
             util_rate_facade: true,
             tsconfig: None,
+            loads: Arc::default(),
         }
     }
 
@@ -3396,7 +3382,7 @@ impl Plugin for CompilePreamble {
                 })?;
                 let path = path.to_string_lossy();
                 if let Some(code) =
-                    settle_module_kind(&path, &source, true, self.tsconfig.as_deref())
+                    settle_module_kind(&path, &source, true, false, self.tsconfig.as_deref())
                 {
                     // Rolldown chooses the module format before transform hooks.
                     // Returning the marker here makes a root's format unambiguous
@@ -3431,7 +3417,7 @@ impl Plugin for CompilePreamble {
             let code = checked.as_deref().unwrap_or(args.code);
             // The load hook settles a root it read itself, but not one another plugin
             // loaded, and the rewrite can erase the only `module` a root names.
-            let settled = settle_module_kind(path, code, true, tsconfig);
+            let settled = settle_module_kind(path, code, true, false, tsconfig);
             let source = settled.as_deref().unwrap_or(code);
             rewrite_import_meta_main(path, source, "true")
                 .map(|magic| import_meta_transform_output(args.id, magic))
@@ -3447,7 +3433,8 @@ impl Plugin for CompilePreamble {
                 ModuleType::Js | ModuleType::Jsx | ModuleType::Ts | ModuleType::Tsx
             )
             .then(|| {
-                settle_module_kind(path, args.code, false, tsconfig)
+                let untyped = untyped(&self.loads, args.id);
+                settle_module_kind(path, args.code, false, untyped, tsconfig)
                     .or_else(|| rewrite_main_checks(path, args.code, false, tsconfig))
             })
             .flatten();
@@ -3697,7 +3684,7 @@ fn rewrite_main_checks(
     let syntax = ModuleSyntax::of(&parsed.program);
     let emitted = || syntax.is_esm() && emits_commonjs(path, &parsed.program, tsconfig);
     let answers = if root {
-        node_classifies_as_commonjs(path, syntax) || emitted()
+        node_classifies_as_commonjs(path, syntax, false) || emitted()
     } else {
         syntax.export && emitted()
     };
@@ -3830,7 +3817,7 @@ fn name_the_main_module(path: &str, source: &str, tsconfig: Option<&Path>) -> Op
     let syntax = ModuleSyntax::of(&parsed.program);
     // A file with an `export` gets no wrapper, and so no `module` to name.
     if syntax.export
-        || !(node_classifies_as_commonjs(path, syntax)
+        || !(node_classifies_as_commonjs(path, syntax, false)
             || emits_commonjs(path, &parsed.program, tsconfig))
     {
         return None;
@@ -3878,6 +3865,7 @@ fn settle_module_kind(
     path: &str,
     source: &str,
     root: bool,
+    untyped: bool,
     tsconfig: Option<&Path>,
 ) -> Option<String> {
     use oxc_allocator::Allocator;
@@ -3917,7 +3905,7 @@ fn settle_module_kind(
         .flat_map(|(_, ids)| ids.iter().copied())
         .collect();
 
-    if node_classifies_as_commonjs(path, syntax)
+    if node_classifies_as_commonjs(path, syntax, untyped)
         || (syntax.import && emits_commonjs(path, &parsed.program, tsconfig))
     {
         // What is left of a type-only `import` or `export` after erasure is an empty
@@ -4149,21 +4137,20 @@ pub(super) fn is_commonjs_file(path: &str) -> bool {
     let allocator = oxc_allocator::Allocator::default();
     let source_type = SourceType::from_path(path).unwrap_or_else(|_| SourceType::mjs());
     let parsed = oxc_parser::Parser::new(&allocator, &source, source_type).parse();
-    parsed.panicked || node_classifies_as_commonjs(path, ModuleSyntax::of(&parsed.program))
+    parsed.panicked || node_classifies_as_commonjs(path, ModuleSyntax::of(&parsed.program), false)
 }
 
 /// Node's module kind for a file: its extension, then its package, then its syntax.
 ///
 /// An extension Node has no kind for is refused by `import` and read as CommonJS by
 /// `require`, whatever the package says. `.jsx` and `.tsx` are among those, but Nub runs
-/// them by the package's type, as it does `.ts`; [`CjsPathGlobals::required`] has the ones
-/// a `require` names.
-pub(super) fn node_classifies_as_commonjs(path: &str, syntax: ModuleSyntax) -> bool {
+/// them by the package's type, as it does `.ts`, unless the file is [`untyped`].
+pub(super) fn node_classifies_as_commonjs(path: &str, syntax: ModuleSyntax, untyped: bool) -> bool {
     match Path::new(path).extension().and_then(|ext| ext.to_str()) {
         Some("cjs" | "cts") => true,
         Some("mjs" | "mts") => false,
         Some("js" | "ts" | "jsx" | "tsx") | None => {
-            !syntax.is_esm() && package_type(path) != PackageType::Module
+            !syntax.is_esm() && (untyped || package_type(path) != PackageType::Module)
         }
         Some(_) => !syntax.is_esm(),
     }
@@ -4176,7 +4163,7 @@ pub(super) fn loads_as_commonjs(
     tsconfig: Option<&Path>,
 ) -> bool {
     let path = path.to_string_lossy();
-    node_classifies_as_commonjs(&path, ModuleSyntax::of(program))
+    node_classifies_as_commonjs(&path, ModuleSyntax::of(program), false)
         || emits_commonjs(&path, program, tsconfig)
 }
 
@@ -10750,7 +10737,7 @@ mod tests {
             } else {
                 dir.join(file).to_string_lossy().into_owned()
             };
-            let settled = settle_module_kind(&path, source, root, None);
+            let settled = settle_module_kind(&path, source, root, false, None);
             assert_eq!(
                 settled.as_deref(),
                 marker.map(|marker| format!("{source}{marker}")).as_deref(),
@@ -10758,7 +10745,7 @@ mod tests {
             );
             if let Some(settled) = settled {
                 assert_eq!(
-                    settle_module_kind(&path, &settled, root, None),
+                    settle_module_kind(&path, &settled, root, false, None),
                     None,
                     "the marker is applied once: {source}"
                 );
@@ -10782,7 +10769,7 @@ mod tests {
         ] {
             let path = dir.join("a.ts").to_string_lossy().into_owned();
             assert_eq!(
-                settle_module_kind(&path, source, true, None).as_deref(),
+                settle_module_kind(&path, source, true, false, None).as_deref(),
                 Some(settled),
                 "{source}"
             );
@@ -10993,37 +10980,67 @@ mod tests {
     }
 
     /// `require` reads a file whose extension Node has no kind for as CommonJS, whatever the
-    /// package says. Everything else in this package is an ES module.
+    /// package says. That is the extension of the file, which the text of the `require` can
+    /// hide. Everything else in these packages is an ES module, and a file without an
+    /// extension from Node 26 on.
     #[test]
     fn a_required_file_is_commonjs_when_node_does_not_know_its_extension() {
         let dir = fixture_dir("unknown-extensions");
-        std::fs::write(dir.join("package.json"), r#"{"type":"module"}"#).unwrap();
-        for file in ["own.es5", "own.jsx"] {
-            let source = "var module = 'own';\nconsole.log(module, typeof __dirname);\n";
+        std::fs::create_dir_all(dir.join("node_modules/pkg")).unwrap();
+        let own = "var module = 'own';\nconsole.log(module, typeof __dirname);\n";
+        let free = "console.log(typeof module, typeof __dirname);\n";
+        let main = "require('./own.es5');\nrequire('./own.jsx');\nrequire('#hidden');\n\
+                    require('pkg/entry.jsx');\nrequire('./tool');\n";
+        for (file, source) in [
+            (
+                "package.json",
+                r##"{"type":"module","imports":{"#hidden":"./hidden.jsx"}}"##,
+            ),
+            (
+                "node_modules/pkg/package.json",
+                r#"{"name":"pkg","exports":{"./entry.jsx":"./entry.mjs"}}"#,
+            ),
+            ("node_modules/pkg/entry.mjs", own),
+            ("own.es5", own),
+            ("own.jsx", own),
+            ("hidden.jsx", own),
+            ("tool", free),
+            ("main.cjs", main),
+            ("main.mjs", "import './own.jsx';\nimport './tool';\n"),
+        ] {
             std::fs::write(dir.join(file), source).unwrap();
         }
-        std::fs::write(
-            dir.join("tool"),
-            "console.log(typeof module, typeof __dirname);\n",
-        )
-        .unwrap();
-        for (entry, source, printed) in [
+        let required = "own string\nown string\nown string\nown undefined\n";
+        for (entry, target_node, printed) in [
             (
                 "main.cjs",
-                "require('./own.es5');\nrequire('./own.jsx');\nrequire('./tool');\n",
-                "own string\nown string\nundefined undefined\n",
+                Some((26, 0, 0)),
+                format!("{required}undefined undefined\n"),
             ),
-            ("main.mjs", "import './own.jsx';\n", "own undefined\n"),
+            (
+                "main.cjs",
+                Some((24, 24, 0)),
+                format!("{required}object string\n"),
+            ),
+            (
+                "main.mjs",
+                Some((24, 24, 0)),
+                "own undefined\nundefined undefined\n".to_owned(),
+            ),
         ] {
-            let entry = dir.join(entry);
-            std::fs::write(&entry, source).unwrap();
-            assert_eq!(run_bundled(&entry, &dir.join("out"), &opts()), printed);
+            let o = BundleOptions {
+                target_node,
+                ..opts()
+            };
+            let ran = run_bundled(&dir.join(entry), &dir.join("out"), &o);
+            assert_eq!(ran, printed, "{entry} for {target_node:?}");
         }
         let _ = std::fs::remove_dir_all(dir);
     }
 
     /// `marked` is used for nothing, and says what may be left out for that. `parts` is
-    /// taken from its `module` file, which Node never loads.
+    /// taken from its `module` file, which Node never loads. The folder that `folder` runs
+    /// from has a manifest of its own, which names no type.
     #[test]
     fn a_script_whose_package_names_no_type_imports_commonjs_as_node_does() {
         let dir = fixture_dir("typeless-imports");
@@ -11032,10 +11049,11 @@ mod tests {
             (
                 "main.js",
                 "import d from 'compiled';\nimport 'marked';\nimport 'marked/loud.js';\n\
-                 import { kind } from 'parts';\nimport './typed.ts';\n\
+                 import { kind } from 'parts';\nimport { kind as untyped } from 'folder';\n\
+                 import './typed.ts';\n\
                  import './commonjs/typed.ts';\n\
                  import './commonjs/later/later.ts';\nimport './later.js';\n\
-                 console.log('import', typeof d, d.default(), kind);\n",
+                 console.log('import', typeof d, d.default(), kind, untyped);\n",
             ),
             (
                 "later.js",
@@ -11084,6 +11102,15 @@ mod tests {
                 "console.log('kept');\nexport {};\n",
             ),
             (
+                "node_modules/folder/package.json",
+                r#"{"name":"folder","type":"commonjs","main":"esm/index.js"}"#,
+            ),
+            ("node_modules/folder/esm/package.json", "{}"),
+            (
+                "node_modules/folder/esm/index.js",
+                "import d from 'compiled';\nexport const kind = typeof d;\n",
+            ),
+            (
                 "node_modules/parts/package.json",
                 r#"{"name":"parts","main":"main.js","module":"module.js"}"#,
             ),
@@ -11109,7 +11136,7 @@ mod tests {
         assert_eq!(
             run_bundled(&dir.join("main.js"), &dir.join("out"), &opts()),
             "kept\n.ts object\n.ts compiled to CommonJS function\n\
-             import object called function\n\
+             import object called function object\n\
              import() compiled to CommonJS function called\nimport() object called\n"
         );
         let _ = std::fs::remove_dir_all(dir);

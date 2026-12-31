@@ -10,8 +10,7 @@
 //! change a module. So the file gets a [`placeholder`], and the finished chunk its answer.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use nub_phantom_core::module_syntax::ModuleSyntax;
@@ -29,27 +28,15 @@ use rolldown::plugin::{
 use rolldown_common::ModuleType;
 use rolldown_utils::url::clean_url;
 
-use super::bundle::{
-    SourceEdit, apply_source_inserts, compiles_to_commonjs, node_classifies_as_commonjs,
-    splice_point,
-};
+use super::bundle::{SourceEdit, apply_source_inserts, node_classifies_as_commonjs, splice_point};
+use super::loads::{Loads, untyped};
 use super::program_path::{Role, Roles};
 use super::scope;
-
-/// Who loads each module.
-#[derive(Debug, Default)]
-pub struct Loads {
-    /// The modules a `require` names.
-    pub required: BTreeSet<String>,
-    /// The modules an `import` statement names, and the files it is in.
-    pub imported: BTreeMap<String, BTreeSet<String>>,
-}
 
 #[derive(Debug)]
 pub struct ModuleParent<R> {
     pub roles: Arc<R>,
     pub loads: Arc<Mutex<Loads>>,
-    pub tsconfig: Option<PathBuf>,
     /// Each module that asks, and the number in its placeholder.
     pub asking: Mutex<BTreeMap<String, usize>>,
 }
@@ -80,7 +67,8 @@ impl<R: Roles + 'static> Plugin for ModuleParent<R> {
         if !javascript || self.roles.role(args.id) != Role::Module {
             return Ok(None);
         }
-        let code = asks(clean_url(args.id), args.code).and_then(|at| {
+        let untyped = untyped(&self.loads, args.id);
+        let code = asks(clean_url(args.id), args.code, untyped).and_then(|at| {
             let mut asking = self.asking.lock().ok()?;
             let next = asking.len();
             let required = placeholder(*asking.entry(args.id.to_string()).or_insert(next));
@@ -111,13 +99,8 @@ impl<R: Roles + 'static> Plugin for ModuleParent<R> {
             let Some(number) = asking.get(module.as_str()) else {
                 continue;
             };
-            // An `import` in TypeScript that is compiled to CommonJS is a `require`.
-            let required = match loads.imported.get(module.as_str()) {
-                Some(files) => files
-                    .iter()
-                    .all(|file| compiles_to_commonjs(file, self.tsconfig.as_deref()).is_some()),
-                None => loads.required.contains(module.as_str()),
-            };
+            let required = loads.required.contains(module.as_str())
+                && !loads.imported.contains(module.as_str());
             let placeholder = placeholder(*number);
             let answer = format!("{required:<width$}", width = placeholder.len());
             code = Cow::Owned(code.replace(&placeholder, &answer));
@@ -133,14 +116,15 @@ impl<R: Roles + 'static> Plugin for ModuleParent<R> {
 }
 
 /// Where the statement goes in a CommonJS file that reads its own `module.parent`.
-fn asks(path: &str, source: &str) -> Option<usize> {
+fn asks(path: &str, source: &str, untyped: bool) -> Option<usize> {
     if !source.contains("module") || !source.contains("parent") {
         return None;
     }
     let allocator = Allocator::default();
     let source_type = SourceType::from_path(path).unwrap_or_else(|_| SourceType::mjs());
     let parsed = Parser::new(&allocator, source, source_type).parse();
-    if parsed.panicked || !node_classifies_as_commonjs(path, ModuleSyntax::of(&parsed.program)) {
+    let syntax = ModuleSyntax::of(&parsed.program);
+    if parsed.panicked || !node_classifies_as_commonjs(path, syntax, untyped) {
         return None;
     }
     let semantic = scope::names(&parsed.program);
