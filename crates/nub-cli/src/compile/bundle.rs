@@ -774,6 +774,7 @@ fn bundle_once(
     let collected = Arc::new(loaders::Assets::default());
     let files_plugin = Arc::new(loaders::FilePlugin::new(
         &loader_plan,
+        &package_loaders,
         Arc::clone(&collected),
     ));
     let main_file = main_file::MainFile::new(opts.tsconfig.clone(), opts.target_node, from_module);
