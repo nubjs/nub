@@ -309,6 +309,7 @@
         installCompiledFork,
         installCompiledSelfStart,
         installPayloadContainer,
+        isForScripts,
         readNodeArguments,
         shellWord,
         startOwnNode,
@@ -488,6 +489,8 @@
     // `--v8-options`: V8 has printed them.
     if (process.argv.length === 1) process.exit(0);
     process.argv[1] = boot.getBuiltin("node:path").resolve(process.argv[1]);
+    const mode = asked.execArgv.find(isForScripts);
+    if (mode !== undefined) checkAsNode(process.argv[1], mode);
     if (process.argv[1] === PROGRAM) return null;
     const rootPath = boot.getBuiltin("node:url").fileURLToPath(ROOT);
     if (process.argv[1].startsWith(rootPath)) {
@@ -495,6 +498,42 @@
       if (FILES.includes(name)) asked.chunk = name;
     }
     return asked;
+  }
+
+  // Node's options that do something else with a script than run it. A single executable
+  // ignores them, and would run it.
+  function isForScripts(flag) {
+    return /^(?:-c|--check|--test)$/.test(flag);
+  }
+
+  // What `node --check` does, and the end of this process.
+  function checkAsNode(file, mode) {
+    if (mode === "--test") {
+      process.stderr.write(`${file}: this program can't run Node with --test\n`);
+      process.exit(1);
+    }
+    // The program and what it carries went through a build.
+    const root = boot.getBuiltin("node:url").fileURLToPath(ROOT);
+    if (file === PROGRAM || file.startsWith(root)) process.exit(0);
+    // Says what Node says when nothing is there.
+    file = Module._resolveFilename(file);
+    const vm = boot.getBuiltin("node:vm");
+    const text = boot.getBuiltin("node:fs").readFileSync(file, "utf8").replace(/^#!.*/, "");
+    const source = /ts$/.test(file) ? Module.stripTypeScriptTypes(text) : text;
+    if (!/\.m[jt]s$/.test(file)) {
+      try {
+        new vm.Script(Module.wrap(source), { filename: file });
+        process.exit(0);
+      } catch (error) {
+        if (/\.c[jt]s$/.test(file) || !isOfModules(error)) throw error;
+      }
+    }
+    new vm.SourceTextModule(source, { identifier: file });
+    process.exit(0);
+  }
+
+  function isOfModules({ message }) {
+    return /import statement|import\.meta|token 'export'|await is only/.test(message);
   }
 
   // Node gives a single executable no way to be Node: it drops the script from the command
@@ -533,8 +572,12 @@
       // For `runAsNode`: Node refuses it to a process that runs a file.
       const inputType = [];
       let read = early;
+      if (flags.some((flag) => /^(?:-c|--check)$/.test(flag))) {
+        // For `checkAsNode`.
+        early.push("--experimental-vm-modules", "--disable-warning=ExperimentalWarning");
+      }
       for (const flag of flags) {
-        if (baked.includes(flag)) continue;
+        if (baked.includes(flag) || isForScripts(flag)) continue;
         if (/^--input[-_]type\b/.test(flag)) {
           read = inputType;
         } else if (flag.startsWith("-")) {
@@ -570,9 +613,7 @@
           importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER,
         });
       } catch (error) {
-        if (!/import statement|import\.meta|token 'export'|await is only/.test(error.message)) {
-          throw error;
-        }
+        if (!isOfModules(error)) throw error;
       }
     }
     if (script === undefined) {
