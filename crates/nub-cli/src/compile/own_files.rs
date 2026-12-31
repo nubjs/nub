@@ -26,6 +26,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use nub_phantom_core::module_syntax::ModuleSyntax;
 use oxc_allocator::Allocator;
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
@@ -45,7 +46,9 @@ use rolldown_utils::url::clean_url;
 use string_wizard::{Hires, MagicString, SourceMapOptions};
 
 use super::absent::{installed, owning_package};
-use super::bundle::{canonicalize, line_col, slash_path, snippet, static_specifier};
+use super::bundle::{
+    canonicalize, line_col, node_classifies_as_commonjs, slash_path, snippet, static_specifier,
+};
 use super::closure::{is_bare, package_of};
 use super::handed_require::Handed;
 use super::known_imports::{Makers, OWN_REQUIRE, computes_a_name, hands_on_require};
@@ -481,7 +484,12 @@ pub struct Ask {
 fn looks(package: &Path, module: &Path, source: &str) -> Option<Looks> {
     let parsed = Parsed::read(module, source)?;
     let (program, scoping) = (parsed.program(), parsed.names());
-    let mut makers = Makers::imported(program, scoping, module.to_str()?, source);
+    let path = module.to_str()?;
+    let commonjs = node_classifies_as_commonjs(path, ModuleSyntax::of(program), false);
+    let mut makers = Makers::imported(program, scoping, commonjs);
+    if source.contains("createRequire") {
+        makers.read_places(program, path);
+    }
     makers.visit_program(program);
     let names = |calls| {
         let around = Around {

@@ -15,8 +15,9 @@ use std::path::{Path, PathBuf};
 
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
-    Argument, AssignmentTarget, BindingIdentifier, BindingPattern, Expression, FormalParameters,
-    Function, IdentifierReference, ImportDeclarationSpecifier, NewExpression, ObjectExpression,
+    Argument, AssignmentTarget, BindingIdentifier, BindingPattern, CallExpression,
+    ExportDefaultDeclaration, ExportNamedDeclaration, Expression, FormalParameters, Function,
+    IdentifierReference, ImportDeclarationSpecifier, NewExpression, ObjectExpression,
     ObjectPropertyKind, Program, VariableDeclarator,
 };
 use oxc_ast_visit::{Visit, walk};
@@ -24,8 +25,8 @@ use oxc_semantic::{ScopeFlags, Scoping, SymbolId};
 use rustc_hash::FxHashMap;
 
 use super::assets::normalize;
-use super::bundle::{has_url_scheme, percent_decode, static_specifier};
-use super::known_imports::only_return;
+use super::bundle::{has_url_scheme, percent_decode, slash_path, static_specifier};
+use super::known_imports::{exported_as_default, exported_by, only_return};
 use super::own_links::Links;
 use super::own_shipment::is_secret;
 use super::program_path::own_member;
@@ -134,6 +135,28 @@ impl Known {
     pub fn path(&self) -> Option<PathBuf> {
         let (folder, name) = self.split()?;
         self.is_whole().then(|| normalize(&folder.join(name)))
+    }
+
+    /// The text of it as a `require` in `folder` names it: `../routes/` and `.js` for
+    /// `join(__dirname, "..", "routes", `${name}.js`)`.
+    pub fn seen_from(&self, folder: &Path) -> Option<Vec<String>> {
+        let ends_in_folder = self.is_whole() && self.start().ends_with('/');
+        let (into, name) = match self.path() {
+            Some(path) if ends_in_folder => (path, String::new()),
+            Some(path) => {
+                let name = path.file_name()?.to_str()?.to_string();
+                (path.parent()?.to_path_buf(), name)
+            }
+            None => self.split()?,
+        };
+        let step = pathdiff::diff_paths(into, folder).filter(|step| step.is_relative())?;
+        let start = match slash_path(&step).as_str() {
+            "" => format!("./{name}"),
+            step if step.split('/').next() == Some("..") => format!("{step}/{name}"),
+            step => format!("./{step}/{name}"),
+        };
+        let rest = self.text[1..].iter().cloned();
+        Some(std::iter::once(start).chain(rest).collect())
     }
 
     /// The folder it looks in, when what comes after is a value: `${dir}/x-${name}`, and
@@ -370,8 +393,8 @@ pub struct Around<'l> {
     pub places_urls: bool,
     /// What the modules of the program export, and the globals they set.
     pub links: Option<&'l Links<'l>>,
-    /// A parameter holds what the module calls the function with, though another module can
-    /// call it with something else.
+    /// A parameter holds what the module calls the function with. It can be anything beside
+    /// that when others can call the function too.
     pub calls: bool,
     /// Tell only what holds whoever calls the module. Where files are looked for, a place
     /// too many does no harm, but a `require` followed from the wrong folder loads another
@@ -402,6 +425,8 @@ pub struct Names<'m, 's> {
     giving: Option<SymbolId>,
     /// The parameters of each function that has a name. See [`Around::calls`].
     parameters: BTreeMap<SymbolId, Vec<Option<SymbolId>>>,
+    /// Those of them that something else calls too, or with arguments that aren't seen.
+    passed_on: BTreeSet<SymbolId>,
 }
 
 impl<'m, 's> Names<'m, 's> {
@@ -424,11 +449,18 @@ impl<'m, 's> Names<'m, 's> {
             seen: FxHashMap::default(),
             giving: None,
             parameters: BTreeMap::new(),
+            passed_on: BTreeSet::new(),
         };
         if around.calls {
-            let mut functions = Functions::default();
+            let mut functions = Functions {
+                scoping,
+                parameters: BTreeMap::new(),
+                calls: BTreeMap::new(),
+                exported: BTreeSet::new(),
+            };
             functions.visit_program(program);
-            names.parameters = functions.0;
+            names.passed_on = functions.passed_on();
+            names.parameters = functions.parameters;
         }
         let mut giving = Giving {
             calls: around.calls,
@@ -855,12 +887,18 @@ impl<'m, 's> Names<'m, 's> {
             },
             AstKind::CallExpression(it) => {
                 if let Expression::Identifier(id) = it.callee.get_inner_expression()
-                    && let Some(parameters) =
-                        self.symbol(id).and_then(|it| self.parameters.get(&it))
+                    && let Some(function) = self.symbol(id)
+                    && let Some(parameters) = self.parameters.get(&function)
                 {
                     for (parameter, given) in parameters.clone().into_iter().zip(&it.arguments) {
-                        if let Some(given) = given.as_expression().filter(|_| parameter.is_some()) {
-                            self.hold(parameter, given, false);
+                        let (Some(symbol), Some(given)) = (parameter, given.as_expression()) else {
+                            continue;
+                        };
+                        self.hold(parameter, given, false);
+                        if self.passed_on.contains(&function)
+                            && let Some(held) = self.seen.get_mut(&symbol)
+                        {
+                            *held = either(std::mem::take(held), Vec::new());
                         }
                     }
                 }
@@ -1022,25 +1060,72 @@ impl<'a> Visit<'a> for Giving<'a> {
     }
 }
 
-/// The parameters of each function that has a name.
-#[derive(Default)]
-struct Functions(BTreeMap<SymbolId, Vec<Option<SymbolId>>>);
+/// The functions of a module that have a name, and who calls them.
+struct Functions<'s> {
+    scoping: &'s Scoping,
+    parameters: BTreeMap<SymbolId, Vec<Option<SymbolId>>>,
+    /// How many of its uses are a call that shows what it is given.
+    calls: BTreeMap<SymbolId, usize>,
+    /// The ones that have a use which is no use of their name.
+    exported: BTreeSet<SymbolId>,
+}
 
-impl Functions {
+impl Functions<'_> {
     fn note(&mut self, name: Option<&BindingIdentifier<'_>>, parameters: &FormalParameters<'_>) {
         if let Some(function) = name.and_then(|name| name.symbol_id.get()) {
+            // One with a default value can hold that too, so it counts as unknown.
             let parameters = parameters.items.iter().map(|it| match &it.pattern {
-                BindingPattern::BindingIdentifier(id) => id.symbol_id.get(),
+                BindingPattern::BindingIdentifier(id) if it.initializer.is_none() => {
+                    id.symbol_id.get()
+                }
                 _ => None,
             });
-            self.0.insert(function, parameters.collect());
+            self.parameters.insert(function, parameters.collect());
         }
+    }
+
+    /// The functions that are used for more than such calls, as in `files.map(load)`.
+    fn passed_on(&self) -> BTreeSet<SymbolId> {
+        let functions = self.parameters.keys().copied();
+        functions
+            .filter(|function| {
+                let calls = self.calls.get(function).copied().unwrap_or_default();
+                self.exported.contains(function)
+                    || calls < self.scoping.get_resolved_reference_ids(*function).len()
+            })
+            .collect()
     }
 }
 
-impl<'a> Visit<'a> for Functions {
+impl<'a> Visit<'a> for Functions<'_> {
+    fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
+        if let Expression::Identifier(id) = it.callee.get_inner_expression()
+            && !it.arguments.iter().any(Argument::is_spread)
+            && let Some(reference) = id.reference_id.get()
+            && let Some(function) = self.scoping.get_reference(reference).symbol_id()
+        {
+            *self.calls.entry(function).or_default() += 1;
+        }
+        walk::walk_call_expression(self, it);
+    }
+
+    fn visit_export_named_declaration(&mut self, it: &ExportNamedDeclaration<'a>) {
+        self.exported.extend(exported_by(it));
+        walk::walk_export_named_declaration(self, it);
+    }
+
+    fn visit_export_default_declaration(&mut self, it: &ExportDefaultDeclaration<'a>) {
+        self.exported.extend(exported_as_default(it));
+        walk::walk_export_default_declaration(self, it);
+    }
+
     fn visit_function(&mut self, it: &Function<'a>, flags: ScopeFlags) {
         self.note(it.id.as_ref(), &it.params);
+        if it.is_expression() {
+            // Its name is for itself, and whoever has the function calls it too.
+            let own = it.id.as_ref().and_then(|id| id.symbol_id.get());
+            self.exported.extend(own);
+        }
         walk::walk_function(self, it, flags);
     }
 

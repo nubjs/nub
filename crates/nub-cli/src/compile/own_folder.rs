@@ -25,6 +25,7 @@ use rayon::prelude::*;
 use super::absent::package_of;
 use super::assets::Flags;
 use super::bundle::{is_module_extension, line_col, slash_path, snippet};
+use super::known_imports::is_a_test;
 use super::own_links::Links;
 use super::own_path::Named;
 use super::own_shipment::{Held, Rules, Shipment, Verdict, imports, missing};
@@ -43,6 +44,8 @@ pub struct Program<'a> {
     pub names: Option<NameRules>,
     /// The packages that ship as files.
     pub shipped: BTreeSet<String>,
+    /// For each module, what a `require` of a path in it gets from the bundle.
+    pub required: BTreeMap<PathBuf, BTreeSet<PathBuf>>,
 }
 
 /// What a program finds from its own folder.
@@ -54,6 +57,12 @@ pub struct Found {
     search: Option<Search>,
     /// Those of the shipped files that the program runs.
     scripts: BTreeSet<PathBuf>,
+    /// Those that a `require` in the bundle loads.
+    loaded: BTreeSet<PathBuf>,
+    /// The modules of the bundle that such a file loads again, and the file.
+    twice: BTreeMap<PathBuf, PathBuf>,
+    /// The shipped files that are in the bundle too.
+    bundled: BTreeSet<PathBuf>,
     /// The packages that ship as files.
     packages: BTreeSet<String>,
     commands: Option<Commands>,
@@ -96,8 +105,9 @@ pub fn find(program: &Program<'_>) -> Found {
     let mut scripts = BTreeSet::new();
     // A script can name files too, and start another.
     loop {
-        let found = look(program, &own, &scripts);
+        let mut found = look(program, &own, &scripts);
         if found.scripts.is_subset(&scripts) {
+            found.twice = twice(program, &found.loaded);
             return found;
         }
         for script in &found.scripts {
@@ -108,6 +118,25 @@ pub fn find(program: &Program<'_>) -> Found {
         }
         scripts.extend(found.scripts);
     }
+}
+
+/// The modules of the bundle that the files in `loaded` load from disk, each with one of those.
+fn twice(program: &Program<'_>, loaded: &BTreeSet<PathBuf>) -> BTreeMap<PathBuf, PathBuf> {
+    let mut seen = loaded.clone();
+    let mut queue: Vec<_> = loaded.iter().map(|file| (file, file.clone())).collect();
+    let mut twice = BTreeMap::new();
+    while let Some((by, file)) = queue.pop() {
+        let source = std::fs::read_to_string(&file).unwrap_or_default();
+        for import in imports(&file, &source) {
+            let next = import.file.filter(|file| is_module_extension(file));
+            queue.extend(next.filter(|it| seen.insert(it.clone())).map(|it| (by, it)));
+        }
+        let name = file.to_str();
+        if name.is_some_and(|name| program.modules.contains(name)) {
+            twice.insert(file, by.clone());
+        }
+    }
+    twice
 }
 
 /// What the modules in `own` find, of which `scripts` run as written.
@@ -144,6 +173,7 @@ fn look(
             at: (0, 0),
             exported: None,
             runs: true,
+            required: None,
             shared: None,
         });
         used.extend(named.map(|it| (script.as_path(), it)));
@@ -167,49 +197,78 @@ fn look(
         .filter(|(_, it)| it.how == How::Needed)
         .map(|(_, it)| &it.named.path)
         .collect();
-    let (project, package) = project(program.entry);
+    let folder = program.entry.parent().unwrap_or(program.entry);
+    let tops = Tops::of(folder);
     let rules = |written| Rules {
         entry: program.entry,
-        project: &project,
+        project: &tops.project,
         flags: program.flags,
         written,
         names: program.names,
     };
     let (rules, rules_of_shared) = (rules(&written), rules(&all_written));
-    let is_users = |path: &Path| {
-        path.parent().is_some_and(|folder| {
-            [
-                Some(project.as_path()),
-                Some(&package),
-                program.entry.parent(),
-            ]
-            .contains(&Some(folder))
-        }) && path.file_name().is_some_and(|name| name != "package.json")
-            && path.is_file()
+    let is_in_bundle = |file: &Path| {
+        let file = file.to_str();
+        file.is_some_and(|file| program.modules.contains(file))
+    };
+    // Whether a file is there is asked of the disk.
+    let is_asked_for = |file: &Path| {
+        let mut asked = used.iter().filter(|(_, it)| it.how == How::Asked);
+        asked.any(|(_, it)| match file.strip_prefix(&it.named.path) {
+            Ok(name) => it
+                .named
+                .pattern
+                .as_ref()
+                .is_none_or(|pattern| pattern.matches(&slash_path(name))),
+            Err(_) => false,
+        })
     };
     let mut found = Found::default();
     for (module, it) in &used {
         if !matches!(it.how, How::Needed | How::Spared) {
             continue;
         }
+        let mut scripts = BTreeSet::new();
         let place = it.shared.as_deref();
         let around = place.filter(|place| place.starts_with(&it.named.path));
         // One that names its own file, for `createRequire` or to start again, is no script by that.
         let runs = it.runs && it.named.path != **module && place != Some(it.named.path.as_path());
-        let verdict = match (around, place) {
+        let bundled = it.required.and_then(|_| program.required.get(*module));
+        // A folder in there stands for the module that `require` finds in it.
+        let is_bundled = |file: &Path| {
+            bundled.is_some_and(|files| {
+                files.contains(file)
+                    || is_in_bundle(file) && file.ancestors().any(|it| files.contains(it))
+            })
+        };
+        if !it.computed && is_bundled(&it.named.path) && !is_asked_for(&it.named.path) {
+            continue;
+        }
+        let mut verdict = match (around, place) {
             (Some(_), _) => Verdict::Ignore,
             (None, Some(_)) => rules_of_shared.judge(module, &it.named),
             (None, None) => rules.judge(module, &it.named),
         };
+        if let (Some(_), Verdict::Ship(shipment)) = (bundled, &mut verdict) {
+            let files = &mut shipment.files;
+            files.retain(|file| !is_bundled(file) || is_asked_for(file));
+        }
+        let runs_from_disk = |file: &Path| {
+            let is_picked = it.required.is_none() || !is_a_test(file);
+            runs && is_module_extension(file) && is_picked && !is_bundled(file)
+        };
         match verdict {
-            Verdict::Ship(_) if !needed.contains(&it.named.path) && is_users(&it.named.path) => {
+            Verdict::Ship(shipment) if shipment.files.is_empty() => {}
+            Verdict::Hold(_)
+                if bundled.is_some_and(|files| {
+                    files.iter().any(|file| file.starts_with(&it.named.path))
+                }) => {}
+            Verdict::Ship(_) if !needed.contains(&it.named.path) && tops.have(&it.named.path) => {
                 found.held.insert(it.named.path.clone(), Held::Optional);
             }
             Verdict::Ship(shipment) => {
-                if runs {
-                    let files = shipment.files.iter().filter(|it| is_module_extension(it));
-                    found.scripts.extend(files.cloned());
-                }
+                let files = shipment.files.iter();
+                scripts.extend(files.filter(|file| runs_from_disk(file)).cloned());
                 found.ship.insert(shipment);
             }
             Verdict::Hold(why) => {
@@ -217,8 +276,8 @@ fn look(
             }
             Verdict::Ignore => {
                 let path = &it.named.path;
-                if runs && program.flags.include(path) && is_module_extension(path) {
-                    found.scripts.insert(path.clone());
+                if program.flags.include(path) && runs_from_disk(path) {
+                    scripts.insert(path.clone());
                 }
                 if found.search.is_none()
                     && it.computed
@@ -234,13 +293,28 @@ fn look(
                 }
             }
         }
+        if it.required.is_some() {
+            found.loaded.extend(scripts.iter().cloned());
+        }
+        found.scripts.extend(scripts);
     }
+    // A `require` can need fewer files of a folder than what lists it.
+    let all = found.ship.clone();
+    found.ship.retain(|part| {
+        !all.iter().any(|whole| {
+            whole.named == part.named
+                && whole.files.len() > part.files.len()
+                && part.files.iter().all(|file| whole.files.contains(file))
+        })
+    });
     let shipped = found.files();
     let ships = |path: &PathBuf| {
         let mut whole = found.ship.iter().filter(|it| it.named.pattern.is_none());
         shipped.contains(path) || whole.any(|it| it.named.path == *path)
     };
     found.held.retain(|path, _| !ships(path));
+    let bundled = shipped.iter().filter(|file| is_in_bundle(file));
+    found.bundled = bundled.cloned().collect();
     found.packages.clone_from(&program.shipped);
     let oclif = program.shipped.contains("@oclif/core");
     found.commands = oclif.then(|| commands(program)).flatten();
@@ -329,11 +403,38 @@ fn is_in(named: &Named, module: &Path) -> bool {
         })
 }
 
-/// The project a program is part of, and its package in there. The project is the folder of
-/// the outermost `package.json` in the same repository: what a framework builds has one of
-/// its own, and reads files beside it.
-fn project(entry: &Path) -> (PathBuf, PathBuf) {
-    let own = entry.parent().unwrap_or(entry);
+/// Where the settings of a program's user are: beside the entry, and in the top folder of the
+/// project and of the program's package in there.
+pub struct Tops {
+    entry: PathBuf,
+    /// The folder of the outermost `package.json` in the same repository: what a framework
+    /// builds has one of its own, and reads files beside it.
+    project: PathBuf,
+    package: PathBuf,
+}
+
+impl Tops {
+    /// Of a program whose entry is in `folder`.
+    pub fn of(folder: &Path) -> Self {
+        let (project, package) = project(folder);
+        Self {
+            entry: folder.to_path_buf(),
+            project,
+            package,
+        }
+    }
+
+    /// Whether `path` is a file in one of them.
+    pub fn have(&self, path: &Path) -> bool {
+        let tops = [&self.entry, &self.project, &self.package];
+        path.parent()
+            .is_some_and(|folder| tops.into_iter().any(|top| top == folder))
+            && path.file_name().is_some_and(|name| name != "package.json")
+            && path.is_file()
+    }
+}
+
+fn project(own: &Path) -> (PathBuf, PathBuf) {
     let mut project = own;
     let mut package = None;
     for folder in own.ancestors() {
@@ -417,7 +518,10 @@ impl Found {
         files.extend(flags.included.iter().cloned());
         let partial: Vec<String> = files
             .iter()
-            .filter(|file| !flags.included.contains(*file) && !self.scripts.contains(*file))
+            .filter(|file| {
+                let sets = [&flags.included, &self.scripts, &self.bundled];
+                !sets.iter().any(|set| set.contains(*file))
+            })
             .filter(|file| missing(file, &files).iter().any(|it| !it.guarded))
             .map(|file| shown(file))
             .collect();
@@ -455,6 +559,15 @@ impl Found {
                 "note: these scripts run as the files they are, and don't find a module they \
                  import there: {}{to_add}",
                 some_of(without)
+            ));
+        }
+        if !self.twice.is_empty() {
+            let twice = self.twice.iter();
+            let twice = twice.map(|(module, by)| format!("{} (by {})", shown(module), shown(by)));
+            notes.push(format!(
+                "note: these modules load twice, in the program and as files, and each copy has a \
+                 state of its own: {}",
+                some_of(twice.collect())
             ));
         }
         for (path, why) in &self.held {
@@ -646,6 +759,7 @@ mod tests {
                 flags,
                 names: None,
                 shipped: BTreeSet::from(["@oclif/core".to_string(), "there".to_string()]),
+                required: BTreeMap::new(),
             })
         }
 
@@ -1514,6 +1628,7 @@ mod tests {
                 flags: &Flags::default(),
                 names,
                 shipped: BTreeSet::new(),
+                required: BTreeMap::new(),
             });
             found.files().len()
         };
