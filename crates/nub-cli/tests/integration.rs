@@ -4657,9 +4657,12 @@ if (args[0] === "child") {
         ),
         (
             "worker.mjs",
-            "import { Worker, isMainThread, parentPort } from 'node:worker_threads';\n\
-             if (isMainThread) new Worker(process.argv[1]).on('message', (it) => console.log(it));\n\
-             else parentPort.postMessage('all right');\n",
+            "import { pathToFileURL } from 'node:url';\n\
+             import { Worker, isMainThread, parentPort } from 'node:worker_threads';\n\
+             if (isMainThread) {\n  const own = process.argv[1];\n  \
+             new Worker(own).on('message', () => {\n    \
+             new Worker(pathToFileURL(own)).on('message', (it) => console.log(it));\n  });\n\
+             } else parentPort.postMessage('all right');\n",
         ),
     ];
     for entry in ["module.mjs", "commonjs.cjs", "starter.cjs", "worker.mjs"] {
