@@ -399,6 +399,9 @@ fn build(
     };
     shape.code.apply(&mut options);
     let main_file = super::main_file::MainFile::new(None, shape.target_node, from_module);
+    let wrapper = super::wrapper_names::WrapperNames {
+        loads: Arc::clone(&main_file.loads),
+    };
     let places = super::module_place::ModulePlace {
         loads: Arc::clone(&main_file.loads),
     };
@@ -407,6 +410,7 @@ fn build(
         .cloned()
         .chain([
             entries as SharedPluginable,
+            Arc::new(wrapper) as SharedPluginable,
             Arc::new(places) as SharedPluginable,
             Arc::new(super::names::ReservedNames) as SharedPluginable,
             Arc::new(super::required_modules::RequiredModules) as SharedPluginable,

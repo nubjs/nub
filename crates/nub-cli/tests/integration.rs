@@ -1884,6 +1884,48 @@ __exportStar(require("leaf"), exports);
     assert_eq!(compiled, node);
 }
 
+/// A script for browsers and Node declares `module` or `exports` for the case that it has
+/// none. In Node both are there, so what the file exports arrives, also from the small bundle
+/// of a dependency.
+#[cfg(feature = "compile")]
+#[test]
+fn a_commonjs_file_that_declares_its_module_exports_what_it_does_under_node() {
+    let (node, compiled) = uncompiled_and_compiled(
+        &[
+            (
+                "app.mjs",
+                "import own, { red } from \"./own.cjs\";\nimport both from \"./both.cjs\";\nimport { colors } from \"host\";\nconsole.log(own, red, both(), colors);\n",
+            ),
+            (
+                "own.cjs",
+                "if (typeof exports === \"undefined\") { var exports = {}; }\nexports.red = 1;\n",
+            ),
+            (
+                "both.cjs",
+                "var name = \"both\", module = module || { exports: {} };\nmodule.exports = () => name;\n",
+            ),
+            (
+                "node_modules/host/package.json",
+                r#"{"name":"host","version":"1.0.0","main":"index.js","dependencies":{"colors":"*"}}"#,
+            ),
+            (
+                "node_modules/host/index.js",
+                "exports.colors = require(\"colors\");\n",
+            ),
+            (
+                "node_modules/colors/package.json",
+                r#"{"name":"colors","version":"1.0.0","main":"index.js"}"#,
+            ),
+            (
+                "node_modules/colors/index.js",
+                "if (typeof module === \"undefined\") {\n  var exports = {};\n  var module = {};\n}\nexports.mode = typeof module;\n",
+            ),
+        ],
+        &["host"],
+    );
+    assert_eq!(compiled, node);
+}
+
 /// The flag that gives a program `sessionStorage` makes Node 22.4 to 24 throw at any look at
 /// `localStorage`, `typeof` included. A package left out of the bundle looks before the
 /// program's own code runs.
