@@ -116,9 +116,12 @@ pub fn uses(module: &Path, source: &str, links: &Links<'_>, as_written: bool) ->
     }
     let semantic = scope::names(&parsed.program);
     let commonjs = loads_as_commonjs(module, &parsed.program, links.tsconfig);
-    let bundled = match as_written {
-        true => Vec::new(),
-        false => programs(module, source, links.tsconfig, links.flags).started,
+    let programs = programs(module, source, links.tsconfig, links.flags);
+    let started = programs.started.iter().map(|it| it.at.0);
+    // Nothing is put in place of a path in a script that runs as written.
+    let (bundled, files) = match as_written {
+        true => (BTreeSet::new(), started.chain(programs.files).collect()),
+        false => (started.collect(), programs.files.into_iter().collect()),
     };
     let mut scan = Scan {
         names: Names::read(
@@ -127,7 +130,8 @@ pub fn uses(module: &Path, source: &str, links: &Links<'_>, as_written: bool) ->
             semantic.scoping(),
             links.around(commonjs, !as_written),
         ),
-        bundled: bundled.into_iter().map(|it| it.at.0).collect(),
+        bundled,
+        files,
         folder: module.parent().filter(|_| as_written),
         databases: BTreeSet::new(),
         inside: false,
@@ -163,6 +167,8 @@ struct Scan<'m, 's> {
     names: Names<'m, 's>,
     /// Where the path of a script starts that is bundled, which leaves no path to it.
     bundled: BTreeSet<usize>,
+    /// The same, of a script that starts from its own file.
+    files: BTreeSet<usize>,
     /// The module's folder, when it runs as written: the bundler didn't follow what it loads.
     folder: Option<&'m Path>,
     /// What the module calls the packages in [`SQLITE`].
@@ -325,9 +331,6 @@ impl<'a> Scan<'_, '_> {
             return self.taking(Takes::Reads, |scan| scan.call(name, object, arguments));
         }
         for (at, argument) in arguments.iter().enumerate() {
-            if self.bundled.contains(&(argument.span().start as usize)) {
-                continue;
-            }
             let how = name.and_then(|name| match at {
                 0 if WRITES.contains(&name) => Some(How::Written),
                 1 if WRITES_TO.contains(&name) => Some(How::Written),
@@ -382,10 +385,16 @@ fn first_name<'e>(callee: &'e Expression<'_>) -> Option<&'e str> {
 impl<'a> Visit<'a> for Scan<'_, '_> {
     // From the outside in, so that a path is counted with all that is joined to it.
     fn visit_expression(&mut self, it: &Expression<'a>) {
+        if self.bundled.contains(&(it.span().start as usize)) {
+            return;
+        }
         let paths = self.paths(it);
         let inside = self.inside;
         if !paths.is_empty() && !inside {
+            let runs = self.runs;
+            self.runs |= self.files.contains(&(it.span().start as usize));
             self.count(&paths, it.span(), None);
+            self.runs = runs;
         }
         self.inside = !paths.is_empty();
         walk::walk_expression(self, it);

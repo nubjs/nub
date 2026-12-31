@@ -3,6 +3,8 @@
 //! ```text
 //! new Worker(join(import.meta.dirname, "resize.ts"));
 //! fork(path.resolve(__dirname, "jobs", "mail.js"));
+//! spawn(process.execPath, ["--no-warnings", path.join(__dirname, "report.js")]);
+//! cluster.setupPrimary({ exec: path.join(__dirname, "server.js") });
 //! ```
 //!
 //! A script that is started is bundled with what it imports, as it is when
@@ -18,8 +20,9 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+use nub_core::node::argv::VALUE_OPTIONS;
 use nub_phantom_core::module_syntax::ModuleSyntax;
-use oxc_ast::ast::{Argument, CallExpression, Expression, NewExpression};
+use oxc_ast::ast::{Argument, ArrayExpression, CallExpression, Expression, NewExpression};
 use oxc_ast_visit::{Visit, walk};
 use oxc_span::GetSpan;
 
@@ -45,19 +48,40 @@ pub struct Started {
 #[derive(Debug, Default)]
 pub struct Programs {
     pub started: Vec<Started>,
+    /// Where the module has the path of any other script that it starts.
+    pub files: Vec<usize>,
     /// Where a declaration can go.
     pub splice: usize,
     /// It is an `import`, and a `require` otherwise.
     pub imports: bool,
+    /// It starts its own file again.
+    itself: bool,
+    /// One of the files it starts has to be bundled, and in a bundle it finds it.
+    needs: bool,
 }
 
 /// The files that `module` starts and that have to be bundled.
 pub fn programs(module: &Path, source: &str, tsconfig: Option<&Path>, flags: &Flags) -> Programs {
+    programs_below(module, source, tsconfig, flags, &[])
+}
+
+/// `above` are the scripts that `module` was started by, one by the other.
+fn programs_below(
+    module: &Path,
+    source: &str,
+    tsconfig: Option<&Path>,
+    flags: &Flags,
+    above: &[&Path],
+) -> Programs {
     let (workers, forks) = (
         source.contains("worker_threads"),
         source.contains("child_process"),
     );
-    if !(workers && source.contains("Worker") || forks && source.contains("fork")) {
+    let others = ["execPath", "setupPrimary", "setupMaster"];
+    if !(workers && source.contains("Worker")
+        || forks && source.contains("fork")
+        || others.iter().any(|it| source.contains(it)))
+    {
         return Programs::default();
     }
     let Some(parsed) = Parsed::read(module, source) else {
@@ -75,44 +99,57 @@ pub fn programs(module: &Path, source: &str, tsconfig: Option<&Path>, flags: &Fl
             },
         ),
         module,
+        source,
         flags,
+        above: [above, &[module]].concat(),
         workers,
         forks,
-        started: Vec::new(),
+        found: Programs {
+            splice: splice_point(parsed.program(), source),
+            imports: ModuleSyntax::of(parsed.program()).is_esm(),
+            ..Programs::default()
+        },
     };
     scan.visit_program(parsed.program());
-    Programs {
-        started: scan.started,
-        splice: splice_point(parsed.program(), source),
-        imports: ModuleSyntax::of(parsed.program()).is_esm(),
-    }
+    scan.found
 }
 
 struct Scan<'m, 's> {
     names: Names<'m, 's>,
     module: &'m Path,
+    source: &'m str,
     flags: &'m Flags,
+    above: Vec<&'m Path>,
     /// The module names the package that a `Worker` or a `fork` is from.
     workers: bool,
     forks: bool,
-    started: Vec<Started>,
+    found: Programs,
 }
 
 impl Scan<'_, '_> {
-    fn start(&mut self, argument: Option<&Argument<'_>>, fork: bool) {
-        let Some(argument) = argument.and_then(Argument::as_expression) else {
-            return;
-        };
+    fn start(&mut self, script: Option<&Expression<'_>>, fork: bool) {
+        let Some(argument) = script else { return };
+        let at = argument.span();
+        let known = self.names.of(argument);
+        self.found.itself |= at.source_text(self.source) == "process.argv[1]"
+            || known
+                .iter()
+                .any(|it| it.path().as_deref() == Some(self.module));
         // One of several can't be told apart when the bundle is made.
-        let [known] = &self.names.of(argument)[..] else {
-            return;
+        let file = match &known[..] {
+            [known] => with_ending(known).path(),
+            _ => None,
         };
-        if let Some(file) = with_ending(known).path().filter(|file| file != self.module)
-            && needs_a_bundle(&file, self.flags)
-        {
-            let at = argument.span();
-            let at = (at.start as usize, at.end as usize);
-            self.started.push(Started { at, file, fork });
+        let file = file.filter(|file| needs_a_bundle(file, self.flags, &self.above));
+        self.found.needs |= file.is_some();
+        // `new Worker(new URL("./x", import.meta.url))` is bundled where URLs are.
+        if !fork && matches!(argument, Expression::NewExpression(_)) {
+            return;
+        }
+        let at = (at.start as usize, at.end as usize);
+        match file {
+            Some(file) => self.found.started.push(Started { at, file, fork }),
+            None => self.found.files.push(at.0),
         }
     }
 }
@@ -120,10 +157,8 @@ impl Scan<'_, '_> {
 impl<'a> Visit<'a> for Scan<'_, '_> {
     fn visit_new_expression(&mut self, it: &NewExpression<'a>) {
         let first = it.arguments.first();
-        // `new Worker(new URL("./x", import.meta.url))` is bundled where URLs are.
-        let is_url = matches!(first, Some(Argument::NewExpression(_)));
-        if self.workers && !is_url && self.names.called(&it.callee) == Some("Worker") {
-            self.start(first, false);
+        if self.workers && self.names.called(&it.callee) == Some("Worker") {
+            self.start(first.and_then(Argument::as_expression), false);
         }
         walk::walk_new_expression(self, it);
     }
@@ -133,9 +168,48 @@ impl<'a> Visit<'a> for Scan<'_, '_> {
             && !matches!(&it.callee, Expression::ImportExpression(_))
             && self.names.called(&it.callee) == Some("fork")
         {
-            self.start(it.arguments.first(), true);
+            self.start(it.arguments.first().and_then(Argument::as_expression), true);
+        }
+        match it.arguments.as_slice() {
+            // `spawn(process.execPath, [script])`, by whatever name: `execa`, or a promise's.
+            [node, Argument::ArrayExpression(line), ..]
+                if matches!(node.as_expression(), Some(Expression::StaticMemberExpression(it))
+                    if it.property.name == "execPath" && it.object.is_specific_id("process")) =>
+            {
+                self.start(script_of(line), true);
+            }
+            [Argument::ObjectExpression(settings), ..]
+                if matches!(
+                    self.names.called(&it.callee),
+                    Some("setupPrimary" | "setupMaster")
+                ) =>
+            {
+                let mut given = settings.properties.iter().filter_map(|it| it.as_property());
+                // `{ exec }` has no place for another value.
+                let exec = given.find(|it| it.key.is_specific_static_name("exec") && !it.shorthand);
+                self.start(exec.map(|it| &it.value), true);
+            }
+            _ => {}
         }
         walk::walk_call_expression(self, it);
+    }
+}
+
+/// The script in the arguments of a Node, after its options. None when one that isn't written
+/// out can be an option too.
+fn script_of<'e, 'a>(line: &'e ArrayExpression<'a>) -> Option<&'e Expression<'a>> {
+    let mut words = line.elements.iter();
+    loop {
+        let word = words.next()?.as_expression()?;
+        let Expression::StringLiteral(option) = word else {
+            return Some(word);
+        };
+        if !option.value.starts_with('-') || option.value == "--" {
+            return None;
+        }
+        if VALUE_OPTIONS.contains(&option.value.as_str()) {
+            words.next()?;
+        }
     }
 }
 
@@ -143,7 +217,12 @@ impl<'a> Visit<'a> for Scan<'_, '_> {
 ///
 /// Any other keeps what a bundle takes away: its own file to read or to start again, sloppy
 /// mode, an `import()` of a name it is handed.
-fn needs_a_bundle(file: &Path, flags: &Flags) -> bool {
+///
+/// `above` are the scripts that start it, one by the other, and need no other look.
+fn needs_a_bundle(file: &Path, flags: &Flags, above: &[&Path]) -> bool {
+    if above.contains(&file) {
+        return false;
+    }
     let Some(source) = is_module_extension(file)
         .then(|| std::fs::read_to_string(file).ok())
         .flatten()
@@ -155,19 +234,26 @@ fn needs_a_bundle(file: &Path, flags: &Flags) -> bool {
         return false;
     }
     let imports = imports(file, &source);
+    let starts = programs_below(file, &source, None, flags, above);
     let needs = is_compiled(file)
+        || starts.needs
         || imports.iter().any(|it| !it.guarded)
         || imports.iter().any(|it| it.is_there) && !has_computed_import(file, &source);
-    needs && !runs_as_a_file(file, &source, flags)
+    needs && !runs_as_a_file(file, &source, flags, &starts)
 }
 
 /// Whether `file` starts from where it is, with all it imports beside it.
 ///
 /// One that `--include` ships with that does. Of those that only the program names, one does
 /// that would fail in a bundle.
-fn runs_as_a_file(file: &Path, source: &str, flags: &Flags) -> bool {
+fn runs_as_a_file(file: &Path, source: &str, flags: &Flags, starts: &Programs) -> bool {
     let is_included = flags.include(file);
-    let fails = fails_in_a_bundle(file, source) || is_included && has_computed_import(file, source);
+    let fails = starts.itself
+        || fails_in_a_bundle(file, source)
+        || is_included && has_computed_import(file, source);
+    if starts.needs && !fails {
+        return false;
+    }
     is_included && is_whole(file, fails, &|file| flags.include(file), flags)
         || fails && is_whole(file, false, &|file| !flags.excludes.cover(file), flags)
 }
@@ -229,8 +315,8 @@ fn resolved(source: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-/// Whether `source` does what no bundle can: ask where a file beside it is, or give a value to
-/// a name that nothing declares, which sloppy mode allows.
+/// Whether `source` does what no bundle can: ask where a file beside it is, or give a value to a
+/// name that nothing declares, which sloppy mode allows.
 fn fails_in_a_bundle(file: &Path, source: &str) -> bool {
     resolved(source).any(|name| name.starts_with('.'))
         || Parsed::read(file, source).is_some_and(|parsed| {
@@ -295,6 +381,40 @@ mod tests {
                 Some(("t.ts", true)),
             ),
             ("cp.fork(join(__dirname, 'a'))", Some(("a.js", true))),
+            (
+                "cp.spawn(process.execPath, [join(__dirname, 'a.js'), 'x'], {})",
+                Some(("a.js", true)),
+            ),
+            (
+                "const run = promisify(cp.execFile); run(process.execPath, [join(__dirname, 'a')])",
+                Some(("a.js", true)),
+            ),
+            (
+                "cp.spawn(process.execPath, ['--no-warnings', '--import', join(__dirname, 'b.js'), join(__dirname, 't.ts')])",
+                Some(("t.ts", true)),
+            ),
+            (
+                "require('cluster').setupPrimary({ silent: true, exec: join(__dirname, 'a.js') })",
+                Some(("a.js", true)),
+            ),
+            // An option, the program's own argument, or no place for another value.
+            (
+                "cp.spawn(process.execPath, [flag, join(__dirname, 'a.js')])",
+                None,
+            ),
+            (
+                "cp.spawn(process.execPath, ['run', join(__dirname, 'a.js')])",
+                None,
+            ),
+            (
+                "cp.spawn(process.execPath, ['--require', join(__dirname, 'a.js')])",
+                None,
+            ),
+            ("cp.spawn('git', [join(__dirname, 'a.js')])", None),
+            (
+                "const exec = join(__dirname, 'a.js'); cluster.setupPrimary({ exec })",
+                None,
+            ),
             // Under a condition, and here.
             ("cp.fork(join(__dirname, 'may.js'))", Some(("may.js", true))),
             ("cp.fork(join(__dirname, 'dep.js'))", Some(("dep.js", true))),
@@ -339,6 +459,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = canonicalize_for_bundler(dir.path());
         let package = |needs: &str| format!(r#"{{"dependencies":{{{needs}}}}}"#);
+        let worker = |script: &str| {
+            format!("import {{ Worker }} from 'node:worker_threads'; new Worker({script})")
+        };
         for (name, text) in [
             ("package.json", "{}".to_string()),
             ("b.js", "require('./c')".to_string()),
@@ -362,6 +485,46 @@ mod tests {
                 "sloppy.js",
                 "require('./b'); for (i = 0; i < 2; i++);".to_string(),
             ),
+            (
+                "itself.js",
+                "require('./b'); cp.spawn(process.execPath, [__filename])".to_string(),
+            ),
+            (
+                "itself.mjs",
+                format!(
+                    "import './b.js'; {}",
+                    worker("fileURLToPath(import.meta.url)")
+                ),
+            ),
+            (
+                "itself-url.mjs",
+                format!("import './b.js'; {}", worker("new URL(import.meta.url)")),
+            ),
+            // It starts another one, which needs a bundle, or which it is started by.
+            (
+                "starts.mjs",
+                format!(
+                    "import './b.js'; {}",
+                    worker("new URL('./w.ts', import.meta.url)")
+                ),
+            ),
+            (
+                "starts-only.mjs",
+                worker("new URL('./w.ts', import.meta.url)"),
+            ),
+            (
+                "starts-file.mjs",
+                worker("new URL('./c.js', import.meta.url)"),
+            ),
+            (
+                "starts-back.mjs",
+                worker("join(import.meta.dirname, 'back.mjs')"),
+            ),
+            (
+                "back.mjs",
+                worker("join(import.meta.dirname, 'starts-back.mjs')"),
+            ),
+            ("w.ts", "import 'dep'".to_string()),
             (
                 "exports.js",
                 "require('./b'); exports = module.exports = {}".to_string(),
@@ -417,7 +580,7 @@ mod tests {
                 unbundled: unbundled.iter().map(ToString::to_string).collect(),
                 ..Flags::default()
             };
-            !needs_a_bundle(&root.join(script), &flags)
+            !needs_a_bundle(&root.join(script), &flags, &[])
         };
         // Without a flag, with one for the script alone, and with one for all it needs.
         for (script, expected) in [
@@ -427,6 +590,13 @@ mod tests {
             ("asks.js", [true, true, true]),
             ("template.js", [true, true, true]),
             ("sloppy.js", [true, true, true]),
+            ("itself.js", [true, true, true]),
+            ("itself.mjs", [true, true, true]),
+            ("itself-url.mjs", [true, true, true]),
+            ("starts.mjs", [false, false, false]),
+            ("starts-only.mjs", [false, false, false]),
+            ("starts-file.mjs", [true, true, true]),
+            ("starts-back.mjs", [true, true, true]),
             ("exports.js", [false, false, true]),
             ("url.mjs", [true, true, true]),
             ("dep.js", [false, false, false]),
