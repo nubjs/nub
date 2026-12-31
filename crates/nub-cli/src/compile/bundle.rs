@@ -10091,7 +10091,10 @@ mod tests {
             "`./parts/${x}`",
             "`./parts/${x}.${x}`",
             "`${x}/a.js`",
+            "`absent/parts/${x}.js`",
             "`pkg/${x}.js`",
+            // An `import()` adds no extension.
+            "`pkg/parts/${x}`",
             "`./parts/${x}.js?v=1`",
             "`./parts/${x}.node`",
             "`./none/${x}.js`",
@@ -10101,6 +10104,7 @@ mod tests {
                 ("entry.mjs", entry.as_str()),
                 ("parts/a.js", ""),
                 ("parts/a.node", ""),
+                ("node_modules/pkg/parts/a.js", ""),
             ];
             let err = bundle_module_graph_with("template-refused", "entry.mjs", &files, &opts())
                 .err()

@@ -707,6 +707,13 @@ const mod = await import(pluginName);     // cannot be resolved
 const mod = await import("./plugins/csv.js");  // bundled
 ```
 
+A specifier can hold a value when it names a folder, of your program or of a package. Every file it can load is bundled:
+
+```ts
+const text = await import(`./locales/${lang}.js`);
+const dates = await import(`dayjs/locale/${lang}.js`);
+```
+
 A function that only imports its argument is followed when every call passes a literal:
 
 ```ts

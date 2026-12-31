@@ -3674,9 +3674,88 @@ fn a_compiled_package_loads_its_own_files_by_a_name_it_builds() {
     }
 }
 
+/// A name that starts with a package and one of its folders is computed like one that starts
+/// with a folder of the program. Where the package has `exports`, those decide which of its
+/// files have a name, and which file a name is for an `import()` and for a `require`.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compiled_program_loads_files_of_a_package_by_a_name_it_computes() {
+    let day =
+        |name: &str| format!("module.exports = '{name}';\nrequire('days').known.push('{name}');\n");
+    let (fr, de, es) = (day("fr"), day("de"), day("es"));
+    let files = [
+        (
+            "node_modules/days/package.json",
+            r#"{"name":"days","version":"1.0.0"}"#,
+        ),
+        ("node_modules/days/index.js", "exports.known = [];\n"),
+        ("node_modules/days/locale/fr.js", &fr),
+        ("node_modules/days/locale/de.js", &de),
+        ("node_modules/days/locale/es.js", &es),
+        ("node_modules/days/locale/es.d.ts", "export {};\n"),
+        (
+            "node_modules/@acme/kit/package.json",
+            r#"{"name":"@acme/kit","version":"1.0.0","exports":{"./parts/*":{"types":"./types/*.d.ts","import":"./dist/*.mjs","require":"./dist/*.cjs"},"./parts/secret":null,"./parts/one":"./only.cjs"}}"#,
+        ),
+        ("node_modules/@acme/kit/types/a.d.ts", "export {};\n"),
+        ("node_modules/@acme/kit/types/gone.d.ts", "export {};\n"),
+        (
+            "node_modules/@acme/kit/dist/a.mjs",
+            "export default 'imported a';\n",
+        ),
+        (
+            "node_modules/@acme/kit/dist/a.cjs",
+            "module.exports = 'required a';\n",
+        ),
+        (
+            "node_modules/@acme/kit/dist/deep/b.cjs",
+            "module.exports = 'required b';\n",
+        ),
+        (
+            "node_modules/@acme/kit/dist/secret.cjs",
+            "module.exports = 'secret';\n",
+        ),
+        (
+            "node_modules/@acme/kit/only.cjs",
+            "module.exports = 'only';\n",
+        ),
+        (
+            "ask.cjs",
+            "exports.day = (name) => require('days/locale/' + name);\n\
+             exports.kit = (name) => require(`@acme/kit/parts/${name}`);\n",
+        ),
+        (
+            "main.mjs",
+            "import days from 'days';\nimport ask from './ask.cjs';\n\
+             const day = (name) => import(`days/locale/${name}.js`).then((it) => it.default);\n\
+             const kit = (name) => import(`@acme/kit/parts/${name}`).then((it) => it.default);\n\
+             const said = [];\n\
+             for (const [load, name] of [\n  \
+             [ask.day, 'fr'], [ask.day, 'de.js'], [day, 'es'], [ask.day, 'xx'], [day, 'xx'],\n  \
+             [ask.kit, 'a'], [ask.kit, 'deep/b'], [ask.kit, 'one'], [ask.kit, 'secret'], [ask.kit, 'a.cjs'],\n  \
+             [kit, 'a'], [kit, 'one'], [kit, 'deep/b'],\n\
+             ]) {\n  try { said.push(await load(name)); } catch { said.push('none'); }\n}\n\
+             console.log([...said, ...days.known].join());\n",
+        ),
+    ];
+    for flags in [
+        &[][..],
+        &["--unbundled", "days", "--unbundled", "@acme/kit"],
+    ] {
+        assert_compiled_prints_what_node_prints(
+            &format!("package names {flags:?}"),
+            &files,
+            "main.mjs",
+            flags,
+            "fr,de,es,none,none,required a,required b,only,none,none,imported a,only,none,fr,de,es",
+        );
+    }
+}
+
 /// One file that can't be bundled, among those a `require` could load, keeps all of them out.
 /// In a package that ships as files instead, and the program's own table is not lost over it.
-/// In the program itself the build says so, and `--include` puts them where the call looks.
+/// In the program itself the build says so, and the flag it names puts them where the call
+/// looks.
 #[cfg(feature = "compile")]
 #[test]
 fn a_compiled_program_is_told_which_files_its_require_will_not_find() {
@@ -3718,16 +3797,37 @@ fn a_compiled_program_is_told_which_files_its_require_will_not_find() {
             "src/asked.mjs",
             "import load from './core/load.cjs';\nconsole.log(load('ok'));\n",
         ),
+        (
+            "src/part.cjs",
+            "module.exports = (name) => require('dep/parts/' + name);\n",
+        ),
+        (
+            "src/part.mjs",
+            "import part from './part.cjs';\nconsole.log(process.argv[2] ? part(process.argv[2]) : 'unasked');\n",
+        ),
+        (
+            "src/part-asked.mjs",
+            "import part from './part.cjs';\nconsole.log(part('a'));\n",
+        ),
     ];
-    let warning = "src/core/load.cjs:2 ";
+    let folder = [
+        "src/core/load.cjs:2 ",
+        "not-installed",
+        "--include src/plugins",
+    ];
+    let package = ["src/part.cjs:1 ", "parts/bad.js", "--unbundled dep"];
     for (entry, flags, expected, warns) in [
-        ("src/beside.mjs", &[][..], "part home", false),
-        ("src/unasked.mjs", &[], "function", true),
-        ("src/asked.mjs", &["--include", "src/plugins"], "ok", false),
+        ("src/beside.mjs", &[][..], "part home", None),
+        ("src/unasked.mjs", &[], "function", Some(folder)),
+        ("src/asked.mjs", &["--include", "src/plugins"], "ok", None),
+        ("src/part.mjs", &[], "unasked", Some(package)),
+        ("src/part-asked.mjs", &["--unbundled", "dep"], "part", None),
     ] {
         let said = assert_compiled_prints_what_node_prints(entry, &files, entry, flags, expected);
-        assert_eq!(said.contains(warning), warns, "{entry}: {said}");
-        assert_eq!(said.contains("not-installed"), warns, "{entry}: {said}");
+        for part in folder.iter().chain(&package) {
+            let expected = warns.is_some_and(|warning| warning.contains(part));
+            assert_eq!(said.contains(part), expected, "{entry}, {part}: {said}");
+        }
     }
 }
 
