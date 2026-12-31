@@ -573,13 +573,14 @@ fn build(
         bundled.assets.len() + bundled.native_files.len() + layout.assets.len() > 0;
     let sealed_module_graph = !shim_plan.needed() && !carries_verbatim_files;
 
-    // Can this payload run WITHOUT being written to disk? `sealed_module_graph` is
+    // Can this payload run WITHOUT being written to disk? A sealed graph is
     // necessary and not sufficient: a statically traced worker chunk and a
     // `--sourcemap=linked` map are both files the bundler itself parsed, so the
     // graph is sealed with either present, and neither can be reached from a
     // `data:` URL. See `compile::inline`.
     let no_extract_inputs = inline::Inputs {
-        sealed_module_graph,
+        resolves_at_run_time: shim_plan.needed(),
+        ships_files: carries_verbatim_files,
         opens_its_own_path: bundled.opens_its_own_path,
         worker_roots: bundled.worker_roots.len(),
         worker_wrappers: worker_wrappers.len() + usize::from(worker_scope.is_some()),

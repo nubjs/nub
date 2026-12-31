@@ -3724,7 +3724,10 @@ fn a_compiled_programs_package_json_is_found_by_a_package() {
         &flags,
         "tool 4.5.6",
     );
-    assert!(!said.contains(note), "{said}");
+    assert!(
+        said.contains("it has files to unpack") && !said.contains(note),
+        "{said}"
+    );
 
     let work = unique_test_cache();
     for (path, text) in files {

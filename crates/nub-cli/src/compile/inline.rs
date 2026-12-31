@@ -117,10 +117,12 @@ const OWN_PATHS: &str = "{const{getBuiltin:b}=process[Symbol.for(\"nub.compile.b
 /// error: each of these is a payload that works, just not without extracting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decline {
-    /// `--external`, a surviving computed `import()`, or a verbatim payload file —
-    /// exactly `Manifest::sealed_module_graph` being false. Each hands the real
-    /// module loader a path at run time, and an inline payload has no paths.
+    /// `--external` or a surviving computed `import()`: the real module loader gets a path
+    /// at run time, and an inline payload has no paths.
     UnsealedGraph,
+    /// It ships files the bundler didn't write: data files, `--include`s, packages with
+    /// native addons. Either of these two makes `Manifest::sealed_module_graph` false.
+    ShipsFiles,
     /// A module opens its own file or directory, which only an unpacked payload has.
     OwnPath,
     /// A statically traced `new Worker(...)`. Its chunk is loaded by URL from inside
@@ -203,6 +205,7 @@ impl Decline {
     pub fn reason(self) -> &'static str {
         match self {
             Self::UnsealedGraph => "it resolves modules at run time",
+            Self::ShipsFiles => "it has files to unpack",
             Self::OwnPath => "it opens its own file or directory",
             Self::StaticWorker => "it carries a worker chunk",
             Self::NonChunkFile => "it carries a file that is not a compiled chunk",
@@ -217,8 +220,8 @@ impl Decline {
 
 /// What the caller knows about the payload that this module cannot see for itself.
 pub struct Inputs<'a> {
-    /// `Manifest::sealed_module_graph`, computed by the caller.
-    pub sealed_module_graph: bool,
+    pub resolves_at_run_time: bool,
+    pub ships_files: bool,
     pub opens_its_own_path: bool,
     /// Statically traced worker roots, plus the public wrappers written for them.
     pub worker_roots: usize,
@@ -320,8 +323,11 @@ pub fn classify(
     inputs: &Inputs<'_>,
     mode: Mode,
 ) -> Result<Result<BTreeSet<String>, Decline>> {
-    if !inputs.sealed_module_graph {
+    if inputs.resolves_at_run_time {
         return Ok(Err(Decline::UnsealedGraph));
+    }
+    if inputs.ships_files {
+        return Ok(Err(Decline::ShipsFiles));
     }
     if inputs.opens_its_own_path {
         return Ok(Err(Decline::OwnPath));
@@ -346,14 +352,14 @@ pub fn classify(
     let bootstrap_name = nub_core::compile::COMPILE_BOOTSTRAP_NAME;
     // Every file is the bootstrap, a chunk, or the root manifest `assemble_app`
     // synthesizes. `--include`s, emitted assets and native islands are already
-    // excluded by the sealed-graph check above; what this catches is the compiler's
+    // excluded by the checks above; what this catches is the compiler's
     // OWN non-chunk output, which today means a `--sourcemap=linked` map travelling
     // beside the bundle.
     //
     // The manifest is exempt because it exists only for a walk-up through the
     // EXTRACTED tree, and an inline payload is never on disk for anything to walk.
     // A user-supplied `package.json` cannot reach here: it arrives via `--include`,
-    // which unseals the graph and is declined above. So dropping it below loses
+    // which is declined above. So dropping it below loses
     // nothing, and keeping it would decline every build — the manifest is
     // unconditional, so this check rejected 100% of payloads once it landed.
     if files.iter().any(|file| {
@@ -547,7 +553,8 @@ mod tests {
 
     fn sealed(entry: &str) -> Inputs<'_> {
         Inputs {
-            sealed_module_graph: true,
+            resolves_at_run_time: false,
+            ships_files: false,
             opens_its_own_path: false,
             worker_roots: 0,
             worker_wrappers: 0,
