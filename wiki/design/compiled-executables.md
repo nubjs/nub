@@ -74,6 +74,8 @@ A file is loaded from one place. Node loads each file once, and programs rely on
 
 The question is asked of the modules that shipped, not of the manifests, because two packages can use different files of a third. A package with one file for `import` and another for `require` still has two copies when it is loaded both ways, as it does under Node.
 
+npm can install the same version of a package several times, once below each package that needs it. Where two equal copies would land in the same folder of the program, one of them ships, and [[crates/nub-cli/src/compile/native.rs#NativeAddons#materialise_unbundled|a chunk that imports the other]] loads the one that is there.
+
 An application using express, helmet, morgan, winston, axios, lodash, uuid, ws, jsonwebtoken and bcryptjs installs 122 packages and compiles to **six files, with nothing ejected** — about 330 KB more than a program that only parses a schema. Dependency count is not what a compiled artifact pays for.
 
 Nothing is relocated, flattened, or rewritten for a package that stays. That is the point. A package left in place keeps everything its author relied on:
