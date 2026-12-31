@@ -11009,6 +11009,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[test]
+    fn a_json_file_can_start_with_a_byte_order_mark() {
+        let dir = fixture_dir("json-byte-order-mark");
+        std::fs::write(dir.join("data.json"), "\u{feff}{\"ok\":true}").unwrap();
+        let entry = dir.join("main.js");
+        std::fs::write(&entry, "console.log(require('./data.json').ok);\n").unwrap();
+        assert_eq!(run_bundled(&entry, &dir.join("out"), &opts()), "true\n");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// The entry of a compiled program is the program, whichever way it asks, and no other
     /// module is. In a single executable `argv[1]` is the executable; extracted, it is the
     /// entry's chunk, which holds the other modules too.
