@@ -4707,6 +4707,71 @@ fn a_compiled_program_hands_a_path_to_the_code_it_runs() {
     }
 }
 
+/// `node --check` and `node --test` run Node, and never the program again. One that holds its
+/// Node can check a file, and says that it can't run the tests in one.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compiled_program_that_checks_or_tests_a_file_does_not_start_again() {
+    let files = [
+        ("package.json", r#"{"name":"app"}"#),
+        ("data.txt", "data"),
+        (
+            "main.js",
+            r##"const { spawnSync } = require("node:child_process");
+const { mkdtempSync, rmSync, writeFileSync } = require("node:fs");
+const { tmpdir } = require("node:os");
+const { basename, join } = require("node:path");
+if (process.env.STARTED) {
+  console.log("again");
+  process.exit(3);
+}
+const node = (...args) => {
+  const env = { ...process.env, STARTED: "1" };
+  return spawnSync(process.execPath, args, { encoding: "utf8", env });
+};
+const folder = mkdtempSync(join(tmpdir(), "nub-check-"));
+const wrong = [];
+for (const [name, text, status] of [
+  ["right.cjs", "#!/usr/bin/env node\nreturn console.log('ran');\n", 0],
+  ["right.mjs", "import './gone.mjs';\nawait console.log('ran');\n", 0],
+  ["either.js", "export const ran = console.log('ran');\n", 0],
+  ["wrong.cjs", "import 'node:fs';\n", 1],
+  ["wrong.mjs", "const = 1;\n", 1],
+]) {
+  const file = join(folder, name);
+  writeFileSync(file, text);
+  const checked = node("--check", file);
+  if (checked.status !== status || checked.stdout !== "") wrong.push([name, checked]);
+}
+const missing = join(folder, "missing.js");
+for (const [option, says] of [["--check", /Cannot find module '.*missing\.js'/], ["--test", /missing\.js/]]) {
+  const ended = node(option, missing);
+  if (ended.status !== 1 || !says.test(ended.stdout + ended.stderr)) wrong.push([option, ended]);
+}
+const own = node("-c", missing);
+const isNode = /^node/.test(basename(process.execPath));
+if (/^again/.test(own.stdout) === isNode) wrong.push(own);
+for (const line of [["-c", process.argv[1]], ["--test", join(folder, "right.cjs")]]) {
+  const ended = node(...line);
+  if (ended.status === null || /again/.test(ended.stdout)) wrong.push([line, ended]);
+}
+rmSync(folder, { recursive: true });
+console.log(wrong.length === 0 ? "all right" : JSON.stringify(wrong));
+"##,
+        ),
+    ];
+    for flags in [&[][..], &["--smol"], &["--include", "data.txt"]] {
+        assert_compiled_in(
+            &unique_test_cache(),
+            &format!("{flags:?}"),
+            &files,
+            "main.js",
+            flags,
+            "all right",
+        );
+    }
+}
+
 /// A tool that ships as installed and starts its own file again starts the program again, with
 /// what the build put into it.
 #[cfg(feature = "compile")]
