@@ -370,31 +370,67 @@ fn holds_private_key(file: &Path) -> bool {
     })
 }
 
-/// Whether `file` is a script that fails to load from among the `shipped` files: it
-/// ships as written, so an import of a package or of a file left behind finds nothing.
-/// An import the script guards is one it can do without.
-pub fn imports_what_is_not_shipped(file: &Path, shipped: &BTreeSet<PathBuf>) -> bool {
-    if !is_module_extension(file) {
-        return false;
-    }
-    let (Ok(source), Some(dir)) = (std::fs::read_to_string(file), file.parent()) else {
-        return false;
+/// A module that a script asks for, other than one of Node's.
+pub struct Import {
+    pub name: String,
+    /// The file, when it is one of the project's.
+    pub file: Option<PathBuf>,
+    /// Only asked for under a condition or in a `try`.
+    pub guarded: bool,
+    /// Node finds it here.
+    pub is_there: bool,
+}
+
+pub fn is_compiled(file: &Path) -> bool {
+    let extension = file.extension().and_then(|it| it.to_str());
+    matches!(extension, Some("ts" | "mts" | "cts" | "tsx" | "jsx"))
+}
+
+/// What the script `file` imports by a name that is in it.
+pub fn imports(file: &Path, source: &str) -> Vec<Import> {
+    let Some(dir) = file.parent() else {
+        return Vec::new();
     };
-    let found = |spec: &str| {
-        let path = normalize(&dir.join(spec));
-        let with =
-            |suffix: &str| shipped.contains(Path::new(&format!("{}{suffix}", path.display())));
-        ["", ".js", ".cjs", ".mjs", ".json", "/index.js"]
-            .into_iter()
-            .any(with)
+    let is_installed = |package: &str| {
+        dir.ancestors()
+            .any(|dir| dir.join("node_modules").join(package).is_dir())
     };
-    extract(&file.to_string_lossy(), &source)
-        .iter()
-        .filter(|import| !import.soft)
-        .any(|import| match classify(&import.spec) {
-            SpecKind::Relative => !found(&import.spec),
-            SpecKind::Bare(_) => !is_builtin(&import.spec),
-            SpecKind::ImportsHash => true,
-            SpecKind::NonPackage => false,
+    let all = extract(&file.to_string_lossy(), source).into_iter();
+    all.filter_map(|it| {
+        let (file, is_there) = match classify(&it.spec) {
+            SpecKind::Relative => {
+                let path = normalize(&dir.join(&it.spec));
+                let with = |ending: &&str| PathBuf::from(format!("{}{ending}", path.display()));
+                let mut files = ["", ".js", ".json", ".node", "/index.js"].iter().map(with);
+                let file = files.find(|path| path.is_file());
+                (file.clone(), file.is_some())
+            }
+            SpecKind::Bare(_) if is_builtin(&it.spec) => return None,
+            SpecKind::Bare(package) => (None, is_installed(&package)),
+            SpecKind::ImportsHash => (None, true),
+            SpecKind::NonPackage => return None,
+        };
+        Some(Import {
+            name: it.spec,
+            file,
+            guarded: it.soft,
+            is_there,
         })
+    })
+    .collect()
+}
+
+/// What `file` imports and doesn't find among the `shipped` files, when it ships as written.
+/// A module it asks for under a condition only counts when it is here.
+pub fn missing(file: &Path, shipped: &BTreeSet<PathBuf>) -> Vec<Import> {
+    if !is_module_extension(file) {
+        return Vec::new();
+    }
+    let source = std::fs::read_to_string(file).unwrap_or_default();
+    let mut missing = imports(file, &source);
+    missing.retain(|it| match &it.file {
+        Some(file) => !shipped.contains(file),
+        None => !it.guarded || it.is_there,
+    });
+    missing
 }

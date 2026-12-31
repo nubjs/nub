@@ -292,7 +292,12 @@ Nobody asked for these files, so [[crates/nub-cli/src/compile/own_shipment.rs#Ru
 
 `--include` and `--exclude` decide before any of these. A path that could lead to any file in a folder the program itself is in ships nothing: the build prints one note with the first place that has one, unless the command has an `--include`. A dependency that reads its own files ships unbundled, with the files: see [[design/compiled-executables]].
 
-A script that the program starts by such a path, with `new Worker` from `node:worker_threads` or `fork`, is bundled when it isn't plain JavaScript or imports something that wouldn't be beside it. [[crates/nub-cli/src/compile/own_programs.rs#programs]] leaves a script that asks whether it is the program as it is, because only its own file answers that right.
+A script that the program starts by such a path, with `new Worker` from `node:worker_threads` or `fork`, is bundled when it isn't plain JavaScript or imports a file or a package, under a condition or not. [[crates/nub-cli/src/compile/own_programs.rs#programs]] leaves two kinds as they are:
+
+- A script that asks whether it is the program, because only its own file answers that right.
+- A script that imports nothing by name, or that would make the build fail over an `import()` of a computed name. It keeps what a bundle would take away: its own file to read or to start again, sloppy mode, and that `import()`.
+
+A script that ships as written is read like a module of the bundle. The files it names by a path, the files it imports and the scripts it starts ship with it, and theirs too. A package it imports doesn't, and the build says which.
 
 ## When unpacked files are removed
 

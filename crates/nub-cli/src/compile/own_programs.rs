@@ -5,13 +5,11 @@
 //! fork(path.resolve(__dirname, "jobs", "mail.js"));
 //! ```
 //!
-//! A file that is only read ships as written: see [`super::own_folder`]. One that is
-//! started runs, and what it imports isn't beside it. So it is bundled, as it is when
-//! `new Worker(new URL("./resize.ts", import.meta.url))` names it. A script that needs
-//! nothing ships as written too, and so does one that asks whether it is the program,
-//! which only its own file answers right.
+//! A script that is started is bundled with what it imports, as it is when
+//! `new Worker(new URL("./resize.ts", import.meta.url))` names it. One that imports nothing
+//! runs as written, and so does one that asks whether it is the program, which only its own
+//! file answers right. [`super::own_folder`] ships those with what they need.
 
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use nub_phantom_core::module_syntax::ModuleSyntax;
@@ -21,9 +19,10 @@ use oxc_ast_visit::{Visit, walk};
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType};
 
-use super::bundle::{loads_as_commonjs, splice_point};
+use super::bundle::{has_computed_import, is_module_extension, loads_as_commonjs, splice_point};
 use super::own_path::{Around, Names};
-use super::own_shipment::imports_what_is_not_shipped;
+use super::own_shipment::{imports, is_compiled};
+use super::own_uses::with_ending;
 use super::program_path::names_the_program;
 use super::scope;
 
@@ -104,7 +103,7 @@ impl Scan<'_, '_> {
         let [known] = &self.names.of(argument)[..] else {
             return;
         };
-        if let Some(file) = known.path().filter(|file| file != self.module)
+        if let Some(file) = with_ending(known).path().filter(|file| file != self.module)
             && needs_a_bundle(&file)
         {
             let at = argument.span();
@@ -136,20 +135,25 @@ impl<'a> Visit<'a> for Scan<'_, '_> {
     }
 }
 
-/// Whether `file` is a script that wouldn't run as the only file that ships.
+/// Whether `file` is a script that needs what isn't a file beside it.
+///
+/// Any other keeps what a bundle takes away: its own file to read or to start again, sloppy
+/// mode, an `import()` of a name it is handed.
 fn needs_a_bundle(file: &Path) -> bool {
-    let extension = file.extension().and_then(|it| it.to_str());
-    let compiled = matches!(extension, Some("ts" | "mts" | "cts" | "tsx" | "jsx"));
-    let alone = BTreeSet::from([file.to_path_buf()]);
-    if !compiled && !imports_what_is_not_shipped(file, &alone) {
+    let Some(source) = is_module_extension(file)
+        .then(|| std::fs::read_to_string(file).ok())
+        .flatten()
+    else {
+        return false;
+    };
+    let asks = ["require.main", "import.meta.main"];
+    if names_the_program(&source) || asks.iter().any(|asks| source.contains(asks)) {
         return false;
     }
-    std::fs::read_to_string(file).is_ok_and(|source| {
-        !names_the_program(&source)
-            && !["require.main", "import.meta.main"]
-                .iter()
-                .any(|asks| source.contains(asks))
-    })
+    let imports = imports(file, &source);
+    is_compiled(file)
+        || imports.iter().any(|it| !it.guarded)
+        || imports.iter().any(|it| it.is_there) && !has_computed_import(file, &source)
 }
 
 #[cfg(test)]
@@ -168,6 +172,15 @@ mod tests {
             ("b.js", ""),
             ("t.ts", "let a: number = 1"),
             ("alone.js", "require('node:fs')"),
+            ("b.json", "{}"),
+            ("may.js", "if (x) require('./b')"),
+            ("dep.js", "try { require('dep') } catch {}"),
+            (
+                "no-dep.js",
+                "try { require('./no'); require('no') } catch {}",
+            ),
+            ("given.js", "if (x) require('./b'); import(process.argv[2])"),
+            ("node_modules/dep/index.js", ""),
             (
                 "guard.js",
                 "require('./b'); if (require.main === module) go()",
@@ -177,7 +190,9 @@ mod tests {
                 "require('./b'); if (process.argv[1] === __filename) go()",
             ),
         ] {
-            std::fs::write(root.join(name), text).unwrap();
+            let path = root.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
         }
         let module = root.join("index.js");
         let from = "const { Worker } = require('worker_threads'), cp = require('child_process');\n";
@@ -191,8 +206,16 @@ mod tests {
                 "const { fork: run } = cp; run(join(__dirname, 't.ts'))",
                 Some(("t.ts", true)),
             ),
+            ("cp.fork(join(__dirname, 'a'))", Some(("a.js", true))),
+            // Under a condition, and here.
+            ("cp.fork(join(__dirname, 'may.js'))", Some(("may.js", true))),
+            ("cp.fork(join(__dirname, 'dep.js'))", Some(("dep.js", true))),
             // It runs as it is.
             ("new Worker(join(__dirname, 'alone.js'))", None),
+            ("new Worker(join(__dirname, 'no-dep.js'))", None),
+            // The build would be refused for what it is given.
+            ("cp.fork(join(__dirname, 'given.js'))", None),
+            ("cp.fork(join(__dirname, 'b.json'))", None),
             // Its own file is the program there.
             ("cp.fork(join(__dirname, 'guard.js'))", None),
             ("cp.fork(join(__dirname, 'argv.js'))", None),

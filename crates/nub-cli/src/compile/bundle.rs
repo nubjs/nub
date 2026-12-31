@@ -6701,6 +6701,14 @@ fn scan_unresolvable(id: &str, source: &str) -> Vec<DynamicSite> {
     scan_unresolvable_with_rewrites(id, source).sites
 }
 
+/// Whether the build of a program with this module of its own would be refused for an
+/// `import()`.
+pub(super) fn has_computed_import(module: &Path, source: &str) -> bool {
+    let scan = scan_unresolvable_with_rewrites(&module.to_string_lossy(), source);
+    let mut kinds = scan.sites.iter().map(|site| site.kind);
+    kinds.any(|kind| !matches!(kind, SiteKind::Indirect))
+}
+
 /// Whether `source` loads a module through a `require` that one of its functions takes as
 /// a parameter, which is what this build would refuse it for.
 pub(super) fn requires_through_a_parameter(id: &str, source: &str) -> bool {

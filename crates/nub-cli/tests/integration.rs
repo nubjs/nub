@@ -3281,7 +3281,8 @@ fn assert_compiled_prints_what_node_prints(
     flags: &[&str],
     expected: &str,
 ) -> String {
-    assert_compiled_in(&unique_test_cache(), case, files, entry, flags, expected)
+    let flags = [&["--smol"][..], flags].concat();
+    assert_compiled_in(&unique_test_cache(), case, files, entry, &flags, expected)
 }
 
 /// [`assert_compiled_prints_what_node_prints`], in a folder of the caller's.
@@ -3313,7 +3314,7 @@ fn assert_compiled_in(
     );
     let artifact = work.join(format!("artifact{}", std::env::consts::EXE_SUFFIX));
     let compiled = scratch::nub()
-        .args(["compile", "--smol", "--target", &runtime.node_target])
+        .args(["compile", "--target", &runtime.node_target])
         .args(flags)
         .arg("--out")
         .arg(&artifact)
@@ -3377,7 +3378,7 @@ fn a_project_is_one_program_however_its_folder_is_spelled() {
             ),
         ],
         "app.mjs",
-        &[],
+        &["--smol"],
         "true true",
     );
 }
@@ -3537,6 +3538,76 @@ fn a_compiled_program_gets_from_a_required_es_module_what_node_gives() {
             "app.cjs",
             flags,
             "named,undefined,named,true,true,its own,whole",
+        );
+    }
+}
+
+/// A script that a program starts by a path gets the files it names and the modules it only
+/// loads under a condition: when it is bundled, and when it runs as the file it is. `reads`
+/// and `loose` do because they import nothing, and `asks` because it asks whether it is the
+/// program.
+#[cfg(feature = "compile")]
+#[test]
+fn a_script_a_compiled_program_starts_by_path_gets_what_it_needs() {
+    let files = [
+        ("package.json", r#"{"name":"app"}"#),
+        (
+            "jobs/fixed.js",
+            "const { readFileSync } = require('node:fs');\nconst { join } = require('node:path');\n\
+             require('./say')(readFileSync(join(__dirname, '../text/fixed.txt'), 'utf8'));\n",
+        ),
+        (
+            "jobs/reads.js",
+            "const { readFileSync } = require('node:fs');\nconst { join } = require('node:path');\n\
+             const text = readFileSync(join(__dirname, '../text/reads.txt'), 'utf8');\n\
+             process.send ? process.send(text) : require('node:worker_threads').parentPort.postMessage(text);\n",
+        ),
+        ("jobs/loads.js", "if (process) require('./say')('loads');\n"),
+        (
+            "jobs/asks.js",
+            "if (require.main === module || !process.send) {\n  const { text } = require('./lib/part');\n  \
+             require('./say')(text());\n}\n",
+        ),
+        (
+            "jobs/lib/part.js",
+            "const { readFileSync } = require('node:fs');\nconst { join } = require('node:path');\n\
+             exports.text = () => readFileSync(join(__dirname, 'part.txt'), 'utf8');\n",
+        ),
+        (
+            "jobs/loose.js",
+            "said = 'loose';\n\
+             process.send ? process.send(said) : require('node:worker_threads').parentPort.postMessage(said);\n",
+        ),
+        (
+            "jobs/say.js",
+            "module.exports = (text) =>\n  \
+             process.send ? process.send(text) : require('node:worker_threads').parentPort.postMessage(text);\n",
+        ),
+        ("jobs/lib/part.txt", "asks"),
+        ("text/fixed.txt", "fixed"),
+        ("text/reads.txt", "reads"),
+        (
+            "main.js",
+            "const { fork } = require('node:child_process');\nconst { join } = require('node:path');\n\
+             const { Worker } = require('node:worker_threads');\n\
+             const told = (started) =>\n  new Promise((done, fail) => started.once('message', done).once('error', fail).once('exit', fail));\n\
+             Promise.all([\n  \
+             fork(join(__dirname, 'jobs/fixed.js')), new Worker(join(__dirname, 'jobs/fixed.js')),\n  \
+             fork(join(__dirname, 'jobs/reads.js')), new Worker(join(__dirname, 'jobs/reads')),\n  \
+             fork(join(__dirname, 'jobs/loads.js')), new Worker(join(__dirname, 'jobs/loads')),\n  \
+             fork(join(__dirname, 'jobs/asks.js')), new Worker(join(__dirname, 'jobs/asks.js')),\n  \
+             fork(join(__dirname, 'jobs/loose.js')), new Worker(join(__dirname, 'jobs/loose')),\n\
+             ].map(told)).then((all) => console.log(all.join(' ')), (why) => console.log('failed', why));\n",
+        ),
+    ];
+    for flags in [&["--smol"][..], &[]] {
+        assert_compiled_in(
+            &unique_test_cache(),
+            &format!("started scripts {flags:?}"),
+            &files,
+            "main.js",
+            flags,
+            "fixed fixed reads reads loads loads asks asks loose loose",
         );
     }
 }

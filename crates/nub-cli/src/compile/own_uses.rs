@@ -49,6 +49,8 @@ pub struct Use {
     pub at: (usize, usize),
     /// It is only exported here, under this name.
     pub exported: Option<String>,
+    /// What is there runs, as a process, a thread or a module.
+    pub runs: bool,
 }
 
 #[derive(Debug, Default)]
@@ -103,8 +105,9 @@ const SQLITE: &[&str] = &["better-sqlite3", "node:sqlite", "sqlite", "sqlite3"];
 const NOT_THERE: &str = "ENOENT";
 const NO_MODULE: &str = "MODULE_NOT_FOUND";
 
-/// Everything `module` does with paths from its own folder.
-pub fn uses(module: &Path, source: &str, links: &Links<'_>) -> Uses {
+/// Everything `module` does with paths from its own folder. `as_written` is whether it runs
+/// as the file it is, and not from the bundle.
+pub fn uses(module: &Path, source: &str, links: &Links<'_>, as_written: bool) -> Uses {
     let allocator = Allocator::default();
     let source_type = SourceType::from_path(module).unwrap_or_else(|_| SourceType::mjs());
     let parsed = Parser::new(&allocator, source, source_type).parse();
@@ -113,17 +116,22 @@ pub fn uses(module: &Path, source: &str, links: &Links<'_>) -> Uses {
     }
     let semantic = scope::names(&parsed.program);
     let commonjs = loads_as_commonjs(module, &parsed.program, links.tsconfig);
-    let bundled = programs(module, source, links.tsconfig).started;
+    let bundled = match as_written {
+        true => Vec::new(),
+        false => programs(module, source, links.tsconfig).started,
+    };
     let mut scan = Scan {
         names: Names::read(
             &parsed.program,
             module,
             semantic.scoping(),
-            links.around(commonjs, true),
+            links.around(commonjs, !as_written),
         ),
         bundled: bundled.into_iter().map(|it| it.at.0).collect(),
+        folder: module.parent().filter(|_| as_written),
         databases: BTreeSet::new(),
         inside: false,
+        runs: false,
         takes: Takes::Reads,
         spared: Vec::new(),
         there: Vec::new(),
@@ -155,10 +163,13 @@ struct Scan<'m, 's> {
     names: Names<'m, 's>,
     /// Where the path of a script starts that is bundled, which leaves no path to it.
     bundled: BTreeSet<usize>,
+    /// The module's folder, when it runs as written: the bundler didn't follow what it loads.
+    folder: Option<&'m Path>,
     /// What the module calls the packages in [`SQLITE`].
     databases: BTreeSet<String>,
     /// The walk is in a path that is already counted, or is the value of a variable.
     inside: bool,
+    runs: bool,
     takes: Takes,
     /// The errors that the program goes on after here: the `code` of each, once for every
     /// `try` and `.catch()` around.
@@ -195,8 +206,12 @@ impl<'a> Scan<'_, '_> {
             Takes::Reads => self.read(paths, NOT_THERE),
         });
         for path in paths {
-            let named = self.named.entry(path.clone());
-            let Some(named) = named.or_insert_with(|| path.named()).clone() else {
+            let file = match self.runs {
+                true => with_ending(path),
+                false => path.clone(),
+            };
+            let named = self.named.entry(file.clone());
+            let Some(named) = named.or_insert_with(|| file.named()).clone() else {
                 continue;
             };
             let made = self.made.iter().find(|(made, _)| made == path);
@@ -207,6 +222,7 @@ impl<'a> Scan<'_, '_> {
                 how,
                 at: (at.start as usize, at.end as usize),
                 exported: exported.map(str::to_string),
+                runs: self.runs,
             });
         }
     }
@@ -218,6 +234,26 @@ impl<'a> Scan<'_, '_> {
             true => How::Spared,
             false => How::Needed,
         }
+    }
+
+    /// Count the modules that `name` can lead to in a `require` or an `import()`.
+    fn load(&mut self, name: &Expression<'a>) -> bool {
+        let mut paths = self.names.of(name);
+        if let Some(folder) = self.folder {
+            let folder = Known::place(folder).then_text("/");
+            for path in paths.iter_mut().filter(|path| path.is_relative()) {
+                *path = folder.then(path);
+            }
+        }
+        paths.retain(Known::is_placed);
+        if paths.is_empty() || self.inside {
+            return false;
+        }
+        let runs = std::mem::replace(&mut self.runs, true);
+        self.count(&paths, name.span(), Some(self.read(&paths, NO_MODULE)));
+        self.runs = runs;
+        self.within(name);
+        true
     }
 
     /// Walk `expr`, whose own path is counted already.
@@ -313,14 +349,16 @@ impl<'a> Scan<'_, '_> {
                 self.count(&paths, argument.span(), how);
                 self.within(argument);
             } else {
+                self.runs = at == 0 && matches!(name, Some("fork" | "Worker"));
                 self.visit_argument(argument);
+                self.runs = false;
             }
         }
     }
 }
 
-/// The path of the file that `require` loads for `path`, when that has an ending more.
-fn with_ending(path: &Known) -> Known {
+/// The path of the file that Node loads for `path`, when that has an ending more.
+pub fn with_ending(path: &Known) -> Known {
     let endings = [".js", ".json", ".cjs"].map(|ending| path.then_text(ending));
     let found = endings
         .into_iter()
@@ -366,13 +404,9 @@ impl<'a> Visit<'a> for Scan<'_, '_> {
         self.sparing(handler, |scan| scan.visit_expression(&it.callee));
         if matches!(&it.callee, Expression::Identifier(id) if id.name == "require")
             && let Some(module) = it.arguments.first().and_then(Argument::as_expression)
-            && !self.inside
+            && self.load(module)
         {
-            let paths: Vec<_> = self.paths(module).iter().map(with_ending).collect();
-            if !paths.is_empty() {
-                self.count(&paths, module.span(), Some(self.read(&paths, NO_MODULE)));
-                return self.within(module);
-            }
+            return;
         }
         let name = self.names.called(&it.callee).map(str::to_string);
         let object = first_name(&it.callee).map(str::to_string);
@@ -384,15 +418,20 @@ impl<'a> Visit<'a> for Scan<'_, '_> {
         let name = self.names.called(&it.callee).map(str::to_string);
         let object = first_name(&it.callee).map(str::to_string);
         // The script of `new Worker(new URL("./x", import.meta.url))` is bundled.
-        let is_bundled = name.as_deref() == Some("Worker")
+        let is_bundled = self.folder.is_none()
+            && name.as_deref() == Some("Worker")
             && matches!(it.arguments.first(), Some(Argument::NewExpression(url))
                 if url.arguments.first().and_then(Argument::as_expression).and_then(static_specifier).is_some());
         let arguments = &it.arguments[usize::from(is_bundled)..];
         self.call(name.as_deref(), object.as_deref(), arguments);
     }
 
-    // The bundler follows it, or refuses to build.
-    fn visit_import_expression(&mut self, _: &ImportExpression<'a>) {}
+    // In the bundle, the bundler follows it, or refuses to build.
+    fn visit_import_expression(&mut self, it: &ImportExpression<'a>) {
+        if self.folder.is_some() && !self.load(&it.source) {
+            self.visit_expression(&it.source);
+        }
+    }
 
     fn visit_import_declaration(&mut self, it: &ImportDeclaration<'a>) {
         if SQLITE.contains(&it.source.value.as_str()) {

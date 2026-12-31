@@ -12,8 +12,9 @@
 //! not taken is told with the flag that ships it: see [`Held`]. The last one can be any
 //! file in the program's own folder, so the build says that, and none of them ships.
 //!
-//! Only the program's own modules are read. A package that does this and ships a file to
-//! find is unbundled instead: see [`super::unbundlable`].
+//! Only the program's own modules are read, and the scripts it runs from their files, whose
+//! imports ship as well. A package that does this and ships a file to find is unbundled
+//! instead: see [`super::unbundlable`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -22,10 +23,10 @@ use nub_core::compile::NameRules;
 use rayon::prelude::*;
 
 use super::assets::Flags;
-use super::bundle::{line_col, slash_path, snippet};
+use super::bundle::{is_module_extension, line_col, slash_path, snippet};
 use super::own_links::Links;
 use super::own_path::Named;
-use super::own_shipment::{Held, Rules, Shipment, Verdict, imports_what_is_not_shipped};
+use super::own_shipment::{Held, Rules, Shipment, Verdict, imports, missing};
 use super::own_uses::{How, Use, uses};
 
 /// The program whose modules are read.
@@ -48,6 +49,8 @@ pub struct Found {
     held: BTreeMap<PathBuf, Held>,
     /// A place that joins the program's folder and a value.
     search: Option<Search>,
+    /// Those of the shipped files that the program runs.
+    scripts: BTreeSet<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -72,17 +75,60 @@ pub fn find(program: &Program<'_>) -> Found {
             let source = std::fs::read_to_string(module).ok()?;
             Some((PathBuf::from(module), source))
         });
-    let own: BTreeMap<PathBuf, String> = own.collect();
-    let links = Links::read(&own, program.tsconfig);
+    let mut own: BTreeMap<PathBuf, String> = own.collect();
+    let mut scripts = BTreeSet::new();
+    // A script can name files too, and start another.
+    loop {
+        let found = look(program, &own, &scripts);
+        if found.scripts.is_subset(&scripts) {
+            return found;
+        }
+        for script in &found.scripts {
+            if !own.contains_key(script) {
+                let source = std::fs::read_to_string(script).unwrap_or_default();
+                own.insert(script.clone(), source);
+            }
+        }
+        scripts.extend(found.scripts);
+    }
+}
+
+/// What the modules in `own` find, of which `scripts` run as written.
+fn look(
+    program: &Program<'_>,
+    own: &BTreeMap<PathBuf, String>,
+    scripts: &BTreeSet<PathBuf>,
+) -> Found {
+    let links = Links::read(own, program.tsconfig);
     let mut used: Vec<(&Path, Use)> = Vec::new();
     let mut taken = BTreeSet::new();
-    let read = own.par_iter().filter(|it| links.may_have_paths(it.1));
+    let read = own
+        .par_iter()
+        .filter(|it| links.may_have_paths(it.1) || scripts.contains(it.0));
     let read: Vec<_> = read
-        .map(|(module, source)| (module, uses(module, source, &links)))
+        .map(|(module, source)| {
+            let as_written = scripts.contains(module);
+            (module, uses(module, source, &links, as_written))
+        })
         .collect();
     for (module, found) in read {
         used.extend(found.uses.into_iter().map(|it| (module.as_path(), it)));
         taken.extend(found.taken);
+    }
+    for script in scripts {
+        let imported = imports(script, &own[script]).into_iter();
+        let named = imported.filter_map(|it| it.file).map(|path| Use {
+            named: Named {
+                path,
+                pattern: None,
+            },
+            computed: false,
+            how: How::Needed,
+            at: (0, 0),
+            exported: None,
+            runs: true,
+        });
+        used.extend(named.map(|it| (script.as_path(), it)));
     }
     // What another module does with an exported path is known when that is followed.
     used.retain(|(module, it)| {
@@ -125,12 +171,20 @@ pub fn find(program: &Program<'_>) -> Found {
                 found.held.insert(it.named.path.clone(), Held::Optional);
             }
             Verdict::Ship(shipment) => {
+                if it.runs {
+                    let files = shipment.files.iter().filter(|it| is_module_extension(it));
+                    found.scripts.extend(files.cloned());
+                }
                 found.ship.insert(shipment);
             }
             Verdict::Hold(why) => {
                 found.held.insert(it.named.path.clone(), why);
             }
             Verdict::Ignore => {
+                let path = &it.named.path;
+                if it.runs && program.flags.include(path) && is_module_extension(path) {
+                    found.scripts.insert(path.clone());
+                }
                 if found.search.is_none() && it.computed && is_in(&it.named, module) {
                     let (start, end) = it.at;
                     let source = &own[*module];
@@ -217,10 +271,12 @@ impl Found {
         }
         // Right for a script that a server hands to a browser, and wrong for a folder of
         // plugins, whose imports were never followed.
-        let files = self.files();
+        let mut files = self.files();
+        files.extend(flags.included.iter().cloned());
         let partial: Vec<String> = files
             .iter()
-            .filter(|file| imports_what_is_not_shipped(file, &files))
+            .filter(|file| !flags.included.contains(*file))
+            .filter(|file| missing(file, &files).iter().any(|it| !it.guarded))
             .map(|file| shown(file))
             .collect();
         if !partial.is_empty() {
@@ -228,6 +284,22 @@ impl Found {
                 "note: the program can read these files but not run them, because they import \
                  modules that are not beside them: {}",
                 some_of(partial)
+            ));
+        }
+        let without = self.scripts.iter().filter_map(|script| {
+            let mut missing = missing(script, &files);
+            missing.retain(|it| !it.file.as_ref().is_some_and(|it| flags.excludes.cover(it)));
+            let guarded = missing.iter().all(|it| it.guarded);
+            let names: BTreeSet<_> = missing.into_iter().map(|it| it.name).collect();
+            let some = guarded && !names.is_empty();
+            some.then(|| format!("{} ({})", shown(script), some_of(Vec::from_iter(names))))
+        });
+        let without: Vec<String> = without.collect();
+        if !without.is_empty() {
+            notes.push(format!(
+                "note: these scripts run as the files they are, and don't find a module they \
+                 import there: {}",
+                some_of(without)
             ));
         }
         for (path, why) in &self.held {
@@ -603,6 +675,74 @@ mod tests {
         assert_eq!(project.says(words, &["src/words.txt"], &[]), "");
         assert_eq!(project.says(words, &[], &["src/words.txt"]), "");
         assert_eq!(project.says(serve, &[], &["public"]), "");
+    }
+
+    /// What runs from its own file gets what a module in the bundle would.
+    #[test]
+    fn a_script_that_runs_as_written_ships_with_what_it_needs() {
+        let guard = "if (require.main === module)";
+        let project = Project::new(&[
+            (
+                "jobs/mail.js",
+                "readFileSync(join(__dirname, '../text/a.txt')); fork(join(__dirname, 'more'))",
+            ),
+            (
+                "jobs/more.js",
+                &format!(
+                    "{guard} {{ require('./two'); require('dep'); require('no'); require('./no') }}"
+                ),
+            ),
+            ("jobs/two.js", "require('./steps/' + name)"),
+            ("jobs/steps/one.js", "0"),
+            (
+                "jobs/url.mjs",
+                "import.meta.main; readFile(new URL('../text/b.txt', import.meta.url))",
+            ),
+            ("node_modules/dep/index.js", ""),
+            ("text/a.txt", "a"),
+            ("text/b.txt", "b"),
+        ]);
+        let source = "fork(join(__dirname, '../jobs/mail.js'))";
+        let ships = |said: &str| -> Vec<String> {
+            let lines = said.lines().filter_map(|line| line.strip_prefix("  "));
+            let names = lines.filter_map(|line| line.split_whitespace().next());
+            names.map(str::to_string).collect()
+        };
+        let said = project.says(source, &[], &[]);
+        assert_eq!(
+            ships(&said),
+            [
+                "jobs/mail.js",
+                "jobs/more.js",
+                "jobs/steps/",
+                "jobs/two.js",
+                "text/a.txt"
+            ],
+            "{said}"
+        );
+        let without = "note: these scripts run as the files they are, and don't find a module \
+                       they import there: jobs/more.js (dep)";
+        assert!(said.ends_with(without), "{said}");
+        // Whichever way it ships.
+        let said = project.says(source, &["jobs/mail.js"], &[]);
+        assert!(
+            !ships(&said).contains(&"jobs/mail.js".to_string()),
+            "{said}"
+        );
+        assert!(ships(&said).contains(&"text/a.txt".to_string()), "{said}");
+        // Left out by a flag, so there is nothing to say.
+        let said = project.says(source, &[], &["jobs/two.js", "node_modules"]);
+        assert!(!said.contains("two"), "{said}");
+        for source in [
+            "fork(join(__dirname, '../jobs/url.mjs'))",
+            "require(join(__dirname, '../jobs', x ? 'url.mjs' : 'steps/one.js'))",
+        ] {
+            let said = project.says(source, &[], &[]);
+            assert!(ships(&said).contains(&"text/b.txt".to_string()), "{said}");
+        }
+        // Read, and not run.
+        let said = project.says("readFile(join(__dirname, '../jobs/mail.js'))", &[], &[]);
+        assert_eq!(ships(&said), ["jobs/mail.js"], "{said}");
     }
 
     #[test]
