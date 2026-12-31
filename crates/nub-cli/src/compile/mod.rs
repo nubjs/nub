@@ -1017,10 +1017,13 @@ fn build(
         // An inline payload runs the bootstrap as `-e` and has no preload to save.
         // A shim build keeps the preload: its generated entry and hook are the
         // first modules Node evaluates and read the record at module evaluation,
-        // before `import()` reaches the bundle whose preamble would publish it.
+        // before `import()` reaches the bundle whose preamble would publish it. So does
+        // one with packages that ship as files: an `import` loads those before the preamble,
+        // and only the bootstrap is in time to take away a `localStorage` that throws.
         standalone_preamble: !inline_app
             && !has_code_cache
             && !shim_plan.needed()
+            && bundled.native_files.is_empty()
             && bundled.bootstrap_optional
             && supports_standalone_preamble(opts.bundle.target_node),
     };

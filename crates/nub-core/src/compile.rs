@@ -355,6 +355,9 @@ pub struct Manifest {
     /// Never set for a payload carrying the `--external` / `--allow-dynamic-import`
     /// resolve shim: its generated entry is evaluated ahead of the bundle and reads
     /// the record before any preamble could publish it.
+    /// Nor for one with packages that ship as files, which the entry chunk imports ahead
+    /// of the preamble: only the bootstrap is in time to take away the `localStorage`
+    /// getter that throws under Nub's own flag.
     ///
     /// Absent in legacy manifests, where `false` is exactly the preload they were
     /// built for.

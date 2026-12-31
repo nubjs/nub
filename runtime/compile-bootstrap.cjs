@@ -91,6 +91,9 @@ if (!validExisting) {
     !process.execArgv.some((flag) => flag.startsWith("--import")) &&
     !process.env.NODE_OPTIONS?.includes("--import");
   if (hidesFetchNames) hideFetchNames();
+  // On Node 22.4 to 24, Nub's own flag makes even `typeof localStorage` throw. The preamble
+  // takes the getter away too, but a package that ships as files loads before it.
+  if (process.env.__NUB_NEUTRALIZE_LOCALSTORAGE) delete globalThis.localStorage;
   const record = Object.freeze({
     createRequire: module_.createRequire,
     getBuiltin,
