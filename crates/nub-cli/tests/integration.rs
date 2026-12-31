@@ -5082,6 +5082,115 @@ fn a_compiled_program_holds_a_dependency_it_only_names() {
     }
 }
 
+/// A function that is given a module's `require` calls it later, with names it is told. In
+/// `utils` it also takes the place of `require`, as in every package made with
+/// `lazy-cache`. The names of `other.cjs` are no modules, and a `require` that a function
+/// declares is that function's.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compiled_program_loads_what_a_function_with_its_require_is_told_to() {
+    let files = [
+        ("package.json", r#"{"name":"app"}"#),
+        (
+            "node_modules/lazy/package.json",
+            r#"{"name":"lazy","version":"1.0.0","main":"index.js"}"#,
+        ),
+        (
+            "node_modules/lazy/index.js",
+            "module.exports = (load) => function proxy(name, alias) {\n\
+             const get = () => load(name);\n\
+             Object.defineProperty(proxy, alias || name, { get, configurable: true });\n\
+             return get;\n};\n",
+        ),
+        (
+            "node_modules/one/package.json",
+            r#"{"name":"one","version":"1.0.0","main":"index.js"}"#,
+        ),
+        ("node_modules/one/index.js", "module.exports = 'one';\n"),
+        (
+            "node_modules/two/package.json",
+            r#"{"name":"two","version":"1.0.0","main":"index.js"}"#,
+        ),
+        ("node_modules/two/index.js", "module.exports = 'two';\n"),
+        (
+            "node_modules/utils/package.json",
+            r#"{"name":"utils","version":"1.0.0","main":"index.js"}"#,
+        ),
+        (
+            "node_modules/utils/index.js",
+            "'use strict';\n\
+             var utils = require('lazy')(require);\n\
+             var fn = require;\n\
+             require = utils;\n\
+             require('one', 'first');\n\
+             require('./own', 'own');\n\
+             require('path');\n\
+             require = fn;\n\
+             utils.direct = require('two');\n\
+             try { require('gone'); } catch (error) { utils.gone = error.code; }\n\
+             utils.kept = fn('one');\n\
+             module.exports = utils;\n",
+        ),
+        ("node_modules/utils/own.js", "exports.own = 'own';\n"),
+        (
+            "node_modules/asker/package.json",
+            r#"{"name":"asker","version":"1.0.0","main":"index.js","dependencies":{"lazy":"*","one":"*"}}"#,
+        ),
+        (
+            "node_modules/asker/index.js",
+            "const lazy = require('lazy')(require);\nmodule.exports = lazy('one');\n",
+        ),
+        (
+            "asker.mjs",
+            "import one from 'asker';\nconsole.log(one());\n",
+        ),
+        (
+            "package.mjs",
+            "import utils from 'utils';\n\
+             console.log(utils.first, utils.own.own, utils.direct, utils.kept, utils.path.sep.length, utils.gone);\n",
+        ),
+        (
+            "lazy.cjs",
+            "const lazy = require('lazy')(require);\n\
+             const one = lazy('one');\n\
+             console.log(one(), require('lazy')(require)('./two.cjs')());\n",
+        ),
+        ("two.cjs", "module.exports = require('two');\n"),
+        (
+            "line.cjs",
+            "function start() { require = require('lazy')(require); return require('two', 'it'); }\n\
+             console.log(start()(), require.it, typeof require);\n",
+        ),
+        (
+            "other.cjs",
+            "const say = ((load) => (word) => word + typeof load)(require);\n\
+             const own = (require, name) => { require = (it) => it; return require(name); };\n\
+             console.log(say('no module '), own(null, 'three'));\n",
+        ),
+    ];
+    for (entry, expected) in [
+        ("package.mjs", "one own two one 1 MODULE_NOT_FOUND"),
+        ("lazy.cjs", "one two"),
+        ("line.cjs", "two two function"),
+        ("other.cjs", "no module function three"),
+    ] {
+        assert_compiled_prints_what_node_prints(entry, &files, entry, &[], expected);
+    }
+    let as_files = &["--unbundled", "one"];
+    assert_compiled_prints_what_node_prints(
+        "beside",
+        &files,
+        "package.mjs",
+        as_files,
+        "one own two one 1 MODULE_NOT_FOUND",
+    );
+    // A package that ships as files finds what it asks for in this way among them.
+    let as_files = &["--unbundled", "asker"];
+    let asked =
+        assert_compiled_prints_what_node_prints("files", &files, "asker.mjs", as_files, "one");
+    assert!(asked.contains("asker — "), "{asked}");
+}
+
 /// A pino transport is named by a string and resolved by pino at run time, so no
 /// import reaches it and the bundle alone ships without it. The stand-in `pino`
 /// resolves a target the way the real one does, `createRequire(caller)` from the

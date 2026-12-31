@@ -1390,6 +1390,15 @@ impl<'s> Makers<'s> {
                 if id.name == "require" && self.symbol(id).is_none())
     }
 
+    /// Whether the module assigns to it, so that another name for it stands for what it was.
+    fn is_replaced(&self) -> bool {
+        let unbound = self.scoping.root_unresolved_references();
+        unbound.get("require").is_some_and(|uses| {
+            uses.iter()
+                .any(|&reference| self.scoping.get_reference(reference).is_write())
+        })
+    }
+
     /// A function that does nothing but return the `require` CommonJS gives the module.
     fn only_returns_require(&self, function: &Expression<'_>) -> bool {
         match function.get_inner_expression() {
@@ -1536,6 +1545,10 @@ impl<'a> Visit<'a> for Makers<'_> {
             if self.returning.contains(&function) {
                 self.aliases.insert(variable);
             }
+        }
+        if self.is_replaced() {
+            self.aliases.clear();
+            self.returning.clear();
         }
     }
 

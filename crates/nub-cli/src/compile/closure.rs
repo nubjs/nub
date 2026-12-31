@@ -143,6 +143,7 @@ pub fn boundary_specifiers(
         let text = std::fs::read_to_string(root.join(&file)).ok()?;
         if super::own_files::may_hide_an_import(&text)
             || super::own_files::asks_where(&root.join(&file), &text)
+            || super::handed_require::hands_it_on(&root.join(&file), &text)
         {
             return None;
         }

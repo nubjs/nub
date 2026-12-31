@@ -95,6 +95,8 @@ A bundled package needs neither, because the bundler follows its imports. The ex
 
 The program's own dependencies are looked at the same way when a package, or the program itself, has such a `require`: one that is imported nowhere and [[crates/nub-cli/src/compile/native.rs#NativeAddons#named_by_the_program|named in the program's source]] ships as files. Express finds the engine of `app.set("view engine", "hbs")` like that. [[crates/nub-cli/src/compile/native.rs#NativeAddons#ships_a_loader|A package that ships as files]] counts as well, such as the Express of a NestJS program, and there an `import()` of a computed name does too. The name may be there for another reason, and then the binary holds a package that nothing loads. The program behaves no differently, and the build goes on without the package when it can't ship.
 
+Some modules give their own `require` away and load others through what comes back: `const lazy = require("import-lazy")(require)`, then `lazy("chalk")`. Packages made with `lazy-cache` put that in the place of `require` for a while. [[crates/nub-cli/src/compile/handed_require.rs#Handed|Such a `require`]] gets a table of the modules the source asks for by name, each with a plain `require` the bundler follows, and it is a variable where the module assigns to it. Any other name goes to the `require` of the program. A package that does this and ships as files keeps all it depends on as files too.
+
 ### Two install shapes, one of which cannot be copied verbatim
 
 That holds exactly as written for a flat `node_modules`, where every package already sits somewhere its dependents reach by walking up.
