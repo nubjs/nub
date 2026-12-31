@@ -3657,6 +3657,67 @@ fn a_compiled_program_runs_a_file_that_failed_again() {
     }
 }
 
+/// The `import()` of JSON is in the program's own bundle, and then in that of the files `host`
+/// ships with.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compiled_program_loads_json_with_an_import_call() {
+    let files = [
+        (
+            "package.json",
+            r##"{"type":"module","imports":{"#limits":"./limits.json"}}"##,
+        ),
+        ("limits.json", r#"{"files":3}"#),
+        (
+            "node_modules/codes/package.json",
+            r#"{"name":"codes","version":"1.0.0","main":"codes.json"}"#,
+        ),
+        ("node_modules/codes/codes.json", r#"["nl","us"]"#),
+        (
+            "node_modules/dep/package.json",
+            r#"{"name":"dep","version":"2.0.0","type":"module"}"#,
+        ),
+        (
+            "node_modules/dep/index.js",
+            "export default async () => {\n  \
+             const own = await import('./package.json', { with: { type: 'json' } });\n  \
+             return own.default.version;\n};\n",
+        ),
+        (
+            "node_modules/host/package.json",
+            r#"{"name":"host","version":"1.0.0","type":"module","dependencies":{"dep":"*"}}"#,
+        ),
+        (
+            "node_modules/host/index.js",
+            "export { default as version } from 'dep';\n",
+        ),
+        (
+            "app.js",
+            "import { version } from 'host';\n\
+             import limits from './limits.json' with { type: 'json' };\n\
+             const found = await import('./limits.json', { with: { type: 'json' } });\n\
+             const { default: dep } = await import('dep/package.json', { \"with\": { \"type\": \"json\" } });\n\
+             console.log(Object.keys(found).join(), found.default.files, found.default === limits);\n\
+             console.log(dep.name, await version());\n\
+             const named = await import('#limits', { with: { type: 'json' } });\n\
+             const { default: codes } = await import('codes', { with: { type: 'json' } });\n\
+             console.log(named.default === limits, codes.length);\n",
+        ),
+    ];
+    for (case, flags) in [
+        ("every package bundled", &[][..]),
+        ("one package as files", &["--unbundled", "host"]),
+    ] {
+        assert_compiled_prints_what_node_prints(
+            case,
+            &files,
+            "app.js",
+            flags,
+            "default 3 true\ndep 2.0.0\ntrue 2",
+        );
+    }
+}
+
 /// `inject` reads the names of a function's parameters out of its source text, and passes what
 /// it holds under those names. The function is the program's own, or one of `inner`, which
 /// is bundled for `host`, a package that ships as files.
