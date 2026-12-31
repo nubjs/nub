@@ -832,26 +832,26 @@ impl NativeAddons {
         let mut unloadable: Option<PathBuf> = None;
         let mut members: Vec<Member> = Vec::new();
         let none = BTreeSet::new();
-        while let Some((dir, rel, dependent)) = queue.pop_front() {
-            // Keyed on the REAL directory: an isolated store reaches one package
-            // through several symlinks, so the paths differ while the package does
-            // not, and keying on the link left every copy looking distinct.
-            let identity = canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+        while let Some((found, rel, dependent)) = queue.pop_front() {
+            // Everything is asked of the REAL directory. An isolated store reaches one
+            // package through several symlinks, so by those one package counts as many,
+            // and its dependencies are beside the directory and not beside the symlinks.
+            let dir = canonicalize(&found).unwrap_or(found);
             // Already placed where this dependent can reach it: nothing to copy.
-            if let (Some(ats), Some(from)) = (placed.get(&identity), dependent.as_deref()) {
+            if let (Some(ats), Some(from)) = (placed.get(&dir), dependent.as_deref()) {
                 if ats.iter().any(|at| reachable_from(from, at)) {
                     continue;
                 }
             }
             match seen.get(&rel) {
-                Some(kept) if *kept == identity => continue,
+                Some(kept) if *kept == dir => continue,
                 Some(_) => {
                     let reached_from = dependent.clone().unwrap_or_else(|| caller.to_string());
                     shadowed.push((rel, dir, reached_from));
                     continue;
                 }
                 None => {
-                    seen.insert(rel.clone(), identity.clone());
+                    seen.insert(rel.clone(), dir.clone());
                 }
             }
             // A package that says it cannot run here is dropped whole, not merely
@@ -894,10 +894,7 @@ impl NativeAddons {
                     continue;
                 }
             }
-            placed
-                .entry(identity.clone())
-                .or_default()
-                .push(rel.clone());
+            placed.entry(dir.clone()).or_default().push(rel.clone());
 
             let Some(manifest) = read_package_json(&dir) else {
                 continue;
@@ -910,7 +907,6 @@ impl NativeAddons {
                 all_files || dependent.is_none() || self.closure_member_ejects(&dir, &manifest);
             members.push(Member {
                 dir: dir.clone(),
-                real: identity.clone(),
                 rel: rel.clone(),
                 name: manifest
                     .get("name")
@@ -943,20 +939,16 @@ impl NativeAddons {
             //
             // An optional peer that was not installed simply does not resolve, and one
             // that was is indistinguishable from a required peer at run time.
-            //
-            // Resolved from the package's REAL directory. Under an isolated install a
-            // dependency lives beside its dependent inside `.store/`, which is
-            // unreachable by walking up from the symlink the dependent was found through.
             let mut names = declared(&manifest);
             if verbatim {
-                let subpaths = reached.get(&identity).unwrap_or(&none);
-                names.extend(undeclared(&identity, &manifest, subpaths));
+                let subpaths = reached.get(&dir).unwrap_or(&none);
+                names.extend(undeclared(&dir, &manifest, subpaths));
             }
             for name in &names {
                 if self.is_external(name) {
                     continue;
                 }
-                let Some(next) = resolve_package_root(&identity.join("x"), name) else {
+                let Some(next) = resolve_package_root(&dir.join("x"), name) else {
                     continue;
                 };
                 let real_rel = next.strip_prefix(&anchor).ok().map(payload_path);
@@ -2184,9 +2176,8 @@ fn looks_for_packages(dir: &Path, code: &[String]) -> bool {
 
 /// One package in an eject closure, and where it lands.
 struct Member {
+    /// With its symlinks resolved, so it tells which installed package this is.
     dir: PathBuf,
-    /// `dir` with its symlinks resolved: which installed package this is.
-    real: PathBuf,
     rel: String,
     name: String,
     version: Option<String>,
@@ -2203,7 +2194,7 @@ impl Member {
         Holder {
             name: self.name.clone(),
             version: self.version.clone(),
-            instance: self.real.clone(),
+            instance: self.dir.clone(),
             caller: self.caller.clone(),
             stub,
         }
@@ -2574,7 +2565,7 @@ fn plan_closure(
     let mut refuse = false;
     let none = BTreeSet::new();
     for (index, member) in members.iter().enumerate().filter(|(_, m)| m.verbatim) {
-        let reached = reached.get(&member.real).unwrap_or(&none);
+        let reached = reached.get(&member.dir).unwrap_or(&none);
         match super::closure::boundary_specifiers(&member.dir, reached) {
             Some(found) => named.extend(found.into_iter().map(|(s, u)| (index, s, u))),
             None => refuse = true,
@@ -2595,7 +2586,7 @@ fn plan_closure(
         // and nothing would answer it. A specifier that resolves to nothing uncompiled (a
         // builtin, a devDependency named in a test file) is left alone, as is a package
         // outside the closure.
-        let Some(wanted) = resolve_package_root(&from.real.join("x"), package)
+        let Some(wanted) = resolve_package_root(&from.dir.join("x"), package)
             .and_then(|root| canonicalize(&root).ok())
         else {
             continue;
@@ -2603,19 +2594,19 @@ fn plan_closure(
         // Nor is there anything to answer when the package has no such file. Node fails too
         // where that code runs, which it mostly doesn't: exceljs ships a build for browsers
         // that asks for files `readable-stream` no longer has.
-        if super::absent::gap(&from.real.join("x").to_string_lossy(), &specifier).is_some() {
+        if super::absent::gap(&from.dir.join("x").to_string_lossy(), &specifier).is_some() {
             continue;
         }
         let Some(member) = members
             .iter()
-            .find(|member| member.real == wanted && reachable_from(&from.rel, &member.rel))
+            .find(|member| member.dir == wanted && reachable_from(&from.rel, &member.rel))
         else {
             refuse |= members
                 .iter()
-                .any(|member| !member.verbatim && member.real == wanted);
+                .any(|member| !member.verbatim && member.dir == wanted);
             continue;
         };
-        imports.push((from.rel.clone(), package.to_string(), member.real.clone()));
+        imports.push((from.rel.clone(), package.to_string(), member.dir.clone()));
         if member.verbatim {
             continue;
         }
@@ -2638,13 +2629,8 @@ fn plan_closure(
             let number = closure.next_chunk;
             let entry = super::closure::Entry {
                 // Names no real file. The bundler needs only its DIRECTORY, so the
-                // specifier resolves from the package that wrote it — from its REAL
-                // directory, as Node resolves from a module's realpath. The root's
-                // `dir` is the `node_modules/<name>` symlink under an isolated
-                // install, and none of its `.store/` siblings is reachable from
-                // there: every jsdom entry resolved to nothing.
-                importer: super::bundle::canonicalize_for_bundler(&from.dir)
-                    .join(format!("__nub_closure_{number}.js")),
+                // specifier resolves from the package that wrote it.
+                importer: from.dir.join(format!("__nub_closure_{number}.js")),
                 chunk: super::closure::chunk_path(&member.rel, number, esm),
                 specifier: specifier.clone(),
                 esm,
@@ -2688,7 +2674,7 @@ fn plan_closure(
         members
             .iter()
             .filter(|member| member.verbatim)
-            .map(|member| member.real.clone()),
+            .map(|member| member.dir.clone()),
     );
     payload.named.extend(imports);
     Ok(true)

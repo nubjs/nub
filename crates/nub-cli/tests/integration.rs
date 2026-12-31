@@ -2652,6 +2652,10 @@ fn a_compiled_closure_loads_the_installs_its_packages_resolve() {
     let calls_mid = "module.exports = () => require(\"mid\")();\n";
     let calls_m = "module.exports = () => require(\"m\")();\n";
     let calls_pretty = "module.exports = () => require(\"pino-pretty\")();\n";
+    let reads_a_table = "const { readFileSync } = require(\"node:fs\");\n\
+         const table = require.resolve(\"data/table.dat\");\n\
+         module.exports = () => require(\"data\")() + readFileSync(table, \"utf8\");\n";
+    let table = |at: &str| vec![(format!("{at}/table.dat"), " from the table".to_string())];
     let imports_a_and_pretty =
         "import a from \"a\";\nimport top from \"pino-pretty\";\nconsole.log(a(), top());\n";
     let main_two_imports =
@@ -3338,6 +3342,59 @@ fn a_compiled_closure_loads_the_installs_its_packages_resolve() {
              console.log(sub() === whole);\n",
             &[],
             Ok("true"),
+        ),
+        // In an isolated install, only the real folder of `host` has `data` beside it.
+        (
+            "a package that asks where a file of its dependency is, isolated",
+            [
+                pkg(&store("1.0.0", "host"), "1.0.0", &["data"], reads_a_table),
+                pkg(&store("1.0.0", "data"), "1.0.0", &[], ""),
+                table(&store("1.0.0", "data")),
+            ]
+            .concat(),
+            [
+                ("node_modules/host", ".store/host@1.0.0/node_modules/host"),
+                (
+                    "node_modules/.store/host@1.0.0/node_modules/data",
+                    "../../data@1.0.0/node_modules/data",
+                ),
+            ]
+            .map(|(at, to)| (at.to_string(), to.to_string()))
+            .to_vec(),
+            "import host from \"host\";\nconsole.log(host());\n",
+            &[],
+            Ok("data 1.0.0 from the table"),
+        ),
+        (
+            "an unbundled package's dependency that asks for one, isolated",
+            [
+                pkg(
+                    &store("1.0.0", "outer"),
+                    "1.0.0",
+                    &["host"],
+                    "module.exports = () => require(\"host\")();\n",
+                ),
+                pkg(&store("1.0.0", "host"), "1.0.0", &["data"], reads_a_table),
+                pkg(&store("1.0.0", "data"), "1.0.0", &[], ""),
+                table(&store("1.0.0", "data")),
+            ]
+            .concat(),
+            [
+                ("node_modules/outer", ".store/outer@1.0.0/node_modules/outer"),
+                (
+                    "node_modules/.store/outer@1.0.0/node_modules/host",
+                    "../../host@1.0.0/node_modules/host",
+                ),
+                (
+                    "node_modules/.store/host@1.0.0/node_modules/data",
+                    "../../data@1.0.0/node_modules/data",
+                ),
+            ]
+            .map(|(at, to)| (at.to_string(), to.to_string()))
+            .to_vec(),
+            "import outer from \"outer\";\nconsole.log(outer());\n",
+            &["--unbundled", "outer"],
+            Ok("data 1.0.0 from the table"),
         ),
         // The author said to keep it bundled, so nothing can serve both.
         (
