@@ -59,10 +59,10 @@ use rolldown_common::bundler_options::{
 };
 use rolldown_common::side_effects::HookSideEffects;
 use rolldown_common::{
-    EmittedChunk, ImportKind, InnerOptions, IsExternal, ModuleDefFormat, ModuleType, Output,
-    OutputFormat, Platform, RawCompressOptions, RawMangleOptions, RawMinifyOptions,
-    RawMinifyOptionsDetailed, ResolveOptions, ResolvedExternal, ResolvedId, SourceMapPathTransform,
-    SourceMapType, StrOrBytes, TreeshakeOptions, TsConfig,
+    AttachDebugInfo, CommentsOptions, EmittedChunk, ExperimentalOptions, ImportKind, InnerOptions,
+    IsExternal, ModuleDefFormat, ModuleType, Output, OutputFormat, Platform, RawCompressOptions,
+    RawMangleOptions, RawMinifyOptions, RawMinifyOptionsDetailed, ResolveOptions, ResolvedExternal,
+    ResolvedId, SourceMapPathTransform, SourceMapType, StrOrBytes, TreeshakeOptions, TsConfig,
 };
 use rolldown_error::{BuildDiagnostic, DiagnosticOptions, EventKind};
 use rolldown_utils::indexmap::FxIndexMap;
@@ -71,6 +71,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use string_wizard::{Hires, MagicString, SourceMapOptions};
 
+use super::dropped::Dropped;
 use super::loads::{Loads, untyped};
 use super::module_parent::ModuleParent;
 use super::module_place::ModulePlace;
@@ -113,8 +114,9 @@ pub struct BundleOptions {
     /// `__dirname` in [`CjsPathGlobals`]. Default (both paths empty) disables the
     /// offset entirely, which is what every caller outside `compile` wants.
     pub module_mirror: ModuleMirror,
+    /// Write short code instead of readable code: see [`CodeForm`].
     pub minify: bool,
-    /// Leave every name as written under minification. Default ON, because a program
+    /// Leave every name as written under `minify` too. Default ON, because a program
     /// can read its names, and one that finds a shortened name fails at RUNTIME, inside
     /// a frozen binary, with nothing in the stack trace pointing at the cause. NestJS,
     /// TypeORM and MikroORM key on `Class.name`; awilix and `async.autoInject` find what
@@ -182,9 +184,9 @@ pub struct BundleOptions {
     /// self-contained artifact — running from a cache dir with no `node_modules`
     /// in sight — needs the file carried along.
     pub native_target: Option<nub_core::compile::TargetPlatform>,
-    /// `--drop console`: remove every `console.*()` call. A call in statement
-    /// position goes entirely; one whose result is read becomes `void 0`, which
-    /// is the value `console.log` returned anyway.
+    /// `--drop console`: remove every `console.*()` call, see [`Dropped`]. A call in
+    /// statement position goes entirely; one whose result is read becomes `void 0`,
+    /// which is the value `console.log` returned anyway.
     pub drop_console: bool,
     /// `--drop debugger`: remove every `debugger` statement.
     pub drop_debugger: bool,
@@ -574,7 +576,6 @@ fn bundle_once(
     // commonly a `/private/tmp` symlink; keep its output cwd in that same
     // spelling or relative region/map ids fall back to the build-machine path.
     let cwd = canonicalize_for_bundler(&cwd);
-    reject_drop_without_minify(opts)?;
     let stem = entry_abs
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
@@ -645,15 +646,6 @@ fn bundle_once(
         // load extracted artifacts without a synthetic package boundary.
         entry_filenames: Some("[name].mjs".to_string().into()),
         chunk_filenames: Some("[name]-[hash].mjs".to_string().into()),
-        minify: Some(minify_options(opts)),
-        // Still needed where nothing is mangled: it is what restores `fn.name` where
-        // Rolldown renames one of two functions that share a name. Rolldown threads
-        // this single flag into both the finalizer's `__name` helper and the
-        // minifier's own keep-names, so applying it a second time (e.g. via
-        // `RawMangleOptions::keep_names`) would run the name-preserving transform
-        // twice and break tree-shaking (vitejs/vite#9164). [`minified`] leaves both
-        // nested fields unset for exactly that reason.
-        keep_names: Some(opts.keep_names),
         treeshake: treeshake_options(opts),
         define: Some(defines(opts)?),
         sourcemap: sourcemap_type(opts.sourcemap),
@@ -683,6 +675,7 @@ fn bundle_once(
             .map(|p| TsConfig::Manual(absolutize(p))),
         ..Default::default()
     };
+    CodeForm::of(opts).apply(&mut options);
 
     let working_dir = working_dir();
     let package_flags = (
@@ -710,17 +703,12 @@ fn bundle_once(
     let mut prelude = CompilePreamble::new(entry_abs, opts.target_node, opts.eager_startup)?;
     prelude.tsconfig = opts.tsconfig.clone();
     prelude.loads = Arc::clone(&main_file.loads);
-    if options.sourcemap.is_some() || !opts.minify {
+    if options.sourcemap.is_some() {
         let names = Arc::new(ModuleNames::new(
             &prelude.runtime_dir,
             &canonicalize_for_bundler(launch_root.unwrap_or(&cwd)),
         ));
-        if options.sourcemap.is_some() {
-            options.sourcemap_path_transform = Some(source_map_names(Arc::clone(&names)));
-        }
-        if !opts.minify {
-            prelude.region_cwd = Some(cwd.clone());
-        }
+        options.sourcemap_path_transform = Some(source_map_names(Arc::clone(&names)));
         prelude.module_names = Some(names);
     }
     let prelude = Arc::new(prelude);
@@ -786,8 +774,7 @@ fn bundle_once(
                 .as_ref()
                 .map(|plugin| Arc::clone(plugin) as SharedPluginable),
             super::closure::Shape {
-                minify: opts.minify,
-                keep_names: opts.keep_names,
+                code: CodeForm::of(opts),
                 target_node: opts.target_node,
                 conditions,
             },
@@ -827,6 +814,13 @@ fn bundle_once(
     if let Some(plugin) = &external_plugin {
         // Claim raw package requests before aliases and resolver plugins.
         plugins.push(Arc::clone(plugin) as SharedPluginable);
+    }
+    if opts.drop_console || opts.drop_debugger {
+        // Ahead of whatever looks at the code, so that nothing sees what is dropped.
+        plugins.push(Arc::new(Dropped {
+            console: opts.drop_console,
+            debugger: opts.drop_debugger,
+        }) as SharedPluginable);
     }
     plugins.extend([
         // Ahead of everything that asks for `__filename`.
@@ -2802,11 +2796,8 @@ struct CompilePreamble {
     /// prelude is bundled; otherwise the emitted chunk resolves them from the
     /// extraction directory and fails before application code runs.
     support_files: Vec<(String, Vec<u8>)>,
-    /// What emitted output calls each module. Unset when nothing emits a name.
+    /// What a source map calls each module. Unset without one.
     module_names: Option<Arc<ModuleNames>>,
-    /// The bundler's `cwd`, for [`rename_regions`]. Unset when minifying, which strips
-    /// those comments.
-    region_cwd: Option<PathBuf>,
     /// Runtime bootstrap extracted at the payload root rather than beside the
     /// content-addressed bundle layout. The launcher loads it before the entry.
     root_support_files: Vec<(String, Vec<u8>)>,
@@ -3079,7 +3070,6 @@ impl CompilePreamble {
             ]))),
             support_files: Vec::new(),
             module_names: None,
-            region_cwd: None,
             root_support_files: Vec::new(),
             app_uses_child_process: AtomicBool::new(false),
             app_uses_worker: AtomicBool::new(false),
@@ -3415,10 +3405,9 @@ impl Plugin for CompilePreamble {
         HookUsage::ResolveId | HookUsage::Load | HookUsage::Transform | HookUsage::RenderChunk
     }
 
-    /// See [`hoist_module_wrappers`] and [`rename_regions`]. No source map is returned:
-    /// the first rewrite is confined to the wrapper's own declaration head and tail and
-    /// the second to comment text, so every line of module code keeps its position and
-    /// the incoming map stays accurate.
+    /// See [`hoist_module_wrappers`]. No source map is returned: the rewrite is confined
+    /// to the wrapper's own declaration head and tail, so every line of module code keeps
+    /// its position and the incoming map stays accurate.
     fn render_chunk(
         &self,
         ctx: &PluginContext,
@@ -3427,16 +3416,7 @@ impl Plugin for CompilePreamble {
         if let Some(names) = &self.module_names {
             names.note_modules(|| ctx.get_module_ids());
         }
-        let rewritten = hoist_module_wrappers(&args.code).map(|hoisted| {
-            let renamed = self
-                .module_names
-                .as_ref()
-                .zip(self.region_cwd.as_ref())
-                .and_then(|(names, cwd)| {
-                    rename_regions(hoisted.as_deref().unwrap_or(&args.code), cwd, names)
-                });
-            renamed.or(hoisted)
-        });
+        let rewritten = hoist_module_wrappers(&args.code);
         async move {
             Ok(rewritten?.map(|code| HookRenderChunkOutput {
                 code,
@@ -5884,10 +5864,9 @@ fn entry_tsconfig(
     resolver.resolve_tsconfig(&path).ok()
 }
 
-/// What modules are called in emitted output when Rolldown's own spelling would carry
-/// the building machine's layout: their path relative to the output or the project,
-/// which reached every artifact through its source map and, unminified, its
-/// `//#region` comments. Every other module keeps Rolldown's spelling.
+/// What modules are called in a source map when Rolldown's own spelling, their path
+/// relative to the output, would carry the building machine's layout. Every other module
+/// keeps Rolldown's spelling.
 ///
 /// Nub's runtime is bundled from its extraction cache (`../../.cache/nub/runtime-0.9.7-…/
 /// compile-record.mjs`, or a temporary `XDG_CACHE_HOME`) and is named `runtime/<file>`
@@ -5949,8 +5928,8 @@ impl ModuleNames {
         }
     }
 
-    /// `relative` is resolved lexically against `base`, the way both Node (for a
-    /// map's `sources`) and Rolldown (for a module's debug name) spell it.
+    /// `relative` is resolved lexically against `base`, as Node does for a map's
+    /// `sources`.
     fn name(&self, base: &Path, relative: &str) -> Option<String> {
         let mut absolute = PathBuf::new();
         for part in base.join(relative).components() {
@@ -6085,44 +6064,6 @@ fn source_map_names(names: Arc<ModuleNames>) -> SourceMapPathTransform {
     }))
 }
 
-/// Rolldown heads each module in an unminified chunk with a `//#region <id>` line
-/// comment, the id relative to the bundler's `cwd`. Comments come from a parse
-/// because a template literal can hold the same line as data. Only comment text
-/// changes, so no mapped line moves. An unparseable chunk is left for
-/// `reject_invalid_chunks`, as in [`hoist_module_wrappers`].
-fn rename_regions(code: &str, cwd: &Path, names: &ModuleNames) -> Option<String> {
-    use oxc_allocator::Allocator;
-    use oxc_parser::Parser;
-    use oxc_span::SourceType;
-
-    let allocator = Allocator::default();
-    let parsed = Parser::new(&allocator, code, SourceType::mjs()).parse();
-    if parsed.panicked {
-        return None;
-    }
-    let mut out = String::with_capacity(code.len());
-    let mut copied = 0;
-    for comment in parsed.program.comments.iter().filter(|c| c.is_line()) {
-        let span = comment.content_span();
-        let (start, end) = (span.start as usize, span.end as usize);
-        let name = code[start..end]
-            .strip_prefix("#region ")
-            .filter(|id| !id.starts_with("\\0"))
-            .and_then(|id| names.name(cwd, id));
-        if let Some(name) = name {
-            out.push_str(&code[copied..start]);
-            out.push_str("#region ");
-            out.push_str(&name);
-            copied = end;
-        }
-    }
-    if copied == 0 {
-        return None;
-    }
-    out.push_str(&code[copied..]);
-    Some(out)
-}
-
 fn sourcemap_type(mode: SourcemapMode) -> Option<SourceMapType> {
     match mode {
         SourcemapMode::Linked => Some(SourceMapType::File),
@@ -6148,60 +6089,65 @@ fn treeshake_options(opts: &BundleOptions) -> TreeshakeOptions {
     TreeshakeOptions::Boolean(true)
 }
 
-/// Minification settings, and the ONE place `--drop` is implemented.
+/// How the code of a bundle is written, for every bundle that goes into an executable:
+/// the program with its chunks, workers and started scripts, the scope a computed worker
+/// loads, and the chunks built for a package that ships unbundled.
 ///
-/// Dropping is not a pass of its own: `console.*()` removal and `debugger`
-/// removal live in oxc's compressor, which Rolldown reaches only through the
-/// minify options.
-///
-/// The consequence is the invariant [`reject_drop_without_minify`] enforces:
-/// there is no compress pass to carry the drop when minification is off, and the
-/// DCE-only path hard-overrides both flags back to false
-/// (`Minifier::build` replaces the options with `CompressOptions::dce()`).
-///
-/// A flag the user did NOT pass stays `None`, which is not the same as `false`:
-/// an unset field falls back to `CompressOptions::smallest()`, and that already
-/// has `drop_debugger` ON. Writing `Some(false)` for the flag the user left out
-/// would make `--drop console` start EMITTING `debugger` statements that plain
-/// minification removes — measured on a compiled artifact, not reasoned about.
-fn minify_options(opts: &BundleOptions) -> RawMinifyOptions {
-    if !opts.minify {
-        return RawMinifyOptions::Bool(false);
-    }
-    minified(
-        opts.keep_names,
-        RawCompressOptions {
-            drop_console: opts.drop_console.then_some(true),
-            drop_debugger: opts.drop_debugger.then_some(true),
-            ..RawCompressOptions::default()
-        },
-    )
+/// By default it stays as it is in the source, one statement to a line. Node quotes that
+/// line for an uncaught error, and Node 26 also takes the text of a failed `assert(ok)`
+/// from it. It reads on from the column of the call and splits what follows into tokens,
+/// so in one long line the message is the rest of the program or an error of that parser.
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct CodeForm {
+    pub minify: bool,
+    pub keep_names: bool,
 }
 
-/// How every bundle that goes into an executable is minified.
-///
-/// Shortening names is the only part of it that a program can notice, so it is left out
-/// unless the user asks for it. Rolldown has no setting that would spare the parameters
-/// alone. `Bool(true)` shortens them, and is otherwise the same as this.
-pub(super) fn minified(keep_names: bool, compress: RawCompressOptions) -> RawMinifyOptions {
-    RawMinifyOptions::Object(RawMinifyOptionsDetailed {
-        mangle: (!keep_names).then(RawMangleOptions::default),
-        compress: Some(compress),
-        remove_whitespace: true,
-    })
-}
-
-/// Refuse `--drop` alongside `--no-minify` rather than accepting it and silently
-/// dropping nothing. Gated here rather than in the CLI so every caller of the
-/// shared front end inherits it.
-fn reject_drop_without_minify(opts: &BundleOptions) -> Result<()> {
-    if (opts.drop_console || opts.drop_debugger) && !opts.minify {
-        bail!(
-            "cannot combine --drop with --no-minify: dropping runs inside minification, so with \
-             minification off there is no pass to perform it"
-        );
+impl CodeForm {
+    fn of(opts: &BundleOptions) -> Self {
+        Self {
+            minify: opts.minify,
+            keep_names: opts.keep_names,
+        }
     }
-    Ok(())
+
+    pub(super) fn apply(self, options: &mut BundlerOptions) {
+        // Shortening names is the only part of minifying that a program can notice, so it
+        // is left out unless the user asks for it. Rolldown has no setting that would spare
+        // the parameters alone. `Bool(true)` shortens them, and is otherwise the same.
+        options.minify = Some(if self.minify {
+            RawMinifyOptions::Object(RawMinifyOptionsDetailed {
+                mangle: (!self.keep_names).then(RawMangleOptions::default),
+                compress: Some(RawCompressOptions::default()),
+                remove_whitespace: true,
+            })
+        } else {
+            RawMinifyOptions::Bool(false)
+        });
+        // Still needed where nothing is mangled: it is what restores `fn.name` where
+        // Rolldown renames one of two functions that share a name. Rolldown threads
+        // this single flag into both the finalizer's `__name` helper and the
+        // minifier's own keep-names, so applying it a second time (e.g. via
+        // `RawMangleOptions::keep_names`) would run the name-preserving transform
+        // twice and break tree-shaking (vitejs/vite#9164). Both nested fields are
+        // unset above for exactly that reason.
+        options.keep_names = Some(self.keep_names);
+        // Rolldown would head each module with a `//#region` line that names it relative
+        // to the building machine's layout.
+        options.experimental = Some(ExperimentalOptions {
+            attach_debug_info: Some(AttachDebugInfo::None),
+            ..options.experimental.take().unwrap_or_default()
+        });
+        // The minifier removes comments itself, after it has used the `@__PURE__` ones.
+        // Of the rest only a license belongs in a file that is given to others.
+        if !self.minify {
+            options.comments = Some(CommentsOptions {
+                legal: true,
+                annotation: false,
+                jsdoc: false,
+            });
+        }
+    }
 }
 
 fn defines(opts: &BundleOptions) -> Result<FxIndexMap<String, String>> {
@@ -6731,7 +6677,7 @@ struct DynamicSite {
 /// The `transform` hook is the right seam: it sees every module in the bundle
 /// (dependencies included) with its ORIGINAL path and source, so a diagnostic
 /// can name the real file and line. Scanning the emitted bundle instead would
-/// only ever be able to point at minified output — and for the indirect-require
+/// only ever be able to point at bundled output — and for the indirect-require
 /// case it could not point at anything at all, since minification renames the
 /// shadowing `require` parameter and erases the pattern.
 #[derive(Debug, Default)]
@@ -8238,8 +8184,8 @@ pub(super) fn reject_invalid_chunks<'a>(
          \x20\x20tsconfig whose compilerOptions.jsx is \"preserve\"."
     } else {
         "Your source\n\
-         \x20\x20did not cause it: the bundler wrote this. Build with --no-minify to see the\n\
-         \x20\x20original names at that position."
+         \x20\x20did not cause it: the bundler wrote this. If you build with --minify, leave it\n\
+         \x20\x20out to see the code as written at that position."
     };
     bail!(
         "the bundler emitted {} chunk{} that {} not valid JavaScript:\n{}\n\n\
@@ -8254,23 +8200,6 @@ pub(super) fn reject_invalid_chunks<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A line that only looks like a region comment is the application's data.
-    #[test]
-    fn a_region_rename_leaves_a_template_holding_the_same_line_alone() {
-        let names = ModuleNames::new(Path::new("/build/runtime"), Path::new("/build/app"));
-        let template =
-            "export const raw = String.raw`\n//#region ../runtime/compile-record.mjs\n`;\n";
-        let code = format!(
-            "//#region ../runtime/compile-record.mjs\nvar a = 1;\n//#endregion\n{template}"
-        );
-        let renamed = rename_regions(&code, Path::new("/build/app"), &names)
-            .expect("the real region comment should be renamed");
-        assert_eq!(
-            renamed,
-            format!("//#region runtime/compile-record.mjs\nvar a = 1;\n//#endregion\n{template}")
-        );
-    }
 
     /// A store's layout is the building machine's, so it gives way to the package. What
     /// a reader can find in the source tree keeps its path, and only a package with two
@@ -8539,33 +8468,7 @@ mod tests {
                 !chunk.contains("store/v1"),
                 "the chunk reaches the store by a relative path"
             );
-            let regions: Vec<&str> = chunk
-                .lines()
-                .filter_map(|line| line.trim_start().strip_prefix("//#region "))
-                .collect();
-            if !minify {
-                for prefix in [
-                    "runtime/compile-record.mjs",
-                    "runtime/node_modules/@js-temporal/polyfill/",
-                    "node_modules/jsbi/index.mjs",
-                    "node_modules/dup@1.0.0/index.mjs",
-                    "node_modules/dup@2.0.0/index.mjs",
-                    "node_modules/twin@1.0.0_aaaa1111/index.mjs",
-                    "node_modules/twin@1.0.0_bbbb2222/index.mjs",
-                    "node_modules/twin@1.0.0-aaaa1111/index.mjs",
-                    "node_modules/@scope/solo/lib/index.mjs",
-                ] {
-                    assert!(
-                        regions.iter().any(|id| id.starts_with(prefix)),
-                        "no region for {prefix}: {regions:?}"
-                    );
-                }
-            }
-            let stray: Vec<&&str> = regions
-                .iter()
-                .filter(|id| id.starts_with("..") || Path::new(id).is_absolute())
-                .collect();
-            assert!(stray.is_empty(), "{stray:?}");
+            assert!(!chunk.contains("#region"), "the chunk names its modules");
         }
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -8573,7 +8476,7 @@ mod tests {
     fn opts() -> BundleOptions {
         BundleOptions {
             module_mirror: ModuleMirror::default(),
-            minify: true,
+            minify: false,
             keep_names: true,
             sourcemap: SourcemapMode::Inline,
             sources_content: true,
@@ -9856,73 +9759,56 @@ mod tests {
     /// Dropping is a build-time removal, so the only honest check is on the
     /// emitted chunk: the calls are gone from the bytes that ship.
     ///
-    /// The control runs at the SAME minify setting, because minification is the
-    /// mechanism `--drop` rides — a control with minify off would vary two things.
+    /// The control runs at the SAME minify setting, or it would vary two things.
     #[test]
     fn drop_removes_console_calls_from_the_emitted_chunk() {
-        let mut dropped = opts();
-        dropped.drop_console = true;
-        let code = emitted_chunk_code(
-            &bundle_module_graph_with("drop-on", "entry.ts", DROP_FIXTURE, &dropped)
-                .expect("the fixture bundles"),
-        );
-        assert!(
-            !code.contains("console.log"),
-            "--drop console must remove the calls; got:\n{code}"
-        );
-        assert!(
-            !code.contains("BARE_CALL") && !code.contains("READ_CALL"),
-            "a dropped call takes its arguments with it; got:\n{code}"
-        );
-        assert!(
-            code.contains("STILL_HERE"),
-            "only console calls are dropped; got:\n{code}"
-        );
-
-        let control = emitted_chunk_code(
-            &bundle_module_graph_with("drop-off", "entry.ts", DROP_FIXTURE, &opts())
-                .expect("the fixture bundles"),
-        );
-        assert!(
-            control.contains("console.log"),
-            "without --drop the calls must survive, or the assertions above prove \
-             nothing; got:\n{control}"
-        );
-    }
-
-    /// The regression this exists for: `--drop console` must not turn OFF the
-    /// `debugger` removal minification already performs. Rolldown reads an unset
-    /// compress flag from `CompressOptions::smallest()`, where `drop_debugger` is
-    /// already true — so writing `Some(false)` for the flag the user did not pass
-    /// would make asking for less produce MORE debug code than asking for nothing.
-    #[test]
-    fn asking_to_drop_only_console_does_not_resurrect_debugger_statements() {
-        // Positive control first: the fixture really does carry a `debugger`, and
-        // it survives when nothing removes it. Without this the assertion below
-        // would pass against a fixture that never had one.
-        let mut unminified = opts();
-        unminified.minify = false;
-        let raw = emitted_chunk_code(
-            &bundle_module_graph_with("debugger-control", "entry.ts", DROP_FIXTURE, &unminified)
-                .expect("the fixture bundles"),
-        );
-        assert!(
-            raw.contains("debugger"),
-            "the fixture must contain a debugger statement for this test to mean \
-             anything; got:\n{raw}"
-        );
-
-        for (tag, drop_debugger) in [("console-only", false), ("both", true)] {
+        for minify in [false, true] {
             let mut o = opts();
+            o.minify = minify;
+            let bundled = |o: &BundleOptions| {
+                emitted_chunk_code(
+                    &bundle_module_graph_with("drop", "entry.ts", DROP_FIXTURE, o)
+                        .expect("the fixture bundles"),
+                )
+            };
+            let control = bundled(&o);
+            assert!(
+                control.contains("console.log"),
+                "without --drop the calls must survive, or the assertions below prove \
+                 nothing; minify {minify}:\n{control}"
+            );
             o.drop_console = true;
-            o.drop_debugger = drop_debugger;
-            let code = emitted_chunk_code(
-                &bundle_module_graph_with(tag, "entry.ts", DROP_FIXTURE, &o)
-                    .expect("the fixture bundles"),
+            let code = bundled(&o);
+            assert!(
+                !code.contains("console.log"),
+                "--drop console must remove the calls; minify {minify}:\n{code}"
             );
             assert!(
-                !code.contains("debugger"),
-                "{tag}: no debugger statement may reach a minified chunk; got:\n{code}"
+                !code.contains("BARE_CALL") && !code.contains("READ_CALL"),
+                "a dropped call takes its arguments with it; minify {minify}:\n{code}"
+            );
+            assert!(
+                code.contains("STILL_HERE"),
+                "only console calls are dropped; minify {minify}:\n{code}"
+            );
+        }
+    }
+
+    /// Without `--minify`, each of the two goes only when it is named.
+    #[test]
+    fn drop_leaves_what_it_was_not_asked_for() {
+        for (console, debugger) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut o = opts();
+            o.drop_console = console;
+            o.drop_debugger = debugger;
+            let code = emitted_chunk_code(
+                &bundle_module_graph_with("drop-one", "entry.ts", DROP_FIXTURE, &o)
+                    .expect("the fixture bundles"),
+            );
+            assert_eq!(
+                (code.contains("BARE_CALL"), code.contains("debugger")),
+                (!console, !debugger),
+                "{code}"
             );
         }
     }
@@ -9948,26 +9834,53 @@ mod tests {
         );
     }
 
-    /// Dropping happens inside the minifier's compress pass, so `--no-minify`
-    /// leaves no pass to perform it. Refusing beats accepting the flag and
-    /// silently emitting every call it promised to remove.
+    /// What an uncaught error, a failed `assert` and a reader of the executable get to see
+    /// of the code: whole lines and every name. A comment is only worth its bytes when it
+    /// is a license, and may say what was never meant for the user. Rolldown's own name the
+    /// folders of the building machine.
     #[test]
-    fn drop_is_refused_when_minification_is_off() {
-        let mut o = opts();
-        o.minify = false;
-        o.drop_console = true;
-        // Matched rather than `expect_err`, which would need `BundleResult: Debug`
-        // — and giving it that means deriving Debug across every field type it
-        // holds, for a message no passing run ever prints.
-        let err = match bundle_module_graph_with("drop-no-minify", "entry.ts", DROP_FIXTURE, &o) {
-            Ok(_) => panic!("--drop with --no-minify must fail the build"),
-            Err(err) => err,
-        };
-        let message = err.to_string();
-        assert!(
-            message.contains("--drop") && message.contains("--no-minify"),
-            "the error must name both flags so the user knows what to change; got: {message}"
-        );
+    fn code_keeps_its_lines_and_no_comment_but_a_license() {
+        let files: &[(&str, &str)] = &[
+            (
+                "entry.ts",
+                "import { check } from './check.ts';\n// a note to a colleague\n\
+                 console.log(check([1, 2], 3));\n",
+            ),
+            (
+                "check.ts",
+                "/*! kept: MIT */\n/** The mode bits: setuid, setgid, sticky. */\n\
+                 export function check(orders: number[], wanted: number) {\n  \
+                 if (orders.length < wanted) throw new Error('missing');\n  \
+                 return orders; /* not yet sorted */\n}\n",
+            ),
+        ];
+        for minify in [false, true] {
+            let mut o = opts();
+            o.minify = minify;
+            let code = emitted_chunk_code(
+                &bundle_module_graph_with("lines", "entry.ts", files, &o)
+                    .expect("the fixture bundles"),
+            );
+            assert!(
+                code.contains("/*! kept: MIT */"),
+                "minify {minify}:\n{code}"
+            );
+            for line in [
+                "function check(orders, wanted) {",
+                "if (orders.length < wanted) throw new Error(\"missing\");",
+                "return orders;",
+                "console.log(check([1, 2], 3));",
+            ] {
+                assert_ne!(
+                    code.lines().any(|found| found.trim() == line),
+                    minify,
+                    "minify {minify}, {line}\n{code}"
+                );
+            }
+            for gone in ["colleague", "setuid", "sorted", "#region"] {
+                assert!(!code.contains(gone), "minify {minify}, {gone}:\n{code}");
+            }
+        }
     }
 
     /// The build report's central claim: each input's contribution is MEASURED,
@@ -12376,31 +12289,34 @@ mod tests {
         let dir = fixture_dir("eager-chain");
         let entry = dir.join("entry.mjs");
         std::fs::write(&entry, "console.log('hello, nub');\n").unwrap();
-        let mut o = opts();
-        o.target_node = Some((26, 0, 0));
-        o.eager_startup = true;
-        let res = bundle(&entry, &o).expect("hello must compile");
-        let code = entry_chunk(&res);
+        for minify in [false, true] {
+            let mut o = opts();
+            o.minify = minify;
+            o.target_node = Some((26, 0, 0));
+            o.eager_startup = true;
+            let res = bundle(&entry, &o).expect("hello must compile");
+            let code = entry_chunk(&res);
 
-        assert!(
-            !code.contains(EAGER_MARKER),
-            "the runtime marker must not reach the artifact:\n{code}"
-        );
-        assert!(
-            code.contains("=(function require_polyfills(")
-                && code.contains("=(function init__nub_compile_preamble("),
-            "each forwarder must be a var bound to a parenthesized function expression:\n{}",
-            &code[..code.len().min(800)]
-        );
-        assert!(
-            code.contains("(function installSyncPolyfills("),
-            "a runtime helper must be a parenthesized named function expression:\n{code}"
-        );
-        assert!(
-            top_level_function_declarations(&code).is_empty(),
-            "no forwarder may remain a lazily compiled declaration: {:?}",
-            top_level_function_declarations(&code)
-        );
+            assert!(
+                !code.contains(EAGER_MARKER),
+                "the runtime marker must not reach the artifact:\n{code}"
+            );
+            assert!(
+                code.contains("=(function require_polyfills(")
+                    && code.contains("=(function init__nub_compile_preamble("),
+                "each forwarder must be a var bound to a parenthesized function expression:\n{}",
+                &code[..code.len().min(800)]
+            );
+            assert!(
+                code.contains("(function installSyncPolyfills("),
+                "a runtime helper must be a parenthesized named function expression:\n{code}"
+            );
+            assert!(
+                top_level_function_declarations(&code).is_empty(),
+                "no forwarder may remain a lazily compiled declaration: {:?}",
+                top_level_function_declarations(&code)
+            );
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -12681,9 +12597,9 @@ mod tests {
         assert!(hoist_runtime_declarations("/runtime/w.cjs", "const k = 1;\n").is_none());
     }
 
-    /// The finish inserts text on the minified chunk's one line, so every
-    /// column after the first insertion moves; the composed map must still
-    /// take the authored string back to its file and line.
+    /// The finish inserts text on lines that hold more code, all of the program
+    /// in a minified chunk, and every column after an insertion moves. The
+    /// composed map must still take the authored string back to its file and line.
     #[test]
     fn eager_startup_keeps_the_inline_source_map_pointing_at_authored_code() {
         let dir = fixture_dir("eager-map");
@@ -12693,50 +12609,53 @@ mod tests {
             "const greeting = 'hello, nub';\nconsole.log(greeting);\n",
         )
         .unwrap();
-        let mut o = opts();
-        o.target_node = Some((26, 0, 0));
-        o.eager_startup = true;
-        let res = bundle(&entry, &o).expect("hello must compile");
-        let code = entry_chunk(&res);
-        assert!(code.contains("=(function require_polyfills("));
+        for minify in [false, true] {
+            let mut o = opts();
+            o.minify = minify;
+            o.target_node = Some((26, 0, 0));
+            o.eager_startup = true;
+            let res = bundle(&entry, &o).expect("hello must compile");
+            let code = entry_chunk(&res);
+            assert!(code.contains("=(function require_polyfills("));
 
-        let (body, tail) = code
-            .rsplit_once("base64,")
-            .expect("the chunk carries an inline sourcemap comment");
-        let json = {
-            use base64::Engine as _;
-            String::from_utf8(
-                base64::engine::general_purpose::STANDARD
-                    .decode(tail.trim())
-                    .expect("the inline map must be valid base64"),
-            )
-            .expect("the decoded map must be UTF-8")
-        };
-        // The alias is `SourceMap<'static>`, so the JSON it borrows must be too.
-        let json: &'static str = Box::leak(json.into_boxed_str());
-        let map = rolldown_sourcemap::SourceMap::from_json_string(json)
-            .expect("the inline map must parse");
-        // The minifier inlines the constant into the call on the second authored
-        // line, so the call is the position with one right answer. The entry's
-        // wrapper is the last module in the chunk, hence the last `console.log(`.
-        let at = body
-            .rfind("console.log(")
-            .expect("the authored call is in the chunk");
-        let line = body[..at].matches('\n').count() as u32;
-        let col = (at - body[..at].rfind('\n').map_or(0, |n| n + 1)) as u32;
-        let table = map.generate_lookup_table();
-        let token = map
-            .lookup_token(&table, line, col)
-            .unwrap_or_else(|| panic!("no mapping at {line}:{col} in:\n{json}"));
-        let source = token
-            .get_source_id()
-            .and_then(|id| map.get_source(id))
-            .unwrap_or_else(|| panic!("the token must name a source:\n{json}"));
-        assert!(
-            source.ends_with("entry.mjs") && token.get_src_line() == 1,
-            "the call must map to line 2 of the entry, got {source}:{}",
-            token.get_src_line() + 1
-        );
+            let (body, tail) = code
+                .rsplit_once("base64,")
+                .expect("the chunk carries an inline sourcemap comment");
+            let json = {
+                use base64::Engine as _;
+                String::from_utf8(
+                    base64::engine::general_purpose::STANDARD
+                        .decode(tail.trim())
+                        .expect("the inline map must be valid base64"),
+                )
+                .expect("the decoded map must be UTF-8")
+            };
+            // The alias is `SourceMap<'static>`, so the JSON it borrows must be too.
+            let json: &'static str = Box::leak(json.into_boxed_str());
+            let map = rolldown_sourcemap::SourceMap::from_json_string(json)
+                .expect("the inline map must parse");
+            // The minifier inlines the constant into the call on the second authored
+            // line, so the call is the position with one right answer. The entry's
+            // wrapper is the last module in the chunk, hence the last `console.log(`.
+            let at = body
+                .rfind("console.log(")
+                .expect("the authored call is in the chunk");
+            let line = body[..at].matches('\n').count() as u32;
+            let col = (at - body[..at].rfind('\n').map_or(0, |n| n + 1)) as u32;
+            let table = map.generate_lookup_table();
+            let token = map
+                .lookup_token(&table, line, col)
+                .unwrap_or_else(|| panic!("no mapping at {line}:{col} in:\n{json}"));
+            let source = token
+                .get_source_id()
+                .and_then(|id| map.get_source(id))
+                .unwrap_or_else(|| panic!("the token must name a source:\n{json}"));
+            assert!(
+                source.ends_with("entry.mjs") && token.get_src_line() == 1,
+                "the call must map to line 2 of the entry, got {source}:{}",
+                token.get_src_line() + 1
+            );
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -15245,7 +15164,7 @@ const pkg = require("./package.json");
                 .to_string();
             assert!(message.contains(at), "want {at}, got: {message}");
             assert!(
-                message.contains("has already been declared") && message.contains("--no-minify"),
+                message.contains("has already been declared") && message.contains("--minify"),
                 "{message}"
             );
         }
@@ -15338,30 +15257,33 @@ const pkg = require("./package.json");
         code
     }
 
-    // The load-bearing guarantee: minify is ON by default and would shorten every
-    // name here, silently breaking what reads one at runtime inside a frozen
-    // binary. `--drop` goes through the same settings. Setting the rolldown flag is
-    // NOT proof it works, so this asserts against the EMITTED, minified bundle.
+    // The load-bearing guarantee: `--minify` leaves the names, because a shortened one
+    // silently breaks what reads it at runtime inside a frozen binary. Setting the
+    // rolldown flag is NOT proof it works, so this asserts against the EMITTED, minified
+    // bundle.
     #[test]
     fn keep_names_survives_minification() {
         const SRC: &str = "class Registry {}\nfunction openLedger(database) { return [database]; }\n\
                            globalThis.OUT = [Registry, openLedger];\n";
 
-        for drop_console in [false, true] {
-            for keep_names in [true, false] {
-                let mut o = opts();
-                o.drop_console = drop_console;
-                o.keep_names = keep_names;
-                let code = bundle_fixture(SRC, &o);
-                for name in ["Registry", "openLedger", "database"] {
-                    assert_eq!(
-                        code.contains(name),
-                        keep_names,
-                        "{name}, keep_names={keep_names} drop_console={drop_console}:\n{code}"
-                    );
-                }
-                assert!(!code.contains(") {\n"), "not minified:\n{code}");
+        for keep_names in [true, false] {
+            let mut o = opts();
+            o.minify = true;
+            o.keep_names = keep_names;
+            let code = bundle_fixture(SRC, &o);
+            for name in ["Registry", "openLedger", "database"] {
+                assert_eq!(
+                    code.contains(name),
+                    keep_names,
+                    "{name}, keep_names={keep_names}:\n{code}"
+                );
             }
+            assert_eq!(
+                code.contains("function openLedger(database){return[database]}"),
+                keep_names,
+                "not minified:\n{code}"
+            );
+            assert!(!code.contains(") {\n"), "not minified:\n{code}");
         }
     }
 

@@ -230,7 +230,7 @@ The default shape embeds a full Node, and the file is still a fifth the size of 
 
 - The embedded Node is stripped of its symbols.
 - It is compressed, and decompressed once on first run.
-- The app is bundled, tree-shaken, and minified before it goes in.
+- The app is bundled and tree-shaken before it goes in.
 
 A stock `node` binary is 145 MB on darwin-arm64. Stripped and recompressed, it fits with your app in a 29 MB file:
 
@@ -387,7 +387,7 @@ nub compile app.ts \
   --smol \
   --define BUILD='"2026-09-02"' \
   --sourcemap \
-  --no-minify \
+  --minify \
   --tsconfig tsconfig.build.json \
   --include data --exclude 'data/**/*.tmp' \
   --unbundled pino \
@@ -407,7 +407,7 @@ nub compile app.ts \
 | `--smol` | Leaves Node out of the file. |
 | `--define` | Sets compile-time constants. |
 | `--sourcemap` | Makes stack traces name your `.ts` lines. |
-| `--no-minify` | Keeps the output readable, for debugging it. |
+| `--minify` | Shortens the code, for a smaller file. |
 | `--tsconfig` | Picks the TypeScript config to compile with. |
 | `--include`, `--exclude` | Embed files no import names. |
 | `--unbundled` | Ships a package in its installed layout. |

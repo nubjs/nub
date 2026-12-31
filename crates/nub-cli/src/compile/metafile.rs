@@ -17,10 +17,10 @@
 //!
 //! - `bytesInOutput` is Rolldown's PRE-minification rendered length for that
 //!   module ([`RenderedModule::rendered_length`]), while an output's `bytes` is
-//!   the final emitted chunk. Under the default `minify` those two do not
-//!   reconcile — the per-input numbers sum high. They line up under
-//!   `--no-minify`. Rolldown attributes no post-minify byte count to a module,
-//!   and scaling one from the ratio would be a number nothing measured.
+//!   the final emitted chunk. Under `--minify` those two do not reconcile — the
+//!   per-input numbers sum high. They line up without it. Rolldown attributes no
+//!   post-minify byte count to a module, and scaling one from the ratio would be
+//!   a number nothing measured.
 //! - An input's `bytes` is the module source as the bundler parsed it (after
 //!   any plugin `transform`, before TypeScript is erased), not the file's size
 //!   on disk.
