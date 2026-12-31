@@ -43,3 +43,5 @@ export async function GET(request) {
     },
   });
 }
+
+export const HEAD = GET;

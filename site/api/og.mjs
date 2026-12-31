@@ -17,3 +17,5 @@ export function GET(request) {
     },
   );
 }
+
+export const HEAD = GET;
