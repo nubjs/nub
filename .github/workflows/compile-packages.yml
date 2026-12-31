@@ -1,0 +1,88 @@
+name: Compile packages
+
+# Imports and requires the most downloaded npm packages, compiled and under Node, on Windows and
+# macOS. It runs on pushes to its own branch only.
+on:
+  push:
+    branches: [compile-os-packages]
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.sha }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  packages:
+    name: Packages ${{ matrix.from }} to ${{ matrix.to }} (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, from: 0, to: 500 }
+          - { os: windows-latest, from: 1000, to: 1500 }
+          - { os: macos-15, from: 0, to: 500 }
+          - { os: macos-15, from: 500, to: 1000 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd  # v5.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30  # stable # zizmor: ignore[impostor-commit,ref-version-mismatch] dtolnay force-pushes tags; commit verified upstream
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
+        if: runner.os != 'macOS'
+        with:
+          shared-key: ci-test-${{ runner.os }}-compile
+          save-if: false
+          workspaces: |
+            .
+            crates/nub-native
+            crates/nub-launcher
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444  # v5
+        with:
+          node-version: '24'
+      - uses: ./setup-node
+        with:
+          cache: 'true'
+          provision-node: 'false'
+          shim: 'false'
+      - run: nub install --frozen-lockfile --node-linker hoisted
+      - name: Build nub and the launcher
+        shell: bash
+        run: |
+          (cd crates/nub-native && cargo build)
+          mkdir -p runtime/addons
+          case "$RUNNER_OS" in
+            Windows) cp target/debug/nub_native.dll runtime/addons/nub-native.node ;;
+            macOS) cp target/debug/libnub_native.dylib runtime/addons/nub-native.node ;;
+          esac
+          (cd crates/nub-launcher && cargo build --locked --release)
+          launcher="$GITHUB_WORKSPACE/crates/nub-launcher/target/release/nub-launcher"
+          if [[ "$RUNNER_OS" == Windows ]]; then launcher="$launcher.exe"; fi
+          echo "__NUB_LAUNCHER_TEMPLATE=$launcher" >> "$GITHUB_ENV"
+          cargo build -p nub-cli --features compile --bin nub
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444  # v5
+        with:
+          node-version: '26.15.1'
+      # The runner's own temp directory is on a drive where the launcher refuses a cache.
+      - name: Packages
+        shell: bash
+        env:
+          FROM: ${{ matrix.from }}
+          TO: ${{ matrix.to }}
+        run: |
+          out="$RUNNER_TEMP/packages" nub="$GITHUB_WORKSPACE/target/debug/nub"
+          if [ "$RUNNER_OS" = Windows ]; then out="$(cygpath -m "$LOCALAPPDATA")/Temp/packages" nub="$nub.exe"; fi
+          mkdir -p "$out"
+          echo "RESULTS=$out/results.json" >> "$GITHUB_ENV"
+          node tests/compile-packages/packages.mjs "$out" "$FROM" "$TO" "$nub"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
+        if: always()
+        with:
+          name: packages-${{ matrix.os }}-${{ matrix.from }}
+          path: ${{ env.RESULTS }}
