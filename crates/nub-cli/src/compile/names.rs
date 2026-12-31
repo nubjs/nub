@@ -30,12 +30,10 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use nub_phantom_core::module_syntax::ModuleSyntax;
-use oxc_allocator::Allocator;
 use oxc_ast::AstKind;
 use oxc_ast::ast::Expression;
-use oxc_parser::Parser;
 use oxc_semantic::SymbolId;
-use oxc_span::{GetSpan, SourceType};
+use oxc_span::GetSpan;
 use rolldown::plugin::{
     HookTransformArgs, HookTransformOutput, HookTransformOutputMap, HookTransformReturn, HookUsage,
     Plugin, SharedTransformPluginContext,
@@ -43,6 +41,7 @@ use rolldown::plugin::{
 use rolldown_common::ModuleType;
 use rolldown_utils::url::clean_url;
 
+use super::parsed::Parsed;
 use super::scope;
 
 /// Applies [`rename_reserved`] to every module of a bundle.
@@ -85,17 +84,12 @@ fn rename_reserved(path: &str, source: &str) -> Option<String> {
     if !names_one(source) {
         return None;
     }
-    let allocator = Allocator::default();
-    let source_type = SourceType::from_path(path).unwrap_or_else(|_| SourceType::mjs());
-    let parsed = Parser::new(&allocator, source, source_type).parse();
-    if parsed.panicked {
-        return None;
-    }
-    let semantic = scope::names_and_nodes(&parsed.program);
+    let parsed = Parsed::read(path, source)?;
+    let semantic = scope::names_and_nodes(parsed.program());
     let (scoping, nodes) = (semantic.scoping(), semantic.nodes());
     let root = scoping.root_scope_id();
     // Rolldown compares an ES module's top-level names with the rest of the chunk.
-    let syntax = ModuleSyntax::of(&parsed.program);
+    let syntax = ModuleSyntax::of(parsed.program());
     let unbound = scoping.root_unresolved_references();
     let wrapped = !syntax.export
         && (!syntax.is_esm() || unbound.contains_key("module") || unbound.contains_key("exports"));
@@ -105,7 +99,7 @@ fn rename_reserved(path: &str, source: &str) -> Option<String> {
     let mut loading_scopes = BTreeSet::new();
     let mut loading_statements = BTreeSet::new();
     let statement_at = |at: u32| {
-        let body = &parsed.program.body;
+        let body = &parsed.program().body;
         body.partition_point(|statement| statement.span().end <= at)
     };
     // `{ name }` stands for a key and a variable, and only the variable is renamed.

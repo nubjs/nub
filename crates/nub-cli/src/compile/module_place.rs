@@ -8,12 +8,10 @@ use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
 
 use nub_phantom_core::module_syntax::ModuleSyntax;
-use oxc_allocator::Allocator;
 use oxc_ast::ast::{AssignmentTarget, Expression, StaticMemberExpression};
 use oxc_ast_visit::{Visit, walk};
-use oxc_parser::Parser;
 use oxc_semantic::Scoping;
-use oxc_span::{GetSpan, SourceType, Span};
+use oxc_span::{GetSpan, Span};
 use rolldown::plugin::{
     HookTransformArgs, HookTransformOutput, HookTransformOutputMap, HookTransformReturn, HookUsage,
     Plugin, SharedTransformPluginContext,
@@ -23,6 +21,7 @@ use rolldown_utils::url::clean_url;
 
 use super::bundle::{SourceEdit, apply_source_inserts, node_classifies_as_commonjs};
 use super::loads::{Loads, untyped};
+use super::parsed::Parsed;
 use super::scope;
 
 const NAMES: [(&str, &str); 2] = [("filename", "__filename"), ("path", "__dirname")];
@@ -73,21 +72,18 @@ fn by_free_name(path: &str, source: &str, untyped: bool) -> Option<String> {
     if !NAMES.iter().any(|(name, _)| written(name)) {
         return None;
     }
-    let allocator = Allocator::default();
-    let source_type = SourceType::from_path(path).unwrap_or_else(|_| SourceType::mjs());
-    let parsed = Parser::new(&allocator, source, source_type).parse();
-    let syntax = ModuleSyntax::of(&parsed.program);
-    if parsed.panicked || !node_classifies_as_commonjs(path, syntax, untyped) {
+    let parsed = Parsed::read(path, source)?;
+    let syntax = ModuleSyntax::of(parsed.program());
+    if !node_classifies_as_commonjs(path, syntax, untyped) {
         return None;
     }
-    let semantic = scope::names(&parsed.program);
-    let scoping = semantic.scoping();
+    let scoping = parsed.names();
     let mut reads = Reads {
         scoping,
         found: Vec::new(),
         assigned: false,
     };
-    reads.visit_program(&parsed.program);
+    reads.visit_program(parsed.program());
     if reads.assigned || reads.found.is_empty() {
         return None;
     }

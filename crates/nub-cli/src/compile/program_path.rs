@@ -26,15 +26,13 @@ use std::path::Path;
 use std::sync::Arc;
 
 use nub_phantom_core::module_syntax::ModuleSyntax;
-use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     BindingPattern, CallExpression, Expression, IdentifierReference, MetaProperty, NewExpression,
     ObjectProperty, StaticMemberExpression, UnaryExpression, VariableDeclarator,
 };
 use oxc_ast_visit::{Visit, walk};
-use oxc_parser::Parser;
-use oxc_semantic::{Scoping, Semantic};
-use oxc_span::{GetSpan, SourceType, Span};
+use oxc_semantic::Scoping;
+use oxc_span::{GetSpan, Span};
 use rolldown::plugin::{
     HookLoadArgs, HookLoadOutput, HookLoadReturn, HookResolveIdArgs, HookResolveIdOutput,
     HookResolveIdReturn, HookTransformArgs, HookTransformOutput, HookTransformOutputMap,
@@ -48,6 +46,7 @@ use super::bundle::{
     SourceEdit, apply_source_inserts, node_classifies_as_commonjs, splice_point, take,
 };
 use super::own_path::called;
+use super::parsed::Parsed;
 use super::scope;
 
 /// What a module is to the program, which decides the location it asks with.
@@ -168,19 +167,14 @@ fn own_location(path: &str, source: &str, role: Role, started: &str) -> Option<S
     {
         return None;
     }
-    let allocator = Allocator::default();
-    let source_type = SourceType::from_path(path).unwrap_or_else(|_| SourceType::mjs());
-    let parsed = Parser::new(&allocator, source, source_type).parse();
-    if parsed.panicked || !parsed.diagnostics.is_empty() {
-        return None;
-    }
-    let names = names_program.then(|| scope::names(&parsed.program));
+    let parsed = Parsed::read(path, source).filter(|parsed| parsed.is_clean())?;
+    let scoping = names_program.then(|| parsed.names());
     let mut scan = Scan {
         names_program,
-        scoping: names.as_ref().map(|names| names.scoping()),
+        scoping,
         ..Scan::default()
     };
-    scan.visit_program(&parsed.program);
+    scan.visit_program(parsed.program());
     // `__filename` is the location of a CommonJS file.
     if !scan.module {
         let filenames = std::mem::take(&mut scan.filenames);
@@ -189,8 +183,8 @@ fn own_location(path: &str, source: &str, role: Role, started: &str) -> Option<S
     }
     // The declaration below calls `require`, and an `import` in its place would make an ES
     // module of the file.
-    let own_require = |names: &Semantic<'_>| scope::declares_one_of(names.scoping(), &["require"]);
-    if scan.asks.is_empty() || (!scan.module && names.as_ref().is_some_and(own_require)) {
+    let own_require = |scoping| scope::declares_one_of(scoping, &["require"]);
+    if scan.asks.is_empty() || (!scan.module && scoping.is_some_and(own_require)) {
         return None;
     }
 
@@ -222,14 +216,14 @@ fn own_location(path: &str, source: &str, role: Role, started: &str) -> Option<S
     // `require.main.filename === __filename` has to compare like with like.
     if !scan.module
         && role == Role::Entry
-        && node_classifies_as_commonjs(path, ModuleSyntax::of(&parsed.program), false)
+        && node_classifies_as_commonjs(path, ModuleSyntax::of(parsed.program()), false)
     {
         declaration.push_str(&format!(
             "module.filename = __nub_own_path__(__filename, {about});"
         ));
     }
     edits.push(SourceEdit::insert(
-        splice_point(&parsed.program, source),
+        splice_point(parsed.program(), source),
         declaration,
     ));
     Some(apply_source_inserts(source, edits))

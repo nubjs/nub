@@ -12,6 +12,7 @@ use oxc_ast::AstKind;
 use oxc_ast::ast::{Expression, ImportDeclarationSpecifier};
 use oxc_span::SourceType;
 
+use super::parsed::Parsed;
 use super::scope;
 
 /// The names whose getters load `fetch`.
@@ -76,12 +77,11 @@ fn http_use(code: &str) -> Use {
     if !mentions_http(code) {
         return Use::None;
     }
-    let allocator = oxc_allocator::Allocator::default();
-    let parsed = oxc_parser::Parser::new(&allocator, code, SourceType::mjs()).parse();
-    if parsed.panicked {
+    let parsed = Parsed::of(code, SourceType::mjs());
+    if parsed.syntax().panicked {
         return Use::MayReadFetchNames;
     }
-    let semantic = scope::names_and_nodes(&parsed.program);
+    let semantic = scope::names_and_nodes(parsed.program());
     let nodes = semantic.nodes();
     let is_fetch = |name: &str| FETCH_NAMES.contains(&name);
     let mut found = Use::None;

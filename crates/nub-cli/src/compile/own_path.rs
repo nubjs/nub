@@ -13,11 +13,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use oxc_ast::AstKind;
 use oxc_ast::ast::{
-    Argument, AssignmentExpression, AssignmentTarget, BindingIdentifier, BindingPattern,
-    CallExpression, Expression, FormalParameters, Function, IdentifierReference, ImportDeclaration,
-    ImportDeclarationSpecifier, NewExpression, ObjectExpression, ObjectPropertyKind, Program,
-    VariableDeclarator,
+    Argument, AssignmentTarget, BindingIdentifier, BindingPattern, Expression, FormalParameters,
+    Function, IdentifierReference, ImportDeclarationSpecifier, NewExpression, ObjectExpression,
+    ObjectPropertyKind, Program, VariableDeclarator,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::{ScopeFlags, Scoping, SymbolId};
@@ -384,9 +384,16 @@ impl<'m, 's> Names<'m, 's> {
             functions.visit_program(program);
             names.parameters = functions.0;
         }
+        let mut giving = Giving {
+            calls: around.calls,
+            all: Vec::new(),
+        };
+        giving.visit_program(program);
         // A variable can be read above where it is given its value.
-        for _ in 0..DEPTH {
-            names.visit_program(program);
+        for _ in 0..ROUNDS {
+            for it in &giving.all {
+                names.take_in(it);
+            }
             let seen = std::mem::take(&mut names.seen);
             let nothing = names.tables.is_empty() && seen.values().all(Vec::is_empty);
             let settled = nothing || seen == names.held;
@@ -675,37 +682,41 @@ impl<'m, 's> Names<'m, 's> {
         }
     }
 
-    /// Note that a variable is given `value`, added to what it holds or in its place.
-    fn hold(&mut self, symbol: Option<SymbolId>, value: &Expression<'_>, added: bool) {
-        self.giving = symbol;
-        let values = self.of(value);
-        self.giving = None;
-        let Some(symbol) = symbol else { return };
-        let values = match self.seen.remove(&symbol) {
-            Some(held) if added => either(held.clone(), joined(held, values)),
-            Some(held) => either(held, values),
-            None if added => joined(Vec::new(), values),
-            None => values,
-        };
-        self.seen.insert(symbol, values);
+    fn take_in(&mut self, it: &AstKind<'_>) {
+        match it {
+            AstKind::VariableDeclarator(it) => self.declare(it),
+            AstKind::ImportDeclaration(it) => {
+                for specifier in it.specifiers.iter().flatten() {
+                    if let ImportDeclarationSpecifier::ImportSpecifier(one) = specifier {
+                        let name = one.imported.name();
+                        self.rename(&one.local, &name);
+                        self.import(&one.local, &it.source.value, &name);
+                    }
+                }
+            }
+            AstKind::AssignmentExpression(it) => {
+                if let AssignmentTarget::AssignmentTargetIdentifier(id) = &it.left {
+                    let added = it.operator.as_str() == "+=";
+                    self.hold(self.symbol(id), &it.right, added);
+                }
+            }
+            AstKind::CallExpression(it) => {
+                if let Expression::Identifier(id) = it.callee.get_inner_expression()
+                    && let Some(parameters) =
+                        self.symbol(id).and_then(|it| self.parameters.get(&it))
+                {
+                    for (parameter, given) in parameters.clone().into_iter().zip(&it.arguments) {
+                        if let Some(given) = given.as_expression().filter(|_| parameter.is_some()) {
+                            self.hold(parameter, given, false);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
     }
-}
 
-/// How deep an expression is followed, and a variable that another is made of.
-const DEPTH: u32 = 32;
-
-/// The last name of what is called: `join` for `join`, `path.join` and `(0, path.join)`.
-pub fn called<'e>(callee: &'e Expression<'_>) -> Option<&'e str> {
-    match callee.get_inner_expression() {
-        Expression::Identifier(id) => Some(id.name.as_str()),
-        Expression::StaticMemberExpression(member) => Some(member.property.name.as_str()),
-        Expression::SequenceExpression(sequence) => called(sequence.expressions.last()?),
-        _ => None,
-    }
-}
-
-impl<'a> Visit<'a> for Names<'_, '_> {
-    fn visit_variable_declarator(&mut self, it: &VariableDeclarator<'a>) {
+    fn declare(&mut self, it: &VariableDeclarator<'_>) {
         match (&it.id, &it.init) {
             (BindingPattern::BindingIdentifier(id), Some(init)) => {
                 match init.get_inner_expression() {
@@ -734,38 +745,61 @@ impl<'a> Visit<'a> for Names<'_, '_> {
             }
             _ => {}
         }
-        walk::walk_variable_declarator(self, it);
     }
 
-    fn visit_import_declaration(&mut self, it: &ImportDeclaration<'a>) {
-        for specifier in it.specifiers.iter().flatten() {
-            if let ImportDeclarationSpecifier::ImportSpecifier(one) = specifier {
-                let name = one.imported.name();
-                self.rename(&one.local, &name);
-                self.import(&one.local, &it.source.value, &name);
-            }
-        }
+    /// Note that a variable is given `value`, added to what it holds or in its place.
+    fn hold(&mut self, symbol: Option<SymbolId>, value: &Expression<'_>, added: bool) {
+        self.giving = symbol;
+        let values = self.of(value);
+        self.giving = None;
+        let Some(symbol) = symbol else { return };
+        let values = match self.seen.remove(&symbol) {
+            Some(held) if added => either(held.clone(), joined(held, values)),
+            Some(held) => either(held, values),
+            None if added => joined(Vec::new(), values),
+            None => values,
+        };
+        self.seen.insert(symbol, values);
     }
+}
 
-    fn visit_assignment_expression(&mut self, it: &AssignmentExpression<'a>) {
-        if let AssignmentTarget::AssignmentTargetIdentifier(id) = &it.left {
-            let added = it.operator.as_str() == "+=";
-            self.hold(self.symbol(id), &it.right, added);
-        }
-        walk::walk_assignment_expression(self, it);
+/// How deep an expression is followed.
+const DEPTH: u32 = 32;
+
+/// How often a module's variables are gone through, for the ones that are read above where
+/// they are given their value. Packages settle within five rounds, and one that adds to a
+/// variable in a loop never does.
+const ROUNDS: u32 = 8;
+
+/// The last name of what is called: `join` for `join`, `path.join` and `(0, path.join)`.
+pub fn called<'e>(callee: &'e Expression<'_>) -> Option<&'e str> {
+    match callee.get_inner_expression() {
+        Expression::Identifier(id) => Some(id.name.as_str()),
+        Expression::StaticMemberExpression(member) => Some(member.property.name.as_str()),
+        Expression::SequenceExpression(sequence) => called(sequence.expressions.last()?),
+        _ => None,
     }
+}
 
-    fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
-        if let Expression::Identifier(id) = it.callee.get_inner_expression()
-            && let Some(parameters) = self.symbol(id).and_then(|it| self.parameters.get(&it))
-        {
-            for (parameter, given) in parameters.clone().into_iter().zip(&it.arguments) {
-                if let Some(given) = given.as_expression().filter(|_| parameter.is_some()) {
-                    self.hold(parameter, given, false);
-                }
-            }
+/// Everything in a module that can give a variable something, in the order it is written.
+struct Giving<'a> {
+    /// A call can, to a parameter. See [`Around::calls`].
+    calls: bool,
+    all: Vec<AstKind<'a>>,
+}
+
+impl<'a> Visit<'a> for Giving<'a> {
+    fn enter_node(&mut self, it: AstKind<'a>) {
+        let gives = match it {
+            AstKind::VariableDeclarator(_)
+            | AstKind::ImportDeclaration(_)
+            | AstKind::AssignmentExpression(_) => true,
+            AstKind::CallExpression(_) => self.calls,
+            _ => false,
+        };
+        if gives {
+            self.all.push(it);
         }
-        walk::walk_call_expression(self, it);
     }
 }
 

@@ -13,18 +13,16 @@
 use std::path::{Path, PathBuf};
 
 use nub_phantom_core::module_syntax::ModuleSyntax;
-use oxc_allocator::Allocator;
 use oxc_ast::ast::{Argument, CallExpression, Expression, NewExpression};
 use oxc_ast_visit::{Visit, walk};
-use oxc_parser::Parser;
-use oxc_span::{GetSpan, SourceType};
+use oxc_span::GetSpan;
 
 use super::bundle::{has_computed_import, is_module_extension, loads_as_commonjs, splice_point};
 use super::own_path::{Around, Names};
 use super::own_shipment::{imports, is_compiled};
 use super::own_uses::with_ending;
+use super::parsed::Parsed;
 use super::program_path::names_the_program;
-use super::scope;
 
 /// One file that a module starts.
 #[derive(Debug, PartialEq, Eq)]
@@ -54,19 +52,15 @@ pub fn programs(module: &Path, source: &str, tsconfig: Option<&Path>) -> Program
     if !(workers && source.contains("Worker") || forks && source.contains("fork")) {
         return Programs::default();
     }
-    let allocator = Allocator::default();
-    let source_type = SourceType::from_path(module).unwrap_or_else(|_| SourceType::mjs());
-    let parsed = Parser::new(&allocator, source, source_type).parse();
-    if parsed.panicked {
+    let Some(parsed) = Parsed::read(module, source) else {
         return Programs::default();
-    }
-    let semantic = scope::names(&parsed.program);
-    let commonjs = loads_as_commonjs(module, &parsed.program, tsconfig);
+    };
+    let commonjs = loads_as_commonjs(module, parsed.program(), tsconfig);
     let mut scan = Scan {
         names: Names::read(
-            &parsed.program,
+            parsed.program(),
             module,
-            semantic.scoping(),
+            parsed.names(),
             Around {
                 commonjs,
                 ..Around::default()
@@ -77,11 +71,11 @@ pub fn programs(module: &Path, source: &str, tsconfig: Option<&Path>) -> Program
         forks,
         started: Vec::new(),
     };
-    scan.visit_program(&parsed.program);
+    scan.visit_program(parsed.program());
     Programs {
         started: scan.started,
-        splice: splice_point(&parsed.program, source),
-        imports: ModuleSyntax::of(&parsed.program).is_esm(),
+        splice: splice_point(parsed.program(), source),
+        imports: ModuleSyntax::of(parsed.program()).is_esm(),
     }
 }
 

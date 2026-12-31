@@ -55,6 +55,7 @@ use rolldown_utils::url::clean_url;
 use super::bundle::canonicalize;
 use super::native_layout::{DroppedEdge, IslandFile, Seed};
 use super::own_files::OwnFiles;
+use super::parsed::Parsed;
 use super::scope;
 use super::unbundlable::Reason;
 
@@ -2880,13 +2881,11 @@ fn transport_targets(code: &str) -> Vec<String> {
 /// function coincidentally named `createRequire` is not evidence that removing its
 /// call preserves the program.
 fn require_rebindings(id: &str, source: &str) -> Vec<(usize, usize)> {
-    use oxc_allocator::Allocator;
     use oxc_ast::ast::{
         AssignmentOperator, AssignmentTarget, BindingPattern, Expression,
         ImportDeclarationSpecifier, ImportOrExportKind, Statement, VariableDeclarationKind,
     };
-    use oxc_parser::Parser;
-    use oxc_span::{GetSpan, SourceType};
+    use oxc_span::GetSpan;
 
     fn is_module_builtin(specifier: &str) -> bool {
         matches!(specifier, "module" | "node:module")
@@ -2993,17 +2992,13 @@ fn require_rebindings(id: &str, source: &str) -> Vec<(usize, usize)> {
     }
 
     // The id can carry a `?query`, which would hide the extension and parse a
-    // TypeScript module as JavaScript.
-    let source_type = SourceType::from_path(clean_url(id)).unwrap_or_else(|_| SourceType::mjs());
-    let allocator = Allocator::default();
-    let parsed = Parser::new(&allocator, source, source_type).parse();
-    // A parse failure yields nothing: Rolldown's own error is the better
-    // diagnostic, and this pass must never be the thing that fails a build.
-    if parsed.panicked {
+    // TypeScript module as JavaScript. A parse failure yields nothing: Rolldown's own
+    // error is the better diagnostic, and this pass must never be the thing that fails a
+    // build.
+    let Some(parsed) = Parsed::read(clean_url(id), source) else {
         return Vec::new();
-    }
-    let names = scope::names(&parsed.program);
-    if scope::declares_one_of(names.scoping(), &["require"]) {
+    };
+    if scope::declares_one_of(parsed.names(), &["require"]) {
         return Vec::new();
     }
 
@@ -3012,7 +3007,7 @@ fn require_rebindings(id: &str, source: &str) -> Vec<(usize, usize)> {
 
     // ESM imports are hoisted, so their bindings are available irrespective of
     // where their declaration text appears in the module.
-    for stmt in &parsed.program.body {
+    for stmt in &parsed.program().body {
         let Statement::ImportDeclaration(import) = stmt else {
             continue;
         };
@@ -3042,7 +3037,7 @@ fn require_rebindings(id: &str, source: &str) -> Vec<(usize, usize)> {
 
     let mut require_rebound = false;
     parsed
-        .program
+        .program()
         .body
         .iter()
         .filter_map(|stmt| {

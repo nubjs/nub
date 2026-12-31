@@ -14,12 +14,9 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use nub_phantom_core::module_syntax::ModuleSyntax;
-use oxc_allocator::Allocator;
 use oxc_ast::ast::{Expression, StaticMemberExpression};
 use oxc_ast_visit::{Visit, walk};
-use oxc_parser::Parser;
 use oxc_semantic::Scoping;
-use oxc_span::SourceType;
 use rolldown::plugin::{
     HookRenderChunkArgs, HookRenderChunkOutput, HookRenderChunkReturn, HookTransformArgs,
     HookTransformOutput, HookTransformOutputMap, HookTransformReturn, HookUsage, Plugin,
@@ -30,6 +27,7 @@ use rolldown_utils::url::clean_url;
 
 use super::bundle::{SourceEdit, apply_source_inserts, node_classifies_as_commonjs, splice_point};
 use super::loads::{Loads, untyped};
+use super::parsed::Parsed;
 use super::program_path::{Role, Roles};
 use super::scope;
 
@@ -120,15 +118,12 @@ fn asks(path: &str, source: &str, untyped: bool) -> Option<usize> {
     if !source.contains("module") || !source.contains("parent") {
         return None;
     }
-    let allocator = Allocator::default();
-    let source_type = SourceType::from_path(path).unwrap_or_else(|_| SourceType::mjs());
-    let parsed = Parser::new(&allocator, source, source_type).parse();
-    let syntax = ModuleSyntax::of(&parsed.program);
-    if parsed.panicked || !node_classifies_as_commonjs(path, syntax, untyped) {
+    let parsed = Parsed::read(path, source)?;
+    let syntax = ModuleSyntax::of(parsed.program());
+    if !node_classifies_as_commonjs(path, syntax, untyped) {
         return None;
     }
-    let semantic = scope::names(&parsed.program);
-    let scoping = semantic.scoping();
+    let scoping = parsed.names();
     if scope::declares_one_of(scoping, &["module", "globalThis", "__filename"]) {
         return None;
     }
@@ -136,8 +131,8 @@ fn asks(path: &str, source: &str, untyped: bool) -> Option<usize> {
         scoping,
         found: false,
     };
-    reads.visit_program(&parsed.program);
-    reads.found.then(|| splice_point(&parsed.program, source))
+    reads.visit_program(parsed.program());
+    reads.found.then(|| splice_point(parsed.program(), source))
 }
 
 struct Reads<'s> {

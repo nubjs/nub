@@ -7,10 +7,7 @@
 use std::borrow::Cow;
 use std::path::Path;
 
-use oxc_allocator::Allocator;
 use oxc_ast::ast::Statement;
-use oxc_parser::Parser;
-use oxc_span::SourceType;
 use rolldown::plugin::{
     HookTransformArgs, HookTransformOutput, HookTransformOutputMap, HookTransformReturn, HookUsage,
     Plugin, PluginContextResolveOptions, SharedTransformPluginContext,
@@ -19,6 +16,7 @@ use rolldown_common::{ImportKind, ModuleType};
 use rolldown_utils::url::clean_url;
 
 use super::bundle::{SourceEdit, apply_source_inserts, is_commonjs_file};
+use super::parsed::Parsed;
 
 #[derive(Debug)]
 pub struct StarExports;
@@ -78,10 +76,10 @@ fn passed_on(path: &str, source: &str) -> Vec<(usize, String)> {
     if !written {
         return Vec::new();
     }
-    let allocator = Allocator::default();
-    let source_type = SourceType::from_path(path).unwrap_or_else(|_| SourceType::mjs());
-    let parsed = Parser::new(&allocator, source, source_type).parse();
-    let statements = parsed.program.body.iter();
+    let Some(parsed) = Parsed::read(path, source) else {
+        return Vec::new();
+    };
+    let statements = parsed.program().body.iter();
     statements
         .filter_map(|statement| match statement {
             Statement::ExportAllDeclaration(all)

@@ -36,7 +36,6 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use nub_phantom_core::module_syntax::ModuleSyntax;
-use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     Argument, AssignmentExpression, AssignmentOperator, AssignmentTarget, BindingPattern,
     CallExpression, Declaration, ExportDefaultDeclaration, ExportDefaultDeclarationKind,
@@ -45,9 +44,8 @@ use oxc_ast::ast::{
     Statement, VariableDeclarator,
 };
 use oxc_ast_visit::{Visit, walk};
-use oxc_parser::Parser;
 use oxc_semantic::{ScopeFlags, Scoping, SymbolId};
-use oxc_span::{GetSpan, SourceType};
+use oxc_span::GetSpan;
 use rolldown::plugin::{
     HookTransformArgs, HookTransformOutput, HookTransformOutputMap, HookTransformReturn, HookUsage,
     Plugin, PluginContextResolveOptions, SharedTransformPluginContext,
@@ -62,7 +60,7 @@ use super::bundle::{
     argument_is_one_static_string, dynamic_import_allowed, is_package_specifier,
     node_classifies_as_commonjs, slash_path, static_specifier,
 };
-use super::scope;
+use super::parsed::Parsed;
 
 /// Which calls to follow. See the module comment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1226,15 +1224,13 @@ impl KnownImports {
     }
 
     fn find(&self, path: &str, source: &str) -> Found {
-        let allocator = Allocator::default();
-        let source_type = SourceType::from_path(path).unwrap_or_else(|_| SourceType::mjs());
-        let parsed = Parser::new(&allocator, source, source_type).parse();
-        if parsed.panicked || source.contains(OWN_REQUIRE) {
+        if source.contains(OWN_REQUIRE) {
             return Found::default();
         }
-        let program = &parsed.program;
-        let semantic = scope::names(program);
-        let scoping = semantic.scoping();
+        let Some(parsed) = Parsed::read(path, source) else {
+            return Found::default();
+        };
+        let (program, scoping) = (parsed.program(), parsed.names());
 
         let mut makers = Makers::imported(program, scoping, path);
         makers.visit_program(program);
