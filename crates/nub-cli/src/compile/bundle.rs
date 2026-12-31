@@ -1467,7 +1467,9 @@ fn bundle_once(
         }
     }
 
-    let own_files = own_files(&output.assets, &prelude, &new_urls, &mirror, &entry);
+    let mut own_files = own_files(&output.assets, &prelude, &new_urls, &mirror, &entry);
+    // The program is the file of a package that ships.
+    own_files.extend(start.iter().map(|file| (file.clone(), Some(entry.clone()))));
     Ok(Bundled::Done(Box::new(BundleResult {
         entry,
         files,
