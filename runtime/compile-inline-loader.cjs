@@ -5,7 +5,7 @@
 // bootstrap entry. The launcher decompresses it and hands it to Node as `-e`,
 // which is what removes the last reason a qualifying artifact needed a writable
 // directory: with no `--require` there is no file to require, and with the chunks
-// served as `data:` URLs there is no file to import.
+// served out of the executable there is no file to import.
 //
 // It runs as CommonJS, before any ESM in the process, with the bootstrap's frozen
 // builtin accessors already published — so every builtin here comes off that
@@ -17,8 +17,11 @@
   const boot = process[Symbol.for("nub.compile.bootstrap")];
   const fs = boot.getBuiltin("node:fs");
   const zlib = boot.getBuiltin("node:zlib");
+  const Module = boot.getBuiltin("node:module");
 
   const ENTRY = "__NUB_INLINE_ENTRY__";
+  // What stands in a chunk for the name of another one.
+  const CHUNK = "nub-inline:";
   // The virtual root every chunk reports as its own location, and the same string
   // `nub compile` bakes into each chunk's `import.meta.url` — see
   // `compile::inline::VIRTUAL_ROOT`, which carries the reason for the drive
@@ -131,19 +134,37 @@
   // Brotli, not zstd: this is the one decompressor that has to run in JavaScript,
   // and `zlib.zstdDecompressSync` is absent on Node 23.5 and 23.6 while brotli is
   // present on every version nub supports.
-  const sources = new Map();
-  for (const [name, index] of entries) {
-    if (name.endsWith(".mjs")) {
-      sources.set(name, zlib.brotliDecompressSync(records[index]).toString("utf8"));
-    }
+  const chunks = new Map(entries.filter(([name]) => name.endsWith(".mjs")));
+  const read = (name) => {
+    const index = chunks.get(name);
+    if (index === undefined) throw new Error(`nub: the compiled payload is missing ${name}`);
+    return zlib.brotliDecompressSync(records[index]);
+  };
+
+  // As in a single executable (compile-sea-loader.cjs): each chunk is a module at its own
+  // URL, and Node keeps its compiled code for the next start. From a `data:` URL a start
+  // takes 13 to 24 ms longer.
+  if (typeof Module.registerHooks === "function") {
+    keepCompiledCode("__NUB_INLINE_COMPILE_CACHE__", Module);
+    Module.registerHooks({
+      resolve(specifier, context, next) {
+        if (!specifier.startsWith(CHUNK)) return next(specifier, context);
+        const url = ROOT + specifier.slice(CHUNK.length);
+        return { url, format: "module", shortCircuit: true };
+      },
+      load(url, context, next) {
+        const name = url.startsWith(ROOT) ? url.slice(ROOT.length) : "";
+        if (!chunks.has(name)) return next(url, context);
+        return { source: read(name), format: "module", shortCircuit: true };
+      },
+    });
+    watchEntry(import(CHUNK + ENTRY), ROOT + ENTRY, boot.getBuiltin);
+    return;
   }
 
-  // Each chunk becomes its own `data:` module, deepest first, with the
-  // placeholders `nub compile` left in place of the cross-chunk specifiers
-  // replaced by the URL of the chunk they named. Substitution rather than a
-  // resolve hook is the whole point: a `data:` URL has no base, so a relative
-  // specifier cannot resolve, and `module.registerHooks` would put a floor of
-  // Node 22.15/23.5 on a mode that otherwise has none.
+  // Node before 22.15, and 23.0 to 23.4, has no such hooks. There each chunk becomes a
+  // `data:` module of its own, deepest first, and the URL of a chunk takes the place of
+  // its name in the others, because nothing resolves against a `data:` URL.
   const built = new Map();
   const building = new Set();
   const urlFor = (name) => {
@@ -156,10 +177,9 @@
       throw new Error(`nub: the compiled payload has a cyclic chunk graph at ${name}`);
     }
     building.add(name);
-    let code = sources.get(name);
-    if (code === undefined) throw new Error(`nub: the compiled payload is missing ${name}`);
-    for (const [dep] of entries) {
-      const token = `"nub-inline:${dep}"`;
+    let code = read(name).toString("utf8");
+    for (const dep of chunks.keys()) {
+      const token = `"${CHUNK}${dep}"`;
       if (code.includes(token)) code = code.split(token).join(JSON.stringify(urlFor(dep)));
     }
     // Trailing, so it wins over anything the bundle already carries and so the

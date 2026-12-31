@@ -4,7 +4,8 @@
 //! on first run, because Node has to be handed a `--require` preload and an entry
 //! by PATH. A payload that reduces to generated JavaScript needs neither: the
 //! launcher passes the bootstrap as `-e` and the bootstrap serves each chunk to
-//! `import()` as a `data:` URL read straight out of the executable.
+//! `import()` straight out of the executable, through module hooks or, on a Node
+//! without them, as a `data:` URL.
 //!
 //! That removes the APP's write, which is the only one this module can remove. The
 //! DEFAULT shape still extracts its embedded Node to the cache to exec it, so an
@@ -49,18 +50,22 @@ use super::bundle;
 /// here because a divergence is exactly what shipped this bug.
 ///
 /// Nothing is read through it, so a machine that really has an `N:` drive is
-/// unaffected: the chunks are served as `data:` URLs and this string is only an
+/// unaffected: the loader answers for the chunks itself and this string is only an
 /// identity.
 const VIRTUAL_ROOT: &str = "file:///N:/$nub/";
 
 /// The specifier an inline chunk carries in place of a relative import of another
-/// chunk. The loader replaces it with that chunk's `data:` URL before importing.
+/// chunk. The loader resolves it, or on a Node without module hooks replaces it with
+/// that chunk's `data:` URL before importing.
 /// It stays a syntactically valid specifier so a payload the loader somehow failed
 /// to rewrite fails as a plain module-not-found rather than a parse error.
 const CHUNK_SPECIFIER_PREFIX: &str = "nub-inline:";
 
 /// The placeholder `compile-inline-loader.cjs` carries for the entry chunk's name.
 const ENTRY_PLACEHOLDER: &str = "__NUB_INLINE_ENTRY__";
+
+/// The placeholder for where the program's compiled code is kept.
+const COMPILE_CACHE_PLACEHOLDER: &str = "__NUB_INLINE_COMPILE_CACHE__";
 
 /// Node's `-e` publishes the CommonJS wrapper's five names as GLOBALS, so a
 /// compiled program's authored ESM would see `typeof require === "function"` where
@@ -109,8 +114,8 @@ const ENTRY_PLACEHOLDER: &str = "__NUB_INLINE_ENTRY__";
 /// One line, so the source-map shift stays exactly one generated line.
 const EVAL_GLOBAL_CLEANUP: &str = "{const L=process[Symbol.for(\"nub.compile.bootstrap\")]?.getBuiltin(\"node:module\")?.builtinModules;for(const k of[\"require\",\"module\",\"exports\",\"__filename\",\"__dirname\"])delete globalThis[k];if(L)for(const k of L){if(k===\"process\"||k===\"console\")continue;const d=Object.getOwnPropertyDescriptor(globalThis,k);if(!d||!d.get)continue;if(k===\"crypto\"&&globalThis.crypto?.constructor?.name===\"Crypto\")continue;delete globalThis[k];}}";
 
-/// Node sets these two only for a module from a `file:` URL, and a chunk here is a `data:`
-/// one.
+/// Node sets these two only for a module from a `file:` URL, and on a Node without module
+/// hooks a chunk is a `data:` one.
 const OWN_PATHS: &str = "{const{getBuiltin:b}=process[Symbol.for(\"nub.compile.bootstrap\")];import.meta.filename=b(\"node:url\").fileURLToPath(import.meta.url);import.meta.dirname=b(\"node:path\").dirname(import.meta.filename);}";
 
 /// Why a payload cannot run inline. Reported in the build summary rather than as an
@@ -145,20 +150,10 @@ pub enum Decline {
     /// another needs a topological order and a cycle has none. Rolldown's manual
     /// CommonJS boundary makes this reachable rather than theoretical.
     CyclicChunks,
-    /// The artifact embeds a Node, so it extracts that to the cache to exec it
-    /// whatever this module decides — and then serving the app from memory buys
-    /// nothing, while costing a measurable amount. Measured on an identical
-    /// hello-world payload, macOS arm64, the two shapes byte-for-byte the same
-    /// size: 47.2 ms inline against 39.8 ms extracted, +19%. The `-e` script is
-    /// parsed with no code cache, the chunks are brotli-decoded in JavaScript and
-    /// re-encoded as base64 `data:` URLs, and none of that is cached between runs
-    /// the way the extracted tree's compile cache is.
-    ///
-    /// So the shape that needs no folder to write to is `--smol` plus an inline
-    /// payload, which is the pair that runs under a read-only `HOME` — measured, an
-    /// embedding artifact fails there identically whether its app inlined or not.
-    /// Paying 19% for a property the artifact does not end up having is the wrong
-    /// default.
+    /// The artifact embeds a Node, so it extracts that to the cache to exec it whatever
+    /// this module decides, and a read-only `HOME` stops it either way. Serving the app
+    /// from memory would then only add to each start the `-e` script, which no code cache
+    /// covers, and the chunks' Brotli decoded in JavaScript.
     EmbeddedNode,
     /// `--node-options` holds one that a single executable can't keep, see
     /// [`super::needs_a_started_node`].
@@ -239,18 +234,18 @@ pub struct Inputs<'a> {
 /// Which no-extract container is asking. The eligibility rules are ALMOST the
 /// same, and the two differences are both about what a chunk's identity is.
 ///
-/// The inline shape serves each chunk as a `data:` URL, which has no base: a
-/// relative specifier cannot resolve against one, so the compiler substitutes
-/// every cross-chunk specifier ahead of time and needs a topological order to do
-/// it — hence [`Decline::CyclicChunks`]. A SEA serves the same chunks from
-/// `module.registerHooks` at ordinary `file:` URLs, where relative specifiers
-/// resolve the way they do in the extracted tree and a cycle is just an ESM
-/// cycle. And [`Decline::EmbeddedNode`] is the reverse: it exists because an
+/// An inline payload also has to run on a Node without module hooks, where its loader
+/// serves each chunk as a `data:` URL. That has no base: a relative specifier cannot
+/// resolve against one, so the compiler substitutes every cross-chunk specifier ahead
+/// of time and the loader needs a topological order — hence [`Decline::CyclicChunks`].
+/// A SEA always serves the same chunks from `module.registerHooks` at ordinary `file:`
+/// URLs, where relative specifiers resolve the way they do in the extracted tree and a
+/// cycle is just an ESM cycle. And [`Decline::EmbeddedNode`] is the reverse: it exists because an
 /// artifact that unpacks a Node to the cache gains nothing from serving its app
 /// from memory. A SEA unpacks nothing, so the whole premise is gone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
-    /// `-e` plus `data:` URLs, read back out of the executable's own tail.
+    /// A loader passed as `-e`, which reads the chunks out of the executable's own tail.
     Inline,
     /// A Node single-executable blob, with the chunks as assets.
     Sea,
@@ -279,9 +274,8 @@ pub fn rewrite(files: AppFiles, inputs: &Inputs<'_>) -> Result<Rewritten> {
     match classify(&files, inputs, Mode::Inline)? {
         Err(decline) => Ok(Rewritten::Extract(files, decline)),
         Ok(chunk_names) => {
-            let loader = loader_source(inputs.entry)?;
             let bootstrap_name = nub_core::compile::COMPILE_BOOTSTRAP_NAME;
-            let rewritten = files
+            let mut rewritten = files
                 .into_iter()
                 // Dropped, not rewritten: nothing resolves through it once the
                 // payload never lands on disk, and the arm below would otherwise
@@ -289,20 +283,6 @@ pub fn rewrite(files: AppFiles, inputs: &Inputs<'_>) -> Result<Rewritten> {
                 .filter(|file| file.name != ROOT_MANIFEST_NAME)
                 .map(|mut file| {
                     if file.name == bootstrap_name {
-                        // Wrapped, because this pair is handed to Node as `-e`, where
-                        // a top-level function declaration becomes a GLOBAL. The
-                        // bootstrap has several, and they showed up in
-                        // `a-global-parity`'s diff beside the builtins
-                        // `EVAL_GLOBAL_CLEANUP` removes. Under `--require`, which is
-                        // how the extracted shape loads the same file, CJS module
-                        // scope already contained them, so only this path needs it.
-                        // Nothing here reads top-level `this` or exports anything;
-                        // the bootstrap publishes through `process[Symbol.for(…)]`,
-                        // which an arrow body reaches unchanged.
-                        let bootstrap = std::str::from_utf8(&file.bytes)
-                            .context("the compile bootstrap is not utf-8")?;
-                        let script = format!("(()=>{{\n{bootstrap}\n{loader}\n}})();\n");
-                        file.bytes = without_comments(&script)?.into_bytes();
                         return Ok(file);
                     }
                     let source = String::from_utf8(std::mem::take(&mut file.bytes))
@@ -311,6 +291,25 @@ pub fn rewrite(files: AppFiles, inputs: &Inputs<'_>) -> Result<Rewritten> {
                     Ok(file)
                 })
                 .collect::<Result<Vec<_>>>()?;
+            let compile_cache = super::sea::compile_cache_key(&super::sha256_of_app(&rewritten));
+            let loader = loader_source(inputs.entry, &compile_cache)?;
+            for file in &mut rewritten {
+                if file.name != bootstrap_name {
+                    continue;
+                }
+                // Wrapped, because this pair is handed to Node as `-e`, where a
+                // top-level function declaration becomes a GLOBAL. The bootstrap has
+                // several, and they showed up in `a-global-parity`'s diff beside the
+                // builtins `EVAL_GLOBAL_CLEANUP` removes. Under `--require`, which is
+                // how the extracted shape loads the same file, CJS module scope already
+                // contained them, so only this path needs it. Nothing here reads
+                // top-level `this` or exports anything; the bootstrap publishes through
+                // `process[Symbol.for(…)]`, which an arrow body reaches unchanged.
+                let bootstrap = std::str::from_utf8(&file.bytes)
+                    .context("the compile bootstrap is not utf-8")?;
+                let script = format!("(()=>{{\n{bootstrap}\n{loader}\n}})();\n");
+                file.bytes = without_comments(&script)?.into_bytes();
+            }
             Ok(Rewritten::Inline(rewritten))
         }
     }
@@ -529,15 +528,18 @@ fn without_comments(script: &str) -> Result<String> {
     Ok(out)
 }
 
-/// The `-e` script's second half, with the entry chunk's name substituted in.
-fn loader_source(entry: &str) -> Result<String> {
+/// The `-e` script's second half, with the entry chunk's name and the folder for the
+/// program's compiled code substituted in.
+fn loader_source(entry: &str, compile_cache: &str) -> Result<String> {
     let source = bundle::compile_runtime_file("compile-inline-loader.cjs")?;
     let source = String::from_utf8(source).context("the compile inline loader is not utf-8")?;
     // A payload name is validated against the target's path rules long before this,
     // so it cannot carry a quote or a backslash — but it is substituted into a
     // JavaScript string literal, so it is escaped rather than trusted.
     let escaped = serde_json::to_string(entry).expect("a payload name serializes");
-    Ok(source.replace(&format!("\"{ENTRY_PLACEHOLDER}\""), &escaped))
+    Ok(source
+        .replace(&format!("\"{ENTRY_PLACEHOLDER}\""), &escaped)
+        .replace(COMPILE_CACHE_PLACEHOLDER, compile_cache))
 }
 
 #[cfg(test)]
@@ -585,8 +587,8 @@ mod tests {
     /// is pinned from both sides. The single-executable container serves the worker
     /// through a `Worker` replacement in its loader, which starts a payload target
     /// on a bootstrap that reinstalls the module hooks in the new realm. The
-    /// no-extract launcher has no such route: its chunks live in `data:` URLs, and
-    /// `new Worker` does not take one.
+    /// no-extract launcher has no such route: on a Node without module hooks its chunks
+    /// live in `data:` URLs, and `new Worker` does not take one.
     ///
     /// Both counters are exercised because a payload can carry either without the
     /// other — `worker_wrappers` is empty when the generated entry collides away,
@@ -849,7 +851,7 @@ mod tests {
             drive[0].is_ascii_alphabetic() && drive[1] == ':',
             "a file URL Node can convert on Windows opens with a drive letter, not {path:?}"
         );
-        let loader = loader_source("main.mjs").expect("the loader source is readable");
+        let loader = loader_source("main.mjs", "").expect("the loader source is readable");
         assert!(
             loader.contains(&format!("const ROOT = {VIRTUAL_ROOT:?};")),
             "the loader publishes the same root this bakes into every chunk"
