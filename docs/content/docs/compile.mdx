@@ -113,14 +113,17 @@ nub compile app.ts --no-minify   # readable bundle
 
 ## `--no-keep-names`
 
-Minification renames functions and classes, which breaks anything that reads `fn.name` or `Class.name` at runtime — dependency injection containers, ORM entity registration, class-keyed lookup tables. Nub preserves those names by default, so the failure never reaches a shipped binary:
+Names stay as you wrote them, so a program can read them while it runs. Dependency injection containers and ORMs often do:
 
 ```js
 class UserService {}
-console.log(UserService.name);   // "UserService", minified or not
+console.log(UserService.name); // "UserService"
+
+const signup = (db, mailer) => {};
+console.log(signup.toString()); // "(db,mailer)=>{}"
 ```
 
-Turn it off when you want the smaller bundle and know nothing reads a name:
+If nothing reads a name, shorten them for a smaller file:
 
 ```bash
 nub compile app.ts --no-keep-names

@@ -3584,6 +3584,130 @@ fn a_compiled_program_gets_from_a_required_es_module_what_node_gives() {
     }
 }
 
+/// `inject` reads the names of a function's parameters out of its source text, and passes what
+/// it holds under those names. The function is the program's own, or one of `inner`, which
+/// is bundled for `host`, a package that ships as files.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compiled_program_can_read_the_names_of_parameters() {
+    let files = [
+        (
+            "node_modules/inject/package.json",
+            r#"{"name":"inject","version":"1.0.0"}"#,
+        ),
+        (
+            "node_modules/inject/index.js",
+            "module.exports = (held, target) => {\n  \
+               const names = String(target).match(/\\(([^)]*)\\)/)[1].split(',');\n  \
+               return target(...names.map((name) => held[name.trim()]));\n\
+             };\n",
+        ),
+        (
+            "node_modules/host/package.json",
+            r#"{"name":"host","version":"1.0.0","dependencies":{"inner":"*"}}"#,
+        ),
+        (
+            "node_modules/host/index.js",
+            "module.exports = () => require('inner')();\n",
+        ),
+        (
+            "node_modules/inner/package.json",
+            r#"{"name":"inner","version":"1.0.0","dependencies":{"inject":"*"}}"#,
+        ),
+        (
+            "node_modules/inner/index.js",
+            "const inject = require('inject');\n\
+             const open = (reader, writer) => `${reader} ${writer}`;\n\
+             module.exports = () => inject({ writer: 'w', reader: 'r' }, open);\n",
+        ),
+        ("table.txt", "table\n"),
+        (
+            "own.mjs",
+            "import inject from \"inject\";\n\
+             function connect(database, logger) {\n  return `${database} ${logger}`;\n}\n\
+             console.log(inject({ logger: \"log\", database: \"db\" }, connect));\n",
+        ),
+        (
+            "package.mjs",
+            "import host from \"host\";\nconsole.log(host());\n",
+        ),
+    ];
+    for (entry, flags, expected) in [
+        ("own.mjs", &[][..], "db log"),
+        ("own.mjs", &["--smol"], "db log"),
+        ("own.mjs", &["--include", "table.txt"], "db log"),
+        ("package.mjs", &["--unbundled", "host"], "r w"),
+        ("package.mjs", &["--unbundled", "host", "--smol"], "r w"),
+    ] {
+        let case = format!("{entry} {flags:?}");
+        assert_compiled_in(&unique_test_cache(), &case, &files, entry, flags, expected);
+    }
+}
+
+/// `--no-keep-names` shortens every name, in the program and in a package that is bundled for
+/// one that ships as files.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compiled_program_has_short_names_when_asked() {
+    let runtime = compile_test_runtime();
+    let work = unique_test_cache();
+    let source = "class Registry {}\nconst open = (reader) => [reader];\n";
+    for (path, text) in [
+        (
+            "node_modules/host/package.json",
+            r#"{"name":"host","version":"1.0.0","dependencies":{"inner":"*"}}"#.to_string(),
+        ),
+        (
+            "node_modules/host/index.js",
+            "module.exports = () => require('inner');\n".to_string(),
+        ),
+        (
+            "node_modules/inner/package.json",
+            r#"{"name":"inner","version":"1.0.0"}"#.to_string(),
+        ),
+        (
+            "node_modules/inner/index.js",
+            format!("{source}module.exports = [Registry.name, open].join();\n"),
+        ),
+        (
+            "app.mjs",
+            format!(
+                "import host from \"host\";\n{source}console.log([Registry.name, open, host()].join());\n"
+            ),
+        ),
+    ] {
+        let path = work.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    let artifact = work.join(format!("artifact{}", std::env::consts::EXE_SUFFIX));
+    for (flags, kept) in [(&[][..], 2), (&["--no-keep-names"], 0)] {
+        let compiled = scratch::nub()
+            .args(["compile", "--smol", "--target", &runtime.node_target])
+            .args(["--unbundled", "host", "--out"])
+            .arg(&artifact)
+            .args(flags)
+            .arg("app.mjs")
+            .current_dir(&work)
+            .env("XDG_CACHE_HOME", work.join("cache"))
+            .env("__NUB_LAUNCHER_TEMPLATE", &runtime.launcher)
+            .output()
+            .expect("spawn nub compile");
+        assert!(
+            compiled.status.success(),
+            "{flags:?}: compile failed: {}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+        let ran = run_compiled_artifact_with_timeout(&artifact, &work);
+        let said = String::from_utf8_lossy(&ran.stdout);
+        for (name, wanted) in [("Registry", kept), ("reader", kept * 2)] {
+            let found = said.matches(name).count();
+            assert_eq!(found, wanted, "{flags:?}, {name}: {said}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&work);
+}
+
 /// A script that a program starts by a path gets the files it names and the modules it only
 /// loads under a condition: when it is bundled, and when it runs as the file it is. `reads`
 /// and `loose` do because they import nothing, and `asks` because it asks whether it is the

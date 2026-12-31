@@ -1285,7 +1285,9 @@ pub enum Command {
         // six flags readable while the bundler knobs stay discoverable. The
         // heading is spelled per field rather than hoisted to a constant because
         // `help_heading` takes a literal — it travels in the portable spec.
-        /// Shorten the names of functions and classes too.
+        /// Shorten names, for a smaller file.
+        ///
+        /// Breaks code that reads the name of a function, class, or parameter.
         #[usage(long = "no-keep-names", help_heading = "Advanced options")]
         no_keep_names: bool,
 
