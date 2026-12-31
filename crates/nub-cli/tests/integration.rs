@@ -4679,6 +4679,34 @@ if (args[0] === "child") {
     }
 }
 
+/// A path after `node -e <code>` is a word for the code, and leads to the file as it is.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compiled_program_hands_a_path_to_the_code_it_runs() {
+    let files = [
+        ("package.json", r#"{"name":"app"}"#),
+        (
+            "main.js",
+            "const { spawnSync } = require('node:child_process');\nconst { join } = require('node:path');\n\
+             const code = \"console.log(require('fs').readFileSync(process.argv[1], 'utf8').trim())\";\n\
+             const { stdout } = spawnSync(process.execPath, ['-e', code, join(__dirname, 'lib/input.js')]);\n\
+             console.log(String(stdout).trim());\n",
+        ),
+        ("lib/input.js", "require('./other');\n"),
+        ("lib/other.js", ""),
+    ];
+    for flags in [&[][..], &["--smol"]] {
+        assert_compiled_in(
+            &unique_test_cache(),
+            &format!("{flags:?}"),
+            &files,
+            "main.js",
+            flags,
+            "require('./other');",
+        );
+    }
+}
+
 /// A tool that ships as installed and starts its own file again starts the program again, with
 /// what the build put into it.
 #[cfg(feature = "compile")]
