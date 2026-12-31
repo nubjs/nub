@@ -13719,6 +13719,11 @@ globalThis.value = read();
                 "exports.load = () => import('peer/sub.js');",
                 "ERR_MODULE_NOT_FOUND",
             ),
+            (
+                "cjs",
+                "exports.load = require('./load.cjs');",
+                "ERR_MODULE_NOT_FOUND",
+            ),
         ] {
             let emitted = bundle_project(
                 &format!("absent-{name}"),
@@ -13729,6 +13734,10 @@ globalThis.value = read();
                     ),
                     ("node_modules/host/package.json", HOST),
                     ("node_modules/host/index.js", body),
+                    (
+                        "node_modules/host/load.cjs",
+                        "module.exports = () => import('gone');",
+                    ),
                     ("node_modules/there/package.json", r#"{ "name": "there" }"#),
                     ("node_modules/there/lib/other.js", ""),
                     (
