@@ -5230,19 +5230,19 @@ fn a_compiled_program_requires_what_typescript_makes_a_require_of() {
             "app.ts",
             "import { own } from './own.ts';\nimport 'typed';\nimport { get } from 'loop';\n\
              import Def, { es } from 'es';\nimport Main, { Client, Options } from 'typed';\n\
-             import * as all from 'loop';\nimport { same } from 'reader';\n\
+             import * as all from 'loop';\nimport {\n  IncomingHttpHeaders as Headers, // no value\n  STATUS_CODES,\n  Server,\n} from 'http';\nimport { same } from 'reader';\n\
              import { got, set, Main as Again } from './barrel.ts';\n\
              let types: string[] = [];\n\
              Object.assign(Reflect, {\n  metadata: (_: string, it: any) => () => { types = it.map((one: any) => one.name); },\n});\n\
              const read = (..._: any[]) => {};\n\
-             class App {\n  constructor(@read client: Client, @read options: Options) {}\n}\n\
-             console.log(own, get(), same(get), Def.name, es, Main.name, all.set(), got(), set(), Again === Main);\n\
+             class App {\n  constructor(@read client: Client, @read options: Options, @read headers: Headers, @read server: Server) {}\n}\n\
+             console.log(own, get(), same(get), Def.name, es, Main.name, all.set(), got(), set(), Again === Main, STATUS_CODES[200]);\n\
              console.log(typeof App, ...types);\n\
              import('typed').then((it) => console.log(it.default === Main));\n",
         ),
     ];
     let flags = ["reader", "typed", "es"].map(|name| ["--unbundled", name]);
-    let expected = "own\ntyped\nloop\nes\n1 get true Def 1 Main set get set true\nfunction Client Object\ntrue";
+    let expected = "own\ntyped\nloop\nes\n1 get true Def 1 Main set get set true OK\nfunction Client Object Object Server\ntrue";
     assert_compiled_prints_what_node_prints("types", &files, "app.ts", &flags.concat(), expected);
 }
 

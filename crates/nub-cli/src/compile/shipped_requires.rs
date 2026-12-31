@@ -6,23 +6,33 @@
 //! of that: it knows the names that a scan of the file finds, and one that isn't among them
 //! ends the program before its first line. So the import leads to a module of its own, which
 //! `require`s the package, and the bundler treats that like any CommonJS file in the bundle.
+//!
+//! The imports of Node's own modules stay, but for the names that only stand for types, such
+//! as `IncomingHttpHeaders` of `http`. `emitDecoratorMetadata` writes the type of a decorated
+//! parameter into the program, so there it asks whether such a name has a value.
 
 use std::borrow::Cow;
 use std::path::Path;
 use std::sync::Arc;
 
+use nub_phantom_core::builtins::is_builtin;
+use oxc_ast::ast::{ImportDeclarationSpecifier, Statement};
 use rolldown::plugin::{
     HookLoadArgs, HookLoadOutput, HookLoadReturn, HookResolveIdArgs, HookResolveIdOutput,
-    HookResolveIdReturn, HookUsage, Plugin, PluginContext, PluginContextResolveOptions,
-    SharedLoadPluginContext,
+    HookResolveIdReturn, HookTransformArgs, HookTransformOutput, HookTransformOutputMap,
+    HookTransformReturn, HookUsage, Plugin, PluginContext, PluginContextResolveOptions,
+    SharedLoadPluginContext, SharedTransformPluginContext,
 };
 use rolldown_common::{ImportKind, ModuleType, ResolvedExternal};
 use rolldown_utils::url::clean_url;
 
 use super::absent::package_of;
-use super::bundle::{is_es_package, requires_es_modules};
+use super::bundle::{
+    SourceEdit, apply_source_inserts, blanked, is_es_package, requires_es_modules,
+};
 use super::main_file::Emits;
 use super::native::resolve_package_root;
+use super::parsed::Parsed;
 
 /// In front of a specifier, the id of the module that `require`s it.
 const REQUIRED: &str = "\0nub-required:";
@@ -45,6 +55,45 @@ impl ShippedRequires {
             || resolve_package_root(Path::new(importer), package)
                 .is_none_or(|root| !is_es_package(&root))
     }
+
+    fn require_builtin_types(&self, file: &str, source: &str) -> Option<String> {
+        // A decorator, and TypeScript that is compiled to CommonJS.
+        if !source.contains('@') || self.emits.of(file).is_none() {
+            return None;
+        }
+        let parsed = Parsed::read(file, source)?;
+        let names = parsed.names();
+        let mut edits = Vec::new();
+        for statement in &parsed.program().body {
+            let Statement::ImportDeclaration(it) = statement else {
+                continue;
+            };
+            if it.import_kind.is_type() || !is_builtin(&it.source.value) {
+                continue;
+            }
+            for one in it.specifiers.iter().flatten() {
+                let ImportDeclarationSpecifier::ImportSpecifier(one) = one else {
+                    continue;
+                };
+                let mut uses = names
+                    .get_resolved_references(one.local.symbol_id())
+                    .peekable();
+                if uses.peek().is_none() || uses.any(|it| it.is_value()) {
+                    continue;
+                }
+                // Stays in the list as a type that nothing uses.
+                let mut left = blanked(source, one.span);
+                let unused = format!("type {} as __nub_{}", one.imported, one.local.name);
+                left.text.insert_str(0, &unused);
+                edits.push(left);
+                let text = &source[one.span.start as usize..one.span.end as usize];
+                let from = serde_json::to_string(&format!("{REQUIRED}{}", it.source.value)).ok()?;
+                let import = format!("import {{ {text} }} from {from};").replace('\n', " ");
+                edits.push(SourceEdit::insert(it.span.start as usize, import));
+            }
+        }
+        (!edits.is_empty()).then(|| apply_source_inserts(source, edits))
+    }
 }
 
 impl Plugin for ShippedRequires {
@@ -53,7 +102,7 @@ impl Plugin for ShippedRequires {
     }
 
     fn register_hook_usage(&self) -> HookUsage {
-        HookUsage::ResolveId | HookUsage::Load
+        HookUsage::ResolveId | HookUsage::Load | HookUsage::Transform
     }
 
     async fn resolve_id(
@@ -70,6 +119,9 @@ impl Plugin for ShippedRequires {
                 external: Some(ResolvedExternal::Bool(true)),
                 ..Default::default()
             }));
+        }
+        if is_one(args.specifier) {
+            return Ok(Some(HookResolveIdOutput::from_id(args.specifier)));
         }
         let Some(package) = package_of(args.specifier) else {
             return Ok(None);
@@ -96,7 +148,7 @@ impl Plugin for ShippedRequires {
         // program runs.
         let ships = found
             .is_ok_and(|found| found.external.is_external() && found.id.as_str() == args.specifier);
-        let builtin = nub_phantom_core::builtins::is_builtin(args.specifier);
+        let builtin = is_builtin(args.specifier);
         Ok((ships && !builtin)
             .then(|| HookResolveIdOutput::from_id(format!("{REQUIRED}{}", args.specifier))))
     }
@@ -109,6 +161,20 @@ impl Plugin for ShippedRequires {
         Ok(Some(HookLoadOutput {
             code: format!("module.exports = require({specifier});\n").into(),
             module_type: Some(ModuleType::Js),
+            ..Default::default()
+        }))
+    }
+
+    async fn transform(
+        &self,
+        _ctx: SharedTransformPluginContext,
+        args: &HookTransformArgs<'_>,
+    ) -> HookTransformReturn {
+        let code = self.require_builtin_types(clean_url(args.id), args.code);
+        Ok(code.map(|code| HookTransformOutput {
+            code: Some(code),
+            // No line moves.
+            map: HookTransformOutputMap::Null,
             ..Default::default()
         }))
     }

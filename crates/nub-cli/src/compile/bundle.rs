@@ -1997,7 +1997,7 @@ impl SourceEdit {
 }
 
 /// Take `span` out of `source` without moving a line.
-fn blanked(source: &str, span: oxc_span::Span) -> SourceEdit {
+pub(super) fn blanked(source: &str, span: oxc_span::Span) -> SourceEdit {
     let (at, end) = (span.start as usize, span.end as usize);
     SourceEdit {
         at,
