@@ -181,12 +181,14 @@ fn look(
         if !matches!(it.how, How::Needed | How::Spared) {
             continue;
         }
+        // One that names its own file, for `createRequire` or to start again, is no script by that.
+        let runs = it.runs && it.named.path != **module;
         match rules.judge(module, &it.named) {
             Verdict::Ship(_) if !needed.contains(&it.named.path) && is_users(&it.named.path) => {
                 found.held.insert(it.named.path.clone(), Held::Optional);
             }
             Verdict::Ship(shipment) => {
-                if it.runs {
+                if runs {
                     let files = shipment.files.iter().filter(|it| is_module_extension(it));
                     found.scripts.extend(files.cloned());
                 }
@@ -197,7 +199,7 @@ fn look(
             }
             Verdict::Ignore => {
                 let path = &it.named.path;
-                if it.runs && program.flags.include(path) && is_module_extension(path) {
+                if runs && program.flags.include(path) && is_module_extension(path) {
                     found.scripts.insert(path.clone());
                 }
                 if found.search.is_none() && it.computed && is_in(&it.named, module) {
@@ -976,6 +978,17 @@ mod tests {
             &[],
         );
         assert!(ships(&said).contains(&"jobs/two.js".to_string()), "{said}");
+        // Its own file, which is in the bundle.
+        for source in [
+            "spawn(process.execPath, [__filename]); require('../jobs/two')",
+            "createRequire(__filename); require('../jobs/two')",
+        ] {
+            assert_eq!(
+                project.says(source, &["src/other.cjs"], &[]),
+                "",
+                "{source}"
+            );
+        }
         // Read, and not run.
         let said = project.says("readFile(join(__dirname, '../jobs/mail.js'))", &[], &[]);
         assert_eq!(ships(&said), ["jobs/mail.js"], "{said}");
