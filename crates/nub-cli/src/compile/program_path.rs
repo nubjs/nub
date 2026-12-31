@@ -77,8 +77,8 @@ const { fileURLToPath, pathToFileURL } = getBuiltin("node:url");
 const { basename, dirname, join } = getBuiltin("node:path");
 export const path = (file, name, started) => {
   const program = process.argv[1];
-  // The shape that runs from memory gives a chunk no `import.meta.filename` at all.
   if (started && program === process.execPath) return program;
+  // Node 18 has no `import.meta.filename`.
   if (file === undefined) return file;
   if (started) return program === join(dirname(file), started) ? program : file;
   if (file !== program) return file;
