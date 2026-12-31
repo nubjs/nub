@@ -411,7 +411,7 @@ fn may_ask_where(code: &str) -> bool {
 }
 
 /// Whether a call or a function in `code` has `name` in its parentheses.
-fn is_among_the_given(code: &str, name: &str) -> bool {
+pub(super) fn is_among_the_given(code: &str, name: &str) -> bool {
     code.match_indices(name).any(|(at, _)| {
         code[..at].trim_end().ends_with(['(', ','])
             && code[at + name.len()..].trim_start().starts_with([',', ')'])

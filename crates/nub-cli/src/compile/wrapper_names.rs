@@ -1,4 +1,6 @@
-//! A CommonJS file that declares `module` or `exports` for the case that nothing gave it one.
+//! The `module` and `exports` of a CommonJS file, where the bundler's differ from Node's.
+//!
+//! A file can declare them for the case that nothing gave it one:
 //!
 //! ```js
 //! if (typeof module === "undefined") var module = { exports: {} };
@@ -14,6 +16,10 @@
 //! other way to export: it writes `module.exports` through a `module` of its own, or it has
 //! an `exports` of its own and never writes the other. `var exports = module.exports = {}`
 //! has one, and stays.
+//!
+//! The bundler's `module` also has no `require`, which some files use in the place of the
+//! plain one to keep a bundler from following it: `dynamicRequire(module, "worker_threads")`.
+//! A file that reads it, or gives its `module` to a function that can, gets one.
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -21,8 +27,8 @@ use std::sync::{Arc, Mutex};
 
 use nub_phantom_core::module_syntax::ModuleSyntax;
 use oxc_ast::ast::{
-    ArrowFunctionExpression, BindingPattern, Function, StaticBlock, VariableDeclaration,
-    VariableDeclarationKind,
+    Argument, ArrowFunctionExpression, BindingPattern, CallExpression, Expression, Function,
+    StaticBlock, StaticMemberExpression, VariableDeclaration, VariableDeclarationKind,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::{ScopeFlags, Scoping, SymbolFlags};
@@ -33,9 +39,11 @@ use rolldown::plugin::{
 use rolldown_common::ModuleType;
 use rolldown_utils::url::clean_url;
 
-use super::bundle::{SourceEdit, apply_source_inserts, node_classifies_as_commonjs};
+use super::bundle::{SourceEdit, apply_source_inserts, node_classifies_as_commonjs, splice_point};
 use super::loads::{Loads, untyped};
+use super::own_files::is_among_the_given;
 use super::parsed::Parsed;
+use super::scope;
 
 const NAMES: [&str; 2] = ["module", "exports"];
 
@@ -61,26 +69,48 @@ impl Plugin for WrapperNames {
         let code = matches!(args.module_type, ModuleType::Js | ModuleType::Jsx)
             .then(|| {
                 let untyped = untyped(&self.loads, args.id);
-                as_parameters(clean_url(args.id), args.code, untyped)
+                as_node_gives_them(clean_url(args.id), args.code, untyped)
             })
             .flatten();
         Ok(code.map(|code| HookTransformOutput {
             code: Some(code),
-            // Nothing moves: a `var` becomes as many spaces.
+            // No line moves: a `var` becomes as many spaces.
             map: HookTransformOutputMap::Null,
             ..Default::default()
         }))
     }
 }
 
-fn as_parameters(path: &str, source: &str, untyped: bool) -> Option<String> {
-    if !NAMES.iter().any(|name| may_declare(source, name)) {
+fn as_node_gives_them(path: &str, source: &str, untyped: bool) -> Option<String> {
+    let declares = NAMES.iter().any(|name| may_declare(source, name));
+    let requires = source.contains("module.require") || is_among_the_given(source, "module");
+    if !declares && !requires {
         return None;
     }
     let parsed = Parsed::read(path, source)?;
     if !node_classifies_as_commonjs(path, ModuleSyntax::of(parsed.program()), untyped) {
         return None;
     }
+    let mut edits = Vec::new();
+    if declares {
+        edits.extend(vars_taken_out(&parsed, source).into_iter().flatten());
+    }
+    if requires {
+        let mut uses = Requires {
+            scoping: parsed.names(),
+            found: false,
+        };
+        uses.visit_program(parsed.program());
+        if uses.found {
+            let at = splice_point(parsed.program(), source);
+            let given = ";module.require = require;".to_string();
+            edits.push(SourceEdit::insert(at, given));
+        }
+    }
+    (!edits.is_empty()).then(|| apply_source_inserts(source, edits))
+}
+
+fn vars_taken_out(parsed: &Parsed, source: &str) -> Option<Vec<SourceEdit>> {
     let scoping = parsed.names();
     let exports_through = if source.contains("module.exports") {
         "module"
@@ -109,7 +139,33 @@ fn as_parameters(path: &str, source: &str, untyped: bool) -> Option<String> {
         let still = format!("\n;var {};", names.join(", "));
         edits.push(SourceEdit::insert(source.len(), still));
     }
-    Some(apply_source_inserts(source, edits))
+    Some(edits)
+}
+
+/// Whether a file reads `module.require`, or gives its `module` to a function.
+struct Requires<'s> {
+    scoping: &'s Scoping,
+    found: bool,
+}
+
+impl Requires<'_> {
+    fn is_module(&self, expr: &Expression<'_>) -> bool {
+        matches!(expr.get_inner_expression(), Expression::Identifier(id)
+            if id.name == "module" && scope::is_free(self.scoping, id))
+    }
+}
+
+impl<'a> Visit<'a> for Requires<'_> {
+    fn visit_static_member_expression(&mut self, it: &StaticMemberExpression<'a>) {
+        self.found |= it.property.name == "require" && self.is_module(&it.object);
+        walk::walk_static_member_expression(self, it);
+    }
+
+    fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
+        let mut given = it.arguments.iter().filter_map(Argument::as_expression);
+        self.found |= given.any(|it| self.is_module(it));
+        walk::walk_call_expression(self, it);
+    }
 }
 
 /// The cheap reject: the name right behind a `var`, or behind the comma of a longer one.
@@ -170,10 +226,10 @@ impl<'a> Visit<'a> for Declared {
 
 #[cfg(test)]
 mod tests {
-    use super::as_parameters;
+    use super::as_node_gives_them;
 
     fn written(source: &str) -> Option<String> {
-        as_parameters("/app/node_modules/dep/index.js", source, false)
+        as_node_gives_them("/app/node_modules/dep/index.js", source, false)
     }
 
     #[test]
@@ -212,5 +268,33 @@ mod tests {
         ] {
             assert_eq!(written(source), None, "{source}");
         }
+    }
+
+    #[test]
+    fn a_module_has_its_require_where_something_can_read_it() {
+        let given = |source: &str| {
+            let written = written(source)?;
+            written.contains(";module.require = require;").then_some(())
+        };
+        for source in [
+            "const fs = module.require('fs');",
+            "exports.load = typeof module.require === 'function';",
+            "const load = (mod, name) => mod.require(name);\nload(module, 'fs');",
+            "define(module, require);",
+        ] {
+            assert!(given(source).is_some(), "{source}");
+        }
+        for source in [
+            "module.exports = factory(module.exports);",
+            "(function (module) { module.require('fs'); load(module); })({});",
+            "var module = {};\nload(module);",
+            "import fs from 'fs';\nload(module);",
+        ] {
+            assert!(given(source).is_none(), "{source}");
+        }
+        assert_eq!(
+            written("'use strict';\nload(module);").as_deref(),
+            Some("'use strict';;module.require = require;\nload(module);")
+        );
     }
 }
