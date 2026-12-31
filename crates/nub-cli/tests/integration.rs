@@ -3752,6 +3752,47 @@ fn a_compiled_program_loads_files_of_a_package_by_a_name_it_computes() {
     }
 }
 
+/// A CommonJS module can call its `require` by another name: a variable, or what a function
+/// returns. `styles` goes on without `sizes` when it can't load it, so a program that lacks it
+/// says something else and no error.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compiled_package_loads_what_it_asks_for_through_another_name_for_require() {
+    let files = [
+        (
+            "node_modules/styles/package.json",
+            r#"{"name":"styles","version":"1.0.0"}"#,
+        ),
+        (
+            "node_modules/styles/index.js",
+            "const load = getRequire();\nfunction getRequire() { return require; }\n\
+             const again = () => require;\nconst own = require;\n\
+             const asks = [() => load('sizes'), () => again()('sizes'), () => own('sizes'), () => load('./lib/unit')];\n\
+             exports.sizes = () => asks.map((ask) => { try { return ask(); } catch { return 'default'; } });\n",
+        ),
+        (
+            "node_modules/styles/lib/unit.js",
+            "module.exports = 'px';\n",
+        ),
+        (
+            "node_modules/sizes/package.json",
+            r#"{"name":"sizes","version":"1.0.0"}"#,
+        ),
+        ("node_modules/sizes/index.js", "module.exports = 'big';\n"),
+        (
+            "main.mjs",
+            "import { sizes } from 'styles';\nconsole.log(sizes().join());\n",
+        ),
+    ];
+    assert_compiled_prints_what_node_prints(
+        "another name for require",
+        &files,
+        "main.mjs",
+        &[],
+        "big,big,big,px",
+    );
+}
+
 /// One file that can't be bundled, among those a `require` could load, keeps all of them out.
 /// In a package that ships as files instead, and the program's own table is not lost over it.
 /// In the program itself the build says so, and the flag it names puts them where the call

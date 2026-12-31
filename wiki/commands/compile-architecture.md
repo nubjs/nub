@@ -355,7 +355,7 @@ A fixed name called through `createRequire(import.meta.url)`, directly or throug
 
 A function that does nothing but `import()` its one parameter, as in `const load = (name) => import(name)`, is written to keep a bundler for browsers away from what it loads. When the function stays inside its module and every use of it is a call with a fixed name, each call becomes the `import()` it stands for. A use that passes it a value, exports it or hands it on leaves it refused as computed, and so does a name that leads nowhere. [[crates/nub-cli/src/compile/known_imports.rs#Wrapper]] is the shape.
 
-A variable that only ever holds the `require` of a CommonJS module counts as that `require`.
+A variable that only ever holds the `require` of a CommonJS module counts as that `require`, and so does what a function returns that does nothing but return it. A fixed name called through one is bundled like that of a plain `require`.
 
 A computed `require`, and a `createRequire` function under another name, are not refused as written, so following them must not fail a build. If the files they lead to do not bundle, the build runs again and leaves the calls as written, to be resolved where the program runs. Calls in installed packages are left first, and those in the program's own source only if that isn't enough.
 

@@ -8,9 +8,10 @@
 //!   becomes a lookup in a table with one literal import per file. A `require` can leave
 //!   the extension out, as in `require("./locales/" + lang)`. The folder can be one of
 //!   an installed package, as in `require("dayjs/locale/" + lang)`.
-//! - `createRequire(import.meta.url)("./data.json")`, directly or through a variable.
-//!   The name is fixed; only the function calling it is a value. The call becomes a
-//!   plain `require`, which the bundler follows.
+//! - `createRequire(import.meta.url)("./data.json")`, directly or through a variable, and
+//!   the same through another name for a CommonJS module's own `require`. The name is
+//!   fixed; only the function calling it is a value. The call becomes a plain `require`,
+//!   which the bundler follows.
 //! - `const load = (name) => import(name)`, when every use of `load` is a call with a
 //!   fixed name. It is written to keep a bundler for browsers away from the import. Each
 //!   call becomes the `import()` it stands for: see [`Wrapper`].
@@ -287,10 +288,12 @@ pub(super) fn computes_a_name(code: &str, calls: &[&str]) -> bool {
     })
 }
 
-/// `load = require`, after which a call through `load` is a `require` too.
+/// `load = require`, after which a call through `load` is a `require` too, or a function
+/// that returns it.
 pub(super) fn hands_on_require(code: &str) -> bool {
     code.match_indices("require").any(|(at, name)| {
-        code[..at].trim_end().ends_with('=')
+        let before = code[..at].trim_end();
+        ["=", "=>", "return"].iter().any(|it| before.ends_with(it))
             && !code[at + name.len()..]
                 .trim_start()
                 .starts_with(|next: char| next == '(' || next == '.' || next.is_alphanumeric())
@@ -844,7 +847,7 @@ fn starts_with_text(expr: &Expression<'_>, depth: u32) -> bool {
     }
 }
 
-/// A call through `createRequire` with a fixed name.
+/// A call with a fixed name through another name than the module's own `require`.
 #[derive(Debug)]
 struct Fixed {
     callee: (u32, u32),
@@ -1272,6 +1275,10 @@ pub(super) struct Makers<'s> {
     made: BTreeMap<SymbolId, Made>,
     /// Variables that only ever hold the `require` CommonJS gives a module.
     aliases: BTreeSet<SymbolId>,
+    /// Functions that do nothing but return it.
+    returning: BTreeSet<SymbolId>,
+    /// Variables that hold what a call returned, and the function called.
+    returned: Vec<(SymbolId, SymbolId)>,
     /// Variables declared with no value.
     unset: BTreeSet<SymbolId>,
 }
@@ -1285,6 +1292,8 @@ impl<'s> Makers<'s> {
             module: BTreeSet::new(),
             made: BTreeMap::new(),
             aliases: BTreeSet::new(),
+            returning: BTreeSet::new(),
+            returned: Vec::new(),
             unset: BTreeSet::new(),
         };
         for statement in &program.body {
@@ -1363,6 +1372,53 @@ impl<'s> Makers<'s> {
                 if id.name == "require" && self.symbol(id).is_none())
     }
 
+    /// A function that does nothing but return the `require` CommonJS gives the module.
+    fn only_returns_require(&self, function: &Expression<'_>) -> bool {
+        match function.get_inner_expression() {
+            Expression::FunctionExpression(it) => self.is_returning(it),
+            Expression::ArrowFunctionExpression(it) => {
+                let result = it.get_expression().or_else(|| only_return(&it.body));
+                !it.r#async && result.is_some_and(|result| self.is_plain_require(result))
+            }
+            _ => false,
+        }
+    }
+
+    fn is_returning(&self, function: &Function<'_>) -> bool {
+        !function.r#async
+            && !function.generator
+            && function
+                .body
+                .as_deref()
+                .and_then(only_return)
+                .is_some_and(|result| self.is_plain_require(result))
+    }
+
+    /// The function that `expr` is a call of, when that has a name.
+    fn called(&self, expr: &Expression<'_>) -> Option<SymbolId> {
+        match expr.get_inner_expression() {
+            Expression::CallExpression(call) if !call.optional => {
+                match call.callee.get_inner_expression() {
+                    Expression::Identifier(id) => self.symbol(id),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether `symbol` means what it is declared as wherever it is used.
+    fn is_settled(&self, symbol: SymbolId) -> bool {
+        !self.scoping.symbol_is_mutated(symbol)
+            && self.scoping.symbol_redeclarations(symbol).is_empty()
+    }
+
+    /// `load()`, where `load` does nothing but return `require`.
+    fn returns_require(&self, expr: &Expression<'_>) -> bool {
+        self.called(expr)
+            .is_some_and(|function| self.returning.contains(&function))
+    }
+
     /// A `require` that a function in the module is given: `function (require, exports) {`.
     pub(super) fn is_given_require(&self, expr: &Expression<'_>) -> bool {
         matches!(expr.get_inner_expression(), Expression::Identifier(id)
@@ -1375,6 +1431,7 @@ impl<'s> Makers<'s> {
     pub(super) fn is_require(&self, expr: &Expression<'_>) -> bool {
         self.is_plain_require(expr)
             || self.makes_require(expr)
+            || self.returns_require(expr)
             || matches!(expr.get_inner_expression(), Expression::Identifier(id)
             if id.name == OWN_REQUIRE
                 || self.symbol(id).is_some_and(|symbol| {
@@ -1454,6 +1511,27 @@ fn is_module_builtin(name: &str) -> bool {
 }
 
 impl<'a> Visit<'a> for Makers<'_> {
+    fn visit_program(&mut self, it: &Program<'a>) {
+        walk::walk_program(self, it);
+        // A function can be called above where it is written.
+        for (variable, function) in std::mem::take(&mut self.returned) {
+            if self.returning.contains(&function) {
+                self.aliases.insert(variable);
+            }
+        }
+    }
+
+    fn visit_function(&mut self, it: &Function<'a>, flags: ScopeFlags) {
+        if it.is_declaration()
+            && self.is_returning(it)
+            && let Some(symbol) = it.id.as_ref().and_then(|id| id.symbol_id.get())
+            && self.is_settled(symbol)
+        {
+            self.returning.insert(symbol);
+        }
+        walk::walk_function(self, it, flags);
+    }
+
     fn visit_assignment_expression(&mut self, it: &AssignmentExpression<'a>) {
         if it.operator == AssignmentOperator::Assign
             && let AssignmentTarget::AssignmentTargetIdentifier(id) = &it.left
@@ -1494,6 +1572,13 @@ impl<'a> Visit<'a> for Makers<'_> {
                                 maker: self.maker(init),
                             };
                             self.made.insert(symbol, made);
+                        } else if self.is_settled(symbol) {
+                            if self.only_returns_require(init) {
+                                self.returning.insert(symbol);
+                            }
+                            let function = self.called(init);
+                            self.returned
+                                .extend(function.map(|function| (symbol, function)));
                         }
                     }
                 }
@@ -1606,7 +1691,8 @@ impl Calls<'_, '_> {
                     }
                 }
             }
-            callee if self.makers.makes_require(callee) => {
+            callee if self.makers.makes_require(callee) || self.makers.returns_require(callee) => {
+                own = self.makers.returns_require(callee);
                 let Expression::CallExpression(maker) = callee else {
                     return None;
                 };
@@ -1662,7 +1748,9 @@ impl<'a> Visit<'a> for Calls<'_, '_> {
             let callee = call.callee.span();
             let callee = (callee.start, callee.end);
             if let Some(specifier) = static_specifier(argument) {
-                if !own && !nub_phantom_core::builtins::is_builtin(&specifier) {
+                if !self.makers.is_plain_require(&call.callee)
+                    && !nub_phantom_core::builtins::is_builtin(&specifier)
+                {
                     self.found.fixed.push(Fixed {
                         callee,
                         argument: argument.span().start,
