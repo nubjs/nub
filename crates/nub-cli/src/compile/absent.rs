@@ -468,9 +468,10 @@ impl Plugin for AbsentImports {
             {
                 return Ok(Some(answer_with(resolved)));
             }
+            // The form comes last: the bundler takes an id that ends in `.cjs` for CommonJS.
             let id = format!(
-                "{ID_PREFIX}{:?}:{}:{}",
-                record.form, record.specifier, record.importer
+                "{ID_PREFIX}{}:{}:{:?}",
+                record.specifier, record.importer, record.form
             )
             .replace('/', "+");
             if let Ok(mut records) = self.records.lock() {
