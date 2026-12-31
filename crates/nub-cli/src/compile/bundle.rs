@@ -575,8 +575,14 @@ fn bundle_inner(
         moved.entry(package.dir).or_insert(reason);
     }
     let from_module = FromModule::default();
-    let build = |scope, why: Option<&anyhow::Error>| {
-        let known = known_imports_plugin(entry_abs, opts, scope, why);
+    let mut why_not_placed = None;
+    let mut build = |scope, why: Option<&anyhow::Error>, leave_placed: bool| {
+        if leave_placed {
+            why_not_placed = why.map(known_imports::reason);
+        }
+        let mut known = known_imports_plugin(entry_abs, opts, scope, why);
+        known.why_not_placed.clone_from(&why_not_placed);
+        let known = Arc::new(known);
         let built = bundle_once(
             entry_abs,
             opts,
@@ -589,17 +595,21 @@ fn bundle_inner(
         (built, known)
     };
     // See `known_imports`: what it follows beyond the refused forms builds as written.
-    let (mut built, known) = build(Scope::All, None);
+    let (mut built, mut known) = build(Scope::All, None, false);
+    let has_placed = known.placed.lock().is_ok_and(|placed| !placed.is_empty());
+    if let (true, Err(why)) = (has_placed, &built) {
+        (built, known) = build(Scope::All, Some(why), true);
+    }
     let followed = |by: &AtomicBool| by.load(AtomicOrdering::Relaxed);
     let packages = followed(&known.followed_in_packages);
     let own_source = followed(&known.followed_in_own_source);
     if built.is_err() && packages && own_source {
-        (built, _) = build(Scope::OwnSource, None);
+        (built, _) = build(Scope::OwnSource, None, false);
     }
     if let Err(why) = &built
         && (packages || own_source)
     {
-        (built, _) = build(Scope::Refused, Some(why));
+        (built, _) = build(Scope::Refused, Some(why), false);
     }
     built
 }
@@ -609,8 +619,8 @@ fn known_imports_plugin(
     opts: &BundleOptions,
     scope: known_imports::Scope,
     why: Option<&anyhow::Error>,
-) -> Arc<known_imports::KnownImports> {
-    Arc::new(known_imports::KnownImports {
+) -> known_imports::KnownImports {
+    known_imports::KnownImports {
         scope,
         allow_dynamic: opts.allow_dynamic_import.clone(),
         working_dir: working_dir(),
@@ -620,9 +630,10 @@ fn known_imports_plugin(
         runtime_dir: compile_runtime_dir()
             .ok()
             .map(|dir| canonicalize_for_bundler(&dir)),
+        tsconfig: opts.tsconfig.clone(),
         why: why.map(known_imports::reason),
         ..Default::default()
-    })
+    }
 }
 
 fn bundle_once(
@@ -1284,6 +1295,11 @@ fn bundle_once(
                     .filter_map(|file| file.name.strip_prefix("node_modules/"))
                     .map(|name| super::closure::package_of(name).to_string())
                     .collect(),
+                required: known
+                    .placed
+                    .lock()
+                    .map(|placed| placed.clone())
+                    .unwrap_or_default(),
             });
             if !found.files().is_empty() {
                 return Ok(Bundled::Names(Box::new(found)));
@@ -3435,6 +3451,11 @@ pub(super) fn canonicalize_for_bundler(path: &Path) -> PathBuf {
 /// Windows can hand over a short name for it, `C:\Users\RUNNER~1`, or `c:` for `C:`.
 pub(super) fn working_dir() -> PathBuf {
     canonicalize_for_bundler(&std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+}
+
+/// How a message names a file: from [`working_dir`].
+fn diagnostic_options() -> DiagnosticOptions {
+    DiagnosticOptions { cwd: working_dir() }
 }
 
 /// The only code generated for a root.  Both imports are static and
@@ -7757,7 +7778,7 @@ pub(super) fn snippet(source: &str, start: usize, end: usize) -> String {
 /// real migration without reproducing each failure standalone. Rolldown carries
 /// the location already; `to_diagnostic_with` is what materializes it.
 pub(super) fn render_diagnostics(err: &rolldown_error::BatchedBuildDiagnostic) -> String {
-    let opts = DiagnosticOptions::default();
+    let opts = diagnostic_options();
     in_source_order(err.iter())
         .into_iter()
         .map(|d| {
@@ -7800,7 +7821,7 @@ pub(super) fn render_diagnostics(err: &rolldown_error::BatchedBuildDiagnostic) -
 fn in_source_order<'d>(
     found: impl IntoIterator<Item = &'d BuildDiagnostic>,
 ) -> Vec<&'d BuildDiagnostic> {
-    let opts = DiagnosticOptions::default();
+    let opts = diagnostic_options();
     let mut found: Vec<_> = found.into_iter().collect();
     found.sort_by_cached_key(|d| {
         let at = d.to_diagnostic_with(&opts).get_primary_location();
@@ -7824,7 +7845,7 @@ fn packages_missing_a_file(
         .filter(|d| matches!(d.kind(), EventKind::UnresolvedImport))
         .filter_map(|d| {
             // The importer has no accessor of its own: see `unresolved_importer_is_dependency`.
-            let message = d.to_message_with(&DiagnosticOptions::default());
+            let message = d.to_message_with(&diagnostic_options());
             let (_, importer) = message.lines().next()?.rsplit_once(" in ")?;
             absent::owning_package(importer).map(|(name, _)| name)
         })
@@ -7983,7 +8004,7 @@ fn reject_unresolved(
             site.module, site.line, site.column, site.snippet
         ));
     }
-    let diag_opts = DiagnosticOptions::default();
+    let diag_opts = diagnostic_options();
     // An unresolved import whose importer is itself under node_modules is a
     // different failure from one in the author's own source, and every hint below
     // talks past it — see `optional_backend_hint`.

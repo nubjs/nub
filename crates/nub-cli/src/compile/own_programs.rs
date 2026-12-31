@@ -317,7 +317,7 @@ fn resolved(source: &str) -> impl Iterator<Item = &str> {
 
 /// Whether `source` does what no bundle can: ask where a file beside it is, or give a value to a
 /// name that nothing declares, which sloppy mode allows.
-fn fails_in_a_bundle(file: &Path, source: &str) -> bool {
+pub fn fails_in_a_bundle(file: &Path, source: &str) -> bool {
     resolved(source).any(|name| name.starts_with('.'))
         || Parsed::read(file, source).is_some_and(|parsed| {
             let names = parsed.names();
