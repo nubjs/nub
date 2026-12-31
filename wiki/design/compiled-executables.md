@@ -242,9 +242,11 @@ An `import()` can be kept from every compiler: `new Function("name", "return imp
 
 ### A dynamic import carrying import attributes
 
-`import("./data.json", { with: { type: "json" } })` is the worst shape available, and is refused at build time. It is the one case where the bundler does half the job and the half it skips is invisible until the binary runs on another machine.
+An `import()` that says how its file is read is refused at build time, unless it says `{ with: { type: "json" } }` of a `.json` file, a package or a `#name`.
 
-The bundler FOLLOWS the import and emits the module, then leaves the original specifier in the output. The payload gains an orphan chunk nothing names, the call resolves against the extraction directory at run time, and the file is not there — after a build that reported success. The static form of the same import is bundled correctly, which is what the diagnostic points at. `--allow-dynamic-import` keeps it as written, and the binary then resolves it from the directory it is started in.
+It is the one case where the bundler does half the job and the half it skips is invisible until the binary runs on another machine. The bundler FOLLOWS the import and emits the module, then leaves the original specifier in the output. The payload gains an orphan chunk nothing names, the call resolves against the extraction directory at run time, and the file is not there — after a build that reported success. The static form of the same import is bundled correctly, which is what the diagnostic points at. `--allow-dynamic-import` keeps it as written, and the binary then resolves it from the directory it is started in.
+
+JSON is the exception because Node takes it in no other form. The call leads to a module of the build's own, whose default export is the file's value and which has no other, as in Node: [[crates/nub-cli/src/compile/import_calls.rs#ImportCalls]].
 
 ### Data formats the runtime and the compiler both read
 

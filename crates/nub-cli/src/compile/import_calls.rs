@@ -4,6 +4,10 @@
 //! known when it has run, so a module that passes them on with `export * from` has them for
 //! a static import, and an `import()` of it finds none. There the call leads to a module
 //! whose one export is the object that a static `import * as all` gets.
+//!
+//! An `import()` of JSON has only a default in Node, and says `{ with: { type: "json" } }`.
+//! The bundler gives each key of the file as a name too, and leaves an `import()` that says
+//! anything as it is written, to look for a file beside the program.
 
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
@@ -23,12 +27,16 @@ use rolldown_common::{ImportKind, ModuleType};
 use rolldown_utils::url::clean_url;
 
 use super::bundle::{SourceEdit, apply_source_inserts, is_commonjs_file, static_specifier};
+use super::closure::is_bare;
+use super::known_imports::says_json;
 use super::parsed::Parsed;
 use super::star_exports::passed_on;
 
 /// After a module's path, the id of the one that has all it exports as its default. A
 /// `--metafile` report names it that way too.
 const ALL: &str = "?all-exports";
+/// After the path of a JSON file, the id of the module with the file's value as its default.
+const JSON: &str = "?json-default";
 
 #[derive(Debug, Default)]
 pub struct ImportCalls {
@@ -101,19 +109,24 @@ impl Plugin for ImportCalls {
         _ctx: &PluginContext,
         args: &HookResolveIdArgs<'_>,
     ) -> HookResolveIdReturn {
-        let ours = args.specifier.ends_with(ALL) && Path::new(args.specifier).is_absolute();
-        Ok(ours.then(|| HookResolveIdOutput::from_id(args.specifier)))
+        let ours = [ALL, JSON].iter().any(|it| args.specifier.ends_with(it));
+        Ok((ours && Path::new(args.specifier).is_absolute())
+            .then(|| HookResolveIdOutput::from_id(args.specifier)))
     }
 
     async fn load(&self, _ctx: SharedLoadPluginContext, args: &HookLoadArgs<'_>) -> HookLoadReturn {
-        let file = args.id.strip_suffix(ALL).map(Path::new);
-        let Some(file) = file.and_then(Path::file_name) else {
+        let (file, taken) = match (args.id.strip_suffix(ALL), args.id.strip_suffix(JSON)) {
+            (Some(file), _) => (file, "* as it"),
+            (_, Some(file)) => (file, "it"),
+            _ => return Ok(None),
+        };
+        let Some(file) = Path::new(file).file_name() else {
             return Ok(None);
         };
         // A source map has this text, and shouldn't have a path of the machine.
         let file = serde_json::to_string(&format!("./{}", file.to_string_lossy()))?;
         Ok(Some(HookLoadOutput {
-            code: format!("import * as all from {file};\nexport {{ all as default }};\n").into(),
+            code: format!("import {taken} from {file};\nexport {{ it as default }};\n").into(),
             module_type: Some(ModuleType::Js),
             ..Default::default()
         }))
@@ -137,7 +150,15 @@ impl Plugin for ImportCalls {
             let Some(module) = lead(&ctx, &call.specifier, args.id, kind).await? else {
                 continue;
             };
-            if self.passes_on_commonjs(&ctx, &module).await? {
+            if call.json {
+                if module.ends_with(".json") {
+                    edits.push(SourceEdit {
+                        at: call.named.start as usize,
+                        replacing: call.named.size() as usize,
+                        text: serde_json::to_string(&format!("{module}{JSON}"))?,
+                    });
+                }
+            } else if self.passes_on_commonjs(&ctx, &module).await? {
                 edits.push(SourceEdit {
                     at: call.named.start as usize,
                     replacing: call.named.size() as usize,
@@ -161,8 +182,20 @@ impl Plugin for ImportCalls {
 /// An `import()` of a fixed name.
 struct Call {
     specifier: String,
+    /// What stands between the parentheses.
     named: Span,
     end: u32,
+    json: bool,
+}
+
+/// Whether this is an `import()` of a JSON file, as Node wants it to be written. The name of a
+/// package or a `#name` can lead to one too. Where it doesn't, Node refuses the call, and the
+/// program does.
+pub(super) fn names_json(import: &ImportExpression<'_>) -> bool {
+    import.phase.is_none()
+        && import.options.as_ref().is_some_and(says_json)
+        && static_specifier(&import.source)
+            .is_some_and(|name| name.ends_with(".json") || name.starts_with('#') || is_bare(&name))
 }
 
 fn calls(path: &str, source: &str) -> Vec<Call> {
@@ -170,14 +203,19 @@ fn calls(path: &str, source: &str) -> Vec<Call> {
     struct Calls(Vec<Call>);
     impl<'a> Visit<'a> for Calls {
         fn visit_import_expression(&mut self, it: &ImportExpression<'a>) {
-            if it.options.is_none()
-                && it.phase.is_none()
+            let json = names_json(it);
+            if (json || it.options.is_none() && it.phase.is_none())
                 && let Some(specifier) = static_specifier(&it.source)
             {
+                let end = it
+                    .options
+                    .as_ref()
+                    .map_or(it.source.span().end, |it| it.span().end);
                 self.0.push(Call {
                     specifier,
-                    named: it.source.span(),
+                    named: Span::new(it.source.span().start, end),
                     end: it.span.end,
+                    json,
                 });
             }
             walk::walk_import_expression(self, it);

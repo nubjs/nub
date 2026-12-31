@@ -1812,7 +1812,7 @@ impl<'a> Visit<'a> for Calls<'_, '_> {
 }
 
 /// `{ with: { type: "json" } }`, which is what the bundler does with a `.json` anyway.
-fn says_json(options: &Expression<'_>) -> bool {
+pub(super) fn says_json(options: &Expression<'_>) -> bool {
     fn only<'b, 'a>(expr: &'b Expression<'a>, name: &str) -> Option<&'b Expression<'a>> {
         let Expression::ObjectExpression(object) = expr.get_inner_expression() else {
             return None;

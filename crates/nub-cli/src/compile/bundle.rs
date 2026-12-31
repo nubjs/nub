@@ -90,8 +90,8 @@ use super::star_exports::StarExports;
 use super::unbundlable::{ImportSite, Reason};
 use super::uri_checks::UriChecks;
 use super::{
-    absent, assets, known_imports, loaders, main_file, metafile, native, native_layout, own_files,
-    own_folder, own_path, own_shipment, unbundlable,
+    absent, assets, import_calls, known_imports, loaders, main_file, metafile, native,
+    native_layout, own_files, own_folder, own_path, own_shipment, unbundlable,
 };
 use nub_core::compile::{NameRules, is_safe_relative_name_for};
 
@@ -7249,6 +7249,7 @@ fn scan_unresolvable_with_rewrites(id: &str, source: &str) -> UnresolvableScan {
             if let Expression::ImportExpression(imp) = expr
                 && let specifier = static_specifier(&imp.source)
                 && (specifier.is_none() || imp.options.is_some())
+                && !import_calls::names_json(imp)
             {
                 let (kind, resolves_to) = match specifier {
                     Some(literal) => (SiteKind::Attributed, vec![literal]),
@@ -7917,7 +7918,7 @@ fn reject_unresolved(
         "\n\x20\x20An import() carrying import attributes is followed by the bundler and then\n\
          \x20\x20left in place, so it resolves against the extracted app directory when the\n\
          \x20\x20binary runs — where the file is not. Write it as a static import instead,\n\
-         \x20\x20`import data from \"./data.json\" with { type: \"json\" }`, which is bundled.\n\
+         \x20\x20`import prompt from \"./prompt.md\" with { type: \"text\" }`, which is bundled.\n\
          \x20\x20Pass --allow-dynamic-import to keep it as written, and the binary will resolve\n\
          \x20\x20it from the directory it is started in."
     } else {
@@ -11600,6 +11601,91 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// The build writes the path of a file into both calls, and a map has the text from before.
+    /// The package is where pnpm puts it.
+    #[test]
+    fn a_source_map_has_no_path_of_the_machine_for_an_import_call() {
+        use base64::Engine as _;
+        let root = canonicalize_for_bundler(&fixture_dir("portable-import-calls"));
+        let project = root.join("project");
+        let store = "node_modules/.pnpm/sizes@1.0.0/node_modules/sizes";
+        let load = "export const load = async () => [\n\x20 await import('./all.mjs'),\n\
+                    \x20 await import('./limits.json', { with: { type: 'json' } }),\n];\n";
+        for (name, body) in [
+            (
+                "app.mjs".into(),
+                format!(
+                    "import {{ load }} from './load.mjs';\n\
+                     import {{ load as other }} from './{store}/load.mjs';\n\
+                     console.log(await load(), await other());\n"
+                ),
+            ),
+            ("load.mjs".into(), load.into()),
+            ("all.mjs".into(), "export * from './size.cjs';\n".into()),
+            ("size.cjs".into(), "exports.size = 1;\n".into()),
+            ("limits.json".into(), "{\"files\":3}".into()),
+            (
+                format!("{store}/package.json"),
+                r#"{"name":"sizes","version":"1.0.0"}"#.into(),
+            ),
+            (format!("{store}/load.mjs"), load.into()),
+            (
+                format!("{store}/all.mjs"),
+                "export * from './size.cjs';\n".into(),
+            ),
+            (format!("{store}/size.cjs"), "exports.size = 2;\n".into()),
+            (format!("{store}/limits.json"), "{\"files\":4}".into()),
+        ] as [(String, String); 10]
+        {
+            let path = project.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        }
+        let machine = root.to_string_lossy().replace('\\', "/");
+        for sourcemap in [
+            SourcemapMode::Inline,
+            SourcemapMode::Linked,
+            SourcemapMode::External,
+        ] {
+            let mut o = opts();
+            o.sourcemap = sourcemap;
+            o.metafile = true;
+            let res = bundle_for_compile(&project.join("app.mjs"), &o, &project).unwrap();
+            let inline = "sourceMappingURL=data:application/json;charset=utf-8;base64,";
+            let texts = res.files.iter().chain(&res.detached_maps).flat_map(|file| {
+                let text = String::from_utf8(file.bytes.clone()).unwrap();
+                let map = text.split_once(inline).map(|(_, map)| {
+                    let map = base64::engine::general_purpose::STANDARD.decode(map.trim());
+                    String::from_utf8(map.unwrap()).unwrap()
+                });
+                map.into_iter().chain([text])
+            });
+            let texts: Vec<String> = texts.collect();
+            let written = load.lines().nth(1).unwrap().trim();
+            assert!(
+                texts.iter().any(|text| text.contains(written)),
+                "{sourcemap:?}: a map has the text of the program: {texts:?}"
+            );
+            for text in &texts {
+                let text = text.replace("\\\\", "/");
+                assert!(!text.contains(&machine), "{sourcemap:?}: {text}");
+            }
+            let inputs = res.metafile.expect("--metafile collects a report").inputs;
+            for (name, leads_to) in [
+                ("/project/all.mjs?all-exports", "/project/all.mjs"),
+                ("/project/limits.json?json-default", "/project/limits.json"),
+            ] {
+                let (_, input) = inputs.iter().find(|(key, _)| key.ends_with(name)).unwrap();
+                let edges: Vec<&str> = input.imports.iter().map(|it| it.path.as_str()).collect();
+                assert!(
+                    edges.len() == 1 && edges[0].ends_with(leads_to),
+                    "{edges:?}"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     /// Node takes the line from the throw that nothing caught, and for one in a callback that is
     /// where the last `throw` stands.
     #[test]
@@ -14532,17 +14618,18 @@ await import(/* @vite-ignore */ alreadyMarked);
         let src = r#"
 await import("./plain.json");
 await import("./data.json", { with: { type: "json" } });
+await import("./prompt.md", { with: { type: "text" } });
 "#;
         let scan = scan_unresolvable_with_rewrites("/p/app.mjs", src);
         assert_eq!(
             scan.sites.len(),
             1,
-            "only the attributed import is unresolvable: {scan:#?}"
+            "only the import that says how a file is read is unresolvable: {scan:#?}"
         );
         assert_eq!(scan.sites[0].kind, SiteKind::Attributed, "{scan:#?}");
         assert_eq!(
             scan.sites[0].resolves_to,
-            ["./data.json"],
+            ["./prompt.md"],
             "the specifier is static, so the diagnostic can name it: {scan:#?}"
         );
 
