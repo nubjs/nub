@@ -204,17 +204,28 @@ const instructions = readFileSync(join(here, "instructions.md"), "utf8");
 const icons = createReadStream(join(here, "..", "assets", "icons.xml"));
 ```
 
-When your code finds a file by a name it computes, Nub can't tell which file that is. The build points out the first such place:
+Files your code names by a path from its own folder ship without the flag, and the build lists them:
+
+```console wide
+$ nub compile src/main.js
+nub 0.11.9 · compiling src/main.js → main
+note: shipping 2 files the program names by path, 32 B:
+  pages/*.html  2 files, 32 B
+```
+
+What stays out gets a note with the flag that ships it: files that can hold a secret, that the program writes to, or that it reads only when they are there. Read a file your users edit from `dirname(process.execPath)`, the folder the executable is in.
+
+When a path could lead to any file in your program's folder, the build points out the first such place:
 
 ```console wide
 $ nub compile src/main.js
 nub 0.11.9 · compiling src/main.js → main
 note: src/main.js:5 finds a file from its own folder, by a name only known when it runs:
-    join(pages, `${process.argv[2]}.html`)
-  Files found that way aren't in the program. To add them: --include pages
+    join(import.meta.dirname, `${process.argv[2]}.html`)
+  Files found that way aren't in the program. To add them: --include <path>
 ```
 
-Because they are real files, every filesystem API works on them — `readFile`, `createReadStream`, `stat`, `readdir`, and a native addon opening the path itself.
+Embedded files are real files, so every filesystem API works on them — `readFile`, `createReadStream`, `stat`, `readdir`, and a native addon opening the path itself.
 
 An embedded file that was executable stays executable, so a platform binary your app spawns keeps working:
 
@@ -381,15 +392,18 @@ const table = readFileSync(new URL("./table.bin", import.meta.url));
 
 The specifier is resolved per module, so a helper in a subdirectory names its own siblings and keeps working once it is bundled into the entry.
 
-Only a literal specifier can be embedded, since the file has to be known while the binary is being built. Anything else is left exactly as written:
+A computed specifier ships every file it can lead to, when it names a folder. Anything else is left exactly as written:
 
 ```ts
-new URL("./table.bin", import.meta.url)         // embedded
-new URL(`./${locale}.json`, import.meta.url)    // computed — left alone
-new URL("./cache.db", import.meta.url)       // no such file — left alone
+new URL("./table.bin", import.meta.url)            // embedded
+new URL(`./text/${locale}.json`, import.meta.url)  // every .json in text
+new URL(`./${locale}.json`, import.meta.url)       // no folder: left alone
+new URL("./cache.db", import.meta.url)             // no such file
 ```
 
-The last two are also how a program names a file it *writes*, so neither is an error. Embed the files a computed URL might reach with `--include`, and reach them by a path the entry can see (below).
+The last two are also how a program names a file it *writes*, so neither is an error. Embed the files such a URL might reach with [`--include`](#--include).
+
+A file of your own that can hold a secret, such as `.env`, isn't embedded. The build names it, and `--include` ships it.
 
 ## Asset paths keep their source-tree geometry
 
@@ -403,7 +417,7 @@ join(import.meta.dirname, "..", "..", "assets", "icons.xml") // from helper
 
 Both work, and each is the path you would write for plain `node`. Write them exactly as you would without compiling.
 
-The mirror is rooted at the deepest directory holding the entry and everything you `--include`, so including a file from outside the entry's own directory roots it higher:
+The mirror is rooted at the deepest directory holding the entry and every file that ships with it, so including a file from outside the entry's own directory roots it higher:
 
 ```console
 $ nub compile src/index.ts                   # entry at the root, assets

@@ -1,182 +1,459 @@
-//! Files a program finds from its own folder, by a name the build can't know.
+//! Files a program finds from its own folder.
 //!
 //! ```text
-//! const serverDir = dirname(fileURLToPath(import.meta.url));
-//! readFile(resolve(serverDir, assets[id].path));
+//! const here = dirname(fileURLToPath(import.meta.url));
+//! readFile(join(here, "..", "views", `${name}.html`));
+//! app.use(serve(join(here, "public")));
+//! readFile(resolve(here, assets[id].path));
 //! ```
 //!
-//! The build can't tell which files those are, so none of them is in the program, and the
-//! first sign of it is a missing file on the user's machine. This finds a place that does
-//! it, for the build to name.
+//! A file or folder that the source names is taken along, and the build lists it. The first
+//! of these leads to `views/*.html`, and the second to all of `public`. What is found and
+//! not taken is told with the flag that ships it: see [`Held`]. The last one can be any
+//! file in the program's own folder, so the build says that, and none of them ships.
 //!
 //! Only the program's own modules are read. A package that does this and ships a file to
 //! find is unbundled instead: see [`super::unbundlable`].
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use nub_phantom_core::module_syntax::ModuleSyntax;
-use oxc_allocator::Allocator;
-use oxc_ast::ast::Expression;
-use oxc_ast_visit::{Visit, walk};
-use oxc_parser::Parser;
-use oxc_semantic::SemanticBuilder;
-use oxc_span::{GetSpan, SourceType, Span};
+use nub_core::compile::NameRules;
 
-use super::bundle::{line_col, node_classifies_as_commonjs, slash_path, snippet};
-use super::own_path::{Known, NITRO_META, Names};
+use super::assets::Flags;
+use super::bundle::{line_col, slash_path, snippet};
+use super::own_path::Named;
+use super::own_shipment::{Held, Rules, Shipment, Verdict, imports_what_is_not_shipped};
+use super::own_uses::{How, Use, uses};
 
-/// Say where one of `modules` does this. `working_dir` is what the paths shown are
-/// relative to, and `ours` is Nub's own code.
-pub fn report(modules: &BTreeSet<&str>, working_dir: &Path, ours: Option<&Path>) {
-    let found = modules.iter().find_map(|module| {
-        let path = Path::new(module);
-        let own = path.is_absolute()
-            && super::absent::owning_package(module).is_none()
-            && !ours.is_some_and(|dir| path.starts_with(dir));
-        let source = own.then(|| std::fs::read_to_string(path).ok()).flatten()?;
-        Some((path, search(path, &source)?))
-    });
-    let Some((module, found)) = found else {
-        return;
-    };
-    let shown = |path: &Path| {
-        let near = pathdiff::diff_paths(path, working_dir);
-        slash_path(&near.unwrap_or_else(|| path.to_path_buf()))
-    };
-    // Any folder above the module is only where the search starts.
-    let include = if module.starts_with(&found.folder) {
-        "<path>".to_string()
-    } else {
-        shown(&found.folder)
-    };
-    super::note(&format!(
-        "note: {}:{} finds a file from its own folder, by a name only known when it runs:\n\
-         \x20\x20\x20\x20{}\n\
-         \x20\x20Files found that way aren't in the program. To add them: --include {include}",
-        shown(module),
-        found.line,
-        found.code,
-    ));
+/// The program whose modules are read.
+pub struct Program<'a> {
+    pub entry: &'a Path,
+    /// Every module in the bundle.
+    pub modules: &'a BTreeSet<&'a str>,
+    /// Nub's own code.
+    pub runtime_dir: Option<&'a Path>,
+    pub tsconfig: Option<&'a Path>,
+    pub flags: &'a Flags,
+    /// What the target allows in a name.
+    pub names: Option<NameRules>,
 }
 
-/// A place that joins a folder of the program's and a value.
+/// What a program finds from its own folder.
+#[derive(Debug, Default)]
+pub struct Found {
+    ship: BTreeSet<Shipment>,
+    held: BTreeMap<PathBuf, Held>,
+    /// A place that joins the program's folder and a value.
+    search: Option<Search>,
+}
+
 #[derive(Debug)]
 struct Search {
+    module: PathBuf,
     line: usize,
     code: String,
-    /// The part of the path that is fixed.
-    folder: PathBuf,
 }
 
-/// The first such place in a module.
-fn search(module: &Path, source: &str) -> Option<Search> {
-    if !["__dirname", "__filename", "import.meta", NITRO_META]
-        .iter()
-        .any(|base| source.contains(base))
-    {
-        return None;
-    }
-    let allocator = Allocator::default();
-    let source_type = SourceType::from_path(module).unwrap_or_else(|_| SourceType::mjs());
-    let parsed = Parser::new(&allocator, source, source_type).parse();
-    if parsed.panicked {
-        return None;
-    }
-    let semantic = SemanticBuilder::new().build(&parsed.program).semantic;
-    let commonjs = node_classifies_as_commonjs(module.to_str()?, ModuleSyntax::of(&parsed.program));
-    let names = Names::read(&parsed.program, module, semantic.scoping(), commonjs);
-    let mut scan = Scan { names, found: None };
-    scan.visit_program(&parsed.program);
-    let (site, folder) = scan.found?;
-    Some(Search {
-        line: line_col(source, site.start as usize).0,
-        code: snippet(source, site.start as usize, site.end as usize),
-        folder,
-    })
-}
-
-struct Scan<'m, 's> {
-    names: Names<'m, 's>,
-    found: Option<(Span, PathBuf)>,
-}
-
-impl<'a> Visit<'a> for Scan<'_, '_> {
-    // From the outside in, so a path is shown with all that is joined to it.
-    fn visit_expression(&mut self, it: &Expression<'a>) {
-        let builds = matches!(
-            it,
-            Expression::CallExpression(_)
-                | Expression::NewExpression(_)
-                | Expression::BinaryExpression(_)
-                | Expression::TemplateLiteral(_)
-        );
-        // A folder that isn't there has nothing to leave out: it is made when the program
-        // runs, or the text is no path at all.
-        if builds
-            && self.found.is_none()
-            && let Some(folder) = self.names.of(it).iter().find_map(Known::searched)
+pub fn find(program: &Program<'_>) -> Found {
+    let mut own: BTreeMap<&Path, String> = BTreeMap::new();
+    for module in program.modules {
+        let path = Path::new(module);
+        if path.is_absolute()
+            && super::absent::owning_package(module).is_none()
+            && !program.runtime_dir.is_some_and(|dir| path.starts_with(dir))
+            && let Ok(source) = std::fs::read_to_string(path)
         {
-            self.found = Some((it.span(), folder));
+            own.insert(path, source);
         }
-        walk::walk_expression(self, it);
     }
+    let mut used: Vec<(&Path, Use)> = Vec::new();
+    for (module, source) in &own {
+        let uses = uses(module, source, program.tsconfig);
+        used.extend(uses.into_iter().map(|it| (*module, it)));
+    }
+    let written = used.iter().filter(|(_, it)| it.how == How::Written);
+    let written: BTreeSet<Named> = written.map(|(_, it)| it.named.clone()).collect();
+    let needed: BTreeSet<&PathBuf> = used
+        .iter()
+        .filter(|(_, it)| it.how == How::Needed)
+        .map(|(_, it)| &it.named.path)
+        .collect();
+    let (project, package) = project(program.entry);
+    let rules = Rules {
+        entry: program.entry,
+        project: &project,
+        flags: program.flags,
+        written: &written,
+        names: program.names,
+    };
+    let is_users = |path: &Path| {
+        path.parent().is_some_and(|folder| {
+            [
+                Some(project.as_path()),
+                Some(&package),
+                program.entry.parent(),
+            ]
+            .contains(&Some(folder))
+        }) && path.file_name().is_some_and(|name| name != "package.json")
+            && path.is_file()
+    };
+    let mut found = Found::default();
+    for (module, it) in &used {
+        if !matches!(it.how, How::Needed | How::Spared) {
+            continue;
+        }
+        match rules.judge(module, &it.named) {
+            Verdict::Ship(_) if !needed.contains(&it.named.path) && is_users(&it.named.path) => {
+                found.held.insert(it.named.path.clone(), Held::Optional);
+            }
+            Verdict::Ship(shipment) => {
+                found.ship.insert(shipment);
+            }
+            Verdict::Hold(why) => {
+                found.held.insert(it.named.path.clone(), why);
+            }
+            Verdict::Ignore => {
+                if found.search.is_none() && it.computed && is_in(&it.named, module) {
+                    let (start, end) = it.at;
+                    let source = &own[*module];
+                    found.search = Some(Search {
+                        module: module.to_path_buf(),
+                        line: line_col(source, start).0,
+                        code: snippet(source, start, end),
+                    });
+                }
+            }
+        }
+    }
+    let shipped = found.files();
+    found.held.retain(|path, _| !shipped.contains(path));
+    found
+}
+
+/// Whether what `named` stands for is looked for in a folder the module is in, and has a
+/// name that something in there could have.
+fn is_in(named: &Named, module: &Path) -> bool {
+    let could_be = |name: &str| {
+        let pattern = named.pattern.as_ref();
+        pattern.is_none_or(|pattern| pattern.begins(name))
+    };
+    module.starts_with(&named.path)
+        && std::fs::read_dir(&named.path).is_ok_and(|entries| {
+            entries
+                .flatten()
+                .any(|entry| could_be(&entry.file_name().to_string_lossy()))
+        })
+}
+
+/// The project a program is part of, and its package in there. The project is the folder of
+/// the outermost `package.json` in the same repository: what a framework builds has one of
+/// its own, and reads files beside it.
+fn project(entry: &Path) -> (PathBuf, PathBuf) {
+    let own = entry.parent().unwrap_or(entry);
+    let mut project = own;
+    let mut package = None;
+    for folder in own.ancestors() {
+        if let Ok(manifest) = nub_core::package_json::read(folder.join("package.json")) {
+            project = folder;
+            // `{"type":"module"}` alone marks a format.
+            let manifest = nub_core::package_json::parse::<serde_json::Value>(&manifest).ok();
+            if manifest.is_some_and(|it| it.get("name").is_some()) {
+                package.get_or_insert(folder);
+            }
+        }
+        if folder.join(".git").exists()
+            || folder
+                .file_name()
+                .is_some_and(|name| name == "node_modules")
+        {
+            break;
+        }
+    }
+    let package = package.unwrap_or(project);
+    (project.to_path_buf(), package.to_path_buf())
+}
+
+impl Found {
+    /// What ships, as the program names it.
+    pub fn files(&self) -> BTreeSet<PathBuf> {
+        let files = self.ship.iter().flat_map(|shipment| &shipment.files);
+        files.cloned().collect()
+    }
+
+    /// Say what ships and what doesn't. `working_dir` is what the paths shown are relative
+    /// to.
+    pub fn report(&self, flags: &Flags, working_dir: &Path) {
+        let shown = |path: &Path| {
+            let near = pathdiff::diff_paths(path, working_dir);
+            slash_path(&near.unwrap_or_else(|| path.to_path_buf()))
+        };
+        for note in self.notes(flags, &shown) {
+            super::note(&note);
+        }
+    }
+
+    fn notes(&self, flags: &Flags, shown: &dyn Fn(&Path) -> String) -> Vec<String> {
+        let mut notes = Vec::new();
+        if !self.ship.is_empty() {
+            notes.push(self.shipped(shown));
+        }
+        // Right for a script that a server hands to a browser, and wrong for a folder of
+        // plugins, whose imports were never followed.
+        let files = self.files();
+        let partial: Vec<String> = files
+            .iter()
+            .filter(|file| imports_what_is_not_shipped(file, &files))
+            .map(|file| shown(file))
+            .collect();
+        if !partial.is_empty() {
+            notes.push(format!(
+                "note: the program can read these files but not run them, because they import \
+                 modules that are not beside them: {}",
+                some_of(partial)
+            ));
+        }
+        for (path, why) in &self.held {
+            if !flags.settle(path) {
+                notes.push(held(path, why, shown));
+            }
+        }
+        if let Some(search) = self.search.as_ref().filter(|_| flags.included.is_empty()) {
+            notes.push(format!(
+                "note: {}:{} finds a file from its own folder, by a name only known when it runs:\n\
+                 \x20\x20\x20\x20{}\n\
+                 \x20\x20Files found that way aren't in the program. To add them: --include <path>",
+                shown(&search.module),
+                search.line,
+                search.code,
+            ));
+        }
+        notes
+    }
+
+    /// The build can't recognize every secret, so this list is what lets a reader do it.
+    fn shipped(&self, shown: &dyn Fn(&Path) -> String) -> String {
+        const LINES: usize = 20;
+        let mut unlisted = self.files();
+        let count = unlisted.len();
+        let mut total = 0;
+        let mut lines = Vec::new();
+        // In path order, so a folder comes before what is in it.
+        for Shipment { named, files, .. } in &self.ship {
+            let new: Vec<_> = files.iter().filter(|file| unlisted.remove(*file)).collect();
+            if new.is_empty() {
+                continue;
+            }
+            let bytes = new.iter().filter_map(|file| std::fs::metadata(file).ok());
+            let bytes: u64 = bytes.map(|file| file.len()).sum();
+            total += bytes;
+            let mut line = shown(&named.path);
+            if named.path.is_dir() {
+                let pattern = named.pattern.as_ref().map(ToString::to_string);
+                line.push('/');
+                line.push_str(&pattern.unwrap_or_default());
+                line.push_str(&format!("  {},", files_of(new.len())));
+            } else {
+                line.push(' ');
+            }
+            lines.push(format!("{line} {}", super::file_size(bytes)));
+        }
+        let more = lines.len().saturating_sub(LINES);
+        lines.truncate(LINES);
+        if more > 0 {
+            lines.push(format!("and {more} more"));
+        }
+        let shipped = self.files();
+        let left_out: BTreeSet<&PathBuf> = self
+            .ship
+            .iter()
+            .flat_map(|shipment| &shipment.left_out)
+            .filter(|path| !shipped.contains(*path))
+            .collect();
+        if !left_out.is_empty() {
+            let names = left_out.into_iter().map(|path| {
+                let is_folder = path.is_dir() && !path.is_symlink();
+                shown(path) + if is_folder { "/" } else { "" }
+            });
+            lines.push(format!(
+                "left out: {} (--include ships one)",
+                some_of(names.collect())
+            ));
+        }
+        format!(
+            "note: shipping {} the program names by path, {}:\n  {}",
+            files_of(count),
+            super::file_size(total),
+            lines.join("\n  ")
+        )
+    }
+}
+
+/// Say why a path the program names isn't in it, and how to ship it.
+fn held(path: &Path, why: &Held, shown: &dyn Fn(&Path) -> String) -> String {
+    let name = shown(path);
+    let flag = format!("--include={name}");
+    let flag = match name.contains(char::is_whitespace) {
+        true => format!("\"{flag}\""),
+        false => flag,
+    };
+    let why = match why {
+        Held::Optional => {
+            return format!(
+                "note: {name} is read when it is there, and isn't in the program. {flag} ships \
+                 it. To read one beside the executable, use dirname(process.execPath)"
+            );
+        }
+        Held::Secret(files) if files.iter().any(|file| file == path) => {
+            "it can hold a secret".to_string()
+        }
+        Held::Secret(files) => format!(
+            "it has files that can hold a secret: {}",
+            some_of(files.iter().map(|file| shown(file)).collect())
+        ),
+        Held::LocalData => "it looks like this machine's own data".to_string(),
+        Held::Outside => "it is outside the project".to_string(),
+        Held::TooBig => "the folder is too big to ship unasked".to_string(),
+        Held::Written => "the program writes to it".to_string(),
+    };
+    let all = if path.is_dir() { "all of it" } else { "it" };
+    format!(
+        "note: {name} is named by the program but not in the executable, because {why}. {flag} \
+         ships {all}"
+    )
+}
+
+fn files_of(count: usize) -> String {
+    match count {
+        1 => "1 file".to_string(),
+        count => format!("{count} files"),
+    }
+}
+
+fn some_of(mut names: Vec<String>) -> String {
+    const MAX: usize = 5;
+    let more = names.len().saturating_sub(MAX);
+    names.truncate(MAX);
+    if more > 0 {
+        names.push(format!("and {more} more"));
+    }
+    names.join(", ")
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::assets::normalize;
+    use super::super::assets::{Excludes, Layout, plan};
+    use super::super::bundle::canonicalize_for_bundler;
     use super::*;
+
+    /// A project on disk, with the modules in `src` and the entry at `src/main.mjs`.
+    struct Project {
+        root: PathBuf,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Project {
+        fn new(files: &[(&str, &str)]) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let project = Self {
+                root: canonicalize_for_bundler(dir.path()),
+                _dir: dir,
+            };
+            project.write("package.json", r#"{"name":"app"}"#);
+            project.write("src/main.mjs", "");
+            for (name, text) in files {
+                project.write(name, text);
+            }
+            project
+        }
+
+        fn write(&self, name: &str, text: &str) {
+            let path = self.path(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+
+        /// `name` with the separators of this system.
+        fn path(&self, name: &str) -> PathBuf {
+            name.split('/')
+                .fold(self.root.clone(), |path, part| path.join(part))
+        }
+
+        fn layout(&self, include: &[&str], exclude: &[&str]) -> (Layout, Flags) {
+            let own = |names: &[&str]| names.iter().map(ToString::to_string).collect::<Vec<_>>();
+            let entry_dir = canonicalize_for_bundler(&self.path("src"));
+            let layout = plan(&entry_dir, &self.root, &own(include), &own(exclude)).unwrap();
+            let flags = Flags {
+                included: layout.assets.iter().map(|it| it.source.clone()).collect(),
+                excludes: Excludes::parse(&self.root, &own(exclude)).unwrap(),
+            };
+            (layout, flags)
+        }
+
+        fn found(&self, modules: &[&str], flags: &Flags) -> Found {
+            let modules: Vec<_> = modules.iter().map(|name| self.path(name)).collect();
+            find(&Program {
+                entry: &self.path("src/main.mjs"),
+                modules: &modules.iter().map(|path| path.to_str().unwrap()).collect(),
+                runtime_dir: None,
+                tsconfig: None,
+                flags,
+                names: None,
+            })
+        }
+
+        /// What the build says of a program with this source and these flags.
+        fn says(&self, source: &str, include: &[&str], exclude: &[&str]) -> String {
+            // `__dirname` is a name only a CommonJS module has.
+            let module = match source.contains("__dirname") || source.contains("__filename") {
+                true => "src/other.cjs",
+                false => "src/main.mjs",
+            };
+            self.write(module, source);
+            let (_, flags) = self.layout(include, exclude);
+            let shown = |path: &Path| slash_path(&pathdiff::diff_paths(path, &self.root).unwrap());
+            let found = self.found(&[module], &flags);
+            found.notes(&flags, &shown).join("\n")
+        }
+    }
+
+    const KEY: &str = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7";
 
     #[test]
     fn a_file_found_by_a_computed_name_is_shown_where_it_is_asked_for() {
-        let project = tempfile::tempdir().unwrap();
-        let root = normalize(project.path());
-        std::fs::create_dir_all(root.join("src")).unwrap();
-        std::fs::create_dir_all(root.join("views")).unwrap();
+        let project = Project::new(&[("src/a.txt", "")]);
         for (source, shown) in [
-            // As Nitro writes it.
+            // As Nitro writes it, with a list that isn't in the module.
             (
                 "const dir = dirname(fileURLToPath(globalThis._importMeta_.url));\n\
                  const read = (id) => readFile(resolve(dir, assets[id].path));",
-                Some((2, "resolve(dir, assets[id].path)", "src")),
+                Some((2, "resolve(dir, assets[id].path)")),
             ),
             // As Astro's Node adapter does: up from the module to a folder it knows.
             (
                 "let at = path.dirname(import.meta.url);\n\
                  while (!at.endsWith(name)) at = path.dirname(at);\n\
                  const entry = at + '/entry.mjs';\n\
-                 const client = new URL(slash(options.client), entry);",
-                Some((4, "new URL(slash(options.client), entry)", "src")),
-            ),
-            (
-                "const views = path.join(import.meta.dirname, '..', 'views');\n\
-                 readFile(path.join(views, name));",
-                Some((2, "path.join(views, name)", "views")),
-            ),
-            (
-                "readFile(`${__dirname}/../views/page-${name}.html`)",
-                Some((1, "`${__dirname}/../views/page-${name}.html`", "views")),
-            ),
-            (
-                "readFile(new URL(`../views/${name}`, import.meta.url))",
-                Some((1, "new URL(`../views/${name}`, import.meta.url)", "views")),
+                 const client = new URL(slash(options.client), entry); use(client)",
+                Some((4, "new URL(slash(options.client), entry)")),
             ),
             (
                 "readFile(__dirname + '/' + name)",
-                Some((1, "__dirname + '/' + name", "src")),
+                Some((1, "__dirname + '/' + name")),
             ),
             (
-                "let file = 'a.txt'; if (x) file = x; readFile(join(__dirname, file))",
-                Some((1, "join(__dirname, file)", "src")),
+                "let file = 'b.txt'; if (x) file = x; readFile(join(__dirname, file))",
+                Some((1, "join(__dirname, file)")),
             ),
-            // The whole name is there to read.
+            // The whole name is there to read, and nothing in the folder has it.
             (
-                "const N = 'a.txt'; readFile(join(__dirname, '..', N))",
+                "const N = 'b.txt'; readFile(join(__dirname, '..', N))",
                 None,
             ),
             // Made when the program runs.
             ("writeFile(join(__dirname, 'cache', name))", None),
+            ("writeFile(join(__dirname, name))", None),
+            ("readFile(join(__dirname, `made-${name}`))", None),
             // Not from the module's own folder.
             ("readFile(join(process.cwd(), name))", None),
             ("(__dirname) => join(__dirname, name)", None),
@@ -188,14 +465,592 @@ mod tests {
             ("log(__filename + name)", None),
             ("seen[new URL(id, import.meta.url).href]", None),
         ] {
-            let commonjs = source.contains("__dirname") || source.contains("__filename");
-            let module = if commonjs { "main.cjs" } else { "main.mjs" };
-            let found = search(&root.join("src").join(module), source);
-            let found = found
-                .as_ref()
-                .map(|it| (it.line, it.code.as_str(), it.folder.clone()));
-            let shown = shown.map(|(line, code, folder)| (line, code, root.join(folder)));
-            assert_eq!(found, shown, "{source}");
+            let module = match source.contains("__") {
+                true => "src/other.cjs",
+                false => "src/main.mjs",
+            };
+            let expected = shown.map_or(String::new(), |(line, code)| {
+                format!(
+                    "note: {module}:{line} finds a file from its own folder, by a name only known when it runs:\n    \
+                     {code}\n  \
+                     Files found that way aren't in the program. To add them: --include <path>"
+                )
+            });
+            assert_eq!(project.says(source, &[], &[]), expected, "{source}");
         }
+    }
+
+    #[test]
+    fn a_file_or_folder_the_source_names_ships_and_is_listed() {
+        let project = Project::new(&[
+            ("config/plain.json", "{}"),
+            ("config/service.yaml", "a: 1"),
+            ("jobs/mail.js", "require('./missing')"),
+            ("jobs/pad.js", "require('node:fs')"),
+            ("jobs/notes.md", ""),
+            ("public/.DS_Store", "x"),
+            ("public/.htaccess", "x"),
+            ("public/app.log", "x"),
+            ("public/index.html", "<p>"),
+            ("public/js/a.js", "0"),
+            ("public/node_modules/x/index.js", "0"),
+            ("src/words.txt", "a b"),
+            ("src/text/one.txt", "1"),
+        ]);
+        let listed = |lines: &str| format!("note: shipping {lines}");
+        for (source, expected) in [
+            (
+                "readFileSync(join(import.meta.dirname, 'words.txt'))",
+                "1 file the program names by path, 3 B:\n  src/words.txt  3 B",
+            ),
+            (
+                "const at = path.join(here, 'text'); var here = dirname(fileURLToPath(import.meta.url));\n\
+                 readdirSync(at); readFileSync(`${at}/one.txt`)",
+                "1 file the program names by path, 1 B:\n  src/text/  1 file, 1 B",
+            ),
+            (
+                "readdirSync(new URL('./text/', import.meta.url))",
+                "1 file the program names by path, 1 B:\n  src/text/  1 file, 1 B",
+            ),
+            (
+                "readFileSync(join(__dirname, '../config', `${name}.json`))",
+                "1 file the program names by path, 2 B:\n  config/*.json  1 file, 2 B",
+            ),
+            (
+                "const files = { a: { path: '../config/plain.json' }, b: { path: './words.txt' } };\n\
+                 readFileSync(resolve(__dirname, files[id].path))",
+                "2 files the program names by path, 5 B:\n  config/plain.json  2 B\n  src/words.txt  3 B",
+            ),
+            (
+                "const load = () => { const at = files.words; readFileSync(resolve(__dirname, at)) };\n\
+                 const files = { words: 'words.txt' };",
+                "1 file the program names by path, 3 B:\n  src/words.txt  3 B",
+            ),
+            (
+                "console.log(JSON.stringify(parse(readFileSync(join(__dirname, 'words.txt')))))",
+                "1 file the program names by path, 3 B:\n  src/words.txt  3 B",
+            ),
+            (
+                "require(join(__dirname, '../jobs/pad'))",
+                "1 file the program names by path, 18 B:\n  jobs/pad.js  18 B",
+            ),
+            (
+                "module.exports = { views: join(__dirname, '../config') }",
+                "2 files the program names by path, 6 B:\n  config/  2 files, 6 B",
+            ),
+            (
+                "serve(join(__dirname, '../public'))",
+                "2 files the program names by path, 4 B:\n  public/  2 files, 4 B\n  \
+                 left out: public/.htaccess, public/app.log, public/node_modules/ (--include ships one)",
+            ),
+            (
+                "fork(join(__dirname, '../jobs', name + '.js'))",
+                "2 files the program names by path, 38 B:\n  jobs/*.js  2 files, 38 B\n\
+                 note: the program can read these files but not run them, because they import \
+                 modules that are not beside them: jobs/mail.js",
+            ),
+        ] {
+            assert_eq!(project.says(source, &[], &[]), listed(expected), "{source}");
+        }
+
+        // A list of more names than the source can be followed through one by one.
+        let many: Vec<_> = (0..20)
+            .map(|n| format!("k{n}: {{ path: '../public/{n}' }}"))
+            .collect();
+        let source = format!(
+            "const files = {{ {} }}; readFileSync(resolve(__dirname, files[id].path))",
+            many.join(", ")
+        );
+        assert!(
+            project
+                .says(&source, &[], &[])
+                .contains("\n  public/  2 files, 4 B\n")
+        );
+
+        // A flag wins over all of it, and what one ships isn't listed again.
+        let serve = "serve(join(__dirname, '../public'))";
+        assert_eq!(
+            project.says(serve, &["public/app.log"], &["public/js"]),
+            listed(
+                "1 file the program names by path, 3 B:\n  public/  1 file, 3 B\n  \
+                 left out: public/.htaccess, public/node_modules/ (--include ships one)"
+            )
+        );
+        assert_eq!(project.says(serve, &["public"], &[]), "");
+        let words = "readFileSync(join(import.meta.dirname, 'words.txt'))";
+        assert_eq!(project.says(words, &["src/words.txt"], &[]), "");
+        assert_eq!(project.says(words, &[], &["src/words.txt"]), "");
+        assert_eq!(project.says(serve, &[], &["public"]), "");
+    }
+
+    #[test]
+    fn what_a_program_names_and_does_not_get_is_told_with_the_flag_that_ships_it() {
+        let project = Project::new(&[
+            ("alone.sqlite", "x"),
+            (
+                "accounts/billing.json",
+                &format!("-----BEGIN PRIVATE KEY-----\\n{KEY}\\n-----END"),
+            ),
+            ("certs/server.key", "k"),
+            ("certs/old/.env.local", "TOKEN=1"),
+            ("credentials/token/plain.txt", "x"),
+            ("secrets/plain/a.txt", "x"),
+            (
+                "mail/notes.txt",
+                &format!("-----BEGIN PGP PRIVATE KEY BLOCK-----\nVersion: 1\n\n{KEY}\n-----END"),
+            ),
+            ("mixed/plain.json", "{}"),
+            ("mixed/credentials.json", "{}"),
+            ("my data/.env", "TOKEN=1"),
+            ("pages/reset-password.html", "x"),
+            (
+                "pages/js/forge.js",
+                "'-----BEGIN PRIVATE KEY-----\\r\\n' + body + '\\r\\n-----END PRIVATE KEY-----'",
+            ),
+            ("state/app.db", "x"),
+            ("uploads/one.txt", "x"),
+            ("public/index.html", "x"),
+            ("public/up/one.txt", "x"),
+        ]);
+        let is_held = |name: &str, why: &str, all: &str| {
+            format!(
+                "note: {name} is named by the program but not in the executable, because {why}. \
+                 --include={name} ships {all}"
+            )
+        };
+        let secret = "it can hold a secret";
+        let has = "it has files that can hold a secret:";
+        let reads = |name: &str| format!("serve(join(__dirname, '../{name}'))");
+        for (source, expected) in [
+            (reads("alone.sqlite"), is_held("alone.sqlite", "it looks like this machine's own data", "it")),
+            (reads("state"), is_held("state", "it looks like this machine's own data", "all of it")),
+            (reads("certs/server.key"), is_held("certs/server.key", secret, "it")),
+            (reads("secrets/plain"), is_held("secrets/plain", secret, "all of it")),
+            (reads("credentials/token"), is_held("credentials/token", secret, "all of it")),
+            (
+                reads("certs"),
+                is_held("certs", &format!("{has} certs/old/.env.local, certs/server.key"), "all of it"),
+            ),
+            (reads("accounts"), is_held("accounts", &format!("{has} accounts/billing.json"), "all of it")),
+            (reads("mail"), is_held("mail", &format!("{has} mail/notes.txt"), "all of it")),
+            (reads("mail/notes.txt"), is_held("mail/notes.txt", secret, "it")),
+            (
+                "readFile(join(__dirname, '../mixed', n + '.json'))".to_string(),
+                is_held("mixed", &format!("{has} mixed/credentials.json"), "all of it"),
+            ),
+            (
+                "readFile(join(__dirname, '../mixed', `p${n}.json`))".to_string(),
+                "note: shipping 1 file the program names by path, 2 B:\n  mixed/p*.json  1 file, 2 B".to_string(),
+            ),
+            (
+                reads("pages"),
+                "note: shipping 2 files the program names by path, 75 B:\n  pages/  2 files, 75 B".to_string(),
+            ),
+            (
+                reads("my data"),
+                is_held("my data", &format!("{has} my data/.env"), "all of it")
+                    .replace("--include=my data", "\"--include=my data\""),
+            ),
+            // Written to, in this module or in another one.
+            (
+                "const up = join(__dirname, '../uploads'); mkdirSync(up); readdirSync(up)".to_string(),
+                is_held("uploads", "the program writes to it", "all of it"),
+            ),
+            (
+                "const f = join(__dirname, '../uploads/one.txt'); cpSync(x, f); readFileSync(f)".to_string(),
+                is_held("uploads/one.txt", "the program writes to it", "it"),
+            ),
+            (
+                "const Store = require('better-sqlite3'); new Store(join(__dirname, '../uploads/one.txt'));\n\
+                 stat(join(__dirname, '../uploads/one.txt'))".to_string(),
+                is_held("uploads/one.txt", "the program writes to it", "it"),
+            ),
+            (
+                "const f = join(__dirname, '../uploads/one.txt'); openSync(f, 'a'); readFileSync(f)".to_string(),
+                is_held("uploads/one.txt", "the program writes to it", "it"),
+            ),
+            (
+                "serve(join(__dirname, '../public')); rename(x, join(__dirname, '../public/up', name))".to_string(),
+                "note: shipping 1 file the program names by path, 1 B:\n  public/  1 file, 1 B\n  \
+                 left out: public/up/ (--include ships one)".to_string(),
+            ),
+            // Only written, printed or asked about, or not there.
+            (
+                "const f = join(__dirname, '../uploads/one.txt'); writeFileSync(f, x); console.log(f, relative(cwd, f))".to_string(),
+                String::new(),
+            ),
+            ("if (existsSync(join(__dirname, '../uploads'))) dev()".to_string(), String::new()),
+            (reads("missing"), String::new()),
+            (reads("src"), String::new()),
+        ] {
+            assert_eq!(project.says(&source, &[], &[]), expected, "{source}");
+        }
+
+        let certs = reads("certs");
+        assert_eq!(project.says(&certs, &["certs"], &[]), "");
+        assert_eq!(project.says(&certs, &[], &["certs"]), "");
+        assert_eq!(
+            project.says(&certs, &[], &["certs/server.key"]),
+            is_held("certs", &format!("{has} certs/old/.env.local"), "all of it")
+        );
+
+        for n in 0..1001 {
+            project.write(&format!("many/{n}.txt"), "");
+        }
+        std::fs::create_dir_all(project.path("big")).unwrap();
+        let big = std::fs::File::create(project.path("big/data.bin")).unwrap();
+        big.set_len(21 << 20).unwrap();
+        for name in ["many", "big"] {
+            assert_eq!(
+                project.says(&reads(name), &[], &[]),
+                is_held(name, "the folder is too big to ship unasked", "all of it")
+            );
+        }
+    }
+
+    /// The bundle places a file that a URL names, unless it can hold a secret.
+    #[test]
+    fn a_secret_named_by_a_url_is_held_too() {
+        let project = Project::new(&[
+            ("keys/deploy.key", "k"),
+            (
+                "keys/plain.txt",
+                &format!("-----BEGIN PRIVATE KEY-----\n{KEY}\n-----END"),
+            ),
+            ("secrets/work.js", ""),
+            ("state/app.db", "x"),
+            ("uploads/one.txt", "x"),
+        ]);
+        let url = |name: &str| format!("new URL('../{name}', import.meta.url)");
+        for name in ["keys/deploy.key", "keys/plain.txt"] {
+            let source = format!("readFileSync({})", url(name));
+            let held = format!(
+                "note: {name} is named by the program but not in the executable, because it can \
+                 hold a secret. --include={name} ships it"
+            );
+            assert_eq!(project.says(&source, &[], &[]), held);
+            assert_eq!(project.says(&source, &[name], &[]), "");
+            assert_eq!(project.says(&source, &[], &[name]), "");
+        }
+        for source in [
+            format!("readFileSync({})", url("state/app.db")),
+            format!(
+                "const f = {}; writeFileSync(f, x); readFileSync(f)",
+                url("uploads/one.txt")
+            ),
+            format!("new Worker({}, options)", url("secrets/work.js")),
+        ] {
+            assert_eq!(project.says(&source, &[], &[]), "", "{source}");
+        }
+    }
+
+    /// The list of the CAs that a client trusts is a `.pem`, and so is a server's key.
+    #[test]
+    fn a_pem_file_goes_by_what_is_in_it() {
+        let block = |label: &str| {
+            format!("Added in 2024\n-----BEGIN {label}-----\n{KEY}\n-----END {label}-----\n")
+        };
+        let project = Project::new(&[]);
+        let one = "readFile(join(__dirname, '../ca/all.pem'))";
+        let folder = "serve(join(__dirname, '../ca'))";
+        let cut = "-----BEGIN CERTIFICATE-----\nMIIB";
+        for (text, ships) in [
+            (block("CERTIFICATE") + &block("CERTIFICATE"), true),
+            (block("PUBLIC KEY"), true),
+            (block("CERTIFICATE") + &block("PRIVATE KEY"), false),
+            (
+                block("CERTIFICATE") + &block("ENCRYPTED PRIVATE KEY"),
+                false,
+            ),
+            (block("CERTIFICATE") + "-----BEGIN RSA PRIVATE KEY", false),
+            (block("CERTIFICATE") + "BEGIN PRIVATE KEY", false),
+            (block("OPENSSH PRIVATE KEY"), false),
+            (block("SSL SESSION PARAMETERS"), false),
+            (block("CERTIFICATE") + cut, false),
+            (KEY.to_string(), false),
+            (String::new(), false),
+        ] {
+            project.write("ca/all.pem", &text);
+            for source in [one, folder] {
+                let said = project.says(source, &[], &[]);
+                assert_eq!(
+                    said.starts_with("note: shipping 1 file "),
+                    ships,
+                    "{text}: {said}"
+                );
+                assert_eq!(said.contains("can hold a secret"), !ships, "{text}: {said}");
+            }
+        }
+    }
+
+    #[test]
+    fn nothing_outside_the_project_ships() {
+        let outside = Project::new(&[("text/a.txt", "x")]);
+        let project = Project::new(&[("public/index.html", "x")]);
+        let far = pathdiff::diff_paths(outside.path("text"), project.path("src")).unwrap();
+        let far = slash_path(&far);
+        let said = project.says(&format!("serve(join(__dirname, '{far}'))"), &[], &[]);
+        assert!(
+            said.contains("because it is outside the project."),
+            "{said}"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(outside.path("text"), project.path("link")).unwrap();
+            symlink(outside.path("text"), project.path("public/shared")).unwrap();
+            symlink(outside.path("text/a.txt"), project.path("public/a.txt")).unwrap();
+            symlink(
+                project.path("public/index.html"),
+                project.path("public/b.html"),
+            )
+            .unwrap();
+            let said = project.says("serve(join(__dirname, '../link'))", &[], &[]);
+            assert!(
+                said.contains("because it is outside the project."),
+                "{said}"
+            );
+            assert_eq!(
+                project.says("serve(join(__dirname, '../public'))", &[], &[]),
+                "note: shipping 2 files the program names by path, 2 B:\n  public/  2 files, 2 B\n  \
+                 left out: public/a.txt, public/shared (--include ships one)"
+            );
+            // The name a link leads to counts as the file's own.
+            project.write("deploy.key", "k");
+            symlink(project.path("deploy.key"), project.path("public/c.txt")).unwrap();
+            let said = project.says("serve(join(__dirname, '../public'))", &[], &[]);
+            assert!(said.contains("can hold a secret: public/c.txt."), "{said}");
+        }
+    }
+
+    /// What a framework builds is a package of its own, in the project's.
+    #[test]
+    fn a_built_server_in_a_package_of_its_own_gets_the_files_beside_it() {
+        let project = Project::new(&[
+            ("src/package.json", r#"{"name":"built"}"#),
+            ("public/index.html", "x"),
+        ]);
+        let said = project.says("serve(join(__dirname, '../public'))", &[], &[]);
+        assert!(said.starts_with("note: shipping 1 file "), "{said}");
+        // Another repository around it is another project.
+        project.write("src/.git/HEAD", "x");
+        let said = project.says("serve(join(__dirname, '../public'))", &[], &[]);
+        assert!(said.contains("it is outside the project."), "{said}");
+    }
+
+    /// Windows can't hold these, so this system has to.
+    #[cfg(unix)]
+    #[test]
+    fn a_name_the_target_does_not_allow_is_left_out() {
+        let project = Project::new(&[
+            ("public/a.txt", "x"),
+            ("public/aux.txt", "x"),
+            (
+                "src/main.mjs",
+                "serve(join(import.meta.dirname, '../public'))",
+            ),
+        ]);
+        let module = project.path("src/main.mjs");
+        let files = |names| {
+            let found = find(&Program {
+                entry: &module,
+                modules: &BTreeSet::from([module.to_str().unwrap()]),
+                runtime_dir: None,
+                tsconfig: None,
+                flags: &Flags::default(),
+                names,
+            });
+            found.files().len()
+        };
+        assert_eq!(files(Some(NameRules::Windows)), 1);
+        assert_eq!(files(None), 2);
+    }
+
+    /// Beside the entry and in the project's root folder is where people keep settings.
+    #[test]
+    fn a_file_a_program_can_do_without_is_left_to_whoever_runs_it() {
+        let project = Project::new(&[
+            ("config.json", "{}"),
+            ("src/config.json", "{}"),
+            ("src/deep/config.json", "{}"),
+        ]);
+        let f = "const f = join(__dirname, 'config.json');";
+        for (source, optional) in [
+            (format!("{f} readFileSync(f)"), false),
+            (format!("{f} if (existsSync(f)) readFileSync(f)"), true),
+            (
+                format!("{f} const c = fs.existsSync(f) ? readFileSync(f) : {{}}"),
+                true,
+            ),
+            (format!("{f} existsSync(f) && readFileSync(f)"), true),
+            (
+                format!("{f} if (!existsSync(f)) return {{}}; readFileSync(f)"),
+                true,
+            ),
+            (
+                format!("{f} async () => {{ if (await exists(f)) await readFile(f) }}"),
+                true,
+            ),
+            (
+                format!("{f} try {{ readFileSync(f) }} catch {{ console.warn('no', f) }}"),
+                true,
+            ),
+            (
+                format!(
+                    "{f} try {{ readFileSync(f) }} catch (e) {{ if (e.code !== 'ENOENT') throw e; }}"
+                ),
+                true,
+            ),
+            (
+                format!(
+                    "{f} try {{ readFileSync(f) }} catch (e) {{ if (e.code === 'ENOENT') return {{}}; throw e; }}"
+                ),
+                true,
+            ),
+            (
+                format!(
+                    "{f} try {{ require(f) }} catch (e) {{ if (e.code !== 'MODULE_NOT_FOUND') throw e; }}"
+                ),
+                true,
+            ),
+            (
+                format!(
+                    "{f} async () => {{ await readFile(f).then(JSON.parse).catch(() => null) }}"
+                ),
+                true,
+            ),
+            (
+                format!(
+                    "{f} readFile(f).catch(function (e) {{ if (e.code === 'ENOENT') return ''; throw e }})"
+                ),
+                true,
+            ),
+            // The program needs it, or what it does without it can't be told.
+            (
+                format!(
+                    "{f} try {{ readFileSync(f) }} catch (e) {{ if (e.code === 'ENOENT') process.exit(1); }}"
+                ),
+                false,
+            ),
+            (
+                format!(
+                    "{f} try {{ readFileSync(f) }} catch (e) {{ if (e.code !== 'EACCES') throw e; }}"
+                ),
+                false,
+            ),
+            (
+                format!(
+                    "{f} try {{ require(f) }} catch (e) {{ if (e.code !== 'ENOENT') throw e; }}"
+                ),
+                false,
+            ),
+            (format!("{f} readFile(f).catch(() => setup())"), false),
+            (format!("{f} readFile(f).catch(fail)"), false),
+            (format!("{f} readFile(f).then(() => null)"), false),
+            (
+                format!(
+                    "{f} if (!existsSync(f)) {{ console.error('no'); process.exit(1) }} readFileSync(f)"
+                ),
+                false,
+            ),
+            (
+                format!("{f} if (!existsSync(f)) throw 1; readFileSync(f)"),
+                false,
+            ),
+            (
+                format!("{f} if (existsSync(f)) readFileSync(f); else fail()"),
+                false,
+            ),
+            (
+                format!("{f} if (!existsSync(f)) console.warn('no'); readFileSync(f)"),
+                false,
+            ),
+            (
+                format!("{f} try {{ readFileSync(f) }} catch (e) {{ throw e }}"),
+                false,
+            ),
+            (
+                format!("{f} try {{ readFileSync(f) }} catch {{ return setup() }}"),
+                false,
+            ),
+            (
+                format!("{f} try {{ readFileSync(f) }} catch {{ return Promise.reject() }}"),
+                false,
+            ),
+            (
+                format!("{f} try {{ readFileSync(f) }} finally {{ }}"),
+                false,
+            ),
+            (
+                format!("{f} try {{ on(() => readFileSync(f)) }} catch {{ }}"),
+                false,
+            ),
+            (format!("{f} if (existsSync(other)) readFileSync(f)"), false),
+            // Read plainly somewhere else.
+            (
+                format!("{f} if (existsSync(f)) readFileSync(f); readFileSync(f)"),
+                false,
+            ),
+        ] {
+            let said = project.says(&source, &[], &[]);
+            let expected = match optional {
+                true => {
+                    "note: src/config.json is read when it is there, and isn't in the program. \
+                     --include=src/config.json ships it. To read one beside the executable, use \
+                     dirname(process.execPath)"
+                }
+                false => {
+                    "note: shipping 1 file the program names by path, 2 B:\n  src/config.json  2 B"
+                }
+            };
+            assert_eq!(said, expected, "{source}");
+        }
+        for (file, optional) in [
+            ("../config.json", true),
+            ("../package.json", false),
+            ("deep/config.json", false),
+        ] {
+            let source = format!(
+                "import.meta.url; const f = join(import.meta.dirname, '{file}');\n\
+                 try {{ readFileSync(f) }} catch {{ }}"
+            );
+            let said = project.says(&source, &[], &[]);
+            assert_eq!(
+                said.contains("is read when it is there"),
+                optional,
+                "{file}: {said}"
+            );
+        }
+    }
+
+    /// The program finds each file by the way it writes, so that is where they go.
+    #[test]
+    fn a_named_file_keeps_its_place_from_the_module() {
+        let project = Project::new(&[("public/a.txt", ""), ("logo.png", "")]);
+        project.write(
+            "src/main.mjs",
+            "serve(join(import.meta.dirname, '../public'))",
+        );
+        let rels = |include: &[&str]| {
+            let (layout, flags) = project.layout(include, &[]);
+            let files: Vec<_> = project
+                .found(&["src/main.mjs"], &flags)
+                .files()
+                .into_iter()
+                .collect();
+            let entry_dir = canonicalize_for_bundler(&project.path("src"));
+            let layout = layout.with(&entry_dir, &files).unwrap();
+            let rels = layout
+                .assets
+                .into_iter()
+                .map(|it| it.rel)
+                .collect::<Vec<_>>();
+            (layout.entry_prefix, rels.join(" "))
+        };
+        assert_eq!(rels(&[]), ("src".to_string(), "public/a.txt".to_string()));
+        assert_eq!(
+            rels(&["logo.png"]),
+            ("src".to_string(), "logo.png public/a.txt".to_string())
+        );
     }
 }

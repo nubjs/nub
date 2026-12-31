@@ -257,18 +257,32 @@ Extracted addons use mode `644`; `dlopen` needs read access, not the executable 
 
 A launcher that embeds a Node stores it under `compile-node/<version>-<hash>`, keyed by content. Matching compiled binaries can share that extraction, and such an artifact can adopt a matching Node from Nub's ordinary store. The app files use their own payload-keyed extraction with a completion marker.
 
-The extracted app mirrors the source tree, rooted at the deepest directory holding the entry and every `--include`d path. A bundled module under that root that reads `__dirname` or `import.meta.dirname` gets the directory it had in the source, whenever the payload carries a file beside the chunks: an `--include`, an imported asset, or an unbundled package. A directory that holds only code is named in the manifest and created empty, because a path like `__dirname + "/../data"` resolves only through a directory that exists. A payload with no such file gives every module the entry's directory instead, which lets it run without being extracted. A dependency bundled into the entry's own chunk always gets the entry's directory.
-
-A program can find a file from its own folder by a name it computes, such as `` readFile(join(import.meta.dirname, "pages", `${name}.html`)) ``. The build can't tell which files those are, so it ships none of them and prints one note with the first place that does it. The note is limited to what can be missing:
-
-- The path starts from the module's own location, and a value follows the fixed part of it.
-- The folder that the fixed part leads to exists on the build machine.
-- The code is the program's own. A dependency that reads its files this way ships unbundled, with the files.
-- The command has no `--include`.
-
-[[crates/nub-cli/src/compile/own_folder.rs#Scan]] follows the module's location through its variables.
+The extracted app mirrors the source tree, rooted at the deepest directory holding the entry and every file that ships with it. A bundled module under that root that reads `__dirname`, `import.meta.dirname` or `import.meta.url` gets the place it had in the source, whenever the payload carries a file beside the chunks: an `--include`, a file the program names, an imported asset, or an unbundled package. A directory that holds only code is named in the manifest and created empty, because a path like `__dirname + "/../data"` resolves only through a directory that exists. A payload with no such file gives every module the entry's directory instead, which lets it run without being extracted. A dependency bundled into the entry's own chunk always gets the entry's directory.
 
 A single-executable artifact extracts nothing, and still writes Node's compile cache — exactly as `node app.js` does.
+
+## Files a program names by path
+
+A file or folder that the program's own code names by a path from its folder ships without a flag, and the build lists what it took with the sizes.
+
+```js
+readFile(join(import.meta.dirname, "words.txt"));               // the file
+serve(join(import.meta.dirname, "..", "public"));               // the folder
+readFile(join(import.meta.dirname, "pages", `${name}.html`));   // pages/*.html
+```
+
+[[crates/nub-cli/src/compile/own_uses.rs#uses]] follows the module's location through its variables to the call that uses the path. A program that would run from memory is extracted when it ships files this way, since the files have to be on disk.
+
+Nobody asked for these files, so [[crates/nub-cli/src/compile/own_shipment.rs#Rules]] holds back what may not belong in a program. Each case prints a note with the `--include` that ships it:
+
+- A folder with a file in it that can hold a secret stays out whole, because the next file in it can hold one under an ordinary name. A secret in a file with an ordinary name isn't recognized, which is what the printed list is for. A `.pem` goes by its content, since the list of the CAs a client trusts is one too: it is a secret unless it is PEM text with only certificates and public keys. This rule, and no other of these, also holds for a file named by `new URL("./x", import.meta.url)`, which the bundle embeds otherwise.
+- A database, a log or a dotfile is this machine's own data. A folder ships without them.
+- A path outside the project, directly or through a link. The project is the folder of the outermost `package.json` in the repository.
+- A folder of more than 1000 files or 20 MB is a dataset or a build output that the program happens to point at.
+- A path the program also writes to. The first start would otherwise bring back what a run changed.
+- A file beside the entry or in the project's root folder that the program can do without, because each read of it is in a `try` with a `catch`, has a `.catch()`, or is behind a check that it is there. A handler that looks at the error's code counts by what it does when the file is missing. That is mostly a user's settings. When the code doesn't show that the program can do without it, it ships, and so does `package.json`.
+
+`--include` and `--exclude` decide before any of these. A path that could lead to any file in a folder the program itself is in ships nothing: the build prints one note with the first place that has one, unless the command has an `--include`. A dependency that reads its own files ships unbundled, with the files: see [[design/compiled-executables]].
 
 ## When unpacked files are removed
 

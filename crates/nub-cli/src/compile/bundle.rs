@@ -70,11 +70,12 @@ use string_wizard::{Hires, MagicString, SourceMapOptions};
 
 use super::names::{ReservedNames, generated_base};
 use super::one_spelling::OneSpelling;
+use super::own_folder::Found;
 use super::program_path::{ProgramPath, Role, Roles};
 use super::unbundlable::Reason;
 use super::{
-    absent, known_imports, loaders, main_file, metafile, native, native_layout, own_folder,
-    own_path,
+    absent, assets, known_imports, loaders, main_file, metafile, native, native_layout, own_folder,
+    own_path, own_shipment,
 };
 use nub_core::compile::{NameRules, is_safe_relative_name_for};
 
@@ -149,9 +150,9 @@ pub struct BundleOptions {
     /// importer's path is known for every site and is the thing an author
     /// controls.
     pub allow_dynamic_import: Vec<String>,
-    /// Whether `--include` named anything, which answers the note about files found by a
-    /// computed name: see [`own_folder`].
-    pub names_files: bool,
+    /// What `--include` and `--exclude` settled of the files the program names itself: see
+    /// [`own_folder`].
+    pub flags: assets::Flags,
     /// Explicit tsconfig; `None` keeps Rolldown's auto-discovery.
     pub tsconfig: Option<PathBuf>,
     /// `EXT=TYPE` from `--loader`, applied over nub's defaults. See
@@ -283,17 +284,86 @@ pub struct ExternalImport {
 
 #[cfg(test)]
 pub fn bundle(entry_abs: &Path, opts: &BundleOptions) -> Result<BundleResult> {
-    bundle_inner(entry_abs, opts, None, &BTreeMap::new(), false)
+    let own = Found::default();
+    let run = Run::settled(&own);
+    bundle_inner(entry_abs, opts, None, &BTreeMap::new(), run)?.done()
 }
 
 /// Compile's artifact hook needs the original importer, whereas `nub build`
 /// deliberately leaves ordinary external specifiers in its output.
+///
+/// This is for a layout that holds every file it is going to.
 pub fn bundle_for_compile(
     entry_abs: &Path,
     opts: &BundleOptions,
     launch_root: &Path,
 ) -> Result<BundleResult> {
-    bundle_inner(entry_abs, opts, Some(launch_root), &BTreeMap::new(), false)
+    bundle_with_files(entry_abs, opts, launch_root, &Found::default())
+}
+
+/// [`bundle_for_compile`], when the layout has the files of `own` that ship.
+pub fn bundle_with_files(
+    entry_abs: &Path,
+    opts: &BundleOptions,
+    launch_root: &Path,
+    own: &Found,
+) -> Result<BundleResult> {
+    let moved = BTreeMap::new();
+    let run = Run::settled(own);
+    bundle_inner(entry_abs, opts, Some(launch_root), &moved, run)?.done()
+}
+
+/// [`bundle_for_compile`], unless the program names files that the layout doesn't hold.
+pub fn bundle_or_name_files(
+    entry_abs: &Path,
+    opts: &BundleOptions,
+    launch_root: &Path,
+) -> Result<Bundled> {
+    let run = Run {
+        ships_files: false,
+        own: None,
+    };
+    bundle_inner(entry_abs, opts, Some(launch_root), &BTreeMap::new(), run)
+}
+
+pub enum Bundled {
+    Done(Box<BundleResult>),
+    /// Files to add to the layout.
+    Names(Found),
+}
+
+impl Bundled {
+    fn done(self) -> Result<BundleResult> {
+        match self {
+            Self::Done(result) => Ok(*result),
+            Self::Names(_) => bail!("a settled bundle cannot ask for files"),
+        }
+    }
+}
+
+/// What earlier runs of [`bundle_once`] over the same entry established.
+#[derive(Debug, Clone, Copy)]
+struct Run<'a> {
+    /// Something ships beside the chunks.
+    ships_files: bool,
+    /// What the program finds from its own folder, when the layout holds it.
+    own: Option<&'a Found>,
+}
+
+impl<'a> Run<'a> {
+    fn settled(own: &'a Found) -> Self {
+        Self {
+            ships_files: false,
+            own: Some(own),
+        }
+    }
+
+    fn shipping_files(self) -> Self {
+        Self {
+            ships_files: true,
+            ..self
+        }
+    }
 }
 
 /// The preamble-only chunk a worker started on anything but a traced entry
@@ -333,7 +403,7 @@ pub fn bundle_worker_scope(opts: &BundleOptions) -> Result<Vec<u8>> {
         unbundled: Vec::new(),
         bundled: Vec::new(),
         allow_dynamic_import: Vec::new(),
-        names_files: false,
+        flags: Default::default(),
         tsconfig: None,
         loaders: Vec::new(),
         native_target: opts.native_target,
@@ -343,8 +413,8 @@ pub fn bundle_worker_scope(opts: &BundleOptions) -> Result<Vec<u8>> {
         target_node: opts.target_node,
         eager_startup: opts.eager_startup,
     };
-    let built = bundle_inner(&entry, &scope, Some(dir.path()), &BTreeMap::new(), false)
-        .context("bundling the worker scope")?;
+    let built =
+        bundle_for_compile(&entry, &scope, dir.path()).context("bundling the worker scope")?;
     match built.files.as_slice() {
         [chunk] if chunk.name == WORKER_SCOPE_CHUNK && built.assets.is_empty() => {
             Ok(chunk.bytes.clone())
@@ -412,12 +482,12 @@ fn bundle_inner(
     opts: &BundleOptions,
     launch_root: Option<&Path>,
     moved: &BTreeMap<PathBuf, Reason>,
-    ships_files: bool,
-) -> Result<BundleResult> {
+    run: Run<'_>,
+) -> Result<Bundled> {
     use known_imports::Scope;
     let build = |scope, why: Option<&anyhow::Error>| {
         let known = known_imports_plugin(entry_abs, opts, scope, why);
-        let built = bundle_once(entry_abs, opts, launch_root, moved, ships_files, &known);
+        let built = bundle_once(entry_abs, opts, launch_root, moved, run, &known);
         (built, known)
     };
     // See `known_imports`: what it follows beyond the refused forms builds as written.
@@ -461,9 +531,9 @@ fn bundle_once(
     opts: &BundleOptions,
     launch_root: Option<&Path>,
     moved: &BTreeMap<PathBuf, Reason>,
-    ships_files: bool,
+    run: Run<'_>,
     known: &Arc<known_imports::KnownImports>,
-) -> Result<BundleResult> {
+) -> Result<Bundled> {
     let cwd = entry_abs
         .parent()
         .map(Path::to_path_buf)
@@ -661,7 +731,7 @@ fn bundle_once(
         });
     let mirror = opts
         .module_mirror
-        .for_run(&prelude.runtime_dir, &new_urls, ships_files);
+        .for_run(&prelude.runtime_dir, &new_urls, run.ships_files);
     // `CjsPathGlobals` runs LAST among the transforms that rewrite user source, so the
     // scanners ahead of it see the module as its author wrote it. `NativeAddons` is
     // pushed after it but cannot disturb that: its transform is gated on the source
@@ -781,7 +851,14 @@ fn bundle_once(
     // pays for it; every other one finds nothing to move.
     let again = |mut more: BTreeMap<PathBuf, Reason>| {
         more.extend(moved.clone());
-        bundle_once(entry_abs, opts, launch_root, &more, true, known)
+        bundle_once(
+            entry_abs,
+            opts,
+            launch_root,
+            &more,
+            run.shipping_files(),
+            known,
+        )
     };
     let placed = match early.and_then(|plugin| plugin.take()) {
         Some(native::Found::Move(more)) => return again(more),
@@ -1011,6 +1088,25 @@ fn bundle_once(
     // the one worth depending on.
     retain_referenced(&files, &mut assets);
 
+    let found;
+    let own = match run.own {
+        Some(own) => own,
+        None => {
+            found = own_folder::find(&own_folder::Program {
+                entry: &canonicalize_for_bundler(entry_abs),
+                modules: &emitted,
+                runtime_dir: runtime_dir.as_deref(),
+                tsconfig: opts.tsconfig.as_deref(),
+                flags: &opts.flags,
+                names: opts.module_mirror.rules,
+            });
+            if !found.files().is_empty() {
+                return Ok(Bundled::Names(found));
+            }
+            &found
+        }
+    };
+
     // Whether a module's own directory exists depends on whether anything ships
     // beside the chunks, and that is settled only here, after the modules were
     // written. So the bundle runs again when one of them asked for its directory.
@@ -1018,7 +1114,11 @@ fn bundle_once(
     let module_dirs = mirror.claimed();
     let ships = !assets.is_empty() || !planned_native.files.is_empty();
     if ships && !mirror.ships_files && !module_dirs.is_empty() {
-        return bundle_once(entry_abs, opts, launch_root, moved, true, known);
+        let run = Run {
+            ships_files: true,
+            own: Some(own),
+        };
+        return bundle_once(entry_abs, opts, launch_root, moved, run, known);
     }
     let module_dirs = if mirror.ships_files {
         module_dirs
@@ -1041,9 +1141,7 @@ fn bundle_once(
 
     absent::report(&left_out);
     known.report(&emitted, &opts.module_mirror.included);
-    if !opts.names_files {
-        own_folder::report(&emitted, &working_dir, runtime_dir.as_deref());
-    }
+    own.report(&opts.flags, &working_dir);
     if !deferred.is_empty() {
         warn_deferred_imports(&deferred);
     }
@@ -1132,7 +1230,7 @@ fn bundle_once(
         }
     }
 
-    Ok(BundleResult {
+    Ok(Bundled::Done(Box::new(BundleResult {
         entry,
         files,
         detached_maps,
@@ -1160,7 +1258,7 @@ fn bundle_once(
             Output::Asset(_) => false,
         }),
         metafile,
-    })
+    })))
 }
 
 /// Drop assets that no emitted chunk names.
@@ -4116,6 +4214,17 @@ pub(super) fn node_classifies_as_commonjs(path: &str, syntax: ModuleSyntax) -> b
     }
 }
 
+/// Whether Node or Nub gives a file what a CommonJS module has: `__dirname`, `require`.
+pub(super) fn loads_as_commonjs(
+    path: &Path,
+    program: &Program<'_>,
+    tsconfig: Option<&Path>,
+) -> bool {
+    let path = path.to_string_lossy();
+    node_classifies_as_commonjs(&path, ModuleSyntax::of(program))
+        || emits_commonjs(&path, program, tsconfig)
+}
+
 /// Whether TypeScript compiles a file's `import` and `export` to CommonJS, which is how
 /// `nub <file>` runs it (`moduleFormatWithInfo` in `transform-core.mjs`): a `.cts` file,
 /// and a `.ts` or `.tsx` file whose tsconfig says `"module": "commonjs"`, outside a
@@ -4375,6 +4484,12 @@ impl NewUrlAssets {
         Ok(entry)
     }
 
+    /// Whether `id` is one of the program's own modules.
+    fn is_own(&self, id: &str) -> bool {
+        absent::owning_package(id).is_none()
+            && !Path::new(clean_url(id)).starts_with(&self.prelude.runtime_dir)
+    }
+
     /// Whether `specifier` names a file or a worker that this build put beside the chunks.
     fn has(&self, specifier: &str) -> bool {
         specifier.strip_prefix("./").is_some_and(|name| {
@@ -4535,7 +4650,7 @@ impl NewUrlAssets {
 }
 
 /// Extensions Node and the bundler both read as JavaScript source.
-fn is_module_extension(path: &Path) -> bool {
+pub(super) fn is_module_extension(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
         matches!(
             e.to_ascii_lowercase().as_str(),
@@ -4608,7 +4723,13 @@ impl Plugin for NewUrlAssets {
             NewUrlScan::default()
         };
         self.note_worker_refusals(scan.worker_refusals);
-        let edits = scan.edits;
+        let mut edits = scan.edits;
+        // One that can hold a secret only ships when a flag says so, and then to where the
+        // module finds it: see [`own_folder`].
+        let is_secret = |source: &Path| {
+            self.is_own(args.id) && own_shipment::is_secret(Path::new(clean_url(args.id)), source)
+        };
+        edits.retain(|edit| edit.worker || !is_secret(&edit.source));
         // Cloned only when there is an edit to make — this hook runs on every
         // module in the graph, and almost none of them have one.
         let source = (!edits.is_empty()).then(|| args.code.to_string());
@@ -7971,7 +8092,7 @@ mod tests {
             unbundled: Vec::new(),
             bundled: Vec::new(),
             allow_dynamic_import: Vec::new(),
-            names_files: false,
+            flags: Default::default(),
             tsconfig: None,
             loaders: Vec::new(),
             native_target: None,
@@ -13026,6 +13147,42 @@ console.log('ESM_ENTRY_MARK', path.sep);
             code.contains("import.meta.url"),
             "the base must stay module-relative, not cwd-relative, got:\n{code}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Only one of the program's own: what a package publishes is no secret of this machine.
+    #[test]
+    fn a_new_url_of_a_secret_ships_nothing_and_names_the_file_where_it_is() {
+        let dir = fixture_dir("newurl-secret");
+        let write = |name: &str, text: &str| {
+            let path = dir.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write("deploy.key", "k");
+        let certificate = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n";
+        write("ca.pem", certificate);
+        write(
+            "node_modules/dep/index.mjs",
+            "globalThis.D = new URL('./test.key', import.meta.url);",
+        );
+        write("node_modules/dep/test.key", "k");
+        write(
+            "node_modules/dep/package.json",
+            r#"{"name":"dep","exports":"./index.mjs"}"#,
+        );
+        write(
+            "entry.mjs",
+            "import 'dep';\n\
+             globalThis.A = new URL('./deploy.key', import.meta.url);\n\
+             globalThis.B = new URL('./ca.pem', import.meta.url);\n",
+        );
+        let mut o = opts();
+        o.minify = false;
+        let res = bundle(&dir.join("entry.mjs"), &o).unwrap();
+        let bytes: BTreeSet<_> = res.assets.iter().map(|it| it.bytes.len()).collect();
+        assert_eq!(bytes, BTreeSet::from([1, certificate.len()]));
+        assert!(emitted_entry_code(&res).contains("./deploy.key"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

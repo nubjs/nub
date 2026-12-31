@@ -206,7 +206,13 @@ fn looks(package: &Path, module: &Path, source: &str) -> Option<Looks> {
     makers.visit_program(&parsed.program);
     let mut calls = Calls {
         makers: &makers,
-        names: Names::read(&parsed.program, module, semantic.scoping(), makers.commonjs),
+        names: Names::read(
+            &parsed.program,
+            module,
+            semantic.scoping(),
+            makers.commonjs,
+            false,
+        ),
         module,
         package,
         trying: 0,
