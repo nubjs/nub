@@ -62,14 +62,14 @@ use super::absent::{owning_package, package_of};
 use super::as_written;
 use super::assets::{Flags, normalize};
 use super::bundle::{
-    argument_is_one_static_string, dynamic_import_allowed, is_module_extension,
-    is_package_specifier, loads_as_commonjs, slash_path, static_specifier,
+    argument_is_one_static_string, canonicalize_for_bundler, dynamic_import_allowed,
+    is_module_extension, is_package_specifier, loads_as_commonjs, slash_path, static_specifier,
 };
 use super::own_folder::Tops;
 use super::own_links::Links;
 use super::own_path::{Around, Names as Paths};
 use super::own_programs::{fails_in_a_bundle, run_as_files};
-use super::own_shipment::is_secret;
+use super::own_shipment::{List, is_secret};
 use super::own_uses::{How, uses};
 use super::parsed::Parsed;
 use super::scope;
@@ -96,6 +96,15 @@ pub struct Left {
     package: Option<String>,
     /// The name starts from the module's folder on disk, so the files ship.
     placed: bool,
+}
+
+/// The files that a name with a value in it stands for.
+#[derive(Debug)]
+pub struct Computed {
+    folder: PathBuf,
+    /// What the names in the folder look like, as in `*.js`.
+    names: String,
+    files: Vec<PathBuf>,
 }
 
 /// What a `require` binding made by `createRequire` is renamed to, so that the plain
@@ -133,9 +142,51 @@ pub struct KnownImports {
     pub placed: Mutex<BTreeMap<PathBuf, BTreeSet<PathBuf>>>,
     /// Per module of the program's own source.
     pub left: Mutex<BTreeMap<String, Vec<Left>>>,
+    /// For each module of the program's own source, the files that its computed names bring
+    /// into the bundle.
+    pub computed: Mutex<BTreeMap<String, Vec<Computed>>>,
 }
 
 impl KnownImports {
+    /// Name the files that are in the program because a computed name can lead to them, as
+    /// [`super::own_folder`] does with those that ship. Whoever wrote the name didn't ask for
+    /// each of them. `named` are the files that the build has told of, `shipped` as in
+    /// [`Self::report`].
+    pub fn list(&self, shipped: &BTreeSet<&str>, named: &BTreeSet<PathBuf>) {
+        let Ok(computed) = self.computed.lock() else {
+            return;
+        };
+        let is_new = |file: &&PathBuf| {
+            let id = canonicalize_for_bundler(file);
+            id.to_str().is_some_and(|id| shipped.contains(id))
+                && !named.contains(*file)
+                && !self.flags.include(file)
+        };
+        let mut all: BTreeMap<_, BTreeSet<&PathBuf>> = BTreeMap::new();
+        let in_program = computed
+            .iter()
+            .filter(|(id, _)| shipped.contains(id.as_str()));
+        for it in in_program.flat_map(|(_, calls)| calls) {
+            let files = all.entry((&it.folder, &it.names)).or_default();
+            files.extend(it.files.iter().filter(is_new));
+        }
+        let mut list = List::default();
+        for ((folder, names), files) in all {
+            let folder = pathdiff::diff_paths(folder, &self.working_dir);
+            let folder = slash_path(&folder.unwrap_or_default());
+            let slash = if folder.is_empty() { "" } else { "/" };
+            list.add(&format!("{folder}{slash}{names}"), true, files);
+        }
+        let (count, size) = (list.count(), list.size());
+        let lines = list.lines();
+        if !lines.is_empty() {
+            super::note(&format!(
+                "note: bundling {count} that a computed name can load, {size}:\n  {}",
+                lines.join("\n  ")
+            ));
+        }
+    }
+
     /// Say which files the program will look for and not find. `shipped` is every module
     /// in the output, and `included` the files `--include` puts beside it.
     pub fn report(&self, shipped: &BTreeSet<&str>, included: &BTreeSet<PathBuf>) {
@@ -313,6 +364,12 @@ impl Plugin for KnownImports {
             && let Ok(mut all) = self.placed.lock()
         {
             all.insert(PathBuf::from(id), placed);
+        }
+        if own_source && let Ok(mut all) = self.computed.lock() {
+            let mut templates = found.templates;
+            templates.retain(|it| it.require.is_none() || scope != Scope::Refused);
+            let computed = templates.into_iter().flat_map(|it| it.reached.computed);
+            all.insert(args.id.to_string(), computed.collect());
         }
         if optional {
             let followed = if own_source {
@@ -624,6 +681,8 @@ struct Reached {
     /// The names are what a package's `exports` has under any condition, so each has to be
     /// resolved before it counts.
     candidates: bool,
+    /// The files of the program's own that a value in the name stands for.
+    computed: Vec<Computed>,
 }
 
 impl Pattern {
@@ -780,6 +839,7 @@ impl Pattern {
                     files: self.exported(package, &root, &manifest["exports"]),
                     endings: &[],
                     candidates: true,
+                    computed: Vec::new(),
                 });
             }
         }
@@ -792,11 +852,26 @@ impl Pattern {
     }
 
     fn reaches_any(&self, folder: PathBuf, files: Files) -> Option<Reached> {
+        let mut computed = Vec::new();
+        if self.package.is_none() && self.text.len() > 1 {
+            let names = self.text.join("*").split_off(self.folder().len() + 1);
+            let files = files.values();
+            let files = files.filter_map(|file| match file.is_dir() {
+                true => main_of(file).map(|main| normalize(&main)),
+                false => Some(normalize(file)),
+            });
+            computed.push(Computed {
+                folder: normalize(&folder),
+                names,
+                files: files.collect(),
+            });
+        }
         (!files.is_empty()).then_some(Reached {
             folder,
             files,
             endings: if self.bare { ENDINGS } else { &[] },
             candidates: false,
+            computed,
         })
     }
 
@@ -891,7 +966,7 @@ impl Pattern {
             let at = format!("{at}/{name}");
             if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
                 let is_named = self.bare && self.matches(&at);
-                if is_named && main_leads_to_code(&entry.path()) {
+                if is_named && main_of(&entry.path()).is_some() {
                     found.insert(at.clone(), entry.path());
                 }
                 if deep && self.reaches_subfolders() {
@@ -949,23 +1024,21 @@ fn files_under(dir: &Path, at: &str) -> Files {
     files
 }
 
-/// Whether `require` of this folder loads what `main` says in its `package.json`. The
-/// `index.js` it falls back to is among [`ENDINGS`].
-fn main_leads_to_code(folder: &Path) -> bool {
-    let main = nub_core::package_json::load::<serde_json::Value>(folder.join("package.json"))
-        .ok()
-        .and_then(|manifest| manifest["main"].as_str().map(|main| folder.join(main)));
-    main.is_some_and(|main| {
-        std::iter::once("")
-            .chain(ENDINGS.iter().copied())
-            .map(|ending| PathBuf::from(format!("{}{ending}", main.display())))
-            .any(|file| {
-                file.is_file()
-                    && file.extension().is_some_and(|extension| {
-                        SCRIPTS_AND_JSON.contains(&extension.to_str().unwrap_or_default())
-                    })
-            })
-    })
+/// The code that `require` of this folder loads for what `main` says in its `package.json`.
+/// The `index.js` it falls back to is among [`ENDINGS`].
+fn main_of(folder: &Path) -> Option<PathBuf> {
+    let manifest = folder.join("package.json");
+    let manifest = nub_core::package_json::load::<serde_json::Value>(manifest).ok()?;
+    let main = folder.join(manifest["main"].as_str()?);
+    std::iter::once("")
+        .chain(ENDINGS.iter().copied())
+        .map(|ending| PathBuf::from(format!("{}{ending}", main.display())))
+        .find(|file| {
+            file.is_file()
+                && file.extension().is_some_and(|extension| {
+                    SCRIPTS_AND_JSON.contains(&extension.to_str().unwrap_or_default())
+                })
+        })
 }
 
 /// The names a file answers to. A TypeScript source is imported by the name of the
@@ -2199,6 +2272,7 @@ impl Calls<'_, '_> {
         let (folder, mut reached) = all.next()?;
         for (_, more) in all {
             reached.files.extend(more.files);
+            reached.computed.extend(more.computed);
             if reached.endings.is_empty() {
                 reached.endings = more.endings;
             }

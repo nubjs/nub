@@ -6353,6 +6353,76 @@ fn a_compile_tells_which_modules_load_twice() {
     }
 }
 
+/// A password can sit in any file of a folder that a name is computed in, so the build tells
+/// what it takes. It has told of `plugins`, which ships as well, and the rest was asked for by
+/// name or is a package's.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compile_lists_the_files_that_a_computed_name_brings_in() {
+    let files = [
+        (
+            "src/index.js",
+            "const fs = require('fs');\nconst path = require('path');\n\
+             const env = process.env.STAGE_OF_TEST || 'dev';\n\
+             const fixed = (name) => require(path.join(__dirname, 'fixed', name));\n\
+             const plugins = path.join(__dirname, '../plugins');\n\
+             const { job, lang } = require(path.join(__dirname, '../config', env));\n\
+             const said = [require('./jobs/' + job), fixed('one'), fixed('two.js')];\n\
+             for (const file of fs.readdirSync(plugins)) said.push(require(path.join(plugins, file)));\n\
+             said.push(require('words/langs/' + lang));\n\
+             import(`./langs/${lang}.json`, { with: { type: 'json' } })\n  \
+             .then((it) => console.log(said.join(), it.default.hi));\n",
+        ),
+        (
+            "config/dev.js",
+            "module.exports = { job: 'pad/left', lang: 'de' };\n",
+        ),
+        ("config/local.js", "exports.password = 'hunter2';\n"),
+        ("src/jobs/pad/left.js", "module.exports = 'left';\n"),
+        ("src/jobs/pad/index.js", "module.exports = 'pad';\n"),
+        ("src/jobs/trim/package.json", r#"{"main":"lib/trim"}"#),
+        ("src/jobs/trim/lib/trim.js", "module.exports = 'trim';\n"),
+        ("src/langs/de.json", r#"{"hi":"hallo"}"#),
+        ("src/langs/en.json", r#"{"hi":"hello"}"#),
+        ("src/fixed/one.js", "module.exports = 1;\n"),
+        ("src/fixed/two.js", "module.exports = 2;\n"),
+        ("plugins/p.js", "module.exports = 'p';\n"),
+        ("package.json", r#"{"name":"app","version":"1.0.0"}"#),
+        (
+            "node_modules/words/package.json",
+            r#"{"name":"words","version":"1.0.0"}"#,
+        ),
+        (
+            "node_modules/words/langs/de.js",
+            "module.exports = 'Wort';\n",
+        ),
+    ];
+    let said = assert_compiled_prints_what_node_prints(
+        "listed",
+        &files,
+        "src/index.js",
+        &[],
+        "left,1,2,p,Wort hallo",
+    );
+    let size = |folder: &str| -> usize {
+        let within = files.iter().filter(|(name, _)| name.starts_with(folder));
+        within.map(|(_, text)| text.len()).sum()
+    };
+    // Besides the scripts, `./jobs/` + name leads to the `package.json` in there.
+    let (config, jobs, langs) = (size("config/"), size("src/jobs/"), size("src/langs/"));
+    let list = format!(
+        "note: bundling 8 files that a computed name can load, {} B:\n  \
+         config/*  2 files, {config} B\n  src/jobs/*  4 files, {jobs} B\n  \
+         src/langs/*.json  2 files, {langs} B\n",
+        config + jobs + langs
+    );
+    assert!(said.contains(&list), "{list}\n{said}");
+    assert_eq!(said.matches("plugins/").count(), 1, "{said}");
+    for part in ["fixed", "words"] {
+        assert!(!said.contains(part), "{part}: {said}");
+    }
+}
+
 /// `words` reads a file it ships, and which kind of file that is makes no difference.
 /// `site` tells where it is, for the program to serve its files from. `rules` also imports
 /// what it is told to, which a bundle can't hold, and a package that ships as files can.

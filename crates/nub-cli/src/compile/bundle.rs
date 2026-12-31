@@ -1369,6 +1369,7 @@ fn bundle_once(
 
     absent::report(&left_out);
     known.report(&emitted, &opts.module_mirror.included);
+    known.list(&emitted, &own.files());
     own.report(&opts.flags, &working_dir);
     if !deferred.is_empty() {
         warn_deferred_imports(&deferred);
