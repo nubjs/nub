@@ -1158,60 +1158,56 @@ pub enum Command {
         args: Vec<OsString>,
     },
 
-    /// Compile a file to a standalone executable.
+    // Gated behind the `compile` cargo feature: release builds enable it, while
+    // feature-off development builds expose no `compile` verb rather than one
+    // that can only error. (The doc comments below are user-facing `--help` text.)
+    /// Compile a program and Node into one executable file.
     ///
-    /// Bundles the entry (Rolldown, in-process), embeds a Node for the target
-    /// (default shape), and emits one self-contained binary. `--smol` embeds no
-    /// Node — it discovers or provisions one at first run.
-    ///
-    /// Gated behind the `compile` cargo feature: release builds enable it, while
-    /// feature-off development builds expose no `compile` verb rather than one
-    /// that can only error.
+    /// The file runs on machines without Node. `nub compile app.ts` writes
+    /// `./app`.
     #[cfg(feature = "compile")]
     Compile {
-        /// Entry file (TS/JS) to bundle and compile.
+        /// File to compile, TypeScript or JavaScript.
         entry: String,
 
-        /// Output path. Default: ./<entry-stem> (plus `.exe` for a Windows target).
+        /// Output path. Defaults to `./<name>`, with `.exe` for Windows.
         #[usage(long, value_name = "PATH")]
         out: Option<String>,
 
-        /// No embedded Node: discover or provision one at runtime.
+        /// Leave Node out: use the one on the machine, or download it on the first run.
         #[usage(long)]
         smol: bool,
 
-        /// Node version to target (overrides the project's pin chain). Accepts a
-        /// concrete version, a major, a range, or an alias (`lts`/`latest`).
-        /// Omitted → inferred from `.node-version` / `engines.node` / etc.
+        /// Node version: exact, a range, a major, `lts`, or `latest`.
+        ///
+        /// Defaults to the version the project pins, in `.node-version` or
+        /// `engines.node` for example.
         #[usage(long, value_name = "VERSION")]
         target: Option<String>,
 
-        /// Target platform, repeatable. Default: the host. One of `darwin-arm64`,
-        /// `darwin-x64`, `linux-arm64`, `linux-arm64-musl`, `linux-x64`,
-        /// `linux-x64-musl`, `win32-arm64`, `win32-x64`. A foreign platform's
-        /// launcher is fetched from this release and cached. With more than one,
-        /// each file has its platform in its name: `app-linux-x64`,
+        /// Platform to build for, repeatable. Defaults to this machine.
+        ///
+        /// One of `darwin-arm64`, `darwin-x64`, `linux-arm64`, `linux-arm64-musl`,
+        /// `linux-x64`, `linux-x64-musl`, `win32-arm64`, `win32-x64`. With more than
+        /// one, each file has its platform in its name: `app-linux-x64`,
         /// `app-win32-x64.exe`.
         #[usage(long, value_name = "PLATFORM")]
         platform: Vec<String>,
 
-        /// Disable minification (default: minify on).
+        /// Keep the output readable.
         #[usage(long = "no-minify")]
         no_minify: bool,
 
-        /// Languages to keep in the embedded Node's ICU data, comma-separated:
-        /// `--icu=en,de,fr`. Default is every locale, which formats exactly like
-        /// the user's own `node`. Written `--icu=<LOCALES>`; bare `--icu` is
-        /// `full`. A region is accepted and narrows nothing (`en-US` keeps `en`),
-        /// and `root` is always retained. Dropped languages fall back silently,
-        /// so name every one the app formats for. An executable that unpacks Node
+        /// Languages to keep in Node, such as `en,de`. Defaults to all.
+        ///
+        /// A language left out falls back silently, so name every one the program
+        /// formats for. `en-US` keeps all of `en`. An executable that unpacks Node
         /// gets smaller; a plain one keeps its size and compresses better. Can't be
         /// used with `--smol`.
         #[usage(long, value_name = "LOCALES", require_equals, default_missing = "full")]
         icu: Option<String>,
 
-        /// Where the source map goes: `none` (default), `linked`, `inline`, or
-        /// `external`. Written `--sourcemap=<MODE>`; bare `--sourcemap` is inline.
+        /// Source map: `linked`, `inline` (the default for a bare `--sourcemap`), `external`, or `none`.
         #[usage(
             long,
             value_name = "MODE",
@@ -1221,85 +1217,66 @@ pub enum Command {
         )]
         sourcemap: Option<SourcemapArg>,
 
-        /// Replace an expression at build time, repeatable. Values are JavaScript
-        /// expressions, so a string needs its own quotes:
+        /// Replace an expression at build time, repeatable.
+        ///
+        /// The value is JavaScript, so a string needs its own quotes:
         /// `--define 'API="https://example.com"'`.
         #[usage(long, value_name = "KEY=VALUE")]
         define: Vec<String>,
 
-        /// Replace an expression at build time with a file's contents, repeatable.
-        /// The file holds the JavaScript expression `--define` would take, for a
-        /// value too big for a command line:
-        /// `--define-file MODELS=./models.json`.
+        /// Like `--define`, with the value read from a file.
         #[usage(long = "define-file", value_name = "KEY=PATH")]
         define_file: Vec<String>,
 
-        /// Embed a file or directory in the executable, byte for byte, repeatable.
-        /// Accepts globs. Embedded files are extracted beside the compiled entry,
-        /// keeping the layout they had in your source tree, so the app reads them
-        /// through the same relative paths it always did.
+        /// Add a file, folder, or glob to the executable, repeatable.
+        ///
+        /// The program reads it by the same relative path as before.
         #[usage(long, value_name = "PATH")]
         include: Vec<String>,
 
-        /// Leave a path out of what `--include` embeds, repeatable. Accepts globs.
-        /// A pattern that matches nothing is ignored.
+        /// Leave a path out of what the executable holds, repeatable. Accepts globs.
         #[usage(long, value_name = "PATH")]
         exclude: Vec<String>,
 
-        /// Start the binary's Node with these options, spelled like the
-        /// `NODE_OPTIONS` environment variable and repeatable. For a program
-        /// that only works behind a flag, which the person running your binary
-        /// cannot supply for you:
-        /// `--node-options "--experimental-vm-modules --max-old-space-size=4096"`.
-        /// Whoever runs the binary can still set `NODE_OPTIONS` themselves; the
-        /// two are additive.
+        /// Start Node with these options, written as in `NODE_OPTIONS`.
+        ///
+        /// For example `--node-options "--max-old-space-size=4096"`. Whoever runs
+        /// the program can still set `NODE_OPTIONS`, and both apply.
         #[usage(long = "node-options", value_name = "OPTIONS", allow_hyphen_values)]
         node_options: Vec<String>,
 
-        /// Icon to show on a Windows executable, as a `.ico` file. Works when
-        /// cross-compiling, so a Windows binary built on macOS or Linux gets its
-        /// icon too. Windows carries the icon inside the executable; macOS and
-        /// Linux read one from a bundle or desktop entry, so the flag is refused
-        /// for those targets rather than silently ignored.
+        /// Icon of a Windows executable, as a `.ico` file.
         #[usage(long = "icon", value_name = "FILE")]
         icon: Option<PathBuf>,
 
-        /// Windows version-resource field, as `Key=value`; repeatable. These are
-        /// the fields Explorer's Details tab shows. Defaults come from
-        /// `package.json` (name, version, description, author), so most builds
-        /// need no flag; `Key=` drops a defaulted field. Known keys: Comments,
-        /// CompanyName, FileDescription, FileVersion, InternalName,
-        /// LegalCopyright, LegalTrademarks, OriginalFilename, PrivateBuild,
-        /// ProductName, ProductVersion, SpecialBuild. Works when cross-compiling,
-        /// and is refused for a non-Windows target rather than ignored.
+        /// Version detail of a Windows executable, repeatable.
+        ///
+        /// Name, version, description, and author come from `package.json`, and
+        /// `Key=` drops one. Keys: Comments, CompanyName, FileDescription,
+        /// FileVersion, InternalName, LegalCopyright, LegalTrademarks,
+        /// OriginalFilename, PrivateBuild, ProductName, ProductVersion,
+        /// SpecialBuild.
         #[usage(long = "metadata", value_name = "KEY=VALUE")]
         metadata: Vec<String>,
 
-        /// Start a Windows executable without a console window, for a GUI app, a
-        /// tray icon, or a file-association handler. Launched from a terminal the
-        /// binary still writes to it; launched from Explorer it shows nothing.
-        /// Works when cross-compiling, and is refused for a non-Windows target
-        /// rather than ignored.
+        /// Open no console window on Windows, for a program with its own window.
         #[usage(long = "hide-console")]
         hide_console: bool,
 
-        /// Custom message the compiled binary shows on a terminal while it sets
-        /// itself up on first run. Default: `Initializing...`.
+        /// Text shown while the program sets itself up on its first run. Defaults to `Initializing...`.
         #[usage(long, value_name = "TEXT")]
         install_message: Option<String>,
 
-        /// Remove a category of call at build time, repeatable:
-        /// `--drop console --drop debugger`. A dropped call is not evaluated, so
-        /// an argument with a side effect goes with it. Needs minification, which
-        /// is on by default.
+        /// Remove `console` calls or `debugger` statements, repeatable.
+        ///
+        /// Arguments aren't evaluated either. Can't be used with `--no-minify`.
         #[usage(long, value_name = "NAME", value_enum)]
         drop: Vec<DropArg>,
 
-        /// Write a build report to this path, in esbuild's metafile JSON schema:
-        /// every module the bundler read, every file it emitted, and what each
-        /// module contributed to each. Reads in esbuild's `analyzeMetafile`,
-        /// esbuild-visualizer, and bundle-buddy. With more than one `--platform`,
-        /// each gets its own: `meta-linux-x64.json`.
+        /// Write a report of what is in the bundle, in esbuild's metafile format.
+        ///
+        /// With more than one `--platform`, each gets its own:
+        /// `meta-linux-x64.json`.
         #[usage(long, value_name = "PATH")]
         metafile: Option<String>,
 
@@ -1308,71 +1285,62 @@ pub enum Command {
         // six flags readable while the bundler knobs stay discoverable. The
         // heading is spelled per field rather than hoisted to a constant because
         // `help_heading` takes a literal — it travels in the portable spec.
-        /// Let minification rename functions and classes. Names are preserved by
-        /// default: minified class names break frameworks that key on them
-        /// (dependency injection, ORM entities, class registries).
+        /// Shorten the names of functions and classes too.
         #[usage(long = "no-keep-names", help_heading = "Advanced options")]
         no_keep_names: bool,
 
-        /// Keep every module's side effects, for a dependency that declares
-        /// itself pure and is not. Tree-shaking is on by default.
+        /// Keep code that nothing uses.
         #[usage(long = "no-treeshake", help_heading = "Advanced options")]
         no_treeshake: bool,
 
-        /// Ignore `/*@__PURE__*/` annotations while tree-shaking.
+        /// Ignore `/*@__PURE__*/` comments when removing unused code.
         #[usage(long = "ignore-annotations", help_heading = "Advanced options")]
         ignore_annotations: bool,
 
-        /// Resolve one specifier as another, repeatable: `--alias lodash=lodash-es`.
+        /// Resolve one import as another, repeatable: `lodash=lodash-es`.
+        ///
         /// A `./` or `../` target is relative to the current directory:
         /// `--alias '@/*=./src/*'`.
         #[usage(long, value_name = "FROM=TO", help_heading = "Advanced options")]
         alias: Vec<String>,
 
-        /// Choose what importing a file extension evaluates to, repeatable:
-        /// `--loader .html=file`. Types: `file` (embeds the file and yields its
-        /// path), `text`, `json`, `base64`, `dataurl`, `binary`, `empty`.
+        /// What importing a file type gives, repeatable: `.html=text`.
+        ///
+        /// Types: `file` (embeds the file and gives its path), `text`, `json`,
+        /// `base64`, `dataurl`, `binary`, `empty`.
         #[usage(long, value_name = "EXT=TYPE", help_heading = "Advanced options")]
         loader: Vec<String>,
 
-        /// Extra `exports` condition to honor, repeatable. Added to the
-        /// defaults rather than replacing them.
+        /// Condition to use in `exports`, besides the defaults, repeatable.
         #[usage(long, value_name = "NAME", help_heading = "Advanced options")]
         conditions: Vec<String>,
 
-        /// Leave a package out of the bundle and resolve it at run time from the
-        /// directory the binary is run in, repeatable. Covers the package and
-        /// its subpaths. The package must be installed on the target machine.
+        /// Leave a package out of the executable, repeatable.
+        ///
+        /// The program looks for it when it runs, from the directory it is started
+        /// in. Covers the package and its subpaths.
         #[usage(long, value_name = "PKG", help_heading = "Advanced options")]
         external: Vec<String>,
 
-        /// Ship a package unbundled INSIDE the binary, in its own installed
-        /// layout, repeatable. For a package that loads a file by a path it
-        /// computes at run time — a worker script, a data file, an addon that
-        /// detection did not recognise.
+        /// Ship a package as installed instead of bundling it, repeatable.
         ///
-        /// Distinct from `--external`, which leaves the package OUT of the binary
-        /// to be resolved on the target machine. This one still carries it.
+        /// For a package that breaks in a bundle because it looks for its own files
+        /// when it runs.
         #[usage(long, value_name = "PKG", help_heading = "Advanced options")]
         unbundled: Vec<String>,
 
-        /// Bundle a package that would otherwise ship unbundled, repeatable.
-        ///
-        /// The escape hatch for detection firing on a package that does not need
-        /// it — a false positive costs that package its tree-shaking, and waiting
-        /// on a nub release to correct it is worse than a flag.
+        // For when detection fires on a package that doesn't need it. That costs the
+        // package its tree-shaking, and waiting on a release to correct it is worse
+        // than a flag.
+        /// Bundle a package that Nub would ship as installed, repeatable.
         #[usage(long, value_name = "PKG", help_heading = "Advanced options")]
         bundled: Vec<String>,
 
-        /// Keep a dynamic `import()` whose specifier the program computes at run
-        /// time — a plugin loader, a config module. Such an import is refused by
-        /// default: the binary resolves it from the directory it is run in, so
-        /// what it loads depends on the machine you ship to.
+        /// Allow `import()` of a name only known at run time, for plugins.
         ///
-        /// Takes an optional glob scoping the permission to the files the imports
-        /// are written in, so one plugin directory can be excused without excusing
-        /// the whole program: `--allow-dynamic-import 'src/plugins/**'`.
-        /// Repeatable. Bare, it allows every one.
+        /// The program looks for it from the directory it is started in. Give a
+        /// glob to allow it in some files only, repeatable:
+        /// `--allow-dynamic-import 'src/plugins/**'`.
         #[usage(
             long = "allow-dynamic-import",
             value_name = "GLOB",
@@ -1381,11 +1349,11 @@ pub enum Command {
         )]
         allow_dynamic_import: Vec<String>,
 
-        /// Use this tsconfig.json instead of the one discovered from the entry.
+        /// Use this `tsconfig.json` instead of the nearest one.
         #[usage(long, value_name = "PATH", help_heading = "Advanced options")]
         tsconfig: Option<String>,
 
-        /// Exclude the original source text from the source map.
+        /// Leave the source text out of the source map.
         #[usage(long = "sourcemap-exclude-sources", help_heading = "Advanced options")]
         sourcemap_exclude_sources: bool,
     },
