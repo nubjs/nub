@@ -13761,6 +13761,46 @@ globalThis.value = read();
         }
     }
 
+    /// A package can be installed in a version that doesn't have the path yet.
+    #[test]
+    fn a_program_can_try_a_path_that_a_package_does_not_export() {
+        let dir = fixture_dir("tried-path");
+        for (name, body) in [
+            (
+                "main.cjs",
+                "const code = (error) => error.code;\nconst load = () => {\n  \
+                 try { return require('lib/new'); } catch (error) { return code(error); }\n};\n\
+                 console.log(load(), load(), require('lib').old);\n\
+                 import('./tries.mjs').then((tries) => tries.done).then(console.log);\n",
+            ),
+            (
+                "tries.mjs",
+                "const code = (error) => error.code;\nlet awaited;\n\
+                 try { awaited = await import('lib/new'); } catch (error) { awaited = code(error); }\n\
+                 export const done = [awaited, await import('lib/new').catch(code)].join();\n",
+            ),
+            (
+                "node_modules/lib/package.json",
+                r#"{ "name": "lib", "exports": { ".": "./index.js" } }"#,
+            ),
+            ("node_modules/lib/index.js", "exports.old = true;\n"),
+            ("node_modules/lib/new.js", "exports.unexported = true;\n"),
+        ] {
+            let path = dir.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        }
+        let code = "ERR_PACKAGE_PATH_NOT_EXPORTED";
+        assert_eq!(
+            run_bundled(&dir.join("main.cjs"), &dir.join("out"), &opts()),
+            format!("{code} {code} true\n{code},{code}\n")
+        );
+        std::fs::write(dir.join("main.cjs"), "require('lib/new');\n").unwrap();
+        let refusal = bundle(&dir.join("main.cjs"), &opts()).map(|_| ());
+        assert!(refusal.unwrap_err().to_string().contains("lib/new"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn an_absent_import_stays_refused_where_it_is_the_authors_or_the_program_cant_start() {
         const HOST: &str = r#"{ "name": "host", "main": "index.js" }"#;
