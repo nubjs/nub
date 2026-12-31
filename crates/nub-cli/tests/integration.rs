@@ -4564,6 +4564,27 @@ fn a_compiled_program_bundles_a_script_that_node_cannot_load_as_it_is() {
             );
         }
     }
+    // Node takes WebAssembly for what it exports, and a bundle for the path of a file.
+    if node_at_least((24, 5, 0)) {
+        let main = main("add.mjs");
+        let files = [
+            ("package.json", r#"{"name":"app"}"#),
+            (
+                "lib/add.wasm",
+                "\0asm\x01\0\0\0\x01\x07\x01\x60\x02\x7f\x7f\x01\x7f\x03\x02\x01\0\x07\x07\x01\x03add\0\0\
+                 \x0a\x09\x01\x07\0\x20\0\x20\x01\x6a\x0b",
+            ),
+            (
+                "lib/add.mjs",
+                "import { parentPort } from 'node:worker_threads';\nimport { add } from './add.wasm';\n\
+                 const sum = add(2, 3) + (await import('./add.wasm')).add(4, 5);\n\
+                 parentPort ? parentPort.postMessage(sum) : process.send(sum);\n",
+            ),
+            ("main.ts", main.as_str()),
+        ];
+        let (cache, flags) = (unique_test_cache(), ["--include", "lib"]);
+        assert_compiled_in(&cache, "wasm", &files, "main.ts", &flags, "14 14");
+    }
     // One that a `require` loads by its path, and that would rather be a file.
     let files = [
         ("package.json", r#"{"name":"app"}"#),
@@ -5071,8 +5092,16 @@ fn a_compiled_program_runs_without_the_types_it_imports_by_name() {
             "export { Orders, Order, } from './orders.service.ts';\n",
         ),
         // Nothing else loads the module here.
-        ("edge.ts", "export { Order } from './all.ts';\n"),
-        ("all.ts", "export * from './orders.service.ts';\n"),
+        (
+            "edge.ts",
+            "export { Kinds, Order, Pages } from './all.ts';\n",
+        ),
+        (
+            "all.ts",
+            "export * from './orders.service.ts';\nexport type * as Kinds from './types.ts';\n\
+             export type * from './pages.ts';\n",
+        ),
+        ("pages.ts", "export class Pages {}\n"),
         (
             "edge-app.ts",
             "import * as edge from './edge.ts';\nimport { seen } from './seen.ts';\nconsole.log(seen.join(), typeof edge);\n",
@@ -6057,7 +6086,7 @@ fn a_compiled_program_has_one_copy_of_a_module_that_it_requires_by_its_path() {
         (
             "index.js",
             "require('./lib/state').count = 5;\n\
-             for (const name of ['guarded', 'forms', 'listed', 'nested', 'passed', 'dotted', 'chosen', 'asked', 'resolved', 'again'])\n\
+             for (const name of ['guarded', 'forms', 'listed', 'nested', 'passed', 'dotted', 'chosen', 'unset', 'asked', 'resolved', 'again'])\n\
              \x20 console.log(name, require('./lib/' + name));\n",
         ),
         ("lib/state.js", "module.exports = { count: 0 };\n"),
@@ -6148,6 +6177,16 @@ fn a_compiled_program_has_one_copy_of_a_module_that_it_requires_by_its_path() {
         (
             "config/main.js",
             "module.exports = 'main ' + require('../lib/state').count;\n",
+        ),
+        // Nothing is asked for here, so nothing is loaded.
+        (
+            "lib/unset.js",
+            "const path = require('path');\nlet found = 'nothing';\n\
+             const file = process.env.NUB_TEST_NO_SUCH_VARIABLE && path.join(__dirname, 'state');\n\
+             try { found = require(file); } catch {}\n\
+             try { found = require(process.env.NUB_TEST_NO_SUCH_VARIABLE && `${__dirname}/state`); } catch {}\n\
+             const other = require(process.env.NUB_TEST_NO_SUCH_VARIABLE && file || path.join(__dirname, 'state'));\n\
+             module.exports = `${found} ${other.count}`;\n",
         ),
         (
             "lib/asked.js",
@@ -6249,7 +6288,7 @@ fn a_compiled_program_has_one_copy_of_a_module_that_it_requires_by_its_path() {
                     nested admin 5,users 5,users 5\n\
                     passed home 5,admin 5,dep 5,users 5,admin 5,home 5\n\
                     dotted pet 5,shop 5,pet 5\n\
-                    chosen main 5,home 5\nasked more 5\n\
+                    chosen main 5,home 5\nunset nothing 5\nasked more 5\n\
                     resolved line 5,x.js,one 5,fixed 5,deep 5,folder 5,computed 5,made 5,y.js\nagain false";
     for (entry, flags, expected) in [
         ("index.js", &["--smol"][..], expected),
@@ -6371,7 +6410,8 @@ fn a_compile_lists_the_files_that_a_computed_name_brings_in() {
              for (const file of fs.readdirSync(plugins)) said.push(require(path.join(plugins, file)));\n\
              said.push(require('words/langs/' + lang));\n\
              import(`./langs/${lang}.json`, { with: { type: 'json' } })\n  \
-             .then((it) => console.log(said.join(), it.default.hi));\n",
+             .then((it) => import(`./stages/${env}.js`).then((stage) =>\n    \
+             console.log(said.join(), it.default.hi, stage.default)));\n",
         ),
         (
             "config/dev.js",
@@ -6384,6 +6424,10 @@ fn a_compile_lists_the_files_that_a_computed_name_brings_in() {
         ("src/jobs/trim/lib/trim.js", "module.exports = 'trim';\n"),
         ("src/langs/de.json", r#"{"hi":"hallo"}"#),
         ("src/langs/en.json", r#"{"hi":"hello"}"#),
+        // The first has the name that the second is imported by where it's alone.
+        ("src/stages/dev.js", "module.exports = 'js';\n"),
+        ("src/stages/dev.ts", "module.exports = 'not this one';\n"),
+        ("src/stages/live.ts", "module.exports = 'live';\n"),
         ("src/fixed/one.js", "module.exports = 1;\n"),
         ("src/fixed/two.js", "module.exports = 2;\n"),
         ("plugins/p.js", "module.exports = 'p';\n"),
@@ -6402,7 +6446,7 @@ fn a_compile_lists_the_files_that_a_computed_name_brings_in() {
         &files,
         "src/index.js",
         &[],
-        "left,1,2,p,Wort hallo",
+        "left,1,2,p,Wort hallo js",
     );
     let size = |folder: &str| -> usize {
         let within = files.iter().filter(|(name, _)| name.starts_with(folder));
@@ -6410,11 +6454,12 @@ fn a_compile_lists_the_files_that_a_computed_name_brings_in() {
     };
     // Besides the scripts, `./jobs/` + name leads to the `package.json` in there.
     let (config, jobs, langs) = (size("config/"), size("src/jobs/"), size("src/langs/"));
+    let stages = size("src/stages/dev.js") + size("src/stages/live.ts");
     let list = format!(
-        "note: bundling 8 files that a computed name can load, {} B:\n  \
+        "note: bundling 10 files that a computed name can load, {} B:\n  \
          config/*  2 files, {config} B\n  src/jobs/*  4 files, {jobs} B\n  \
-         src/langs/*.json  2 files, {langs} B\n",
-        config + jobs + langs
+         src/langs/*.json  2 files, {langs} B\n  src/stages/*.js  2 files, {stages} B\n",
+        config + jobs + langs + stages
     );
     assert!(said.contains(&list), "{list}\n{said}");
     assert_eq!(said.matches("plugins/").count(), 1, "{said}");

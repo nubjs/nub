@@ -986,9 +986,16 @@ impl Pattern {
     }
 
     fn take(&self, at: &str, file: PathBuf, found: &mut Files) {
-        if file.is_file() {
-            let names = written_as(at).into_iter().filter(|at| self.reaches(at));
-            found.extend(names.map(|name| (name, file.clone())));
+        if !file.is_file() {
+            return;
+        }
+        for name in written_as(at).into_iter().filter(|at| self.reaches(at)) {
+            // A name is of the file that has it before it's of the source it stands for.
+            if name == at {
+                found.insert(name, file.clone());
+            } else {
+                found.entry(name).or_insert_with(|| file.clone());
+            }
         }
     }
 }

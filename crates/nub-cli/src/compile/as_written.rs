@@ -9,6 +9,8 @@
 //! The bundler makes modules of all three. So a script that has one of them, or imports a file
 //! that does, is bundled, whatever speaks for its own file: that would stop before its first
 //! line.
+//!
+//! WebAssembly is a module in Node too, of what it exports. In a bundle it's the path of a file.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -17,8 +19,8 @@ use nub_phantom_core::specifier::{SpecKind, classify};
 use oxc_ast::ast::{
     CallExpression, CatchClause, Decorator, ExportAllDeclaration, ExportNamedDeclaration,
     Expression, FormalParameter, ImportDeclaration, ImportDeclarationSpecifier, ImportExpression,
-    JSXElement, JSXFragment, ObjectPropertyKind, TSEnumDeclaration, TSExportAssignment,
-    TSImportEqualsDeclaration, TSModuleDeclaration, TryStatement, WithClause,
+    ImportPhase, JSXElement, JSXFragment, ObjectPropertyKind, TSEnumDeclaration,
+    TSExportAssignment, TSImportEqualsDeclaration, TSModuleDeclaration, TryStatement, WithClause,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::Scoping;
@@ -94,7 +96,7 @@ impl Scan<'_> {
         let ending = file.extension().map(|it| it.to_string_lossy());
         self.compiled |= match (ending.as_deref(), kind) {
             (Some("json"), kind) => kind != Some("json"),
-            (None, None) => false,
+            (None | Some("wasm"), None) => false,
             (Some(_), None) => {
                 file.extension()
                     .is_some_and(|it| it == "jsx" || it == "tsx")
@@ -103,6 +105,12 @@ impl Scan<'_> {
             _ => true,
         };
         self.imported.push(file);
+    }
+
+    /// WebAssembly has no default export. Its path is one, in a bundle.
+    fn default_of(&mut self, name: &str, is_asked: bool) {
+        let is_file = matches!(classify(name), SpecKind::Relative);
+        self.compiled |= is_asked && is_file && name.ends_with(".wasm");
     }
 
     fn require(&mut self, name: &str) {
@@ -171,6 +179,18 @@ impl<'a> Visit<'a> for Scan<'_> {
             return;
         }
         self.import(&it.source.value, kind_of(it.with_clause.as_deref()));
+        if it.phase != Some(ImportPhase::Source) {
+            self.default_of(
+                &it.source.value,
+                it.specifiers.iter().flatten().any(|one| match one {
+                    ImportDeclarationSpecifier::ImportDefaultSpecifier(_) => true,
+                    ImportDeclarationSpecifier::ImportSpecifier(it) => {
+                        it.imported.name() == "default"
+                    }
+                    ImportDeclarationSpecifier::ImportNamespaceSpecifier(_) => false,
+                }),
+            );
+        }
         // A type that is imported as a value is missing where the types are only taken off.
         let Some(names) = self.names else { return };
         self.compiled |= it.specifiers.iter().flatten().any(|one| {
@@ -188,6 +208,8 @@ impl<'a> Visit<'a> for Scan<'_> {
     fn visit_export_named_declaration(&mut self, it: &ExportNamedDeclaration<'a>) {
         if let Some(from) = it.source.as_ref().filter(|_| !it.export_kind.is_type()) {
             self.import(&from.value, kind_of(it.with_clause.as_deref()));
+            let mut names = it.specifiers.iter().map(|it| it.local.name());
+            self.default_of(&from.value, names.any(|it| it == "default"));
         }
         walk::walk_export_named_declaration(self, it);
     }
@@ -274,6 +296,7 @@ mod tests {
             ("a.yaml", "a: 1"),
             ("a.css", ""),
             ("a.md", ""),
+            ("a.wasm", ""),
             ("plain.js", ""),
             ("addon.node", ""),
             ("folder/index.js", ""),
@@ -326,6 +349,18 @@ mod tests {
                 "16.mjs",
                 "import 'big.js'; import '@a/big.md'; import 'dep/a.js'",
                 true,
+            ),
+            (
+                "17.mjs",
+                "import { add } from './a.wasm'; import * as a from './a.wasm'; await import('./a.wasm')",
+                true,
+            ),
+            ("18.mjs", "import source a from './a.wasm'", true),
+            ("19.mjs", "import path from './a.wasm'", false),
+            (
+                "20.mjs",
+                "export { default as path } from './a.wasm'",
+                false,
             ),
             // `require` finds more, and only a text or JSON.
             (

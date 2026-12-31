@@ -10560,6 +10560,11 @@ mod tests {
             ),
             ("folder", "", "module_1.createRequire(__dirname + '/')"),
             (
+                "guarded",
+                "const own = typeof __filename !== 'undefined' && __filename || __filename;",
+                "module_1.createRequire(own)",
+            ),
+            (
                 "beside",
                 "const { join } = require('path');",
                 "module_1.createRequire(join(__dirname, 'package.json'))",

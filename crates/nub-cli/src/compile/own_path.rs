@@ -551,8 +551,26 @@ impl<'m, 's> Names<'m, 's> {
                 Some(false) => of(&it.alternate),
                 None => either(of(&it.consequent), of(&it.alternate)),
             },
-            Expression::LogicalExpression(both) if both.operator.is_and() => of(&both.right),
-            Expression::LogicalExpression(it) => either(of(&it.left), of(&it.right)),
+            // With nothing in `it`, `require(it && file)` stops, so the file isn't settled.
+            // Where files are looked for, it counts.
+            Expression::LogicalExpression(both) if both.operator.is_and() => {
+                match self.around.settled && self.holds_in_node(&both.left) != Some(true) {
+                    true => either(Vec::new(), of(&both.right)),
+                    false => of(&both.right),
+                }
+            }
+            Expression::LogicalExpression(it) => {
+                let first = match it.left.get_inner_expression() {
+                    // `it && file || other` is `other` with nothing in `it`.
+                    Expression::LogicalExpression(both)
+                        if both.operator.is_and() && it.operator.is_or() =>
+                    {
+                        &both.right
+                    }
+                    first => first,
+                };
+                either(of(first), of(&it.right))
+            }
             Expression::Identifier(id) => match self.symbol(id) {
                 Some(symbol) if self.giving == Some(symbol) || self.is_open(symbol) => Vec::new(),
                 symbol @ Some(_) => self.held(symbol),

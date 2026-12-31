@@ -70,7 +70,8 @@ impl AbsentTypes {
             });
             let is_type = use_of.is_some_and(|it| {
                 let from = &absent.from;
-                it.passed.is_empty() || has_type(from, &absent.name, &known, &mut BTreeSet::new())
+                it.passed.is_empty()
+                    || has_type(from, &absent.name, false, &known, &mut BTreeSet::new())
             });
             new |= is_type && known.insert(absent);
         }
@@ -113,8 +114,15 @@ struct Use {
     passed: Vec<String>,
 }
 
-/// Whether `file` exports a type as `name`, or may do so.
-fn has_type(file: &str, name: &str, known: &BTreeSet<Absent>, seen: &mut BTreeSet<String>) -> bool {
+/// Whether `file` exports a type as `name`, or may do so. After an `export type * from` it,
+/// `of_types`, a class is one too.
+fn has_type(
+    file: &str,
+    name: &str,
+    of_types: bool,
+    known: &BTreeSet<Absent>,
+    seen: &mut BTreeSet<String>,
+) -> bool {
     if !seen.insert(file.to_string()) {
         return false;
     }
@@ -131,7 +139,7 @@ fn has_type(file: &str, name: &str, known: &BTreeSet<Absent>, seen: &mut BTreeSe
         let symbol = names.get_root_binding(local.into());
         symbol.is_some_and(|it| {
             let flags = names.symbol_flags(it);
-            flags.is_type() || flags.is_ambient() || flags.is_namespace_module()
+            of_types || flags.is_type() || flags.is_ambient() || flags.is_namespace_module()
         })
     };
     let here = known.iter().filter(|it| it.file == file);
@@ -146,7 +154,8 @@ fn has_type(file: &str, name: &str, known: &BTreeSet<Absent>, seen: &mut BTreeSe
             declared.is_some_and(|it| it.name == name && is_type(&it.name))
                 || it.specifiers.iter().any(|one| {
                     one.exported.name() == name
-                        && (it.export_kind.is_type()
+                        && (of_types
+                            || it.export_kind.is_type()
                             || one.export_kind.is_type()
                             || local && is_type(&one.local.name()))
                 })
@@ -156,9 +165,14 @@ fn has_type(file: &str, name: &str, known: &BTreeSet<Absent>, seen: &mut BTreeSe
             ExportDefaultDeclarationKind::Identifier(it) => is_type(&it.name),
             _ => false,
         },
-        Statement::ExportAllDeclaration(it) if it.exported.is_none() && name != "default" => {
+        Statement::ExportAllDeclaration(it) if it.exported.is_some() => {
+            (of_types || it.export_kind.is_type())
+                && it.exported.as_ref().is_some_and(|it| it.name() == name)
+        }
+        Statement::ExportAllDeclaration(it) if name != "default" => {
             let next = resolved(file, &it.source.value);
-            next.is_none_or(|next| has_type(&next, name, known, seen))
+            let of_types = of_types || it.export_kind.is_type();
+            next.is_none_or(|next| has_type(&next, name, of_types, known, seen))
         }
         _ => false,
     })
