@@ -84,6 +84,7 @@ mod star_exports;
 mod unbundlable;
 mod uri_checks;
 mod version_info;
+mod wrapper_names;
 
 use libatomic::Libatomic;
 
