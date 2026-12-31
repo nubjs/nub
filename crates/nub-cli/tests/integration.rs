@@ -4976,7 +4976,8 @@ fn a_compiled_program_holds_what_its_packages_load_without_a_dependency_on_it() 
 /// `engine`, imports it nowhere and says its name, once itself and once in a file it
 /// bundles, and once in a list it loads itself. `broken` can't ship: its addon is no addon.
 /// Its name is there for another reason, so the build may not fail over it. `typescript` is a
-/// name that only the modules Nub adds say.
+/// name that only the modules Nub adds say. What loads the engine can ship as files too:
+/// `server` when it is told to, and `importer` because it imports what it is given.
 #[cfg(feature = "compile")]
 #[test]
 fn a_compiled_program_holds_a_dependency_it_only_names() {
@@ -4992,6 +4993,14 @@ fn a_compiled_program_holds_a_dependency_it_only_names() {
         (
             "node_modules/server/index.js",
             "exports.render = (engine) => require(engine).render('page');\n",
+        ),
+        (
+            "node_modules/importer/package.json",
+            r#"{"name":"importer","version":"1.0.0","main":"index.js"}"#,
+        ),
+        (
+            "node_modules/importer/index.js",
+            "exports.load = (name) => import(name);\n",
         ),
         (
             "node_modules/engine/package.json",
@@ -5044,15 +5053,29 @@ fn a_compiled_program_holds_a_dependency_it_only_names() {
              const state = Date.now() ? 'fine' : 'broken';\n\
              console.log(typeof server.render, state);\n",
         ),
+        (
+            "imported.mjs",
+            "import importer from 'importer';\n\
+             console.log((await importer.load('engine')).render('page'));\n",
+        ),
+        (
+            "part.mjs",
+            "import part from 'part';\nconsole.log(part, ['engine'].length);\n",
+        ),
     ];
     let named = "engine — your program names it and imports it nowhere";
-    for (entry, expected, ships) in [
-        ("named.mjs", "page by part", true),
-        ("set.mjs", "page by part", true),
-        ("list.cjs", "render,render", true),
-        ("word.mjs", "function fine", false),
+    let as_files = &["--unbundled", "server"][..];
+    for (entry, flags, expected, ships) in [
+        ("named.mjs", &[][..], "page by part", true),
+        ("named.mjs", as_files, "page by part", true),
+        ("imported.mjs", &[], "page by part", true),
+        ("set.mjs", &[], "page by part", true),
+        ("list.cjs", &[], "render,render", true),
+        ("word.mjs", &[], "function fine", false),
+        ("word.mjs", as_files, "function fine", false),
+        ("part.mjs", &["--unbundled", "part"], "part 1", false),
     ] {
-        let said = assert_compiled_prints_what_node_prints(entry, &files, entry, &[], expected);
+        let said = assert_compiled_prints_what_node_prints(entry, &files, entry, flags, expected);
         assert_eq!(said.contains(named), ships, "{entry}: {said}");
         assert!(!said.contains("typescript"), "{entry}: {said}");
         assert!(!said.contains("broken"), "{entry}: {said}");
