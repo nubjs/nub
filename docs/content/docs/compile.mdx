@@ -463,6 +463,27 @@ note: read-pkg-up looks for the program's package.json when it runs.
 
 `--include package.json` ships the whole file. So does your own code when it reads the file by a path from its folder.
 
+## Your `nub.jsonc`
+
+A compiled program has the settings of the project's [`nub.jsonc`](/docs/config), as it does under `nub app.ts`. The build takes `conditions`, `tsconfig`, `loader`, `nodeOptions`, `v8Flags`, and the JSX and decorator fields:
+
+```jsonc title="nub.jsonc"
+{
+  "conditions": ["custom"],
+  "loader": { ".rules": "yaml" },
+  "v8Flags": ["--expose-gc"]
+}
+```
+
+An option such as `--tsconfig` or `--loader` comes before the field. The global `nub.jsonc` doesn't count, so everyone builds the same program. The program itself never reads either file.
+
+Two things stay behind, and the build names them:
+
+- **`preload`** — import those modules at the top of your program instead.
+- **A Node option that names a file**, such as `--import` or `--env-file` — pass it with [`--node-options`](#--node-options).
+
+`envFile` has no effect either, because a compiled program reads no env file by itself.
+
 ## CommonJS dependencies keep `__dirname`
 
 The output is an ES module, but a CommonJS dependency bundled into it still has `__dirname` and `__filename`. Your own code gets the mirrored directory described above. A dependency does not: bundling dissolves its `node_modules` directory, so there is nothing to mirror, and both names resolve against the entry's directory instead.
@@ -883,7 +904,7 @@ Available loaders:
 ```
 file      embeds the file and yields an absolute path to it
 text      the file's contents, as a string
-json      the parsed value
+json      the parsed value; also jsonc, json5, yaml, and toml
 base64    the bytes, base64-encoded into the bundle
 dataurl   the bytes, as a data: URL
 binary    the bytes, as a Uint8Array

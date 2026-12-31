@@ -875,6 +875,24 @@ pub(crate) fn runtime_config() -> Result<RuntimeConfig> {
     effective.runtime_config()
 }
 
+/// What [`runtime_config`] is by the project's own file: without the global one, and without
+/// what an outer `nub` resolved in the folder it was started in. A compiled program is built
+/// with this, so that a project gives everyone the same one.
+#[cfg(feature = "compile")]
+pub(crate) fn project_runtime_config() -> Result<RuntimeConfig> {
+    let Some(effective) = effective_config() else {
+        return Ok(RuntimeConfig::default());
+    };
+    let project = effective.project.clone();
+    let mut own = resolve_effective_config(&effective.cwd, None, project, Default::default());
+    // `NODE_COMPAT` comes before the file.
+    let compat = effective.sources.get(&ConfigKey::NodeCompat);
+    if compat.is_some_and(|source| source.kind == ConfigSourceKind::Environment) {
+        own.values.node_compat = effective.values.node_compat;
+    }
+    own.runtime_config()
+}
+
 impl EffectiveConfig {
     fn source_root(&self, key: ConfigKey) -> &Path {
         self.sources

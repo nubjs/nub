@@ -68,6 +68,7 @@ mod own_programs;
 mod own_shipment;
 mod own_uses;
 mod program_path;
+mod project;
 mod required_modules;
 mod scope;
 mod sea;
@@ -154,7 +155,11 @@ pub fn run(mut opts: CompileOptions) -> Result<i32> {
     if !entry_path.is_file() {
         bail!("entry file not found: {}", opts.entry);
     }
-    let node_flags = node_flags(&opts)?;
+    let project = project::take(
+        &mut opts.bundle,
+        crate::project_config::project_runtime_config()?,
+    )?;
+    let node_flags = [project.node_flags, node_flags(&opts)?].concat();
 
     // Refused rather than ignored, matching `--icon` and `--metadata`: `--smol`
     // embeds no Node, so there is no ICU data to trim and the artifact would run on
@@ -212,6 +217,12 @@ pub fn run(mut opts: CompileOptions) -> Result<i32> {
         say_each_note_once();
     } else {
         eprintln!("{}", intro_line(&opts.entry, &outputs[0].0.path, color));
+    }
+    if !project.left_out.is_empty() {
+        warn(
+            "nub.jsonc has settings that a compiled program doesn't take",
+            &(project.left_out.iter().map(String::as_str)).collect::<Vec<_>>(),
+        );
     }
 
     // Resolve `--include`/`--exclude` BEFORE bundling: a typo'd include is a
@@ -5493,6 +5504,47 @@ mod tests {
         );
     }
 
+    #[test]
+    fn an_option_comes_before_the_setting_of_the_same_meaning() {
+        let config = || crate::project_config::RuntimeConfig {
+            conditions: vec!["file".into()],
+            tsconfig: Some("file.json".into()),
+            loader: [(".md".to_string(), "yaml".to_string())].into(),
+            jsx: Some("react".into()),
+            node_options: vec!["--expose-gc".into(), "--import=./setup.mjs".into()],
+            preload: vec!["./setup.ts".into()],
+            ..Default::default()
+        };
+        let mut bundle = opts(None).bundle;
+        bundle.conditions = vec!["flag".into()];
+        bundle.tsconfig = Some("flag.json".into());
+        let taken = project::take(&mut bundle, config()).unwrap();
+        assert_eq!(bundle.conditions, ["flag", "file"]);
+        assert_eq!(bundle.tsconfig.as_deref(), Some(Path::new("flag.json")));
+        assert_eq!(bundle.project.loaders, [".md=yaml"]);
+        let told = &bundle.project.compiler_options;
+        assert_eq!(told.jsx.as_deref(), Some("react"));
+        assert_eq!(taken.node_flags, ["--expose-gc"]);
+        let names = ["`preload`", "`--import=./setup.mjs`"];
+        assert!(
+            (taken.left_out.iter().zip(names)).all(|(line, name)| line.starts_with(name))
+                && taken.left_out.len() == names.len(),
+            "{:?}",
+            taken.left_out
+        );
+
+        // `nub <file>` is plain Node then.
+        let mut bundle = opts(None).bundle;
+        let node_compat = true;
+        let config = crate::project_config::RuntimeConfig {
+            node_compat,
+            ..config()
+        };
+        let taken = project::take(&mut bundle, config).unwrap();
+        assert!(bundle.conditions.is_empty() && bundle.project.loaders.is_empty());
+        assert!(taken.node_flags.is_empty() && taken.left_out.is_empty());
+    }
+
     fn opts(install_message: Option<&str>) -> CompileOptions {
         CompileOptions {
             entry: "main.ts".into(),
@@ -5528,6 +5580,7 @@ mod tests {
                 allow_dynamic_import: Vec::new(),
                 flags: Default::default(),
                 tsconfig: None,
+                project: Default::default(),
                 loaders: Vec::new(),
                 native_target: None,
                 drop_console: false,

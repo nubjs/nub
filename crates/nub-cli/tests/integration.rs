@@ -3856,6 +3856,180 @@ fn a_compiled_package_imports_by_a_name_it_works_out() {
     }
 }
 
+/// `nub <file>` runs a program under the project's `nub.jsonc`, and the binary is that
+/// program: it resolves by the same conditions and paths, compiles JSX and decorators the
+/// same way, imports the same files, and its Node has the same options.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compiled_program_has_the_settings_of_nub_jsonc() {
+    let runtime = compile_test_runtime();
+    let work = unique_test_cache();
+    for (path, text) in [
+        ("package.json", r#"{"type":"module"}"#),
+        (
+            "nub.jsonc",
+            r#"{
+  "conditions": ["custom"],
+  "tsconfig": "./tsconfig.run.json",
+  "jsx": "react",
+  "jsxFactory": "h",
+  "jsxFragmentFactory": "all",
+  "decorators": "legacy",
+  "emitDecoratorMetadata": true,
+  "loader": { ".rules": "yaml", ".json": "text" }, // not the JSON of a package
+  "nodeOptions": ["--no-deprecation"],
+  "v8Flags": ["--expose-gc"],
+}"#,
+        ),
+        (
+            "tsconfig.json",
+            r#"{"compilerOptions":{"jsx":"react-jsx"}}"#,
+        ),
+        (
+            "tsconfig.run.json",
+            r#"{"compilerOptions":{"paths":{"~/*":["./src/*"]}}}"#,
+        ),
+        (
+            "node_modules/told/package.json",
+            r#"{"name":"told","version":"1.0.0","type":"module","exports":{"custom":"./custom.js","default":"./index.js"}}"#,
+        ),
+        (
+            "node_modules/told/custom.js",
+            "import it from './it.json' with { type: 'json' };\nexport const told = it.told;\n",
+        ),
+        ("node_modules/told/it.json", r#"{"told":"custom"}"#),
+        (
+            "node_modules/told/index.js",
+            "export const told = 'default';\n",
+        ),
+        ("src/greet.ts", "export const greet: string = 'hello';\n"),
+        ("list.rules", "colors:\n  - red\n"),
+        ("list.json", "[1]"),
+        (
+            "app.tsx",
+            "import { told } from 'told';\nimport { greet } from '~/greet';\n\
+             import rules from './list.rules';\nimport list from './list.json';\n\
+             const h = (type: string, _: unknown, ...inner: string[]) => `${type}(${inner})`;\n\
+             const all = 'all';\nconst seen: string[] = [];\n\
+             Object.assign(Reflect, {\n  \
+             metadata: (key: string, type: Function) => () => void seen.push(key, type.name),\n});\n\
+             const field = (target: object, key: string) => void seen.push(typeof target, key);\n\
+             class Item {\n  @field name: string = 'item';\n}\n\
+             console.log(told, greet, rules.colors[0], <><b>x</b></>, new Item().name, ...seen);\n\
+             console.log(typeof list, typeof (globalThis as any).gc, (process as any).noDeprecation);\n",
+        ),
+    ] {
+        let path = work.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    let expected =
+        "custom hello red all(b(x)) item design:type String object name\nstring function true";
+    let nub = |args: &[&str]| {
+        let mut nub = scratch::nub();
+        nub.args(args).current_dir(&work);
+        nub.env("XDG_CACHE_HOME", work.join("cache"))
+            .env("__NUB_LAUNCHER_TEMPLATE", &runtime.launcher);
+        nub.output().expect("spawn nub")
+    };
+    let said = |output: &std::process::Output| {
+        let out = String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n");
+        (
+            out.trim().to_string(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    };
+    let (out, err) = said(&nub(&["app.tsx"]));
+    assert_eq!(out, expected, "nub app.tsx\nstderr: {err}");
+    for (name, flags) in [("embed", &[][..]), ("smol", &["--smol"])] {
+        let name = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+        let args = ["compile", "app.tsx", "--target", &runtime.node_target];
+        let compiled = nub(&[&args[..], &["--out", &name], flags].concat());
+        let (_, err) = said(&compiled);
+        assert!(compiled.status.success(), "{name}: compile failed: {err}");
+        let mut run = scratch::command(work.join(&name));
+        run.current_dir(&work)
+            .env("XDG_CACHE_HOME", work.join("run-cache"));
+        let limit = std::time::Duration::from_secs(20);
+        let (out, err) = said(&run_compiled_artifact_command_with_timeout(run, limit));
+        assert_eq!(out, expected, "{name}\nstderr: {err}");
+    }
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// Everyone who compiles a project gets the same program: only the project's `nub.jsonc`
+/// counts. The global file doesn't, and neither does what an outer `nub run` made of both in
+/// the folder it was started in.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compiled_program_has_the_settings_of_its_project_alone() {
+    let runtime = compile_test_runtime();
+    let work = unique_test_cache();
+    let built = format!("built{}", std::env::consts::EXE_SUFFIX);
+    let target = &runtime.node_target;
+    let compile = format!("nub compile main.mjs --smol --target {target} --out {built}");
+    let scripts = serde_json::json!({ "scripts": { "build": format!("cd app && {compile}") } });
+    let global = r#"{ "conditions": ["global"], "v8Flags": ["--expose-gc"] }"#;
+    for (path, text) in [
+        ("package.json", scripts.to_string().as_str()),
+        ("nub.jsonc", r#"{ "conditions": ["outer"] }"#),
+        ("app/nub.jsonc", r#"{ "conditions": ["project"] }"#),
+        (
+            "app/main.mjs",
+            "import told from 'told';\nconsole.log(told, typeof globalThis.gc);\n",
+        ),
+        ("config/nub/nub.jsonc", global),
+        (
+            "node_modules/told/package.json",
+            r#"{"name":"told","exports":{"global":"./global.js","outer":"./outer.js","project":"./project.js"}}"#,
+        ),
+        (
+            "node_modules/told/global.js",
+            "module.exports = 'global';\n",
+        ),
+        ("node_modules/told/outer.js", "module.exports = 'outer';\n"),
+        (
+            "node_modules/told/project.js",
+            "module.exports = 'project';\n",
+        ),
+    ] {
+        let path = work.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    let app = work.join("app");
+    let nub = scratch::nub_binary();
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let dirs = [nub.parent().unwrap().to_path_buf()].into_iter();
+    let path = std::env::join_paths(dirs.chain(std::env::split_paths(&path))).unwrap();
+    let said = |mut command: Command, folder: &Path| {
+        command.current_dir(folder);
+        command
+            .env("PATH", &path)
+            .env("XDG_CONFIG_HOME", work.join("config"))
+            .env("XDG_CACHE_HOME", work.join("cache"))
+            .env("__NUB_LAUNCHER_TEMPLATE", &runtime.launcher);
+        let limit = std::time::Duration::from_secs(60);
+        let ran = run_compiled_artifact_command_with_timeout(command, limit);
+        let err = String::from_utf8_lossy(&ran.stderr);
+        assert!(ran.status.success(), "stderr: {err}");
+        String::from_utf8_lossy(&ran.stdout).trim().to_string()
+    };
+    let nub = |args: &str, folder: &Path| {
+        let mut nub = scratch::nub();
+        nub.args(args.split(' '));
+        said(nub, folder)
+    };
+    assert_eq!(nub("main.mjs", &app), "project function", "nub <file>");
+    for (args, folder) in [(&compile["nub ".len()..], &app), ("run build", &work)] {
+        let _ = std::fs::remove_file(app.join(&built));
+        nub(args, folder);
+        let ran = said(scratch::command(app.join(&built)), &app);
+        assert_eq!(ran, "project undefined", "nub {args}");
+    }
+    let _ = std::fs::remove_dir_all(&work);
+}
+
 /// A tool compiled from `node_modules` ships as installed when it needs files that a bundle
 /// doesn't have, and then runs as it does under Node: as the main module, from its own file.
 /// Each of these needs one in another way. `plain` needs none and stays a bundle.

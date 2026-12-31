@@ -24,7 +24,7 @@
 //! [`crate::compile::external`] for the hook.
 //!
 //! The same reasoning drives the two gates that bracket the bundle. BEFORE it,
-//! [`jsx_override`] refuses to let a tsconfig `jsx: "preserve"` through, because
+//! [`transform_options`] refuses to let a tsconfig `jsx: "preserve"` through, because
 //! preserved JSX is not JavaScript and cannot run anywhere. AFTER it,
 //! [`reject_invalid_chunks`] checks every emitted chunk for syntax errors, a
 //! duplicate declaration included, so ANY future path that emits one fails the
@@ -54,7 +54,9 @@ use rolldown::plugin::{
     SharedTransformPluginContext,
 };
 use rolldown::{BundlerBuilder, BundlerOptions, InputItem};
-use rolldown_common::bundler_options::{BundlerTransformOptions, Either, JsxOptions};
+use rolldown_common::bundler_options::{
+    BundlerTransformOptions, DecoratorOptions, Either, JsxOptions,
+};
 use rolldown_common::side_effects::HookSideEffects;
 use rolldown_common::{
     EmittedChunk, ImportKind, InnerOptions, IsExternal, ModuleDefFormat, ModuleType, Output,
@@ -163,6 +165,8 @@ pub struct BundleOptions {
     pub flags: assets::Flags,
     /// Explicit tsconfig; `None` keeps Rolldown's auto-discovery.
     pub tsconfig: Option<PathBuf>,
+    /// What `nub.jsonc` says and no option can.
+    pub project: super::project::Settings,
     /// `EXT=TYPE` from `--loader`, applied over nub's defaults. See
     /// [`crate::compile::loaders`].
     pub loaders: Vec<String>,
@@ -422,6 +426,7 @@ pub fn bundle_worker_scope(opts: &BundleOptions) -> Result<Vec<u8>> {
         allow_dynamic_import: Vec::new(),
         flags: Default::default(),
         tsconfig: None,
+        project: Default::default(),
         loaders: Vec::new(),
         native_target: opts.native_target,
         drop_console: opts.drop_console,
@@ -572,7 +577,8 @@ fn bundle_once(
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "main".into());
 
-    let loader_plan = loaders::plan(&opts.loaders)?;
+    let package_loaders = loaders::plan(&opts.loaders)?;
+    let loader_plan = loaders::plan(&[&opts.project.loaders[..], &opts.loaders].concat())?;
 
     let conditions = conditions(entry_abs, opts);
     let mut options = BundlerOptions {
@@ -664,7 +670,7 @@ fn bundle_once(
             main_fields: main_file::fields(),
             ..Default::default()
         }),
-        transform: Some(jsx_override(entry_abs, opts.tsconfig.as_deref())),
+        transform: Some(transform_options(entry_abs, opts)),
         // Left unset for auto-discovery. An explicit path is made absolute
         // first: Rolldown resolves a relative tsconfig against the bundler's
         // `cwd`, which is the ENTRY's directory, not the shell's.
@@ -832,7 +838,7 @@ fn bundle_once(
         // extension into: `plan` has already dropped it from `data` by then, so
         // the two can never both claim one id, and this order keeps the reading
         // of the flag obvious rather than order-dependent.
-        Arc::new(loaders::DataPlugin::new(&loader_plan)) as SharedPluginable,
+        Arc::new(loaders::DataPlugin::new(&loader_plan, &package_loaders)) as SharedPluginable,
         Arc::clone(&new_urls) as SharedPluginable,
     ]);
     if let Some(plugin) = &native_plugin {
@@ -5793,11 +5799,8 @@ pub(super) fn static_specifier(expr: &Expression<'_>) -> Option<String> {
 
 // ---- transform --------------------------------------------------------------
 
-/// What Rolldown is told about transforming: the syntax level it may emit, plus a
-/// neutralized tsconfig `compilerOptions.jsx: "preserve"`.
-///
-/// The syntax level is [`SYNTAX_TARGET`] and is unconditional; the JSX half below
-/// is the conditional one.
+/// What Rolldown is told about transforming: the syntax level it may emit, the JSX and
+/// decorator settings of `nub.jsonc`, and no `compilerOptions.jsx: "preserve"`.
 ///
 /// Rolldown otherwise honors `preserve` by emitting raw JSX — syntax no JavaScript
 /// engine parses, so the artifact dies on first run. "Preserve" means "a later tool
@@ -5806,22 +5809,45 @@ pub(super) fn static_specifier(expr: &Expression<'_>) -> Option<String> {
 /// to the automatic runtime), so honoring it here would also drift compile from
 /// run.
 ///
-/// Applied ONLY when the entry's own effective tsconfig says `preserve`, because
-/// the only way to defeat it is to name a runtime, and naming one also freezes
-/// Rolldown's PER-FILE choice for the rest of the graph — a project on
-/// `jsx: "react"` (classic, `jsxFactory`) must keep that. `import_source` is
-/// deliberately left unset so Rolldown still fills it per file from each file's
-/// own `jsxImportSource`.
-fn jsx_override(entry_abs: &Path, explicit_tsconfig: Option<&Path>) -> BundlerTransformOptions {
-    let jsx = (effective_jsx_setting(entry_abs, explicit_tsconfig).as_deref() == Some("preserve"))
-        .then(|| {
-            Either::Right(JsxOptions {
-                runtime: Some("automatic".to_string()),
-                ..Default::default()
-            })
-        });
+/// A runtime is named ONLY for that, when the entry's own effective tsconfig says
+/// `preserve`, and where `nub.jsonc` does: naming one freezes Rolldown's PER-FILE choice
+/// for the whole graph — a project on `jsx: "react"` (classic, `jsxFactory`) must keep
+/// that. What is left unset here Rolldown fills per file from each file's own tsconfig.
+fn transform_options(entry_abs: &Path, opts: &BundleOptions) -> BundlerTransformOptions {
+    let told = &opts.project.compiler_options;
+    let tsconfig = entry_tsconfig(entry_abs, opts.tsconfig.as_deref());
+    let own = tsconfig.as_ref().map(|it| &it.compiler_options);
+    let runtime = match told.jsx.as_deref() {
+        Some("react") => Some("classic"),
+        Some(_) => Some("automatic"),
+        None => own
+            .is_some_and(|own| own.jsx.as_deref() == Some("preserve"))
+            .then_some("automatic"),
+    };
+    let jsx = JsxOptions {
+        runtime: runtime.map(str::to_string),
+        development: (told.jsx.as_deref() == Some("react-jsxdev")).then_some(true),
+        import_source: told.jsx_import_source.clone(),
+        pragma: told.jsx_factory.clone(),
+        pragma_frag: told.jsx_fragment_factory.clone(),
+        ..Default::default()
+    };
+    let any = runtime.is_some()
+        || [&jsx.import_source, &jsx.pragma, &jsx.pragma_frag]
+            .iter()
+            .any(|it| it.is_some());
+    // Rolldown reads neither from a tsconfig once one of them is given.
+    let decorator = DecoratorOptions {
+        legacy: (told.experimental_decorators).or(own.and_then(|own| own.experimental_decorators)),
+        emit_decorator_metadata: (told.emit_decorator_metadata)
+            .or(own.and_then(|own| own.emit_decorator_metadata)),
+        ..Default::default()
+    };
+    let decorated =
+        told.experimental_decorators.is_some() || told.emit_decorator_metadata.is_some();
     BundlerTransformOptions {
-        jsx,
+        jsx: any.then_some(Either::Right(jsx)),
+        decorator: decorated.then_some(decorator),
         target: Some(Either::Left(SYNTAX_TARGET.to_string())),
         ..Default::default()
     }
@@ -5850,12 +5876,15 @@ fn jsx_override(entry_abs: &Path, explicit_tsconfig: Option<&Path>) -> BundlerTr
 /// small helper on a target new enough not to need it.
 const SYNTAX_TARGET: &str = "es2022";
 
-/// `compilerOptions.jsx` for the entry, with the `extends` chain applied.
+/// The tsconfig of the entry, with the `extends` chain applied.
 ///
 /// Uses the resolver Rolldown itself resolves tsconfigs with, so a package
 /// `extends` (`@tsconfig/bun/tsconfig.json` — how the opencode tree inherits its
 /// settings) resolves identically to what the bundler will see.
-fn effective_jsx_setting(entry_abs: &Path, explicit_tsconfig: Option<&Path>) -> Option<String> {
+fn entry_tsconfig(
+    entry_abs: &Path,
+    explicit_tsconfig: Option<&Path>,
+) -> Option<Arc<oxc_resolver::TsConfig>> {
     let path = match explicit_tsconfig {
         Some(p) => absolutize(p),
         None => entry_abs
@@ -5865,8 +5894,7 @@ fn effective_jsx_setting(entry_abs: &Path, explicit_tsconfig: Option<&Path>) -> 
             .find(|p| p.is_file())?,
     };
     let resolver = oxc_resolver::Resolver::new(oxc_resolver::ResolveOptions::default());
-    let tsconfig = resolver.resolve_tsconfig(&path).ok()?;
-    tsconfig.compiler_options.jsx.clone()
+    resolver.resolve_tsconfig(&path).ok()
 }
 
 /// What modules are called in emitted output when Rolldown's own spelling would carry
@@ -8586,6 +8614,7 @@ mod tests {
             allow_dynamic_import: Vec::new(),
             flags: Default::default(),
             tsconfig: None,
+            project: Default::default(),
             loaders: Vec::new(),
             native_target: None,
             drop_console: false,
@@ -15254,7 +15283,7 @@ const pkg = require("./package.json");
     // `preserve` is the ONLY setting overridden: naming a runtime freezes
     // Rolldown's per-file choice, so a classic-runtime project must be left to it.
     #[test]
-    fn jsx_override_applies_only_to_preserve() {
+    fn a_tsconfig_names_no_jsx_runtime_but_for_preserve() {
         let dir = std::env::temp_dir().join(format!("nub-jsx-override-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -15269,7 +15298,7 @@ const pkg = require("./package.json");
             )
             .unwrap();
             assert_eq!(
-                jsx_override(&entry, None).jsx.is_some(),
+                transform_options(&entry, &opts()).jsx.is_some(),
                 want_override,
                 "jsx: {setting:?}"
             );

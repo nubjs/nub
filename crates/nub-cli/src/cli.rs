@@ -1309,7 +1309,7 @@ pub enum Command {
         /// What importing a file type gives, repeatable: `.html=text`.
         ///
         /// Types: `file` (embeds the file and gives its path), `text`, `json`,
-        /// `base64`, `dataurl`, `binary`, `empty`.
+        /// `jsonc`, `json5`, `yaml`, `toml`, `base64`, `dataurl`, `binary`, `empty`.
         #[usage(long, value_name = "EXT=TYPE", help_heading = "Advanced options")]
         loader: Vec<String>,
 
@@ -3122,6 +3122,7 @@ fn dispatch_subcommand(rest: Vec<OsString>) -> Result<i32> {
                 allow_dynamic_import,
                 flags: Default::default(),
                 tsconfig: tsconfig.map(PathBuf::from),
+                project: Default::default(),
                 loaders: loader,
                 native_target: None,
                 drop_console: drop.contains(&DropArg::Console),
@@ -3748,7 +3749,7 @@ fn runtime_v8_flags(runtime: &crate::project_config::RuntimeConfig) -> Result<Ve
 /// One whole Node option, as it would appear in argv: a flag, carrying no
 /// embedded whitespace (which would split it into two arguments once it reaches
 /// `NODE_OPTIONS`) and no NUL (which no `execve` can carry).
-fn is_node_option_token(value: &str) -> bool {
+pub(crate) fn is_node_option_token(value: &str) -> bool {
     value.starts_with('-') && !value.contains('\0') && !value.chars().any(char::is_whitespace)
 }
 

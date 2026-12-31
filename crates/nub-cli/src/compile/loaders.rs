@@ -70,7 +70,13 @@ const DEFAULT_TEXT: &[&str] = &["md"];
 /// N-API addon calls at run time, so a document cannot mean one thing run and
 /// another compiled. The value is inlined into the module as a JavaScript
 /// literal — there is no parser in the artifact.
-const DEFAULT_DATA: &[&str] = &["yaml", "yml", "toml", "jsonc", "json5"];
+const DEFAULT_DATA: &[(&str, &str)] = &[
+    ("yaml", "yaml"),
+    ("yml", "yaml"),
+    ("toml", "toml"),
+    ("jsonc", "jsonc"),
+    ("json5", "json5"),
+];
 
 /// Binary extensions that get `file`. Each is a format no JavaScript parser can
 /// read, so the import fails the build today.
@@ -92,10 +98,10 @@ pub struct Loaders {
     /// Rolldown's built-in plugin and produce the chunk-relative path this
     /// module exists to avoid.
     pub file: Vec<String>,
-    /// Extensions nub parses at build time and inlines as a JavaScript literal. Also
-    /// not in `module_types`: Rolldown's `json` loader would have to be handed
-    /// JSON, and these are not JSON until nub has parsed them.
-    pub data: Vec<String>,
+    /// Extensions nub parses at build time and inlines as a JavaScript literal, each with
+    /// its format. Also not in `module_types`: Rolldown's `json` loader would have to be
+    /// handed JSON, and these are not JSON until nub has parsed them.
+    pub data: BTreeMap<String, String>,
 }
 
 impl Loaders {
@@ -109,7 +115,7 @@ impl Loaders {
     pub fn claims_extension(&self, ext: &str) -> bool {
         self.module_types.contains_key(ext)
             || self.file.iter().any(|e| e == ext)
-            || self.data.iter().any(|e| e == ext)
+            || self.data.contains_key(ext)
     }
 }
 
@@ -121,7 +127,7 @@ impl Loaders {
 pub fn plan(raw: &[String]) -> Result<Loaders> {
     let mut module_types = BTreeMap::new();
     let mut file: Vec<String> = Vec::new();
-    let mut data: Vec<String> = Vec::new();
+    let mut data = BTreeMap::new();
 
     for ext in DEFAULT_TEXT {
         module_types.insert((*ext).to_string(), ModuleType::Text);
@@ -129,8 +135,8 @@ pub fn plan(raw: &[String]) -> Result<Loaders> {
     for ext in DEFAULT_FILE {
         file.push((*ext).to_string());
     }
-    for ext in DEFAULT_DATA {
-        data.push((*ext).to_string());
+    for (ext, format) in DEFAULT_DATA {
+        data.insert((*ext).to_string(), (*format).to_string());
     }
 
     for token in raw {
@@ -151,10 +157,16 @@ pub fn plan(raw: &[String]) -> Result<Loaders> {
         }
         if name == "file" {
             module_types.remove(&ext);
-            data.retain(|e| *e != ext);
+            data.remove(&ext);
             if !file.contains(&ext) {
                 file.push(ext);
             }
+            continue;
+        }
+        if DEFAULT_DATA.iter().any(|(_, format)| *format == name) {
+            module_types.remove(&ext);
+            file.retain(|e| *e != ext);
+            data.insert(ext, name.to_string());
             continue;
         }
         // `from_known_str` ALSO accepts `asset`, `copy`, and `css`, none of which
@@ -175,18 +187,17 @@ pub fn plan(raw: &[String]) -> Result<Loaders> {
         let module_type = ModuleType::from_known_str(name).map_err(|_| {
             anyhow::anyhow!(
                 "--loader {token:?}: unknown loader {name:?}\n\
-                 \x20\x20Available: file, text, json, base64, dataurl, binary, empty, js, jsx, ts, tsx"
+                 \x20\x20Available: file, text, json, jsonc, json5, yaml, toml, base64, dataurl, \
+                 binary, empty, js, jsx, ts, tsx"
             )
         })?;
         file.retain(|e| *e != ext);
-        data.retain(|e| *e != ext);
+        data.remove(&ext);
         module_types.insert(ext, module_type);
     }
 
     file.sort();
     file.dedup();
-    data.sort();
-    data.dedup();
     Ok(Loaders {
         module_types,
         file,
@@ -290,7 +301,7 @@ impl FilePlugin {
             .map(|(ext, ty)| (ext.clone(), loader_name(ty)))
             .collect();
         by_ext.extend(loaders.file.iter().map(|ext| (ext.clone(), "file")));
-        by_ext.extend(loaders.data.iter().map(|ext| (ext.clone(), DATA_FAMILY)));
+        by_ext.extend(loaders.data.keys().map(|ext| (ext.clone(), DATA_FAMILY)));
         Self {
             by_ext,
             collected,
@@ -475,33 +486,46 @@ fn file_module(name: &str) -> String {
 /// parser reaches the artifact, which is the point: the work moved to build time.
 #[derive(Debug, Default)]
 pub struct DataPlugin {
-    /// Every mapped extension → whether this plugin owns it, after `--loader` has
-    /// had its say. The other families are present so [`DataPlugin::claims`] can
+    /// Every mapped extension → its format where this plugin owns it, after `--loader`
+    /// has had its say. The other families are present so [`DataPlugin::claims`] can
     /// resolve specificity across them, as [`FilePlugin::claims`] does.
-    by_ext: BTreeMap<String, bool>,
+    by_ext: BTreeMap<String, Option<String>>,
+    /// The same for a package's files, about which `nub.jsonc` has no say.
+    packages: BTreeMap<String, Option<String>>,
 }
 
 impl DataPlugin {
-    pub fn new(loaders: &Loaders) -> Self {
-        let by_ext = loaders
-            .module_types
-            .keys()
-            .chain(&loaders.file)
-            .map(|ext| (ext.clone(), false))
-            .chain(loaders.data.iter().map(|ext| (ext.clone(), true)))
-            .collect();
-        Self { by_ext }
+    pub fn new(loaders: &Loaders, packages: &Loaders) -> Self {
+        let formats = |loaders: &Loaders| {
+            let others = loaders.module_types.keys().chain(&loaders.file);
+            let data = (loaders.data.iter()).map(|(ext, it)| (ext.clone(), Some(it.clone())));
+            others.map(|ext| (ext.clone(), None)).chain(data).collect()
+        };
+        Self {
+            by_ext: formats(loaders),
+            packages: formats(packages),
+        }
     }
 
-    /// The most specific mapping wins across every family, so `.tar.yaml` is
-    /// claimed by a `yaml` mapping rather than missed, while `--loader
+    fn of(&self, id: &str) -> &BTreeMap<String, Option<String>> {
+        let mut folders = Path::new(id).components();
+        let package = folders.any(|it| it.as_os_str() == "node_modules");
+        if package {
+            &self.packages
+        } else {
+            &self.by_ext
+        }
+    }
+
+    /// The format of `id`. The most specific mapping wins across every family, so
+    /// `.tar.yaml` is claimed by a `yaml` mapping rather than missed, while `--loader
     /// .tmpl.yaml=text` keeps `x.tmpl.yaml` out of this plugin. Case-sensitive on
     /// both sides, matching [`FilePlugin::claims`] — Node's own extension matching
     /// is exact.
     fn claims(&self, id: &str) -> Option<&str> {
         id.match_indices('.')
-            .find_map(|(i, _)| self.by_ext.get_key_value(&id[i + 1..]))
-            .and_then(|(ext, owned)| owned.then_some(ext.as_str()))
+            .find_map(|(i, _)| self.of(id).get(&id[i + 1..]))?
+            .as_deref()
     }
 }
 
@@ -514,19 +538,26 @@ impl Plugin for DataPlugin {
         HookUsage::Load | HookUsage::Transform
     }
 
-    /// Node drops a byte order mark from a JSON file. The bundler's parser refuses one.
+    /// Node drops a byte order mark from a JSON file. The bundler's parser refuses one. A
+    /// package's JSON file stays JSON where `nub.jsonc` has the program's own as text.
     async fn transform(
         &self,
         _ctx: SharedTransformPluginContext,
         args: &HookTransformArgs<'_>,
     ) -> HookTransformReturn {
-        let json = matches!(args.module_type, ModuleType::Json);
-        let code = json.then(|| args.code.strip_prefix('\u{feff}')).flatten();
-        Ok(code.map(|code| HookTransformOutput {
-            code: Some(code.to_string()),
-            map: HookTransformOutputMap::Null,
-            ..Default::default()
-        }))
+        let id = clean_url(args.id);
+        let told = |of: &BTreeMap<String, Option<String>>| of.contains_key("json");
+        let theirs = id.ends_with(".json") && told(&self.by_ext) && !told(self.of(id));
+        let json = theirs || matches!(args.module_type, ModuleType::Json);
+        let code = args.code.strip_prefix('\u{feff}');
+        Ok(
+            (json && (theirs || code.is_some())).then(|| HookTransformOutput {
+                code: Some(code.unwrap_or(args.code).to_string()),
+                map: HookTransformOutputMap::Null,
+                module_type: Some(ModuleType::Json),
+                ..Default::default()
+            }),
+        )
     }
 
     fn load(
@@ -537,19 +568,19 @@ impl Plugin for DataPlugin {
         let id = clean_url(args.id).to_string();
         let claimed = self.claims(&id).map(str::to_string);
         async move {
-            let Some(ext) = claimed else {
+            let Some(format) = claimed else {
                 return Ok(None);
             };
             let source = std::fs::read_to_string(&id)
                 .map_err(|e| anyhow::anyhow!("reading the imported data file {id}: {e}"))?;
-            let value = match ext.as_str() {
-                "yaml" | "yml" => nub_data_formats::parse_yaml(&source),
+            let value = match format.as_str() {
+                "yaml" => nub_data_formats::parse_yaml(&source),
                 "toml" => nub_data_formats::parse_toml(&source),
                 "jsonc" => nub_data_formats::parse_jsonc(&source),
                 "json5" => nub_data_formats::parse_json5(&source),
-                // `exts` is built from DEFAULT_DATA, so this is unreachable
-                // unless that list grows without a match arm to answer it.
-                other => anyhow::bail!("no data parser for .{other}"),
+                // Every format is one of DEFAULT_DATA, so this is unreachable unless
+                // that list grows without a match arm to answer it.
+                other => anyhow::bail!("no data parser for {other}"),
             }
             // The parser's message already names its format, so the file is all
             // this has to add.
@@ -706,7 +737,8 @@ mod tests {
     // parse a file that a more specific `--loader .tmpl.yaml=text` claimed.
     #[test]
     fn a_more_specific_mapping_wins_over_a_data_default() {
-        let p = DataPlugin::new(&plan(&[".tmpl.yaml=text".into()]).expect("valid"));
+        let loaders = plan(&[".tmpl.yaml=text".into()]).expect("valid");
+        let p = DataPlugin::new(&loaders, &loaders);
         assert_eq!(
             p.claims("/proj/prompt.tmpl.yaml"),
             None,
