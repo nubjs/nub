@@ -1,6 +1,5 @@
-// A site's page tree, in the shape Fumadocs 16.15.1 gives it (packages/core/src/page-tree/definitions.ts,
-// MIT; see THIRD_PARTY_LICENSES), which a site's own route may still hand the shell: the pages of
-// `content/docs` under one root, whose names are the pages' titles. ./source.ts builds it.
+// A site's page tree (adapted; see THIRD_PARTY_LICENSES), which a site's own route may hand the
+// shell: the pages of `content/docs` under one root, whose names are the pages' titles. ./source.ts builds it.
 /** A path as the tree's URLs write it: a leading slash, and no trailing one. */
 function normalizeUrl(url) {
     if (url.startsWith('http://') || url.startsWith('https://'))

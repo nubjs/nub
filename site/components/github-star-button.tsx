@@ -6,13 +6,7 @@ function StarIcon({ className }: { className?: string }) {
   );
 }
 
-function formatStars(count: number): string {
-  if (count < 1000) return String(count);
-  const k = count / 1000;
-  return k < 10 ? `${k.toFixed(1)}k` : `${Math.round(k)}k`;
-}
-
-export function PageStarFooter({ repo = 'nubjs/nub', stars }: { repo?: string; stars: number | null }) {
+export function PageStarFooter({ repo = 'nubjs/nub', stars }: { repo?: string; stars: string | null }) {
   return (
     <div className="nub-star-footer not-prose flex items-center justify-center">
       <a
@@ -20,15 +14,15 @@ export function PageStarFooter({ repo = 'nubjs/nub', stars }: { repo?: string; s
         target="_blank"
         rel="noopener noreferrer"
         aria-label={`Star ${repo} on GitHub`}
-        className="inline-flex h-8 items-stretch overflow-hidden rounded-md border border-fd-border text-sm font-medium leading-none no-underline shadow-sm"
+        className="inline-flex h-8 items-stretch overflow-hidden rounded-md border border-dk-border text-sm font-medium leading-none no-underline shadow-sm"
       >
-        <span className="flex items-center gap-1.5 bg-fd-muted px-3 text-fd-foreground transition-colors hover:bg-fd-accent">
+        <span className="flex items-center gap-1.5 bg-dk-muted px-3 text-dk-foreground transition-colors hover:bg-dk-accent">
           <StarIcon className="size-4 shrink-0 translate-y-[0.5px]" />
           <span>Star</span>
         </span>
         {stars !== null ? (
-          <span className="flex items-center border-s border-fd-border bg-fd-card px-3 tabular-nums text-fd-muted-foreground">
-            {formatStars(stars)}
+          <span className="flex items-center border-s border-dk-border bg-dk-card px-3 tabular-nums text-dk-muted-foreground">
+            {stars}
           </span>
         ) : null}
       </a>

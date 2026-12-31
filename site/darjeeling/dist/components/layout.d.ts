@@ -26,7 +26,7 @@ export declare function DocsPage({ toc, column, popover, children }: {
     popover?: boolean;
     children: ReactNode;
 }): import("react").JSX.Element;
-/** The page's prose: Fumadocs' typography (`prose`, ../typography.ts). */
+/** The page's prose (`prose`, ../typography.ts). */
 export declare function DocsBody({ children }: {
     children: ReactNode;
 }): import("react").JSX.Element;

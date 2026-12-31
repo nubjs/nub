@@ -16,7 +16,7 @@ export type DocsMdxOptions = {
      */
     langs?: Langs;
     /**
-     * Shiki's light and dark themes, in place of Fumadocs' `github-light` and `github-dark`, by name
+     * Shiki's light and dark themes, in place of `github-light` and `github-dark`, by name
      * or as theme objects: a site's own code colours. Twoslash's popups take them too.
      */
     themes?: {
@@ -32,7 +32,7 @@ export type DocsMdxOptions = {
  * The MDX options of a docs page: GitHub Flavored Markdown, each heading's id (`## Title [#id]` for
  * one of its own) and the `toc` export (./remark-heading.ts), images (./remark-image.ts), code tabs
  * and `npm` blocks (./remark-code-tab.ts) and the `structuredData` export (./remark-structure.ts),
- * as Fumadocs' preset gave them, with each section's Markdown on its heading,
+ * with each section's Markdown on its heading,
  * written again after Twoslash with what each query shows (./remark-sections.ts), the site's remark
  * plugins, Shiki on every code block (./rehype-code.ts), Twoslash with its cache and the `@hover`
  * directive (./twoslash.ts), a block's errors under their lines (./diagnostics.ts), the hanging

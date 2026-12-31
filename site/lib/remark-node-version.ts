@@ -4,7 +4,7 @@
 
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
-import { getLatestNode, type NodeVersion } from './node-version.ts';
+import { getLatestNode } from './node-version.ts';
 
 function readNubVersion(): string {
   const candidates = [
@@ -24,10 +24,6 @@ function readNubVersion(): string {
 }
 
 const NUB_VERSION = readNubVersion();
-let cached: Promise<NodeVersion> | undefined;
-function latestNode(): Promise<NodeVersion> {
-  return (cached ??= getLatestNode());
-}
 
 function applyVersionSubstitutions(value: string, full: string, major: string): string {
   return value
@@ -38,13 +34,13 @@ function applyVersionSubstitutions(value: string, full: string, major: string): 
 
 /** Resolve `{{NODE_VERSION}}`, `{{NODE_MAJOR}}`, and `{{NUB_VERSION}}` in raw Markdown/MDX text. */
 export async function substituteVersions(source: string): Promise<string> {
-  const { full, major } = await latestNode();
+  const { full, major } = await getLatestNode();
   return applyVersionSubstitutions(source, full, major);
 }
 
 export function remarkNodeVersion() {
   return async (tree: unknown): Promise<void> => {
-    const { full, major } = await latestNode();
+    const { full, major } = await getLatestNode();
     const walk = (node: unknown): void => {
       if (!node || typeof node !== 'object') return;
       const n = node as { type?: string; value?: unknown; children?: unknown[] };

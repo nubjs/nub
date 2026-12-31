@@ -1,6 +1,4 @@
-// A page's text for search, as Fumadocs 16.15.1's `remarkStructure` collects it
-// (packages/core/src/mdx-plugins/remark-structure.ts and stringifier.ts, MIT; see
-// THIRD_PARTY_LICENSES): each heading by its id, and each paragraph, quote, table cell and empty JSX
+// A page's text for search (adapted; see THIRD_PARTY_LICENSES): each heading by its id, and each paragraph, quote, table cell and empty JSX
 // element under the heading before it, as Markdown, exported as `structuredData`.
 import { mdxToMarkdown } from 'mdast-util-mdx';
 import { toMarkdown } from 'mdast-util-to-markdown';

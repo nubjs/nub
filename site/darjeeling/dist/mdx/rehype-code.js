@@ -1,6 +1,4 @@
-// Shiki on every code block, as Fumadocs 16.15.1's `rehypeCode` ran it for darjeeling
-// (packages/core/src/mdx-plugins/rehype-code.ts and rehype-code/shiki.ts, MIT; see
-// THIRD_PARTY_LICENSES), with the same options, transformers and output.
+// Shiki on every code block (adapted; see THIRD_PARTY_LICENSES).
 import { transformerNotationDiff, transformerNotationFocus, transformerNotationHighlight, transformerNotationWordHighlight, } from '@shikijs/transformers';
 import { isSpecialLang } from 'shiki/core';
 import { iconShortcuts, icons } from "./code-icons.js";
@@ -87,7 +85,7 @@ const transformerTab = {
         };
     },
 };
-/** Fumadocs' comment notations: `// [!code highlight]`, `[!code word:…]`, `[!code ++]` and `[!code focus]`. */
+/** The comment notations: `// [!code highlight]`, `[!code word:…]`, `[!code ++]` and `[!code focus]`. */
 export const notationTransformers = () => [
     transformerNotationHighlight({ matchAlgorithm: 'v3' }),
     transformerNotationWordHighlight({ matchAlgorithm: 'v3' }),
@@ -117,9 +115,8 @@ export async function shikiTheme(name) {
     return shiki.getTheme(name);
 }
 /**
- * A rehype plugin that highlights every `<pre><code>` with Shiki, the way Fumadocs' `rehypeCode`
- * does: Fumadocs' GitHub themes with no default colour, `plaintext` for a block with no language,
- * the fence's `title`, `noCopy` and `lineNumbers` as props, and the language's icon.
+ * A rehype plugin that highlights every `<pre><code>` with Shiki: the GitHub themes with no default
+ * colour, `plaintext` for a block with no language, the fence's `title`, `noCopy` and `lineNumbers` as props, and the language's icon.
  */
 export function rehypeCode(options = {}) {
     const { langs, transformers = [], ...rest } = options;

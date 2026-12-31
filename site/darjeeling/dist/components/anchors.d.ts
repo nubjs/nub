@@ -4,7 +4,6 @@ export type TOCItemType = {
     title: ReactNode;
     url: string;
     depth: number;
-    _step?: number;
     separator?: boolean;
 };
 /** An entry's heading, and whether it counts as in view. */

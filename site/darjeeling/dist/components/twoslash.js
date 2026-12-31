@@ -40,5 +40,5 @@ export function PopupTrigger({ children, ...props }) {
 }
 export function PopupContent({ className, side = 'bottom', align = 'center', sideOffset = 4, ref, ...props }) {
     const ctx = usePopup();
-    return (_jsx(Popover.Portal, { children: _jsx(Popover.Positioner, { side: side, align: align, sideOffset: sideOffset, children: _jsx(Popover.Popup, { ref: ref, className: classes('fd-twoslash-popover', className), onPointerEnter: ctx.handleOpen, onPointerLeave: ctx.handleClose, initialFocus: false, finalFocus: false, ...props }) }) }));
+    return (_jsx(Popover.Portal, { children: _jsx(Popover.Positioner, { side: side, align: align, sideOffset: sideOffset, children: _jsx(Popover.Popup, { ref: ref, className: classes('dk-twoslash-popover', className), onPointerEnter: ctx.handleOpen, onPointerLeave: ctx.handleClose, initialFocus: false, finalFocus: false, ...props }) }) }));
 }

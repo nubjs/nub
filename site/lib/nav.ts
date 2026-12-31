@@ -92,8 +92,8 @@ export const ALL_PAGE_GROUPS: NavGroup[] = [
 ];
 
 export const PAGE_LINKS: NavItem[] = [
-  { title: 'Home', href: ORIGIN },
-  { title: 'Blog', href: `${ORIGIN}/blog` },
+  { title: 'Home', href: '/' },
+  { title: 'Blog', href: '/blog' },
 ];
 
 export const EYEBROW_BY_URL: Record<string, string> = {

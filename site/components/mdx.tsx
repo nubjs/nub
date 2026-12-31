@@ -1,5 +1,5 @@
 import { docsMdxComponents } from 'darjeeling/components';
-import { Bench } from './bench';
+import { Bench } from './code';
 import { CompatTable } from './compat-table';
 import { PmSupport } from './pm-support-table';
 import { ShimDemo } from './shim-demo';

@@ -1,5 +1,5 @@
-/* Self-hosted fonts for Nub docs: Encode Sans (variable with wdth + wght axes),
-   Geist Mono (variable), and Caveat 600 for the "Leave a star!" note.
+/* Self-hosted fonts: Encode Sans (variable with wdth + wght axes),
+   Geist Mono (variable), and Caveat 600 for the "Leave a star!" notes.
    app/root.tsx preloads the Latin woff2 files so they make the first paint. */
 @font-face {
   font-family: 'Encode Sans Fallback';

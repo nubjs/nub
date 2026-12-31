@@ -94,7 +94,7 @@ function CursorIcon() {
 }
 
 const pill =
-  'inline-flex h-8 items-center gap-2 rounded-full border border-fd-border bg-fd-card/60 px-3.5 text-[0.8rem] leading-none text-fd-foreground backdrop-blur transition hover:border-ember/60 cursor-pointer';
+  'inline-flex h-8 items-center gap-2 rounded-full border border-dk-border bg-dk-card/60 px-3.5 text-[0.8rem] leading-none text-dk-foreground backdrop-blur transition hover:border-ember/60 cursor-pointer';
 
 export function AIActions({
   markdownUrl,
@@ -178,7 +178,7 @@ export function AIActions({
   );
 
   return (
-    <div className="nub-ai-actions not-prose mb-5 flex flex-row items-center gap-2 border-b border-fd-border pb-4">
+    <div className="nub-ai-actions not-prose mb-5 flex flex-row items-center gap-2 border-b border-dk-border pb-4">
       <button
         type="button"
         onClick={onCopy}
@@ -186,7 +186,7 @@ export function AIActions({
         onFocus={() => void prefetchMarkdown(markdownUrl).catch(() => {})}
         className={`group ${pill} pr-4`}
       >
-        <span className="inline-flex h-4 w-4 translate-y-[0.5px] items-center justify-center text-fd-muted-foreground transition group-hover:text-ember">
+        <span className="inline-flex h-4 w-4 translate-y-[0.5px] items-center justify-center text-dk-muted-foreground transition group-hover:text-ember">
           {copied ? <CheckIcon /> : <CopyIcon />}
         </span>
         <span>Copy Markdown</span>
@@ -202,14 +202,14 @@ export function AIActions({
           className={`${pill} pl-4 ${open ? 'border-ember/60' : ''}`}
         >
           <span>Open</span>
-          <span className="-translate-y-[0.25px] text-fd-muted-foreground">
+          <span className="-translate-y-[0.25px] text-dk-muted-foreground">
             <ChevronDownIcon />
           </span>
         </button>
         {open ? (
           <div
             id={panelId}
-            className="absolute right-0 z-50 mt-2 flex min-w-52 flex-col gap-0.5 rounded-xl border border-fd-border bg-fd-popover/95 p-1.5 shadow-[0_30px_80px_-40px_rgba(0,0,0,0.9)] backdrop-blur sm:left-0 sm:right-auto"
+            className="absolute right-0 z-50 mt-2 flex min-w-52 flex-col gap-0.5 rounded-xl border border-dk-border bg-dk-popover/95 p-1.5 shadow-[0_30px_80px_-40px_rgba(0,0,0,0.9)] backdrop-blur sm:left-0 sm:right-auto"
           >
             {items.map((item) => (
               <a
@@ -217,11 +217,11 @@ export function AIActions({
                 href={item.href}
                 target="_blank"
                 rel="noreferrer noopener"
-                className="inline-flex items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-[0.82rem] leading-5 text-fd-foreground no-underline transition hover:bg-fd-accent hover:text-fd-accent-foreground"
+                className="inline-flex items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-[0.82rem] leading-5 text-dk-foreground no-underline transition hover:bg-dk-accent hover:text-dk-accent-foreground"
               >
-                <span className="-translate-y-[0.5px] text-fd-muted-foreground">{item.icon}</span>
+                <span className="-translate-y-[0.5px] text-dk-muted-foreground">{item.icon}</span>
                 <span>{item.title}</span>
-                <span className="ms-auto -translate-y-[0.5px] text-fd-muted-foreground">
+                <span className="ms-auto -translate-y-[0.5px] text-dk-muted-foreground">
                   <ExternalIcon />
                 </span>
               </a>

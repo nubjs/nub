@@ -1,8 +1,6 @@
-// The `prose` class: Fumadocs' typography for a docs page, a Tailwind plugin that style.css loads
-// with `@plugin './typography.js'`. Ported from Fumadocs' Tailwind plugin 0.1.1 (typography/, MIT; see
-// THIRD_PARTY_LICENSES), itself after @tailwindcss/typography, without what darjeeling never uses: the
-// `prose-sm` size, the `prose-<element>:` variants and the plugin's options. Each rule inside `.prose`
-// is wrapped in `:where()`, so it weighs as the class alone, and skips anything inside `.not-prose`.
+// The `prose` class: a docs page's typography, a Tailwind plugin that base.css loads with
+// `@plugin './typography.js'` (adapted; see THIRD_PARTY_LICENSES). Each rule inside `.prose` is
+// wrapped in `:where()`, so it weighs as the class alone, and skips anything inside `.not-prose`.
 import plugin from 'tailwindcss/plugin';
 function round(num) {
     return num.toFixed(7).replace(/(\.[0-9]+?)0+$/, "$1").replace(/\.0$/, "");
@@ -23,43 +21,43 @@ function em(px, base) {
     return `${round(px / base)}em`;
 }
 const colors = {
-    "--tw-prose-body": "color-mix(in oklab, var(--color-fd-foreground) 90%, transparent)",
-    "--tw-prose-headings": "var(--color-fd-foreground)",
-    "--tw-prose-lead": `var(--color-fd-foreground)`,
-    "--tw-prose-links": `var(--color-fd-foreground)`,
-    "--tw-prose-bold": `var(--color-fd-foreground)`,
-    "--tw-prose-counters": `var(--color-fd-muted-foreground)`,
-    "--tw-prose-bullets": `var(--color-fd-muted-foreground)`,
-    "--tw-prose-hr": `var(--color-fd-border)`,
-    "--tw-prose-quotes": `var(--color-fd-foreground)`,
-    "--tw-prose-quote-borders": `var(--color-fd-border)`,
-    "--tw-prose-captions": `var(--color-fd-foreground)`,
-    "--tw-prose-code": `var(--color-fd-foreground)`,
-    "--tw-prose-th-borders": `var(--color-fd-border)`,
-    "--tw-prose-td-borders": `var(--color-fd-border)`,
-    "--tw-prose-kbd": `var(--color-fd-foreground)`,
-    "--tw-prose-kbd-shadows": `color-mix(in oklab, var(--color-fd-primary) 50%, transparent)`
+    "--tw-prose-body": "color-mix(in oklab, var(--color-dk-foreground) 90%, transparent)",
+    "--tw-prose-headings": "var(--color-dk-foreground)",
+    "--tw-prose-lead": `var(--color-dk-foreground)`,
+    "--tw-prose-links": `var(--color-dk-foreground)`,
+    "--tw-prose-bold": `var(--color-dk-foreground)`,
+    "--tw-prose-counters": `var(--color-dk-muted-foreground)`,
+    "--tw-prose-bullets": `var(--color-dk-muted-foreground)`,
+    "--tw-prose-hr": `var(--color-dk-border)`,
+    "--tw-prose-quotes": `var(--color-dk-foreground)`,
+    "--tw-prose-quote-borders": `var(--color-dk-border)`,
+    "--tw-prose-captions": `var(--color-dk-foreground)`,
+    "--tw-prose-code": `var(--color-dk-foreground)`,
+    "--tw-prose-th-borders": `var(--color-dk-border)`,
+    "--tw-prose-td-borders": `var(--color-dk-border)`,
+    "--tw-prose-kbd": `var(--color-dk-foreground)`,
+    "--tw-prose-kbd-shadows": `color-mix(in oklab, var(--color-dk-primary) 50%, transparent)`
 };
 const roundedTable = {
     table: {
         borderCollapse: "separate",
         borderSpacing: "0",
-        background: "var(--color-fd-card)",
+        background: "var(--color-dk-card)",
         borderRadius: "var(--radius-lg)",
-        border: "1px solid var(--color-fd-border)",
+        border: "1px solid var(--color-dk-border)",
         overflow: "hidden"
     },
     th: {
         textAlign: "start",
         padding: scaled("var(--spacing) * 2.5"),
-        "border-inline-start": "1px solid var(--color-fd-border)",
-        background: "var(--color-fd-muted)"
+        "border-inline-start": "1px solid var(--color-dk-border)",
+        background: "var(--color-dk-muted)"
     },
     "th:first-child": { "border-inline-start": "none" },
-    "th:not(tr:last-child *), td:not(tr:last-child *)": { "border-bottom": "1px solid var(--color-fd-border)" },
+    "th:not(tr:last-child *), td:not(tr:last-child *)": { "border-bottom": "1px solid var(--color-dk-border)" },
     td: {
         textAlign: "start",
-        "border-inline-start": "1px solid var(--color-fd-border)",
+        "border-inline-start": "1px solid var(--color-dk-border)",
         padding: scaled("var(--spacing) * 2.5")
     },
     "td:first-child": { "border-inline-start": "none" },
@@ -257,10 +255,10 @@ const DEFAULT = [
             padding: scaledPx(3),
             border: "solid 1px",
             fontSize: scaledPx(13),
-            borderColor: `var(--color-fd-border)`,
+            borderColor: `var(--color-dk-border)`,
             borderRadius: "5px",
             fontWeight: "400",
-            background: `var(--color-fd-muted)`,
+            background: `var(--color-dk-muted)`,
             color: "var(--tw-prose-code)"
         },
         "a code": { color: "inherit" },
@@ -311,7 +309,7 @@ const DEFAULT = [
             fontWeight: "500",
             textDecoration: "underline",
             textUnderlineOffset: "3.5px",
-            textDecorationColor: "var(--color-fd-primary)",
+            textDecorationColor: "var(--color-dk-primary)",
             textDecorationThickness: "1.5px"
         },
         "a:not([data-card]):hover": { opacity: "80%" }

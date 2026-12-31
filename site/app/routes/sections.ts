@@ -25,9 +25,8 @@ export type SectionsManifest = Record<
 
 /**
  * `/docs/sections.json` — maps every published `/docs/*` and `/guides/*` URL to its title,
- * eyebrow, description, and heading-slug -> heading-text map. Consumed by the Next.js front door
- * to rewrite per-heading `?section=<slug>` OG cards (and to build unified `/sitemap.xml` and
- * `/llms.txt` without compiling docs MDX in Next.js).
+ * eyebrow, description, and heading-slug -> heading-text map. `api/section.mjs` reads it to name a
+ * heading in the link preview of `?section=<slug>`.
  */
 export function loader() {
   const guidesSource = createSource(guides);

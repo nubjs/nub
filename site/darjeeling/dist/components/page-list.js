@@ -66,7 +66,7 @@ function Foot({ list, github, hideThemeRow }) {
     return (_jsxs("div", { className: "dk-pages-foot", children: [list.linksLabel && list.links?.length ? _jsx("div", { className: "dk-pages-label", children: list.linksLabel }) : null, list.links?.map((link) => (_jsxs("a", { href: link.href, className: "dk-pages-link", children: [link.title, _jsx("span", { "aria-hidden": true, className: "dk-pages-out", children: "\u2197" })] }, link.href))), hideThemeRow ? null : (_jsx(ThemeRow, { children: _jsxs("a", { href: github, rel: "noreferrer noopener", target: "_blank", className: "dk-pages-link", children: ["GitHub", _jsx("span", { "aria-hidden": true, className: "dk-pages-out", children: "\u2197" })] }) }))] }));
 }
 const SIDEBAR_STORAGE_KEY = 'dk-sidebar-collapsed';
-/** Lucide's panel-left (ISC; see THIRD_PARTY_LICENSES), matching Fumadocs' sidebar collapse control. */
+/** Lucide's panel-left (ISC; see THIRD_PARTY_LICENSES). */
 function PanelLeftIcon() {
     return (_jsxs("svg", { viewBox: "0 0 24 24", width: "16", height: "16", fill: "none", stroke: "currentColor", strokeWidth: "1.8", strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": "true", children: [_jsx("rect", { width: "18", height: "18", x: "3", y: "3", rx: "2" }), _jsx("path", { d: "M9 3v18" })] }));
 }

@@ -1,7 +1,7 @@
 import type { BuiltinLanguage, BuiltinTheme, CodeToHastOptionsCommon, HighlighterCore, LanguageInput, ShikiTransformer, ThemeRegistrationAny } from 'shiki';
 /**
- * Work a transformer leaves for after its block is highlighted, on `this.meta._darjeeling_postprocess`,
- * as Fumadocs' `rehypeCode` ran it: ./twoslash-transformer.ts loads a popup's language this way.
+ * Work a transformer leaves for after its block is highlighted, on `this.meta._darjeeling_postprocess`:
+ * ./twoslash-transformer.ts loads a popup's language this way.
  */
 export type Postprocess = (ctx: {
     highlighter: HighlighterCore;
@@ -30,14 +30,13 @@ export type RehypeCodeOptions = Omit<CodeToHastOptionsCommon, 'lang' | 'transfor
     /** Transformers run on every block, before the icon and the `tab` wrapper. */
     transformers?: ShikiTransformer[];
 };
-/** Fumadocs' comment notations: `// [!code highlight]`, `[!code word:…]`, `[!code ++]` and `[!code focus]`. */
+/** The comment notations: `// [!code highlight]`, `[!code word:…]`, `[!code ++]` and `[!code focus]`. */
 export declare const notationTransformers: () => ShikiTransformer[];
 /** A bundled Shiki theme as the page's highlighter has it, for a site that paints its own from it. */
 export declare function shikiTheme(name: BuiltinTheme): Promise<import("shiki").ThemeRegistrationResolved>;
 /**
- * A rehype plugin that highlights every `<pre><code>` with Shiki, the way Fumadocs' `rehypeCode`
- * does: Fumadocs' GitHub themes with no default colour, `plaintext` for a block with no language,
- * the fence's `title`, `noCopy` and `lineNumbers` as props, and the language's icon.
+ * A rehype plugin that highlights every `<pre><code>` with Shiki: the GitHub themes with no default
+ * colour, `plaintext` for a block with no language, the fence's `title`, `noCopy` and `lineNumbers` as props, and the language's icon.
  */
 export declare function rehypeCode(options?: RehypeCodeOptions): (tree: HastNode) => Promise<void>;
 export {};

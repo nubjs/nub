@@ -1,9 +1,8 @@
-// Shiki's Twoslash transformer as Fumadocs Twoslash 3.3.1 sets it up (src/index.ts and
-// src/cache-fs.ts, MIT; see THIRD_PARTY_LICENSES): TypeScript's own checker, made once per process,
-// a hover rendered as a `<Popup>` whose trigger is the name and whose content is the type and its
-// documentation, both drawn by ../components/twoslash.tsx, the documentation's Markdown highlighted
-// with the block's own themes, and each block's result kept on disk. ./twoslash.ts adds the site's
-// options to it.
+// Shiki's Twoslash transformer as every site sets it up (adapted; see THIRD_PARTY_LICENSES):
+// TypeScript's own checker, made once per process, a hover rendered as a `<Popup>` whose trigger is
+// the name and whose content is the type and its documentation, both drawn by
+// ../components/twoslash.tsx, the documentation's Markdown highlighted with the block's own themes,
+// and each block's result kept on disk. ./twoslash.ts adds the site's options to it.
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -18,7 +17,7 @@ import { createTwoslasher } from 'twoslash/core';
 import ts from 'typescript';
 const require = createRequire(import.meta.url);
 /** The class a popup and the copy button leave out of what a block copies. */
-const ignoreClass = 'nd-copy-ignore';
+const ignoreClass = 'dk-copy-ignore';
 /**
  * TypeScript's checker, made the first time a block needs it and shared by every transformer, and let
  * go 10 seconds after the last block it checked. It holds a program for each set of compiler options
@@ -81,7 +80,7 @@ export function transformerTwoslash(options = {}) {
             popupDocs: { class: 'prose twoslash-popup-docs' },
             popupTypes: {
                 tagName: 'div',
-                class: 'twoslash shiki fd-codeblock prose-no-margin',
+                class: 'twoslash shiki dk-codeblock prose-no-margin',
                 children: (nodes) => {
                     if (nodes.length === 1 && nodes[0].type === 'element' && nodes[0].tagName === 'pre')
                         return nodes;
@@ -98,7 +97,7 @@ export function transformerTwoslash(options = {}) {
     renderer.lineQuery = function (...args) {
         const result = lineQuery.apply(this, args);
         const first = result[0];
-        // No `properties`, as Fumadocs wrote it: the compiled page is the same.
+        // A cast, since hast's type requires `properties` and this span has none.
         first.children[0] = { type: 'element', tagName: 'span', children: [first.children[0]] };
         return result;
     };

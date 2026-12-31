@@ -82,7 +82,7 @@ function VariadicMark() {
 export function MinimalFooter({ legal, github, editUrl, variadic, stars = null, }) {
     return (_jsxs("div", { className: "dk-footer-row", children: [_jsxs("div", { className: "dk-footer-legal", children: [legal ? _jsx("span", { children: legal }) : null, legal && variadic ? _jsx("span", { "aria-hidden": "true", children: "\u00B7" }) : null, variadic ? (_jsxs("a", { className: "dk-footer-variadic", href: "https://variadic.sh", rel: "noreferrer noopener", target: "_blank", children: [_jsx(VariadicMark, {}), _jsx("span", { children: "Variadic" })] })) : null] }), _jsxs("div", { className: "dk-footer-right", children: [editUrl ? (_jsxs("a", { className: "dk-footer-edit", href: editUrl, rel: "noreferrer noopener", target: "_blank", children: ["Edit page", _jsx("span", { "aria-hidden": "true", className: "dk-pages-out", children: "\u2197" })] })) : null, github ? (_jsxs("a", { className: "dk-gh-split", href: github, rel: "noreferrer noopener", target: "_blank", children: [_jsxs("span", { className: "dk-gh-split-left", children: [_jsx(GitHubIcon, { className: "size-3.5 shrink-0" }), _jsx(StarOutlineIcon, {}), _jsx("span", { children: "Star" })] }), stars ? _jsx("span", { className: "dk-gh-split-count", children: stars }) : null] })) : null] })] }));
 }
-const linkClass = 'inline-flex items-center gap-1.5 text-sm text-fd-muted-foreground transition-colors hover:text-fd-foreground';
+const linkClass = 'inline-flex items-center gap-1.5 text-sm text-dk-muted-foreground transition-colors hover:text-dk-foreground';
 /** Above "On this page", in the left column. */
 export function TocHeader({ brand }) {
     return _jsx("div", { className: "mb-6", children: brand });
@@ -93,7 +93,7 @@ export function TocHeader({ brand }) {
  * rising to the link's bottom middle. The column has a fixed width, so the arrow is a static
  * drawing: the link (icon and "GitHub") is about 64px wide, so its bottom middle is (32, 32) and
  * the tip sits 6px under it, at (32, 38). The note is in `--dk-star`, by default the accent that
- * carries text (`--color-fd-primary`), so it keeps its contrast in both themes.
+ * carries text (`--color-dk-primary`), so it keeps its contrast in both themes.
  *
  * The note is drawn over the footer's bottom padding, which ends 8px above the window's edge. 48px
  * of padding would hold the note alone and leave it just above that edge, where the address bubble

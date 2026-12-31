@@ -39,9 +39,9 @@ const element = (tagName, className, children) => ({ type: 'element', tagName, p
  * (style.css, "Pinned error cards").
  */
 export function errorCard(column, message, source) {
-    return element('div', 'twoslash-meta-line dk-error-line nd-copy-ignore', [
+    return element('div', 'twoslash-meta-line dk-error-line dk-copy-ignore', [
         element('span', '', [text(' '.repeat(Math.max(0, column)))]),
-        element('span', 'twoslash-popup-container dk-error-popup nd-copy-ignore', [
+        element('span', 'twoslash-popup-container dk-error-popup dk-copy-ignore', [
             element('div', 'twoslash-popup-arrow', []),
             element('code', 'twoslash-popup-code dk-error-text', [element('span', 'dk-error-message', [text(message)]), text(' '), element('span', 'dk-error-source', [text(source)])]),
         ]),

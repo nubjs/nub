@@ -4,7 +4,7 @@ import { BaseTabs as BareTabs, BaseTabsList as BareTabsList, BaseTabsTrigger as 
 import { prepaintMarks, usePrepaintReady } from './prepaint';
 /*
  * One choice for the whole page among a few variants of the same content: a dialect, a package
- * manager, a framework. Fumadocs' code tabs marked `tab-group="<group>"` become
+ * manager, a framework. Code tabs marked `tab-group="<group>"` become
  * `<CodeBlockTabs groupId="<group>" persist>`, and every tabs root with a `groupId` joins one
  * listener set per id inside ./tabs.tsx and saves the choice under that
  * id in sessionStorage and localStorage. These components are built on the same primitives (the
@@ -34,7 +34,7 @@ export function Variant({ value, children }) {
  * code-tab group, marked `aside`, it is drawn at the right end of the group's strip
  * (./code-tabs.tsx): Reylo's examples show `main.ts | users_by_ids.sql` on the left and
  * Postgres | MySQL | SQLite on the right, where they had a tab per file and dialect,
- * `users_by_ids.sql (Postgres)` and so on, which wrapped onto two lines. It is built on Fumadocs'
+ * `users_by_ids.sql (Postgres)` and so on, which wrapped onto two lines. It is built on the
  * unstyled tabs (`BaseTabs`), which keep the same listener set per `groupId` as every other tabs root, so it
  * switches and follows them all; the head script shows its saved choice from the first paint
  * (`data-dk-switch`, ./head-scripts.ts). `label` names it for a screen reader.

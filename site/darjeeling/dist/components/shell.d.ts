@@ -5,15 +5,15 @@ import { type TopbarLink } from './chrome';
 import { type PageList } from './page-list';
 /**
  * The table of contents without the h3s (and deeper) of the h2s whose anchors are in `fold`: a
- * site that wants the whole table on one screen (a window 900px tall, at Fumadocs' spacing, without
- * squeezing the entries closer) leaves out the h3s of its longest sections.
- * The headings stay on the page, with their anchors.
+ * site that wants the whole table on one screen (a window 900px tall, without squeezing the entries
+ * closer) leaves out the h3s of its longest sections. The headings stay on the page, with their
+ * anchors.
  */
 export declare function foldToc(toc: TOCItemType[], fold?: readonly string[]): TOCItemType[];
 type Tree = Root;
 /**
  * The whole page: no bar stays above it; the brand, the repository and the theme switch sit in the
- * left column around the table of contents, or in `TopRow` where Fumadocs hides that column. The
+ * left column around the table of contents, or in `TopRow` where that column is hidden. The
  * title is the page's h1; the frontmatter's description is the page's metadata only, so a page
  * that wants a subheader writes it as its first element (`<p className="dk-subheader">`), where it
  * can hold inline code.
@@ -39,7 +39,7 @@ export declare function DocsShell({ tree, eyebrow, title, description, headerAft
     fold?: readonly string[];
     /**
      * A page with no table of contents: the width of its one column, which sits in the middle of the
-     * window under the top row, on Fumadocs' own grid, whose outer columns share what the window leaves.
+     * window under the top row, on the docs grid, whose outer columns share what the window leaves.
      */
     centered?: string;
     /**

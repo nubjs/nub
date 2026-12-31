@@ -3,8 +3,7 @@ import { jsx as _jsx, jsxs as _jsxs } from "react/jsx-runtime";
 import * as Primitive from '@radix-ui/react-tabs';
 import { createContext, use, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 /*
- * Tabs, as Fumadocs UI 16.15.1 builds them on Radix (components/ui/tabs.tsx and
- * components/tabs.tsx, MIT; see THIRD_PARTY_LICENSES). A root with a `groupId` joins every other
+ * Tabs, on Radix's (adapted; see THIRD_PARTY_LICENSES). A root with a `groupId` joins every other
  * root of that id, on the page and across visits: a choice in one switches them all and is saved
  * under the id in sessionStorage (and localStorage with `persist`), which a root reads as it mounts.
  * The head scripts (./head-scripts.ts) read and write the same keys before React does.
@@ -100,18 +99,18 @@ export function BaseTabsContent({ value, ref, ...props }) {
         }), value: value, ...props }));
 }
 /*
- * Fumadocs' styled tabs, for `<Tabs>` and `<Tab>` in a page and for `<VariantTabs>`: a card with the
+ * The styled tabs, for `<Tabs>` and `<Tab>` in a page and for `<VariantTabs>`: a card with the
  * strip on top and each panel on the page's background. `<Tabs items>` writes the strip itself and
  * names each `<Tab>` by its place, its value the item lowercased.
  */
 const ItemsContext = createContext(null);
 const escapeValue = (v) => v.toLowerCase().replace(/\s/, '-');
 export function TabsList({ className, ...props }) {
-    return _jsx(Primitive.List, { ...props, className: ['flex gap-1 text-fd-secondary-foreground overflow-x-auto px-2 py-1 not-prose', className].filter(Boolean).join(' ') });
+    return _jsx(Primitive.List, { ...props, className: ['flex gap-1 text-dk-secondary-foreground overflow-x-auto px-2 py-1 not-prose', className].filter(Boolean).join(' ') });
 }
 export function TabsTrigger({ className, ...props }) {
     return (_jsx(Primitive.Trigger, { ...props, className: [
-            'inline-flex items-center gap-2 whitespace-nowrap text-fd-muted-foreground py-1.5 px-2 text-sm font-medium transition-colors [&_svg]:size-4 hover:text-fd-accent-foreground disabled:pointer-events-none disabled:opacity-50 data-[state=active]:text-fd-primary',
+            'inline-flex items-center gap-2 whitespace-nowrap text-dk-muted-foreground py-1.5 px-2 text-sm font-medium transition-colors [&_svg]:size-4 hover:text-dk-accent-foreground disabled:pointer-events-none disabled:opacity-50 data-[state=active]:text-dk-primary',
             className,
         ]
             .filter(Boolean)
@@ -120,7 +119,7 @@ export function TabsTrigger({ className, ...props }) {
 export function Tabs({ className, items, label, defaultIndex = 0, defaultValue = items ? escapeValue(items[defaultIndex]) : undefined, ...props }) {
     const [value, setValue] = useState(defaultValue);
     const collection = useMemo(() => [], []);
-    return (_jsxs(BaseTabs, { className: ['dk-tabs flex flex-col border bg-fd-secondary my-4', className].filter(Boolean).join(' '), value: value, onValueChange: (v) => {
+    return (_jsxs(BaseTabs, { className: ['dk-tabs flex flex-col border bg-dk-secondary my-4', className].filter(Boolean).join(' '), value: value, onValueChange: (v) => {
             if (items && !items.some((item) => escapeValue(item) === v))
                 return;
             setValue(v);
@@ -131,7 +130,7 @@ export function Tab({ value, ...props }) {
     const context = use(ItemsContext);
     if (!context)
         throw new Error('A <Tab> must be inside <Tabs>');
-    // Called only for a tab without a value, as Fumadocs does, so a page's ids stay as they were.
+    // Called only for a tab without a value: each call takes an id, so an unneeded one would change the page's ids.
     const resolved = value ?? context.items?.at(useCollectionIndex(context.collection));
     if (!resolved)
         throw new Error('Failed to resolve tab `value`, please pass a `value` prop to the Tab component.');
@@ -139,7 +138,7 @@ export function Tab({ value, ...props }) {
 }
 export function TabsContent({ className, ...props }) {
     return (_jsx(BaseTabsContent, { className: [
-            'p-4 text-[0.9375rem] bg-fd-background outline-none prose-no-margin data-[state=inactive]:hidden [&>figure:only-child]:-m-4 [&>figure:only-child]:border-none',
+            'p-4 text-[0.9375rem] bg-dk-background outline-none prose-no-margin data-[state=inactive]:hidden [&>figure:only-child]:-m-4 [&>figure:only-child]:border-none',
             className,
         ]
             .filter(Boolean)

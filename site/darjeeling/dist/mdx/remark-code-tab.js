@@ -1,8 +1,6 @@
-// Code blocks side by side in tabs, as Fumadocs 16.15.1's `remarkCodeTab` and `remarkNpm` write them
-// (packages/core/src/mdx-plugins/remark-code-tab.ts, remark-npm.ts and codeblock-utils.ts, MIT; see
-// THIRD_PARTY_LICENSES): consecutive blocks with a `tab="…"` become one `<CodeBlockTabs>`, and
-// `tab-group="…"` keeps the choice across every group of that name; an `npm` block becomes one tab
-// per package manager.
+// Code blocks side by side in tabs (adapted; see THIRD_PARTY_LICENSES): consecutive blocks with a
+// `tab="…"` become one `<CodeBlockTabs>`, and `tab-group="…"` keeps the choice across every group of
+// that name; an `npm` block becomes one tab per package manager.
 import convert from 'npm-to-yarn';
 import { visit } from 'unist-util-visit';
 const attributeRegex = /(?<=^|\s)(?<name>[a-zA-Z0-9_-]+)(?:=(?:"([^"]*)"|'([^']*)'|(\d+)))?/g;

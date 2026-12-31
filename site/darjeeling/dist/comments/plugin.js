@@ -139,7 +139,7 @@ export function commentsPlugin() {
             };
             // Poll `.darjeeling/comments-agent.json` mtime/size every 500ms, whether or not a browser is
             // connected, so an agent's clear reaches `comments.json` while the CLI waits for it. Polling
-            // avoids macOS `fs.watch` blind spots under `~/Documents`.
+            // avoids the blind spots of macOS's `fs.watch` in a user's Documents folder.
             let lastAgentSig = null;
             let polling = false;
             const poll = setInterval(async () => {

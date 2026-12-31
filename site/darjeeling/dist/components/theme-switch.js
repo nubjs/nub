@@ -4,13 +4,12 @@ import { useTheme } from 'next-themes';
 import { useEffect, useState } from 'react';
 import { flushSync } from 'react-dom';
 /*
- * The light and dark switch: a pill holding a sun and a moon, the current one on a wash, as Fumadocs
- * UI 16.15.1's theme switch draws it (layouts/shared/slots/theme-switch.tsx, MIT; the
- * icons are Lucide's, ISC; see THIRD_PARTY_LICENSES). Until the page hydrates neither is marked,
+ * The light and dark switch: a pill holding a sun and a moon, the current one on a wash (adapted,
+ * the icons Lucide's; see THIRD_PARTY_LICENSES). Until the page hydrates neither is marked,
  * since the server cannot know the reader's theme.
  */
 const SVG = { xmlns: 'http://www.w3.org/2000/svg', width: 24, height: 24, viewBox: '0 0 24 24', fill: 'currentColor', stroke: 'currentColor', strokeWidth: 2, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true };
-const icon = (active) => `size-6.5 p-1.5 ${active ? 'bg-fd-accent text-fd-accent-foreground' : 'text-fd-muted-foreground'}`;
+const icon = (active) => `size-6.5 p-1.5 ${active ? 'bg-dk-accent text-dk-accent-foreground' : 'text-dk-muted-foreground'}`;
 export function ThemeSwitch() {
     const { setTheme, resolvedTheme } = useTheme();
     const [mounted, setMounted] = useState(false);

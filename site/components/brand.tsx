@@ -1,9 +1,9 @@
-import { ORIGIN } from '@/lib/nav';
+import { Link } from 'darjeeling/components';
 
 export function Brand() {
   return (
-    <a href={ORIGIN} className="nub-brand" aria-label="Nub home">
+    <Link href="/" className="nub-brand" aria-label="Nub home">
       nub<span className="text-ember">.</span>
-    </a>
+    </Link>
   );
 }

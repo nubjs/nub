@@ -5,23 +5,22 @@ import { DocsBody, DocsLayout, DocsPage, DocsTitle } from './layout';
 import { TocFollow } from './toc-follow';
 import { PageListColumn, PageListMenu, pagesOf } from './page-list';
 /**
- * Fumadocs' docs grid with the table of contents moved to the left, where the sidebar tree would
- * be: the site is one page, so it has no tree. The areas and columns are Fumadocs' own
- * (`DocsLayout` in ./layout.tsx) with `toc` and `sidebar` swapped.
+ * The docs grid (`DocsLayout` in ./layout.tsx) with `toc` and `sidebar` swapped: the table of
+ * contents on the left, where a site of several pages lists them, since this site is one page.
  */
 const LEFT_TOC = {
     gridTemplate: `"toc toc header sidebar sidebar"
 "toc toc toc-popover sidebar sidebar"
-"toc toc main sidebar sidebar" 1fr / minmax(min-content, 1fr) var(--fd-toc-width) minmax(0, calc(var(--fd-layout-width) - var(--fd-sidebar-width) - var(--fd-toc-width))) var(--fd-sidebar-col) minmax(min-content, 1fr)`,
+"toc toc main sidebar sidebar" 1fr / minmax(min-content, 1fr) var(--dk-toc-width) minmax(0, calc(var(--dk-layout-width) - var(--dk-sidebar-width) - var(--dk-toc-width))) var(--dk-sidebar-col) minmax(min-content, 1fr)`,
     // The table of contents (268px, 16.75rem) plus the page: one column (`--dk-column`, 40rem) and
-    // Fumadocs' 2rem of padding on each side (`#nd-page` in style.css, "The reading measure").
-    '--fd-layout-width': 'calc(var(--dk-column) + 20.75rem)',
+    // its 2rem of padding on each side (`#dk-page` in style.css, "The reading measure").
+    '--dk-layout-width': 'calc(var(--dk-column) + 20.75rem)',
 };
 /**
  * The table of contents without the h3s (and deeper) of the h2s whose anchors are in `fold`: a
- * site that wants the whole table on one screen (a window 900px tall, at Fumadocs' spacing, without
- * squeezing the entries closer) leaves out the h3s of its longest sections.
- * The headings stay on the page, with their anchors.
+ * site that wants the whole table on one screen (a window 900px tall, without squeezing the entries
+ * closer) leaves out the h3s of its longest sections. The headings stay on the page, with their
+ * anchors.
  */
 export function foldToc(toc, fold = []) {
     const folded = new Set(fold.map((anchor) => (anchor.startsWith('#') ? anchor : `#${anchor}`)));
@@ -69,7 +68,7 @@ export function DocsShell({ tree, eyebrow, title, description, headerAfter, toc,
                                 }
                                 : undefined, popover: listed.length > 0, children: body })] })] }));
     }
-    const singleLayout = (_jsxs(DocsLayout, { tree: tree, "data-dk-topbar": showTopbar ? '' : undefined, style: centered ? { '--dk-column': centered, '--fd-layout-width': 'calc(var(--dk-column) + 4rem)' } : LEFT_TOC, children: [_jsx(TopRow, { brand: brand, github: github, centered: centered !== undefined }), _jsx(DocsPage, { toc: listed, column: centered
+    const singleLayout = (_jsxs(DocsLayout, { tree: tree, "data-dk-topbar": showTopbar ? '' : undefined, style: centered ? { '--dk-column': centered, '--dk-layout-width': 'calc(var(--dk-column) + 4rem)' } : LEFT_TOC, children: [_jsx(TopRow, { brand: brand, github: github, centered: centered !== undefined }), _jsx(DocsPage, { toc: listed, column: centered
                     ? undefined
                     : {
                         header: showTopbar ? undefined : _jsx(TocHeader, { brand: brand }),

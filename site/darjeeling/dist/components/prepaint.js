@@ -10,8 +10,8 @@ import { useLayoutEffect, useRef } from 'react';
  *    `data-tab-persist`), which the head script's rules select.
  * 2. `TABS_PREPAINT_SCRIPT` (./head-scripts.ts), inline in the head, turns every saved choice in
  *    storage into CSS that shows the saved panel of a group not yet hydrated.
- * 3. `usePrepaintReady` marks the root `data-tabs-ready` in a layout effect, after Fumadocs' own
- *    layout effect has applied the saved value and before the browser paints, so from then on
+ * 3. `usePrepaintReady` marks the root `data-tabs-ready` in a layout effect, after the tabs' own
+ *    (./tabs.tsx) has applied the saved value and before the browser paints, so from then on
  *    React's `data-state` decides and a click is never overridden by the saved value.
  * A tab pressed before its group hydrates is shown by the head script at once, and a group with
  * no saved choice hands the press to React in that same layout effect.
@@ -39,7 +39,7 @@ export function usePrepaintReady() {
 export function prepaintMarks(groupId, persist) {
     return groupId ? { 'data-tab-group': groupId, ...(persist ? { 'data-tab-persist': '' } : {}) } : {};
 }
-/** Fumadocs' `CodeBlockTabs`, marked for the head script's rules when its choice is saved. */
+/** `CodeBlockTabs`, marked for the head script's rules when its choice is saved. */
 export function PrepaintCodeBlockTabs({ groupId, persist, ...props }) {
     const ref = usePrepaintReady();
     return _jsx(CodeBlockTabs, { ref: ref, groupId: groupId, persist: persist, ...prepaintMarks(groupId, persist), ...props });

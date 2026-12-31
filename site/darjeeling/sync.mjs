@@ -6,19 +6,22 @@
 //   node src/sync.mjs <site-dir>          build (build.mjs), then copy what `npm pack` would publish
 //                                         (package.json, README.md, LICENSE, dist/, …) and this script
 //   node src/sync.mjs <site-dir> --check  only check the copy: exit 1 if a file in it was edited
-//                                         there, and say whether darjeeling has changed since
+//                                         there; say whether this checkout has changed since
 //   node src/sync.mjs <site-dir> --force  copy over a copy that was edited in place
+//   node src/sync.mjs <dir> --rename      only rewrite the names Darjeeling renamed (RENAMED), in a site
+//                                         or in a branch of darjeeling started before they changed
 //
 // The copy holds this script as `sync.mjs`, so a site checks its copy with `node darjeeling/sync.mjs .
-// --check`, which needs nothing but the copy (a Vercel build has no darjeeling checkout), and compares
-// it with the darjeeling checkout it came from when that is on the machine.
+// --check`, which needs nothing but the copy (a Vercel build has no darjeeling checkout). Run from a
+// darjeeling checkout, --check also says whether that has changed since.
 //
 // The copy carries `.synced.json`: the commit of darjeeling it came from, a hash of the sources it was
 // built from, and a hash of every file. A sync refuses to overwrite a copy whose files no longer match
 // those hashes, because an edit made in a site's copy belongs in darjeeling, where every site gets it;
 // --check is the gate a site runs for the same reason. The copy also carries a `.gitignore` that
 // re-includes its own entries, since a site's repository usually ignores `dist/`, and a sync fails
-// if git would still leave a file of the copy out.
+// if git would still leave a file of the copy out. Sites are public repositories, so no file of the copy
+// names a path on the machine it was synced on (test/sync.test.mjs).
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -33,8 +36,39 @@ const site = args.find((arg) => !arg.startsWith('--'));
 const check = args.includes('--check');
 const force = args.includes('--force');
 if (!site) {
-  console.error(`usage: node ${kit ? 'src/sync.mjs' : 'darjeeling/sync.mjs'} <site-dir> [--check | --force]`);
+  console.error(`usage: node ${kit ? 'src/sync.mjs' : 'darjeeling/sync.mjs'} <site-dir> [--check | --force | --rename]`);
   process.exit(2);
+}
+
+/**
+ * The `fd-` and `nd-` names of Darjeeling's variables, classes and ids until 2026-12-22, each `dk-`
+ * since: `--color-fd-primary` is `--color-dk-primary`, `#nd-toc` is `#dk-toc`. A site that still used
+ * an old one would lose that colour or rule without an error, so a sync and --check both refuse it.
+ */
+const RENAMED =
+  /(?<![A-Za-z0-9])(?:fd(?=-(?:accent|accordion|background|banner|border|card|codeblock|collapsible|counter|diff|docs|error|foreground|header|headings|idea|info|layout|muted|overlay|popover|primary|ring|scroll|secondary|sidebar|success|toc|twoslash|warning)\b)|nd(?=-(?:copy-ignore|docs-layout|page|toc)\b))/g;
+
+/** The sources under `root` that use an old name: not this script or its test, a site's copy of darjeeling, its packages or its build. */
+function usesOldNames(root, dir = '') {
+  return readdirSync(path.join(root, dir), { withFileTypes: true }).flatMap((entry) => {
+    const rel = path.join(dir, entry.name);
+    if (entry.isDirectory()) return /^(\..*|node_modules|darjeeling|dist|build)$/.test(entry.name) ? [] : usesOldNames(root, rel);
+    return !/^sync(\.test)?\.mjs$/.test(entry.name) && /\.(css|[cm]?[jt]sx?|mdx?|html)$/.test(entry.name) && readFileSync(path.join(root, rel), 'utf8').search(RENAMED) !== -1 ? [rel] : [];
+  });
+}
+
+const old = usesOldNames(path.resolve(site));
+if (args.includes('--rename')) {
+  for (const file of old) {
+    const full = path.join(path.resolve(site), file);
+    writeFileSync(full, readFileSync(full, 'utf8').replace(RENAMED, 'dk'));
+  }
+  console.log(`darjeeling: ${old.length ? `renamed fd- and nd- names to dk- in:\n  ${old.join('\n  ')}` : `no old name in ${path.resolve(site)}`}`);
+  process.exit(0);
+}
+if (old.length) {
+  console.error(`darjeeling: these files use names that are \`dk-\` now (\`--color-fd-primary\` is \`--color-dk-primary\`, \`#nd-page\` is \`#dk-page\`); rewrite them with \`node ${path.relative(process.cwd(), fileURLToPath(import.meta.url))} ${site} --rename\`:\n  ${old.join('\n  ')}`);
+  process.exit(1);
 }
 const target = path.resolve(site, 'darjeeling');
 const MANIFEST = '.synced.json';
@@ -107,11 +141,9 @@ if (check) {
     console.error(`darjeeling: ${target} was edited in place; make the change in darjeeling and sync:\n  ${changed.join('\n  ')}`);
     process.exit(1);
   }
-  const { from: origin, commit: from, source: built } = JSON.parse(readFileSync(path.join(target, MANIFEST), 'utf8'));
-  // The checkout the copy came from, when it is on this machine.
-  const source = [origin, kit].find((dir) => dir && existsSync(path.join(dir, 'build.mjs')));
-  const behind = source && built !== sourceHash(source);
-  console.log(`darjeeling: ${target} matches darjeeling ${from}${behind ? `; ${source} has changed since, so a sync would update it` : ''}`);
+  const { commit: from, source } = JSON.parse(readFileSync(path.join(target, MANIFEST), 'utf8'));
+  const behind = kit && source !== sourceHash(kit);
+  console.log(`darjeeling: ${target} matches darjeeling ${from}${behind ? `; ${kit} has changed since, so a sync would update it` : ''}`);
   process.exit(0);
 }
 if (changed.length && !force) {
@@ -147,7 +179,7 @@ writeFileSync(
 );
 const files = walk(target);
 const from = commit();
-writeFileSync(path.join(target, MANIFEST), JSON.stringify({ from: kit, commit: from, source: sourceHash(kit), files: hashes(target, files) }, null, 2) + '\n');
+writeFileSync(path.join(target, MANIFEST), JSON.stringify({ commit: from, source: sourceHash(kit), files: hashes(target, files) }, null, 2) + '\n');
 
 // A file of the copy that git ignores would be missing from a fresh clone of the site, so its build
 // (Vercel's) would fail or differ.

@@ -3,12 +3,10 @@ import { jsx as _jsx, jsxs as _jsxs, Fragment as _Fragment } from "react/jsx-run
 import { createContext, use, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import * as Primitive from './anchors';
 /*
- * The table of contents' entries, as Fumadocs UI 16.15.1 draws them
- * (components/toc/clerk.tsx and components/toc/default.tsx, MIT; see THIRD_PARTY_LICENSES): a thin
- * line that steps in with each level, and over it the stretch of line beside the headings in view,
- * in the accent. The column draws Fumadocs' "clerk" style, whose line steps in at an angle; the
- * popover its default style, whose line curves, with a dot that runs along it to the last heading in
- * view. The headings in view come from ./anchors.tsx.
+ * The table of contents' entries (adapted; see THIRD_PARTY_LICENSES): a thin line that steps in with
+ * each level, and over it the stretch of line beside the headings in view, in the accent. The
+ * column's line steps in at an angle; the popover's curves, with a dot that runs along it to the
+ * last heading in view. The headings in view come from ./anchors.tsx.
  */
 const ItemsContext = createContext([]);
 /** The entries, for the column and the popover; `AnchorProvider` watches their headings. */
@@ -75,7 +73,7 @@ export function TOCItems({ curved, onClickItem }) {
             });
         }
         setTrack({
-            content: _jsx("path", { d: d, className: "stroke-fd-primary", strokeWidth: "1", fill: "none" }),
+            content: _jsx("path", { d: d, className: "stroke-dk-primary", strokeWidth: "1", fill: "none" }),
             width,
             height,
             d,
@@ -92,7 +90,7 @@ export function TOCItems({ curved, onClickItem }) {
         measure();
         return () => observer.unobserve(container);
     }, [measure]);
-    return (_jsxs("div", { ref: ref, className: "relative flex flex-col", children: [track && _jsx(ThumbTrack, { track: track, curved: curved }), items.length === 0 && _jsx("div", { className: "rounded-lg border bg-fd-card p-3 text-xs text-fd-muted-foreground", children: "No Headings" }), items.map((item) => (_jsx(TOCItem, { item: item, curved: curved, onClick: onClickItem }, item.url)))] }));
+    return (_jsxs("div", { ref: ref, className: "relative flex flex-col", children: [track && _jsx(ThumbTrack, { track: track, curved: curved }), items.length === 0 && _jsx("div", { className: "rounded-lg border bg-dk-card p-3 text-xs text-dk-muted-foreground", children: "No Headings" }), items.map((item) => (_jsx(TOCItem, { item: item, curved: curved, onClick: onClickItem }, item.url)))] }));
 }
 /**
  * The accent's stretch: the whole line drawn once, clipped to the active entries; on the curved
@@ -128,9 +126,9 @@ function ThumbTrack({ track, curved }) {
                     width: track.width,
                     height: track.height,
                     clipPath: 'polygon(0 var(--track-top,0), 100% var(--track-top,0), 100% var(--track-bottom,0), 0 var(--track-bottom,0))',
-                }, children: track.content }), curved && (_jsx("div", { className: "absolute left-0 size-1 bg-fd-primary rounded-full [offset-distance:var(--offset-distance,0)] opacity-(--opacity,0) transition-[opacity,offset-distance]", style: { offsetPath: `path("${track.d}")` } }))] }));
+                }, children: track.content }), curved && (_jsx("div", { className: "absolute left-0 size-1 bg-dk-primary rounded-full [offset-distance:var(--offset-distance,0)] opacity-(--opacity,0) transition-[opacity,offset-distance]", style: { offsetPath: `path("${track.d}")` } }))] }));
 }
-const ITEM = 'prose relative py-1.5 text-sm scroll-m-4 text-fd-muted-foreground hover:text-fd-accent-foreground transition-colors wrap-anywhere data-[active=true]:text-fd-primary';
+const ITEM = 'prose relative py-1.5 text-sm scroll-m-4 text-dk-muted-foreground hover:text-dk-accent-foreground transition-colors wrap-anywhere data-[active=true]:text-dk-primary';
 /** One entry, with its piece of the grey line, which bends where the depth changes or breaks on a centered rail dot. */
 function TOCItem({ item, curved, onClick }) {
     const items = useTOCItems();
@@ -152,7 +150,7 @@ function TOCItem({ item, curved, onClick }) {
                 ? 'absolute -top-1.5 inset-s-0 -z-1 rtl:-scale-x-100 h-full bottom-1.5'
                 : 'absolute -top-1.5 inset-s-0 bottom-0 h-[calc(100%+--spacing(1.5))] -z-1 rtl:-scale-x-100';
         const railStyle = sep && l1 !== l2 ? { width: Math.max(l0, l1) + 9, height: 'calc(100% - 0.375rem)' } : { width: Math.max(l0, l1) + 9 };
-        const svg = (_jsxs("svg", { xmlns: "http://www.w3.org/2000/svg", className: railClass, style: railStyle, children: [!sep && l0 !== l1 && _jsx("path", { d: bend, stroke: "black", strokeWidth: "1", fill: "none", className: "stroke-fd-foreground/10" }), _jsx("line", { x1: l1 + 0.5, y1: sep ? '0' : l0 === l1 ? '6' : '12', x2: l1 + 0.5, y2: "100%", strokeWidth: "1", className: "stroke-fd-foreground/10" })] }));
+        const svg = (_jsxs("svg", { xmlns: "http://www.w3.org/2000/svg", className: railClass, style: railStyle, children: [!sep && l0 !== l1 && _jsx("path", { d: bend, stroke: "black", strokeWidth: "1", fill: "none", className: "stroke-dk-foreground/10" }), _jsx("line", { x1: l1 + 0.5, y1: sep ? '0' : l0 === l1 ? '6' : '12', x2: l1 + 0.5, y2: "100%", strokeWidth: "1", className: "stroke-dk-foreground/10" })] }));
         return { first, last, sep, l1, svg };
     }, [items, item, curved]);
     return (_jsxs(_Fragment, { children: [sep && (_jsx("div", { className: "dk-toc-sep", "aria-hidden": "true", children: _jsx("svg", { xmlns: "http://www.w3.org/2000/svg", width: l1 + 9, height: "22", viewBox: `0 0 ${l1 + 9} 22`, className: "rtl:-scale-x-100", children: _jsx("circle", { cx: l1 + 0.5, cy: "11", r: "2.75" }) }) })), _jsxs(Primitive.TOCItem, { href: item.url, onClick: onClick, className: [ITEM, first && 'pt-0', last && 'pb-0'].filter(Boolean).join(' '), style: { paddingInlineStart: itemOffset(item.depth) }, children: [svg, item.title] })] }));

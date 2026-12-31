@@ -1,7 +1,6 @@
 // One MDX or Markdown file of a collection, compiled to a module: its frontmatter, checked against
 // the collection's schema and exported as `frontmatter`, and its content through the collection's
-// MDX options (`docsMdxOptions` by default), as Fumadocs MDX 15.3.1 compiled it for darjeeling
-// (packages/mdx/src/loaders/mdx, MIT; see THIRD_PARTY_LICENSES). Run by ../vite.ts at build time
+// MDX options (`docsMdxOptions` by default) (adapted; see THIRD_PARTY_LICENSES). Run by ../vite.ts at build time
 // and under the dev server, never in the app.
 import { createProcessor } from '@mdx-js/mdx';
 import { VFile } from 'vfile';

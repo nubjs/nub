@@ -4,8 +4,8 @@
    dim stderr chatter from the actual command results. This mirrors the site's
    `Terminal` component convention exactly — the `$ ` prompt in `text-ember`
    (select-none, so copy skips it, matching `code.tsx`), nub's log lines dimmed
-   in `text-fd-muted-foreground`, and the real command results at full
-   `text-fd-foreground` brightness — while keeping a code block's plate
+   in `text-dk-muted-foreground`, and the real command results at full
+   `text-dk-foreground` brightness — while keeping a code block's plate
    (`.nub-code-panel` in `global.css`, mono at the same size/leading)
    so it sits among the page's other console fences indistinguishably. Plain
    text directly in the block — fully selectable, no inline-code pill. */

@@ -1,7 +1,6 @@
-// Each heading's id and the page's table of contents, as Fumadocs 16.15.1's `remarkHeading` and
-// `rehypeToc` give them (packages/core/src/mdx-plugins/remark-heading.ts and rehype-toc.ts, MIT; see
-// THIRD_PARTY_LICENSES): an id from GitHub's slugger, or the one written as `## Title [#id]`, and a
-// `toc` export of every heading with an id, its title as JSX.
+// Each heading's id and the page's table of contents (adapted; see THIRD_PARTY_LICENSES): an id from
+// GitHub's slugger, or the one written as `## Title [#id]`, and a `toc` export of every heading with
+// an id, its title as JSX.
 import Slugger from 'github-slugger';
 import { toEstree } from 'hast-util-to-estree';
 import { valueToEstree } from 'estree-util-value-to-estree';
@@ -110,8 +109,7 @@ export function rehypeToc() {
                     last.value = sep;
                 }
             }
-            const step = element.properties['data-fd-step'];
-            items.push({ title: element, depth: Number(element.tagName[1]), url: `#${id}`, _step: typeof step === 'number' ? step : undefined, separator: separator || undefined });
+            items.push({ title: element, depth: Number(element.tagName[1]), url: `#${id}`, separator: separator || undefined });
             if (tocOnly && parent && typeof index === 'number')
                 parent.children.splice(index, 1);
             return 'skip';
@@ -134,8 +132,6 @@ export function rehypeToc() {
                     }),
                 ],
             };
-            if (typeof item._step === 'number')
-                object.properties.push(property('_step', { type: 'Literal', value: item._step }));
             if (item.separator)
                 object.properties.push(property('separator', { type: 'Literal', value: true }));
             elements.push(object);

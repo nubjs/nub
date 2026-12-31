@@ -1,6 +1,6 @@
 import { Link } from 'darjeeling/components';
 import { DocsPage, type PageData } from 'darjeeling/page';
-import { createSource, source } from 'darjeeling/page.server';
+import { createSource, fetchGitHubStars, source } from 'darjeeling/page.server';
 import type { Route } from 'darjeeling/route';
 import { siteMeta } from 'darjeeling/site';
 import { guides } from 'collections/server';
@@ -18,14 +18,13 @@ import {
   pageTitleFor,
   parentSectionFor,
 } from '@/lib/nav';
-import { getStarCount } from '@/lib/stars';
 
 type NubPageData = PageData & {
   publishedUrls: string[];
   eyebrow: string;
   pageUrl: string;
   markdownPath: string;
-  starCount: number | null;
+  starCount: string | null;
 };
 
 export async function loader({ params }: Route.LoaderArgs): Promise<NubPageData> {
@@ -43,7 +42,7 @@ export async function loader({ params }: Route.LoaderArgs): Promise<NubPageData>
   const markdownPath = `/docs/${slug || 'index'}.md`;
   const title = page.data.title ?? '';
   const eyebrow = EYEBROW_BY_URL[pageUrl] ?? 'Documentation';
-  const stars = await getStarCount('nubjs/nub');
+  const stars = await fetchGitHubStars();
 
   return {
     slug,

@@ -1,7 +1,7 @@
 // The scripts `DocsDocument` (./document.tsx) puts inline in the document's head, in a module of
 // their own.
 /**
- * Puts each saved tab choice right before Fumadocs' tabs read it. Fumadocs' tabs take the value
+ * Puts each saved tab choice right before the tabs (./tabs.tsx) read it. They take the value
  * saved under their `groupId` over their default, and a saved value that names no tab selects
  * nothing, so every group showed an empty panel until a tab was clicked (Reylo's page once saved
  * `postgres`, because `<Tabs items>` lowercases its values). For each group it keeps a saved value
@@ -24,14 +24,14 @@ export function tabsRestoreScript(groups) {
 }
 /**
  * Shows each tab group's saved choice from the first paint, before React hydrates (./prepaint.tsx).
- * Fumadocs reads the saved value in a layout effect after hydration, and Radix server-renders only
+ * The tabs read the saved value in a layout effect after hydration, and Radix server-renders only
  * the default panel, so a reader whose saved choice was not the default saw the default panels and
  * then every group switch: on Reylo's page, with MySQL saved, a layout shift on 20 of 20 reloads
  * near a group (up to 0.507). A group with a `groupId` now server-renders every panel, and this
  * turns every saved choice in storage into CSS that shows the saved panel and marks its trigger, on
  * groups not yet marked `data-tabs-ready`, for any `groupId`, with no list of groups. Radix gives
  * each panel the id `…-content-<value>` and each trigger `…-trigger-<value>`; a group with no panel
- * for the saved value is left alone (`:has`), as Fumadocs then selects nothing. A `<VariantSwitch>`
+ * for the saved value is left alone (`:has`), as the tabs then select nothing. A `<VariantSwitch>`
  * (`data-dk-switch`), which has no panels, gets its saved choice drawn as the chosen trigger.
  *
  * It also makes a tab pressed before its group hydrates switch at once. The page hydrates late: on
@@ -51,15 +51,15 @@ export const TABS_PREPAINT_SCRIPT = `(() => { try {
     rules.push(
       g + ' > [role=tabpanel] { display: none !important }',
       g + ' > ' + panel + ' { display: block !important }',
-      g + ' > [role=tablist] > [role=tab] { color: var(--color-fd-muted-foreground) !important; background: transparent !important }',
-      g + ' > ' + trigger + ' { color: var(--color-fd-primary) !important; background: var(--dk-switch-on) !important }',
+      g + ' > [role=tablist] > [role=tab] { color: var(--color-dk-muted-foreground) !important; background: transparent !important }',
+      g + ' > ' + trigger + ' { color: var(--color-dk-primary) !important; background: var(--dk-switch-on) !important }',
     );
     // A <VariantSwitch> has no panels: its saved choice is the trigger drawn as chosen.
     const chosen = '[role=tab][id$=' + q('-trigger-' + value) + ']';
     const s = '[data-dk-switch]' + root + ':has(' + chosen + ')';
     rules.push(
-      s + ' [role=tab] { color: var(--color-fd-muted-foreground) !important; background: transparent !important }',
-      s + ' ' + chosen + ' { color: var(--color-fd-primary) !important; background: var(--dk-switch-on) !important }',
+      s + ' [role=tab] { color: var(--color-dk-muted-foreground) !important; background: transparent !important }',
+      s + ' ' + chosen + ' { color: var(--color-dk-primary) !important; background: var(--dk-switch-on) !important }',
     );
   };
   const group = (key, persistOnly) => '[data-tab-group=' + q(key) + ']' + (persistOnly ? '[data-tab-persist]' : '') + ':not([data-tabs-ready])';
@@ -75,7 +75,7 @@ export const TABS_PREPAINT_SCRIPT = `(() => { try {
   flush();
   document.head.appendChild(style);
   // A tab pressed before its group has hydrated (Radix selects on mousedown) shows at once. A
-  // choice of a saved group is saved, as Fumadocs saves it, and shown in every group of its id;
+  // choice of a saved group is saved, as ./tabs.tsx saves it, and shown in every group of its id;
   // another group's is shown in that group, and kept for the group to hand to React as it
   // hydrates (usePrepaintReady, ./prepaint.tsx).
   const pending = (window.__dkTabsPending = new Map());

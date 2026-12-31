@@ -1,5 +1,5 @@
-// The language icons of Fumadocs' `transformerIcon` (Fumadocs 16.15.1, MIT; see THIRD_PARTY_LICENSES),
-// most of them Simple Icons' paths: the icon a code block's title bar shows for its language.
+// The icon a code block's title bar shows for its language, most of them Simple Icons' paths
+// (adapted; see THIRD_PARTY_LICENSES).
 /** A language name to the icon it borrows. */
 export const iconShortcuts = {
     js: 'javascript',

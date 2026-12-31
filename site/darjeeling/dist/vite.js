@@ -279,8 +279,7 @@ const subpaths = (exports) => {
  * `darjeeling > …` chains, which Vite resolves from the package. darjeeling is served as source
  * (`optimizeDeps.exclude` below), so the dev server looks for no CommonJS package under it, and the
  * browser cannot load one unbundled: Base UI's `use-sync-external-store` left the page unhydrated.
- * After Fumadocs MDX 15.3.1's crawlFrameworkPkgs (MIT; see THIRD_PARTY_LICENSES), which did this for
- * a site's Fumadocs packages; each package is crawled once, by its shortest chain.
+ * Each package is crawled once, by its shortest chain (adapted; see THIRD_PARTY_LICENSES).
  */
 function ownCommonJs() {
     const self = realpathSync(fileURLToPath(new URL('../package.json', import.meta.url)));
@@ -358,8 +357,7 @@ function serverExternals() {
             environments: { ssr: { build: { rollupOptions: { output: { paths: { '@vercel/og': VERCEL_OG } } } } } },
             optimizeDeps: { exclude: NAMES, include: command === 'serve' ? ownCommonJs() : [] },
             // The build resolves `use-sync-external-store/shim`, which Base UI imports, to React's
-            // own `useSyncExternalStore`, as Fumadocs' MDX plugin had it (Fumadocs MDX 15.3.1, MIT; see
-            // THIRD_PARTY_LICENSES).
+            // own `useSyncExternalStore` (adapted; see THIRD_PARTY_LICENSES).
             resolve: command === 'build' ? { alias: [{ find: /^use-sync-external-store\/shim$/, replacement: 'react' }] } : {},
             ssr: command === 'build'
                 ? { noExternal: true, external: [...new Set(['react', 'react-dom', ...SERVER_EXTERNAL, ...siteDependencies(path.resolve(user.root ?? process.cwd()))])] }

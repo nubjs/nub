@@ -2,46 +2,91 @@
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "framework": null,
   "buildCommand": "pnpm run build",
-  "ignoreCommand": "[ -n \"$VERCEL_GIT_PREVIOUS_SHA\" ] && git rev-parse -q --verify \"$VERCEL_GIT_PREVIOUS_SHA^{commit}\" >/dev/null && git diff --quiet \"$VERCEL_GIT_PREVIOUS_SHA\" HEAD -- . ../npm/nub/package.json",
   "outputDirectory": "build/client",
   "cleanUrls": true,
   "trailingSlash": false,
-  "redirects": [
-    { "source": "/", "destination": "https://nubjs.com/docs", "permanent": true },
-    { "source": "/docs/running-files", "destination": "/docs/runtime", "permanent": true },
-    { "source": "/docs/files", "destination": "/docs/runtime", "permanent": true },
-    { "source": "/docs/running-scripts", "destination": "/docs/run", "permanent": true },
-    { "source": "/docs/runner", "destination": "/docs/nubx", "permanent": true },
-    { "source": "/docs/runner/run", "destination": "/docs/run", "permanent": true },
-    { "source": "/docs/runner/exec", "destination": "/docs/nubx?section=nub-exec#nub-exec", "permanent": true },
-    { "source": "/docs/runner/dlx", "destination": "/docs/nubx?section=nub-dlx#nub-dlx", "permanent": true },
-    { "source": "/docs/runner/:path*", "destination": "/docs/nubx", "permanent": true },
-    { "source": "/docs/managing-node", "destination": "/docs/node", "permanent": true },
-    { "source": "/docs/setup-nub", "destination": "/docs/deployment/github-action", "permanent": true },
-    { "source": "/docs/docker", "destination": "/docs/deployment/docker", "permanent": true },
-    { "source": "/docs/pm-shim", "destination": "/docs/pm/pm-shim", "permanent": true },
-    { "source": "/docs/guides/:path*", "destination": "/guides/:path*", "permanent": true },
-    { "source": "/docs/loader", "destination": "/docs/standalone", "permanent": true },
-    { "source": "/docs/install/extensions", "destination": "/docs/install?section=packageextensions#packageextensions", "permanent": true }
-  ],
-  "headers": [
+  "functions": {
+    "api/og.mjs": { "includeFiles": "{assets/og-fonts,public}/*.ttf" },
+    "api/section.mjs": { "includeFiles": "build/client/{docs,guides}/**/{index.html,sections.json}" }
+  },
+  "routes": [
     {
-      "source": "/(docs|guides)/:page*",
-      "headers": [
-        { "key": "Vary", "value": "Accept" }
-      ]
+      "src": "^/.*$",
+      "headers": { "Link": "</llms.txt>; rel=\"llms-txt\", </llms-full.txt>; rel=\"llms-full-txt\"", "X-Llms-Txt": "/llms.txt" },
+      "continue": true
     },
     {
-      "source": "/docs/_assets/(.*)",
-      "headers": [
-        { "key": "Cache-Control", "value": "public, max-age=31536000, immutable" }
-      ]
+      "src": "^/(?:docs|guides|blog)(?:/.*)?$",
+      "headers": { "Vary": "Accept" },
+      "continue": true
     },
     {
-      "source": "/(docs|guides)/(llms\\.txt|.*\\.md)",
-      "headers": [
-        { "key": "Content-Type", "value": "text/markdown; charset=utf-8" }
-      ]
+      "src": "^/_assets/.*$",
+      "headers": { "Cache-Control": "public, max-age=31536000, immutable" },
+      "continue": true
+    },
+    {
+      "src": "^/(?:llms-full\\.txt|docs/llms\\.txt|llms/.*\\.mdx)$",
+      "headers": { "Content-Type": "text/markdown; charset=utf-8" },
+      "continue": true
+    },
+    { "src": "^/docs/running-files$", "status": 308, "headers": { "Location": "/docs/runtime" } },
+    { "src": "^/docs/files$", "status": 308, "headers": { "Location": "/docs/runtime" } },
+    { "src": "^/docs/running-scripts$", "status": 308, "headers": { "Location": "/docs/run" } },
+    { "src": "^/docs/runner$", "status": 308, "headers": { "Location": "/docs/nubx" } },
+    { "src": "^/docs/runner/run$", "status": 308, "headers": { "Location": "/docs/run" } },
+    { "src": "^/docs/runner/exec$", "status": 308, "headers": { "Location": "/docs/nubx?section=nub-exec#nub-exec" } },
+    { "src": "^/docs/runner/dlx$", "status": 308, "headers": { "Location": "/docs/nubx?section=nub-dlx#nub-dlx" } },
+    { "src": "^/docs/runner/.*$", "status": 308, "headers": { "Location": "/docs/nubx" } },
+    { "src": "^/docs/managing-node$", "status": 308, "headers": { "Location": "/docs/node" } },
+    { "src": "^/docs/setup-nub$", "status": 308, "headers": { "Location": "/docs/deployment/github-action" } },
+    { "src": "^/docs/docker$", "status": 308, "headers": { "Location": "/docs/deployment/docker" } },
+    { "src": "^/docs/pm-shim$", "status": 308, "headers": { "Location": "/docs/pm/pm-shim" } },
+    { "src": "^/docs/guides(/.*)?$", "status": 308, "headers": { "Location": "/guides$1" } },
+    { "src": "^/docs/loader$", "status": 308, "headers": { "Location": "/docs/standalone" } },
+    { "src": "^/docs/install/extensions$", "status": 308, "headers": { "Location": "/docs/install?section=packageextensions#packageextensions" } },
+    { "src": "^/llms/docs/runner\\.mdx$", "status": 308, "headers": { "Location": "/docs/nubx.md" } },
+    { "src": "^/llms/docs/runner/run\\.mdx$", "status": 308, "headers": { "Location": "/docs/run.md" } },
+    { "src": "^/llms/docs/runner(?:/.*)?$", "status": 308, "headers": { "Location": "/docs/nubx.md" } },
+    { "src": "^/llms/docs/install/extensions\\.mdx$", "status": 308, "headers": { "Location": "/docs/install.md" } },
+    { "src": "^/llms/(docs|guides)\\.mdx$", "status": 308, "headers": { "Location": "/$1/index.md" } },
+    { "src": "^/llms/(docs|guides)/(.+)\\.mdx$", "status": 308, "headers": { "Location": "/$1/$2.md" } },
+    {
+      "src": "^/(docs|guides)$",
+      "has": [{ "type": "header", "key": "accept", "value": "^(?:.*,)?\\s*text/(?:x-)?markdown\\s*(?:;(?!\\s*q\\s*=\\s*[0.])[^,]*)?(?:,.*)?$|^(?!.*text/html)(?:.*,)?\\s*text/(?:x-)?markdown\\s*;\\s*q\\s*=\\s*0?\\.\\d*[1-9]\\d*\\s*(?:,.*)?$" }],
+      "dest": "/$1/index.md",
+      "headers": { "Content-Type": "text/markdown; charset=utf-8", "Vary": "Accept" }
+    },
+    {
+      "src": "^/((?:docs|guides)/[^.]+)$",
+      "has": [{ "type": "header", "key": "accept", "value": "^(?:.*,)?\\s*text/(?:x-)?markdown\\s*(?:;(?!\\s*q\\s*=\\s*[0.])[^,]*)?(?:,.*)?$|^(?!.*text/html)(?:.*,)?\\s*text/(?:x-)?markdown\\s*;\\s*q\\s*=\\s*0?\\.\\d*[1-9]\\d*\\s*(?:,.*)?$" }],
+      "dest": "/$1.md",
+      "headers": { "Content-Type": "text/markdown; charset=utf-8", "Vary": "Accept" }
+    },
+    {
+      "src": "^/(blog/[^/.]+)$",
+      "has": [{ "type": "header", "key": "accept", "value": "^(?:.*,)?\\s*text/(?:x-)?markdown\\s*(?:;(?!\\s*q\\s*=\\s*[0.])[^,]*)?(?:,.*)?$|^(?!.*text/html)(?:.*,)?\\s*text/(?:x-)?markdown\\s*;\\s*q\\s*=\\s*0?\\.\\d*[1-9]\\d*\\s*(?:,.*)?$" }],
+      "dest": "/llms/$1.mdx",
+      "headers": { "Content-Type": "text/markdown; charset=utf-8", "Vary": "Accept" }
+    },
+    {
+      "src": "^/((?:docs|guides)(?:/[^.]+)?)$",
+      "has": [{ "type": "query", "key": "section" }],
+      "dest": "/api/section?page=/$1"
+    },
+    {
+      "src": "^/blog/([^/.]+)$",
+      "has": [{ "type": "query", "key": "hn" }],
+      "dest": "/blog/hn/$1"
     }
+  ],
+  "rewrites": [
+    { "source": "/og", "destination": "/api/og" },
+    { "source": "/stars.svg", "destination": "/api/stars" },
+    { "source": "/llms-full.txt", "destination": "/docs/llms.txt" },
+    { "source": "/blog/hn/:slug", "destination": "/blog/:slug" },
+    { "source": "/docs-section/:page*", "destination": "/api/section?page=/:page*" },
+    { "source": "/:name(opengraph-image|twitter-image)-12gd74", "destination": "/opengraph-image.png" },
+    { "source": "/docs/:icon(apple-touch-icon\\.png|favicon\\.ico|icon\\.svg|icon-192\\.png|icon-512\\.png)", "destination": "/:icon" }
   ]
 }

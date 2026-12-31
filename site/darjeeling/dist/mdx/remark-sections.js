@@ -221,7 +221,7 @@ function withProperty(node, name, out = []) {
 /**
  * Each heading's section Markdown again, after Twoslash has run in Shiki and recorded what the
  * section's queries show, so the copy button pastes each type the page shows; it runs after
- * Fumadocs' rehypeCode.
+ * `rehypeCode` (./rehype-code.ts).
  */
 export function rehypeSections() {
     return (tree, file) => {

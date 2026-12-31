@@ -4,9 +4,8 @@ import { ThemeProvider, useTheme } from 'next-themes';
 import { Suspense, createContext, use, useEffect, useMemo, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
 /*
- * What every page sits in, as Fumadocs UI 16.15.1's provider for React Router set it up
- * (provider/base.tsx and contexts/search.tsx, MIT; see THIRD_PARTY_LICENSES): next-themes' theme
- * provider with the `d` key to switch, and, on a site with search, the search's context and its dialog.
+ * What every page sits in (adapted; see THIRD_PARTY_LICENSES): next-themes' theme provider with the
+ * `d` key to switch, and, on a site with search, the search's context and its dialog.
  */
 /** Whether a key press belongs to a field being typed in or an open dialog (the search's). */
 function typing(event) {

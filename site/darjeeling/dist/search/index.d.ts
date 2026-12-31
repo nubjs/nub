@@ -7,7 +7,7 @@ export type SearchSource = {
     description?: string;
     /** The page's source file, or its files in the order the page shows them. Frontmatter is ignored. */
     source: string | readonly string[];
-    /** The page's table of contents as Fumadocs builds it (`page.data.toc`): every heading's anchor, in order. */
+    /** The page's table of contents (`page.data.toc`): every heading's anchor, in order. */
     toc: readonly {
         url: string;
         depth: number;

@@ -95,12 +95,12 @@ function Chip({ code, ok, partial, note }: PmItem) {
   const label = partial ? 'Partially supported' : ok ? 'Supported' : 'Not supported';
   const chip = (
     <span
-      className={`inline-flex items-center gap-1.5 rounded-md border border-fd-border bg-fd-muted/40 px-2 py-1 font-mono text-xs ${
+      className={`inline-flex items-center gap-1.5 rounded-md border border-dk-border bg-dk-muted/40 px-2 py-1 font-mono text-xs ${
         note ? 'cursor-help' : ''
       }`}
     >
       {glyph}
-      <span className={partial || ok ? 'text-fd-foreground' : 'text-fd-muted-foreground'}>
+      <span className={partial || ok ? 'text-dk-foreground' : 'text-dk-muted-foreground'}>
         {code}
       </span>
       <span className="sr-only">
@@ -120,7 +120,7 @@ function Chip({ code, ok, partial, note }: PmItem) {
       {chip}
       <span
         role="tooltip"
-        className="pointer-events-none invisible absolute left-1/2 top-full z-20 mt-1.5 w-64 -translate-x-1/2 whitespace-normal rounded-md border border-fd-border bg-fd-popover px-3 py-2 text-left text-xs font-normal leading-relaxed text-fd-popover-foreground opacity-0 shadow-md transition-opacity duration-100 group-hover:visible group-hover:opacity-100 group-focus-within:visible group-focus-within:opacity-100"
+        className="pointer-events-none invisible absolute left-1/2 top-full z-20 mt-1.5 w-64 -translate-x-1/2 whitespace-normal rounded-md border border-dk-border bg-dk-popover px-3 py-2 text-left text-xs font-normal leading-relaxed text-dk-popover-foreground opacity-0 shadow-md transition-opacity duration-100 group-hover:visible group-hover:opacity-100 group-focus-within:visible group-focus-within:opacity-100"
       >
         {note}
       </span>
@@ -135,14 +135,14 @@ export function PmSupport({ rows }: { rows: PmRow[] }) {
     // which drop below the table's own bottom edge. The rounded corners the clip
     // used to buy are recovered by rounding the header and final-row cells
     // directly, so nothing paints outside the border radius.
-    <div className="my-6 rounded-lg border border-fd-border [&_table]:my-0 [&_table]:overflow-visible">
+    <div className="my-6 rounded-lg border border-dk-border [&_table]:my-0 [&_table]:overflow-visible">
       <table className="w-full border-collapse text-left text-sm">
         <thead>
-          <tr className="border-b border-fd-border bg-fd-muted/40">
-            <th className="w-px whitespace-nowrap rounded-tl-lg px-4 py-2.5 font-medium text-fd-muted-foreground">
+          <tr className="border-b border-dk-border bg-dk-muted/40">
+            <th className="w-px whitespace-nowrap rounded-tl-lg px-4 py-2.5 font-medium text-dk-muted-foreground">
               Package manager
             </th>
-            <th className="rounded-tr-lg px-4 py-2.5 font-medium text-fd-muted-foreground">
+            <th className="rounded-tr-lg px-4 py-2.5 font-medium text-dk-muted-foreground">
               Config it reads
             </th>
           </tr>
@@ -151,24 +151,24 @@ export function PmSupport({ rows }: { rows: PmRow[] }) {
           {rows.map((r, i) => (
             <tr
               key={i}
-              className={`border-b border-fd-border/60 align-top last:border-0 [&:last-child>td:first-child]:rounded-bl-lg [&:last-child>td:last-child]:rounded-br-lg ${
+              className={`border-b border-dk-border/60 align-top last:border-0 [&:last-child>td:first-child]:rounded-bl-lg [&:last-child>td:last-child]:rounded-br-lg ${
                 r.highlight ? 'bg-pink/[0.04]' : ''
               }`}
             >
               <td
                 className={`whitespace-nowrap px-4 py-3 font-mono font-medium ${
-                  r.highlight ? 'text-pink' : 'text-fd-foreground'
+                  r.highlight ? 'text-pink' : 'text-dk-foreground'
                 }`}
               >
                 {r.href ? (
-                  <a href={r.href} className="underline decoration-fd-border underline-offset-4 hover:decoration-current">
+                  <a href={r.href} className="underline decoration-dk-border underline-offset-4 hover:decoration-current">
                     {r.pm}
                   </a>
                 ) : (
                   r.pm
                 )}
                 {r.qualifier ? (
-                  <span className="ml-1.5 font-sans text-xs font-normal text-fd-muted-foreground">
+                  <span className="ml-1.5 font-sans text-xs font-normal text-dk-muted-foreground">
                     {r.qualifier}
                   </span>
                 ) : null}

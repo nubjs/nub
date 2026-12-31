@@ -54,7 +54,7 @@ export function ensureHighlightStyles() {
 }
 /** Primary content container of a Darjeeling page, falling back to `document.body`. */
 export function getContentRoot() {
-    return document.querySelector('#nd-page') ?? document.querySelector('main') ?? document.querySelector('article') ?? document.body;
+    return document.querySelector('#dk-page') ?? document.querySelector('main') ?? document.querySelector('article') ?? document.body;
 }
 /** Builds a flat text representation of visible text nodes under `root`, separating distinct blocks with `\n`. */
 export function buildTextIndex(root = getContentRoot()) {

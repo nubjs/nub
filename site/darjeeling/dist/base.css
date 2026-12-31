@@ -1,90 +1,89 @@
-/* Fumadocs UI's theme and base styles, which darjeeling's pages are drawn with (Fumadocs UI 16.15.1,
-   css/neutral.css and css/preset.css, MIT; see THIRD_PARTY_LICENSES), without what darjeeling never
-   uses: the other layouts' rules, the sidebar's and the steps'. style.css imports it first; a site
-   sets its own colours over these (`--color-fd-*`, for `:root` and `.dark`). */
+/* The theme and base styles darjeeling's pages are drawn with (adapted; see THIRD_PARTY_LICENSES).
+   style.css imports it first; a site sets its own colours over these (`--color-dk-*`, for `:root`
+   and `.dark`). */
 
 /* ── The neutral theme's colours ── */
 
 @theme {
-  --color-fd-background: hsl(0, 0%, 96%);
-  --color-fd-foreground: hsl(0, 0%, 3.9%);
-  --color-fd-muted: hsl(0, 0%, 96.1%);
-  --color-fd-muted-foreground: hsl(0, 0%, 45.1%);
-  --color-fd-popover: hsl(0, 0%, 98%);
-  --color-fd-popover-foreground: hsl(0, 0%, 15.1%);
-  --color-fd-card: hsl(0, 0%, 94.7%);
-  --color-fd-card-foreground: hsl(0, 0%, 3.9%);
-  --color-fd-border: hsla(0, 0%, 80%, 50%);
-  --color-fd-primary: hsl(0, 0%, 9%);
-  --color-fd-primary-foreground: hsl(0, 0%, 98%);
-  --color-fd-secondary: hsl(0, 0%, 93.1%);
-  --color-fd-secondary-foreground: hsl(0, 0%, 9%);
-  --color-fd-accent: hsla(0, 0%, 82%, 50%);
-  --color-fd-accent-foreground: hsl(0, 0%, 9%);
-  --color-fd-ring: hsl(0, 0%, 63.9%);
-  --color-fd-overlay: hsla(0, 0%, 0%, 0.2);
+  --color-dk-background: hsl(0, 0%, 96%);
+  --color-dk-foreground: hsl(0, 0%, 3.9%);
+  --color-dk-muted: hsl(0, 0%, 96.1%);
+  --color-dk-muted-foreground: hsl(0, 0%, 45.1%);
+  --color-dk-popover: hsl(0, 0%, 98%);
+  --color-dk-popover-foreground: hsl(0, 0%, 15.1%);
+  --color-dk-card: hsl(0, 0%, 94.7%);
+  --color-dk-card-foreground: hsl(0, 0%, 3.9%);
+  --color-dk-border: hsla(0, 0%, 80%, 50%);
+  --color-dk-primary: hsl(0, 0%, 9%);
+  --color-dk-primary-foreground: hsl(0, 0%, 98%);
+  --color-dk-secondary: hsl(0, 0%, 93.1%);
+  --color-dk-secondary-foreground: hsl(0, 0%, 9%);
+  --color-dk-accent: hsla(0, 0%, 82%, 50%);
+  --color-dk-accent-foreground: hsl(0, 0%, 9%);
+  --color-dk-ring: hsl(0, 0%, 63.9%);
+  --color-dk-overlay: hsla(0, 0%, 0%, 0.2);
 }
 
 .dark {
-  --color-fd-background: hsl(0, 0%, 7.04%);
-  --color-fd-foreground: hsl(0, 0%, 92%);
-  --color-fd-muted: hsl(0, 0%, 12.9%);
-  --color-fd-muted-foreground: hsla(0, 0%, 70%, 0.8);
-  --color-fd-popover: hsl(0, 0%, 11.6%);
-  --color-fd-popover-foreground: hsl(0, 0%, 86.9%);
-  --color-fd-card: hsl(0, 0%, 9.8%);
-  --color-fd-card-foreground: hsl(0, 0%, 98%);
-  --color-fd-border: hsla(0, 0%, 40%, 20%);
-  --color-fd-primary: hsl(0, 0%, 98%);
-  --color-fd-primary-foreground: hsl(0, 0%, 9%);
-  --color-fd-secondary: hsl(0, 0%, 12.9%);
-  --color-fd-secondary-foreground: hsl(0, 0%, 92%);
-  --color-fd-accent: hsla(0, 0%, 40.9%, 30%);
-  --color-fd-accent-foreground: hsl(0, 0%, 90%);
-  --color-fd-ring: hsl(0, 0%, 54.9%);
-  --color-fd-overlay: hsla(0, 0%, 0%, 0.2);
+  --color-dk-background: hsl(0, 0%, 7.04%);
+  --color-dk-foreground: hsl(0, 0%, 92%);
+  --color-dk-muted: hsl(0, 0%, 12.9%);
+  --color-dk-muted-foreground: hsla(0, 0%, 70%, 0.8);
+  --color-dk-popover: hsl(0, 0%, 11.6%);
+  --color-dk-popover-foreground: hsl(0, 0%, 86.9%);
+  --color-dk-card: hsl(0, 0%, 9.8%);
+  --color-dk-card-foreground: hsl(0, 0%, 98%);
+  --color-dk-border: hsla(0, 0%, 40%, 20%);
+  --color-dk-primary: hsl(0, 0%, 98%);
+  --color-dk-primary-foreground: hsl(0, 0%, 9%);
+  --color-dk-secondary: hsl(0, 0%, 12.9%);
+  --color-dk-secondary-foreground: hsl(0, 0%, 92%);
+  --color-dk-accent: hsla(0, 0%, 40.9%, 30%);
+  --color-dk-accent-foreground: hsl(0, 0%, 90%);
+  --color-dk-ring: hsl(0, 0%, 54.9%);
+  --color-dk-overlay: hsla(0, 0%, 0%, 0.2);
 }
 
 @theme static {
-  --color-fd-info: oklch(62.3% 0.214 259.815);
-  --color-fd-warning: oklch(76.9% 0.188 70.08);
-  --color-fd-error: oklch(63.7% 0.237 25.331);
-  --color-fd-success: oklch(72.3% 0.219 149.579);
-  --color-fd-idea: oklch(70.5% 0.209 60.849);
-  --color-fd-diff-remove: rgba(200, 10, 100, 0.12);
-  --color-fd-diff-remove-symbol: rgb(230, 10, 100);
-  --color-fd-diff-add: rgba(14, 180, 100, 0.1);
-  --color-fd-diff-add-symbol: rgb(10, 200, 100);
+  --color-dk-info: oklch(62.3% 0.214 259.815);
+  --color-dk-warning: oklch(76.9% 0.188 70.08);
+  --color-dk-error: oklch(63.7% 0.237 25.331);
+  --color-dk-success: oklch(72.3% 0.219 149.579);
+  --color-dk-idea: oklch(70.5% 0.209 60.849);
+  --color-dk-diff-remove: rgba(200, 10, 100, 0.12);
+  --color-dk-diff-remove-symbol: rgb(230, 10, 100);
+  --color-dk-diff-add: rgba(14, 180, 100, 0.1);
+  --color-dk-diff-add-symbol: rgb(10, 200, 100);
 }
 
 /* ── Animations, the base layer, and the utilities and variants darjeeling's components use ── */
 
 @theme {
   /* Twoslash's popups (./twoslash.css) */
-  --animate-fd-popover-in: fd-popover-in 100ms ease;
-  --animate-fd-popover-out: fd-popover-out 100ms ease;
+  --animate-dk-popover-in: dk-popover-in 100ms ease;
+  --animate-dk-popover-out: dk-popover-out 100ms ease;
 
-  --animate-fd-collapsible-down: fd-collapsible-down 150ms cubic-bezier(0.45, 0, 0.55, 1);
-  --animate-fd-collapsible-up: fd-collapsible-up 150ms cubic-bezier(0.45, 0, 0.55, 1);
+  --animate-dk-collapsible-down: dk-collapsible-down 150ms cubic-bezier(0.45, 0, 0.55, 1);
+  --animate-dk-collapsible-up: dk-collapsible-up 150ms cubic-bezier(0.45, 0, 0.55, 1);
 
-  --animate-fd-accordion-down: fd-accordion-down 200ms ease-out;
-  --animate-fd-accordion-up: fd-accordion-up 200ms ease-out;
+  --animate-dk-accordion-down: dk-accordion-down 200ms ease-out;
+  --animate-dk-accordion-up: dk-accordion-up 200ms ease-out;
 
-  @keyframes fd-popover-in {
+  @keyframes dk-popover-in {
     from {
       opacity: 0;
       transform: scale(0.9);
     }
   }
 
-  @keyframes fd-popover-out {
+  @keyframes dk-popover-out {
     to {
       opacity: 0;
       transform: scale(0.9);
     }
   }
 
-  @keyframes fd-collapsible-down {
+  @keyframes dk-collapsible-down {
     from {
       height: 0;
       opacity: 0;
@@ -94,7 +93,7 @@
     }
   }
 
-  @keyframes fd-collapsible-up {
+  @keyframes dk-collapsible-up {
     from {
       height: var(--radix-collapsible-content-height);
     }
@@ -104,7 +103,7 @@
     }
   }
 
-  @keyframes fd-accordion-down {
+  @keyframes dk-accordion-down {
     from {
       height: 0;
       opacity: 0.5;
@@ -114,7 +113,7 @@
     }
   }
 
-  @keyframes fd-accordion-up {
+  @keyframes dk-accordion-up {
     from {
       height: var(--radix-accordion-content-height);
     }
@@ -131,16 +130,16 @@
   ::before,
   ::backdrop,
   ::file-selector-button {
-    border-color: var(--color-fd-border, currentColor);
+    border-color: var(--color-dk-border, currentColor);
   }
 
   body {
-    background-color: var(--color-fd-background);
-    color: var(--color-fd-foreground);
+    background-color: var(--color-dk-background);
+    color: var(--color-dk-foreground);
   }
 }
 
-@utility fd-scroll-container {
+@utility dk-scroll-container {
   &::-webkit-scrollbar {
     width: 5px;
     height: 5px;
@@ -148,7 +147,7 @@
 
   &::-webkit-scrollbar-thumb {
     border-radius: 5px;
-    background: var(--color-fd-border);
+    background: var(--color-dk-border);
   }
 
   &::-webkit-scrollbar-track {
@@ -172,9 +171,9 @@
 
 @variant dark (&:where(.dark, .dark *));
 
-/* `layout:` sets a variable on the grid (`#nd-docs-layout`) from inside it: `xl:layout:[--fd-toc-width:268px]`. */
+/* `layout:` sets a variable on the grid (`#dk-docs-layout`) from inside it: `xl:layout:[--dk-toc-width:268px]`. */
 @variant layout {
-  #nd-docs-layout:has(&) {
+  #dk-docs-layout:has(&) {
     @slot;
   }
 }
@@ -234,39 +233,39 @@
 
   .diff.remove {
     opacity: 0.7;
-    --fd-counter-color: var(--color-fd-diff-remove-symbol);
-    @apply bg-fd-diff-remove;
+    --dk-counter-color: var(--color-dk-diff-remove-symbol);
+    @apply bg-dk-diff-remove;
   }
 
   .diff.remove::before {
     content: '-';
-    @apply text-fd-diff-remove-symbol;
+    @apply text-dk-diff-remove-symbol;
   }
 
   .diff.add {
-    --fd-counter-color: var(--color-fd-diff-add-symbol);
-    @apply bg-fd-diff-add;
+    --dk-counter-color: var(--color-dk-diff-add-symbol);
+    @apply bg-dk-diff-add;
   }
 
   .diff.add::before {
     content: '+';
-    @apply text-fd-diff-add-symbol;
+    @apply text-dk-diff-add-symbol;
   }
 
   .highlighted {
-    --fd-counter-color: var(--color-fd-primary);
-    @apply bg-fd-primary/10;
+    --dk-counter-color: var(--color-dk-primary);
+    @apply bg-dk-primary/10;
   }
 
   .highlighted::after {
     position: absolute;
     content: '';
-    @apply inset-y-0 left-0 border-l-2 border-fd-primary/50;
+    @apply inset-y-0 left-0 border-l-2 border-dk-primary/50;
   }
 
   .highlighted-word {
     padding: 1px;
-    @apply border -my-px border-fd-primary/30 bg-fd-primary/10 rounded-md font-medium;
+    @apply border -my-px border-dk-primary/30 bg-dk-primary/10 rounded-md font-medium;
   }
 
   &[data-line-numbers] .twoslash-meta-line {
@@ -283,7 +282,7 @@
     content: counter(line);
     color: color-mix(
       in oklab,
-      var(--fd-counter-color, var(--color-fd-muted-foreground)) 60%,
+      var(--dk-counter-color, var(--color-dk-muted-foreground)) 60%,
       transparent
     );
     @apply inset-y-0 left-0 w-7 text-right;
