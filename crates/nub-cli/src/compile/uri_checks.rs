@@ -7,12 +7,9 @@
 
 use std::borrow::Cow;
 
-use oxc_allocator::Allocator;
 use oxc_ast::ast::{CallExpression, Expression};
 use oxc_ast_visit::{Visit, walk};
-use oxc_parser::Parser;
 use oxc_semantic::Scoping;
-use oxc_span::SourceType;
 use rolldown::plugin::{
     HookTransformArgs, HookTransformOutput, HookTransformOutputMap, HookTransformReturn, HookUsage,
     Plugin, SharedTransformPluginContext,
@@ -21,6 +18,7 @@ use rolldown_common::ModuleType;
 use rolldown_utils::url::clean_url;
 
 use super::bundle::{SourceEdit, apply_source_inserts};
+use super::parsed::Parsed;
 use super::scope;
 
 #[derive(Debug)]
@@ -59,14 +57,8 @@ fn call_as_member(path: &str, source: &str) -> Option<String> {
     if !source.contains("codeURI") {
         return None;
     }
-    let allocator = Allocator::default();
-    let source_type = SourceType::from_path(path).unwrap_or_else(|_| SourceType::mjs());
-    let parsed = Parser::new(&allocator, source, source_type).parse();
-    if parsed.panicked {
-        return None;
-    }
-    let semantic = scope::names(&parsed.program);
-    let scoping = semantic.scoping();
+    let parsed = Parsed::read(path, source)?;
+    let scoping = parsed.names();
     if scoping.symbol_names().any(|name| name == "globalThis") {
         return None;
     }
@@ -74,7 +66,7 @@ fn call_as_member(path: &str, source: &str) -> Option<String> {
         scoping,
         found: Vec::new(),
     };
-    calls.visit_program(&parsed.program);
+    calls.visit_program(parsed.program());
     let edits: Vec<_> = calls
         .found
         .into_iter()

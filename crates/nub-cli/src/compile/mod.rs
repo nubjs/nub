@@ -67,6 +67,7 @@ mod own_path;
 mod own_programs;
 mod own_shipment;
 mod own_uses;
+mod parsed;
 mod program_path;
 mod project;
 mod required_modules;
@@ -854,6 +855,8 @@ fn build(
             entry_script::MIN_SOURCE_BYTES,
         );
     }
+    // Compressing takes memory too.
+    parsed::Parsed::forget();
     // The directories no file creates. The key below leaves them out: each is named
     // in the text of the chunk that asked for it, so it cannot change alone.
     let app_dirs: Vec<String> = bundled

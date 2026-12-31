@@ -2777,6 +2777,7 @@ dependencies = [
  "rolldown_sourcemap",
  "rolldown_utils",
  "rustc-hash",
+ "self_cell",
  "semver",
  "serde",
  "serde_json",

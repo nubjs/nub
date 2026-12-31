@@ -78,6 +78,7 @@ use super::names::{ReservedNames, generated_base};
 use super::one_spelling::OneSpelling;
 use super::own_folder::Found;
 use super::own_programs::{Programs, Started, programs};
+use super::parsed::Parsed;
 use super::program_path::{ProgramPath, Role, Roles};
 use super::required_modules::RequiredModules;
 use super::scope;
@@ -1824,10 +1825,7 @@ fn commonjs_source_inserts(
 /// to the behavior every module had before this existed rather than to something
 /// wrong in a new way.
 fn esm_meta_dirname_edits(path: &str, source: &str, mirror: &ModuleMirror) -> Vec<SourceEdit> {
-    use oxc_allocator::Allocator;
     use oxc_ast_visit::Visit;
-    use oxc_parser::Parser;
-    use oxc_span::SourceType;
 
     // Cheap reject first, as the CJS half opens with: this hook sees every module
     // and almost none of them name either.
@@ -1847,16 +1845,13 @@ fn esm_meta_dirname_edits(path: &str, source: &str, mirror: &ModuleMirror) -> Ve
     let Some(offset) = mirror.offset_to(module).filter(|o| !o.is_empty()) else {
         return Vec::new();
     };
-    let allocator = Allocator::default();
-    let source_type = SourceType::from_path(path).unwrap_or_else(|_| SourceType::mjs());
-    let parsed = Parser::new(&allocator, source, source_type).parse();
     // Any diagnostic at all, not merely a panic: the rewrite adds an `import`
     // statement, which is valid ONLY in a module. A source this parse could not
     // agree was one is left exactly as it is, so a build that used to succeed
     // cannot start failing on a file this was never meant to touch.
-    if parsed.panicked || !parsed.diagnostics.is_empty() {
+    let Some(parsed) = Parsed::read(path, source).filter(|parsed| parsed.is_clean()) else {
         return Vec::new();
-    }
+    };
     let mut scan = MetaDirnameScan {
         offset: &offset,
         path,
@@ -1864,7 +1859,7 @@ fn esm_meta_dirname_edits(path: &str, source: &str, mirror: &ModuleMirror) -> Ve
         used: BTreeSet::new(),
         edits: Vec::new(),
     };
-    scan.visit_program(&parsed.program);
+    scan.visit_program(parsed.program());
     if scan.edits.is_empty() || mirror.claim(module).is_none() {
         return Vec::new();
     }
@@ -1874,7 +1869,7 @@ fn esm_meta_dirname_edits(path: &str, source: &str, mirror: &ModuleMirror) -> Ve
     // scope. `splice_point` keeps a hashbang at byte 0.
     let used: Vec<_> = scan.used.iter().copied().collect();
     scan.edits.push(SourceEdit::insert(
-        splice_point(&parsed.program, source),
+        splice_point(parsed.program(), source),
         take(PATH_GLOBALS_ID, &used, true),
     ));
     scan.edits
@@ -2028,23 +2023,17 @@ fn blanked(source: &str, span: oxc_span::Span) -> SourceEdit {
 /// included, so the rewrite needs no CommonJS gating: on a module Rolldown
 /// classifies as ESM it is inert rather than wrong.
 fn concise_arrow_require_inserts(path: &str, source: &str) -> Vec<(usize, String)> {
-    use oxc_allocator::Allocator;
     use oxc_ast_visit::Visit;
-    use oxc_parser::Parser;
-    use oxc_span::SourceType;
 
     // Cheap reject first: this runs on every module in the graph.
     if !source.contains("require") || !source.contains("=>") {
         return Vec::new();
     }
-    let allocator = Allocator::default();
-    let source_type = SourceType::from_path(path).unwrap_or_else(|_| SourceType::mjs());
-    let parsed = Parser::new(&allocator, source, source_type).parse();
-    if parsed.panicked {
+    let Some(parsed) = Parsed::read(path, source) else {
         return Vec::new();
-    }
+    };
     let mut scan = ConciseArrowRequireScan::default();
-    scan.visit_program(&parsed.program);
+    scan.visit_program(parsed.program());
     scan.bodies
         .into_iter()
         .flat_map(|(start, end)| [(start, "{return ".to_owned()), (end, ";}".to_owned())])
@@ -3680,10 +3669,8 @@ fn rewrite_import_meta_main(
     source: &str,
     literal: &str,
 ) -> Option<MagicString<'static>> {
-    use oxc_allocator::Allocator;
     use oxc_ast_visit::{Visit, walk};
-    use oxc_parser::Parser;
-    use oxc_span::{GetSpan, SourceType, Span};
+    use oxc_span::{GetSpan, Span};
 
     // Whitespace and comments are legal between the `import`, `.`, and `meta`
     // tokens (`import /* ... */ . meta`), so a contiguous `import.meta` search
@@ -3694,12 +3681,7 @@ fn rewrite_import_meta_main(
     if !source.contains("import") {
         return None;
     }
-    let allocator = Allocator::default();
-    let source_type = SourceType::from_path(path).unwrap_or_else(|_| SourceType::mjs());
-    let parsed = Parser::new(&allocator, source, source_type).parse();
-    if parsed.panicked {
-        return None;
-    }
+    let parsed = Parsed::read(path, source)?;
 
     struct Scan {
         edits: Vec<Span>,
@@ -3748,7 +3730,7 @@ fn rewrite_import_meta_main(
         main_free: BTreeSet::new(),
         identifiers: BTreeSet::new(),
     };
-    scan.visit_program(&parsed.program);
+    scan.visit_program(parsed.program());
     if scan.edits.is_empty()
         || scan
             .edits
@@ -3778,13 +3760,13 @@ fn rewrite_import_meta_main(
     // remain a prologue. Insert immediately after both when present; otherwise
     // a real prepend gives the common case the simplest generated shape.
     let insertion = parsed
-        .program
+        .program()
         .directives
         .last()
         .map(|directive| directive.span())
         .or_else(|| {
             parsed
-                .program
+                .program()
                 .hashbang
                 .as_ref()
                 .map(|hashbang| hashbang.span())
@@ -3849,23 +3831,16 @@ fn rewrite_main_checks(
     root: bool,
     tsconfig: Option<&Path>,
 ) -> Option<String> {
-    use oxc_allocator::Allocator;
     use oxc_ast_visit::{Visit, walk};
-    use oxc_parser::Parser;
-    use oxc_span::{GetSpan, SourceType, Span};
+    use oxc_span::{GetSpan, Span};
 
     if !source.contains("require") || !source.contains("main") || !source.contains("module") {
         return None;
     }
 
-    let allocator = Allocator::default();
-    let source_type = SourceType::from_path(path).unwrap_or_else(|_| SourceType::mjs());
-    let parsed = Parser::new(&allocator, source, source_type).parse();
-    if parsed.panicked {
-        return None;
-    }
-    let syntax = ModuleSyntax::of(&parsed.program);
-    let emitted = || syntax.is_esm() && emits_commonjs(path, &parsed.program, tsconfig);
+    let parsed = Parsed::read(path, source)?;
+    let syntax = ModuleSyntax::of(parsed.program());
+    let emitted = || syntax.is_esm() && emits_commonjs(path, parsed.program(), tsconfig);
     let answers = if root {
         node_classifies_as_commonjs(path, syntax, false) || emitted()
     } else {
@@ -3874,7 +3849,7 @@ fn rewrite_main_checks(
     if !answers {
         return None;
     }
-    let semantic = scope::names_and_nodes(&parsed.program);
+    let semantic = scope::names(parsed.program());
 
     #[derive(Clone, Copy)]
     struct Edit {
@@ -3951,7 +3926,7 @@ fn rewrite_main_checks(
         edits: Vec::new(),
         semantic: &semantic,
     };
-    scan.visit_program(&parsed.program);
+    scan.visit_program(parsed.program());
     if scan.edits.is_empty() {
         return None;
     }
@@ -4053,10 +4028,6 @@ fn settle_module_kind(
     untyped: bool,
     tsconfig: Option<&Path>,
 ) -> Option<String> {
-    use oxc_allocator::Allocator;
-    use oxc_parser::Parser;
-    use oxc_span::SourceType;
-
     let extension = Path::new(path).extension().and_then(|ext| ext.to_str());
     let script = matches!(
         extension,
@@ -4069,23 +4040,17 @@ fn settle_module_kind(
     if path.starts_with('\0') || (named && extension == Some("cjs")) || !(script || root) {
         return None;
     }
-    let allocator = Allocator::default();
-    let source_type = SourceType::from_path(path).unwrap_or_else(|_| SourceType::mjs());
-    let parsed = Parser::new(&allocator, source, source_type).parse();
-    if parsed.panicked {
-        return None;
-    }
-    let syntax = ModuleSyntax::of(&parsed.program);
+    let parsed = Parsed::read(path, source)?;
+    let syntax = ModuleSyntax::of(parsed.program());
     // An export is the one thing both read first.
     if syntax.export {
         return None;
     }
-    let semantic = scope::names(&parsed.program);
+    let names = parsed.names();
     // Collected as REFERENCE IDS rather than as a yes/no, so the exemption below can
     // require the assignment to target one of THESE and not a local binding that merely
     // shares the name.
-    let unbound: Vec<_> = semantic
-        .scoping()
+    let unbound: Vec<_> = names
         .root_unresolved_references()
         .iter()
         .filter(|(name, _)| matches!(name.as_str(), "module" | "exports"))
@@ -4093,16 +4058,16 @@ fn settle_module_kind(
         .collect();
 
     if node_classifies_as_commonjs(path, syntax, untyped)
-        || (syntax.import && emits_commonjs(path, &parsed.program, tsconfig))
+        || (syntax.import && emits_commonjs(path, parsed.program(), tsconfig))
     {
         // What is left of a type-only `import` or `export` after erasure is an empty
         // export, which would outweigh the marker. An `import` that stays does not.
-        let erased = blank_type_only_statements(source, &parsed.program);
+        let erased = blank_type_only_statements(source, parsed.program());
         if !unbound.is_empty() || named {
             return erased;
         }
         let code = erased.as_deref().unwrap_or(source);
-        let own = semantic.scoping().get_root_binding("module".into());
+        let own = names.get_root_binding("module".into());
         let free = own.map_or("module", |_| "exports");
         return Some(format!("{code}\nvoid {free};\n"));
     }
@@ -4120,7 +4085,7 @@ fn settle_module_kind(
     // construction: run as an ES module the statement throws the first time, so no
     // working package ships one.
     let assigns_the_global = !root
-        && top_level_member_assignment_roots(&parsed.program)
+        && top_level_member_assignment_roots(parsed.program())
             .into_iter()
             .any(|ident| {
                 ident
@@ -5054,29 +5019,36 @@ fn rewrite_new_urls(source: &str, edits: &[(NewUrlEdit, String)], splice: (usize
     out
 }
 
+/// Whether `source` has `word`, and not only as a part of a longer name.
+fn has_word(source: &str, word: &str) -> bool {
+    let in_a_name = |next: char| next.is_alphanumeric() || next == '_' || next == '$';
+    source.match_indices(word).any(|(at, _)| {
+        !source[..at].ends_with(in_a_name) && !source[at + word.len()..].starts_with(in_a_name)
+    })
+}
+
 /// Every embeddable `new URL(<literal>, import.meta.url)` in `source`, in source
 /// order — [`rewrite_new_urls`] splices in one forward pass. A parse failure
 /// yields nothing: the bundler's own parse error is the better diagnostic, and
 /// this pass must never be the thing that fails a build.
 fn scan_new_urls(id: &str, source: &str) -> NewUrlScan {
-    use oxc_allocator::Allocator;
     use oxc_ast_visit::{Visit, walk};
-    use oxc_parser::Parser;
-    use oxc_span::{GetSpan, SourceType};
+    use oxc_span::GetSpan;
 
     let Some(dir) = Path::new(clean_url(id)).parent().map(Path::to_path_buf) else {
         return NewUrlScan::default();
     };
-    let allocator = Allocator::default();
-    let source_type = SourceType::from_path(clean_url(id)).unwrap_or_else(|_| SourceType::mjs());
-    let parsed = Parser::new(&allocator, source, source_type).parse();
-    if parsed.panicked {
+    // The cheap reject: nothing this looks for goes without one of the two.
+    if !has_word(source, "Worker") && !has_word(source, "URL") {
         return NewUrlScan::default();
     }
-    let semantic = scope::names_and_nodes(&parsed.program);
-    let node_builtins = node_builtin_import_bindings(&parsed.program);
-    let cjs_worker_bindings = cjs_worker_thread_bindings(&parsed.program, &semantic);
-    let worker_aliases = worker_alias_bindings(&parsed.program, &semantic, &node_builtins);
+    let Some(parsed) = Parsed::read(clean_url(id), source) else {
+        return NewUrlScan::default();
+    };
+    let semantic = scope::names(parsed.program());
+    let node_builtins = node_builtin_import_bindings(parsed.program());
+    let cjs_worker_bindings = cjs_worker_thread_bindings(parsed.program(), &semantic);
+    let worker_aliases = worker_alias_bindings(parsed.program(), &semantic, &node_builtins);
 
     struct Visitor<'a, 's> {
         dir: PathBuf,
@@ -5223,7 +5195,7 @@ fn scan_new_urls(id: &str, source: &str) -> NewUrlScan {
         worker_refusals: Vec::new(),
         claimed: std::collections::HashSet::new(),
     };
-    visitor.visit_program(&parsed.program);
+    visitor.visit_program(parsed.program());
     visitor.found.sort_by_key(|e| e.start);
     NewUrlScan {
         edits: visitor.found,
@@ -7094,16 +7066,14 @@ enum Requires {
 }
 
 fn scan_unresolvable_with_rewrites(id: &str, source: &str) -> UnresolvableScan {
-    use oxc_allocator::Allocator;
     use oxc_ast::AstKind;
     use oxc_ast::ast::{
         BindingPattern, CallExpression, ExportAllDeclaration, ExportNamedDeclaration, Expression,
         FormalParameters, IdentifierReference, ImportDeclaration, Statement, TryStatement,
     };
     use oxc_ast_visit::{Visit, walk};
-    use oxc_parser::Parser;
     use oxc_semantic::{Scoping, SymbolId};
-    use oxc_span::{GetSpan, SourceType, Span};
+    use oxc_span::{GetSpan, Span};
 
     struct Visitor<'source> {
         source: &'source str,
@@ -7439,27 +7409,21 @@ fn scan_unresolvable_with_rewrites(id: &str, source: &str) -> UnresolvableScan {
     // every site in it — so the unresolved import this gate exists to refuse
     // would compile clean, which is the failure mode the gate is for.
     let module = clean_url(id);
-    let source_type = SourceType::from_path(module).unwrap_or_else(|_| SourceType::mjs());
-    let allocator = Allocator::default();
-    let parsed = Parser::new(&allocator, source, source_type).parse();
-    if parsed.panicked {
+    let Some(parsed) = Parsed::read(module, source) else {
         return UnresolvableScan::default();
-    }
-    let names = source
-        .contains("require")
-        .then(|| scope::names(&parsed.program));
-    let scoping = names.as_ref().map(|names| names.scoping());
+    };
+    let scoping = source.contains("require").then(|| parsed.names());
     let mut visitor = Visitor {
         source,
         declared: scoping
-            .map(|scoping| held_requires(&parsed.program, scoping))
+            .map(|scoping| held_requires(parsed.program(), scoping))
             .unwrap_or_default(),
         scoping,
         // A second full walk, so it is skipped for the modules that cannot need
         // it — the same cheap reject `cjs_path_globals_edits` opens with, and most
         // of a dependency graph names `import(` nowhere.
         consts: if source.contains("import(") {
-            literal_consts(&parsed.program)
+            literal_consts(parsed.program())
         } else {
             BTreeMap::new()
         },
@@ -7473,7 +7437,7 @@ fn scan_unresolvable_with_rewrites(id: &str, source: &str) -> UnresolvableScan {
         probes: Vec::new(),
         dynamic_import_ignores: Vec::new(),
     };
-    visitor.visit_program(&parsed.program);
+    visitor.visit_program(parsed.program());
 
     let (sites, marks) = visitor
         .found
@@ -8219,9 +8183,6 @@ fn warn_deferred_imports(sites: &[&DynamicSite]) {
 pub(super) fn reject_invalid_chunks<'a>(
     chunks: impl IntoIterator<Item = (&'a str, &'a [u8], SourceType)>,
 ) -> Result<()> {
-    use oxc_allocator::Allocator;
-    use oxc_parser::Parser;
-
     let mut lines = Vec::new();
     let mut unparseable = false;
     for (name, bytes, source_type) in chunks {
@@ -8229,15 +8190,14 @@ pub(super) fn reject_invalid_chunks<'a>(
             lines.push(format!("\x20\x20{name}: not valid UTF-8"));
             continue;
         };
-        let allocator = Allocator::default();
         // JSX is off in every type a caller passes, which is what Node accepts.
         // Anything this rejects, the shipped runtime rejects too.
-        let parsed = Parser::new(&allocator, code, source_type).parse();
-        let first = if let Some(first) = parsed.diagnostics.first() {
+        let parsed = Parsed::of(code, source_type);
+        let first = if let Some(first) = parsed.syntax().diagnostics.first() {
             unparseable = true;
             first.clone()
         } else {
-            let checked = oxc_semantic::SemanticBuilder::new_compiler().build(&parsed.program);
+            let checked = oxc_semantic::SemanticBuilder::new_compiler().build(parsed.program());
             let Some(first) = checked.diagnostics.errors().next() else {
                 continue;
             };

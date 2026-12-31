@@ -49,7 +49,7 @@ use super::bundle::{canonicalize, line_col, slash_path, snippet, static_specifie
 use super::closure::{is_bare, package_of};
 use super::known_imports::{Makers, OWN_REQUIRE, computes_a_name, hands_on_require};
 use super::own_path::{Around, Known, Names};
-use super::scope;
+use super::parsed::Parsed;
 use super::unbundlable::{Reason, builds_a_path, first_asset};
 
 /// Behind every plugin that turns such a call into something the bundler follows, so
@@ -431,22 +431,17 @@ pub struct Ask {
 }
 
 fn looks(package: &Path, module: &Path, source: &str) -> Option<Looks> {
-    let allocator = Allocator::default();
-    let source_type = SourceType::from_path(module).unwrap_or_else(|_| SourceType::mjs());
-    let parsed = Parser::new(&allocator, source, source_type).parse();
-    if parsed.panicked {
-        return None;
-    }
-    let semantic = scope::names(&parsed.program);
-    let mut makers = Makers::imported(&parsed.program, semantic.scoping(), module.to_str()?);
-    makers.visit_program(&parsed.program);
+    let parsed = Parsed::read(module, source)?;
+    let (program, scoping) = (parsed.program(), parsed.names());
+    let mut makers = Makers::imported(program, scoping, module.to_str()?);
+    makers.visit_program(program);
     let names = |calls| {
         let around = Around {
             commonjs: makers.commonjs,
             calls,
             ..Around::default()
         };
-        Names::read(&parsed.program, module, semantic.scoping(), around)
+        Names::read(program, module, scoping, around)
     };
     let mut calls = Calls {
         makers: &makers,
@@ -462,13 +457,13 @@ fn looks(package: &Path, module: &Path, source: &str) -> Option<Looks> {
         placed: 0,
         looks: Looks::default(),
     };
-    calls.visit_program(&parsed.program);
+    calls.visit_program(program);
     // The name can be a parameter: `const load = (name) => require(name)`, with
     // `load("./rules/" + rule)` elsewhere in the module.
     if calls.looks.by_name && calls.looks.own_file.is_none() {
         calls.names = names(true);
         calls.only_loads = true;
-        calls.visit_program(&parsed.program);
+        calls.visit_program(program);
     }
     Some(calls.looks)
 }
