@@ -747,6 +747,10 @@ impl NativeAddons {
                 if !same_instance(&held.instance, &skipped.instance) {
                     return Err(collision(&rel, held, &skipped));
                 }
+                // An equal copy: a chunk that imports it loads the one that ships.
+                closure
+                    .verbatim
+                    .extend(canonicalize(&skipped.instance).ok());
             }
         }
 
