@@ -62,6 +62,68 @@ pub struct Shipment {
     pub left_out: Vec<PathBuf>,
 }
 
+/// The files that a build takes unasked, for a reader to find a secret that it can't
+/// recognize.
+#[derive(Default)]
+pub struct List {
+    files: BTreeSet<PathBuf>,
+    bytes: u64,
+    lines: Vec<String>,
+}
+
+impl List {
+    /// Add a line for the files that no line before it has. `name` is one file, or a folder and
+    /// what names in it look like.
+    pub fn add<'f>(
+        &mut self,
+        name: &str,
+        is_folder: bool,
+        files: impl IntoIterator<Item = &'f PathBuf>,
+    ) {
+        let new = files.into_iter();
+        let new: Vec<_> = new
+            .filter(|file| self.files.insert((*file).clone()))
+            .collect();
+        if new.is_empty() {
+            return;
+        }
+        let bytes = new.iter().filter_map(|file| std::fs::metadata(file).ok());
+        let bytes: u64 = bytes.map(|file| file.len()).sum();
+        self.bytes += bytes;
+        let count = match is_folder {
+            true => format!(" {},", files_of(new.len())),
+            false => String::new(),
+        };
+        let size = super::file_size(bytes);
+        self.lines.push(format!("{name} {count} {size}"));
+    }
+
+    pub fn count(&self) -> String {
+        files_of(self.files.len())
+    }
+
+    pub fn size(&self) -> String {
+        super::file_size(self.bytes)
+    }
+
+    pub fn lines(mut self) -> Vec<String> {
+        const LINES: usize = 20;
+        let more = self.lines.len().saturating_sub(LINES);
+        self.lines.truncate(LINES);
+        if more > 0 {
+            self.lines.push(format!("and {more} more"));
+        }
+        self.lines
+    }
+}
+
+fn files_of(count: usize) -> String {
+    match count {
+        1 => "1 file".to_string(),
+        count => format!("{count} files"),
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Verdict {
     Ship(Shipment),

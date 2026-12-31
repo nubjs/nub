@@ -29,7 +29,7 @@ use super::bundle::{is_module_extension, line_col, slash_path, snippet};
 use super::known_imports::is_a_test;
 use super::own_links::Links;
 use super::own_path::Named;
-use super::own_shipment::{Held, Rules, Shipment, Verdict, imports, missing};
+use super::own_shipment::{Held, List, Rules, Shipment, Verdict, imports, missing};
 use super::own_uses::{How, Use, uses};
 
 /// The program whose modules are read.
@@ -614,38 +614,21 @@ impl Found {
         notes
     }
 
-    /// The build can't recognize every secret, so this list is what lets a reader do it.
     fn shipped(&self, shown: &dyn Fn(&Path) -> String) -> String {
-        const LINES: usize = 20;
-        let mut unlisted = self.files();
-        let count = unlisted.len();
-        let mut total = 0;
-        let mut lines = Vec::new();
+        let mut list = List::default();
         // In path order, so a folder comes before what is in it.
         for Shipment { named, files, .. } in &self.ship {
-            let new: Vec<_> = files.iter().filter(|file| unlisted.remove(*file)).collect();
-            if new.is_empty() {
-                continue;
-            }
-            let bytes = new.iter().filter_map(|file| std::fs::metadata(file).ok());
-            let bytes: u64 = bytes.map(|file| file.len()).sum();
-            total += bytes;
-            let mut line = shown(&named.path);
-            if named.path.is_dir() {
+            let mut name = shown(&named.path);
+            let is_folder = named.path.is_dir();
+            if is_folder {
                 let pattern = named.pattern.as_ref().map(ToString::to_string);
-                line.push('/');
-                line.push_str(&pattern.unwrap_or_default());
-                line.push_str(&format!("  {},", files_of(new.len())));
-            } else {
-                line.push(' ');
+                name.push('/');
+                name.push_str(&pattern.unwrap_or_default());
             }
-            lines.push(format!("{line} {}", super::file_size(bytes)));
+            list.add(&name, is_folder, files);
         }
-        let more = lines.len().saturating_sub(LINES);
-        lines.truncate(LINES);
-        if more > 0 {
-            lines.push(format!("and {more} more"));
-        }
+        let (count, size) = (list.count(), list.size());
+        let mut lines = list.lines();
         let shipped = self.files();
         let left_out: BTreeSet<&PathBuf> = self
             .ship
@@ -664,9 +647,7 @@ impl Found {
             ));
         }
         format!(
-            "note: shipping {} the program names by path, {}:\n  {}",
-            files_of(count),
-            super::file_size(total),
+            "note: shipping {count} the program names by path, {size}:\n  {}",
             lines.join("\n  ")
         )
     }
@@ -704,13 +685,6 @@ fn held(path: &Path, why: &Held, shown: &dyn Fn(&Path) -> String) -> String {
         "note: {name} is named by the program but not in the executable, because {why}. {flag} \
          ships {all}"
     )
-}
-
-fn files_of(count: usize) -> String {
-    match count {
-        1 => "1 file".to_string(),
-        count => format!("{count} files"),
-    }
 }
 
 fn some_of(mut names: Vec<String>) -> String {
