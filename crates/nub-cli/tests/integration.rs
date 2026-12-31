@@ -3358,7 +3358,8 @@ fn a_compiled_closure_loads_the_installs_its_packages_resolve() {
 }
 
 /// Compile the project `files` and assert that the binary prints what plain Node prints
-/// for the same entry, which is `expected`. The installed packages are gone when it runs.
+/// for the same entry, or Nub for one in TypeScript, which is `expected`. The installed
+/// packages are gone when it runs.
 #[cfg(feature = "compile")]
 fn assert_compiled_prints_what_node_prints(
     case: &str,
@@ -3387,16 +3388,20 @@ fn assert_compiled_in(
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, text).unwrap();
     }
-    let node = scratch::command("node")
+    let mut plain = match entry.ends_with(".ts") {
+        true => scratch::nub(),
+        false => scratch::command("node"),
+    };
+    let plain = plain
         .arg(entry)
         .current_dir(work)
         .output()
-        .expect("spawn node");
+        .expect("spawn the entry");
     assert_eq!(
-        String::from_utf8_lossy(&node.stdout).trim(),
+        String::from_utf8_lossy(&plain.stdout).trim(),
         expected,
-        "{case}: plain Node disagrees, so the fixture is wrong: {}",
-        String::from_utf8_lossy(&node.stderr)
+        "{case}: it prints something else uncompiled, so the fixture is wrong: {}",
+        String::from_utf8_lossy(&plain.stderr)
     );
     let artifact = work.join(format!("artifact{}", std::env::consts::EXE_SUFFIX));
     let compiled = scratch::nub()
@@ -5120,6 +5125,74 @@ fn a_compiled_program_holds_a_dependency_it_only_names() {
         assert!(!said.contains("typescript"), "{entry}: {said}");
         assert!(!said.contains("broken"), "{entry}: {said}");
     }
+}
+
+/// TypeScript that is compiled to CommonJS has a `require` for each `import`, and asks what
+/// comes back for a name. An `import` that Node links stops at a name its scan of the package
+/// doesn't find, such as those of `loop` and any interface, and takes the whole package for
+/// its default. `loop` ships as files because `reader`, which does too, loads it as well.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compiled_program_requires_what_typescript_makes_a_require_of() {
+    let manifest = |name: &str| format!(r#"{{"name":"{name}","version":"1.0.0","main":"i.js"}}"#);
+    let [reader_json, loop_json, typed_json] = ["reader", "loop", "typed"].map(manifest);
+    let files = [
+        (
+            "package.json",
+            r#"{"name":"app","dependencies":{"es":"1","loop":"1","reader":"1","typed":"1"}}"#,
+        ),
+        (
+            "tsconfig.json",
+            r#"{"compilerOptions":{"module":"commonjs","esModuleInterop":true,"experimentalDecorators":true,"emitDecoratorMetadata":true}}"#,
+        ),
+        ("node_modules/reader/package.json", &reader_json),
+        (
+            "node_modules/reader/i.js",
+            "exports.same = (it) => it === require('loop').get;\n",
+        ),
+        ("node_modules/loop/package.json", &loop_json),
+        (
+            "node_modules/loop/i.js",
+            "console.log('loop');\nconst all = (module.exports = {});\n\
+             for (const name of ['get', 'set']) all[name] = () => name;\n",
+        ),
+        ("node_modules/typed/package.json", &typed_json),
+        (
+            "node_modules/typed/i.js",
+            "console.log('typed');\nexports.__esModule = true;\n\
+             exports.default = class Main {};\nexports.Client = class Client {};\n",
+        ),
+        (
+            "node_modules/es/package.json",
+            r#"{"name":"es","version":"1.0.0","type":"module","exports":"./i.js"}"#,
+        ),
+        (
+            "node_modules/es/i.js",
+            "console.log('es');\nexport default class Def {}\nexport const es = 1;\n",
+        ),
+        ("own.ts", "console.log('own');\nexport const own = 1;\n"),
+        (
+            "barrel.ts",
+            "export * from 'loop';\nexport { get as got } from 'loop';\nexport { default as Main } from 'typed';\n",
+        ),
+        (
+            "app.ts",
+            "import { own } from './own.ts';\nimport 'typed';\nimport { get } from 'loop';\n\
+             import Def, { es } from 'es';\nimport Main, { Client, Options } from 'typed';\n\
+             import * as all from 'loop';\nimport { same } from 'reader';\n\
+             import { got, set, Main as Again } from './barrel.ts';\n\
+             let types: string[] = [];\n\
+             Object.assign(Reflect, {\n  metadata: (_: string, it: any) => () => { types = it.map((one: any) => one.name); },\n});\n\
+             const read = (..._: any[]) => {};\n\
+             class App {\n  constructor(@read client: Client, @read options: Options) {}\n}\n\
+             console.log(own, get(), same(get), Def.name, es, Main.name, all.set(), got(), set(), Again === Main);\n\
+             console.log(typeof App, ...types);\n\
+             import('typed').then((it) => console.log(it.default === Main));\n",
+        ),
+    ];
+    let flags = ["reader", "typed", "es"].map(|name| ["--unbundled", name]);
+    let expected = "own\ntyped\nloop\nes\n1 get true Def 1 Main set get set true\nfunction Client Object\ntrue";
+    assert_compiled_prints_what_node_prints("types", &files, "app.ts", &flags.concat(), expected);
 }
 
 /// A function that is given a module's `require` calls it later, with names it is told. In

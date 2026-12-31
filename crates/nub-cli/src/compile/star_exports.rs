@@ -17,6 +17,7 @@ use rolldown_utils::url::clean_url;
 
 use super::bundle::{SourceEdit, apply_source_inserts, is_commonjs_file};
 use super::parsed::Parsed;
+use super::shipped_requires;
 
 #[derive(Debug)]
 pub struct StarExports;
@@ -51,8 +52,10 @@ impl Plugin for StarExports {
             let found = ctx
                 .resolve(&specifier, Some(args.id), Some(options))
                 .await?;
-            let commonjs = found
-                .is_ok_and(|found| !found.external.is_external() && is_commonjs_file(&found.id));
+            let commonjs = found.is_ok_and(|found| {
+                shipped_requires::is_one(&found.id)
+                    || !found.external.is_external() && is_commonjs_file(&found.id)
+            });
             if commonjs {
                 let specifier = serde_json::to_string(&specifier)?;
                 edits.push(SourceEdit::insert(end, format!(";import {specifier};")));
