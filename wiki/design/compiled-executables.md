@@ -535,7 +535,7 @@ On Linux the whole first run costs between one and three hundred milliseconds, d
 
 That matters wherever the cache is not reused. A developer pays it once; continuous integration, containers and short-lived serverless instances start from an empty cache every time and pay it on every run. `--smol` is the shape for those, provided a compatible Node is present or can be provisioned.
 
-So in a container the first start is the one that counts. With Node 26, a one-line program takes 115 ms there on eight CPUs and 260 on one, and an Express server 170 and 330. Later starts take 30 and 70 to 85. An image whose build ran the program once [[compile-architecture#Runtime path#Where no folder can hold Node|holds the unpacked files]], and its containers have only later starts.
+So in a container the first start is the one that counts. With Node 26, a one-line program takes 115 ms there on eight CPUs and 260 on one, and an Express server 190 and 330. Later starts take 30 and 65. An image whose build ran the program once [[compile-architecture#Runtime path#Where no folder can hold Node|holds the unpacked files]], and its containers have only later starts.
 
 Decompressing the Node takes between 60 and 200 ms of it, because [[compile-architecture#Runtime path#Unpacking Node|up to four CPUs share the work]]. No start [[compile-architecture#Runtime path#Files that never reached the disk|waits for the disk]]. The rest is the first execution of that file, which is paid by whichever code runs it first — so moving work around inside the launcher does not reduce it.
 

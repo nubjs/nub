@@ -818,6 +818,25 @@ fn build(
         (exact, None, node, summary)
     };
 
+    // Before the packaged cache, which takes the modules that are left. It holds every
+    // function of a module, also those that no start calls, and Node reads all of it each
+    // time. For a large entry that takes longer than the cache of its first start saves.
+    if !inline_app
+        && opts.bundle.sourcemap == bundle::SourcemapMode::None
+        && entry_script::supported(opts.bundle.target_node)
+    {
+        let container = if use_sea {
+            entry_script::Container::SingleExecutable
+        } else {
+            entry_script::Container::Extracted
+        };
+        entry_script::apply(
+            &mut app_files,
+            &layout.bundle_path(&bundled.entry),
+            container,
+            entry_script::MIN_SOURCE_BYTES,
+        );
+    }
     let has_code_cache = if !opts.smol
         && !use_sea
         && !inline_app
@@ -839,25 +858,6 @@ fn build(
     } else {
         false
     };
-    // The packaged cache already spares a first start the compiling, which a cache that
-    // the first start writes can't.
-    if !has_code_cache
-        && !inline_app
-        && opts.bundle.sourcemap == bundle::SourcemapMode::None
-        && entry_script::supported(opts.bundle.target_node)
-    {
-        let container = if use_sea {
-            entry_script::Container::SingleExecutable
-        } else {
-            entry_script::Container::Extracted
-        };
-        entry_script::apply(
-            &mut app_files,
-            &layout.bundle_path(&bundled.entry),
-            container,
-            entry_script::MIN_SOURCE_BYTES,
-        );
-    }
     // Compressing takes memory too.
     parsed::Parsed::forget();
     // The directories no file creates. The key below leaves them out: each is named

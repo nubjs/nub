@@ -772,9 +772,6 @@ fn a_program_that_never_ends_by_itself_saves_its_code_cache() {
     }
 
     let runtime = compile_test_runtime();
-    if !sea_container_is_available(&runtime.node_target) {
-        return;
-    }
     let work = unique_test_cache();
     let cache = work.join("cache");
     let artifact = work.join(format!("server{}", std::env::consts::EXE_SUFFIX));

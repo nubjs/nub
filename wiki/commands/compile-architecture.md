@@ -188,7 +188,9 @@ The [[crates/nub-cli/src/compile/code_cache.rs#attach|cache builder]] runs the t
 
 The cache requires the same Node version, architecture, and V8 flags. Disabled, portable, or read-only caches, an unwritable cache directory, and missing or incompatible data skip packaged-cache installation. Node retains its normal source-loading fallback. SEA, inline, `--smol`, and cross-target artifacts do not use this optimization.
 
-The pack remains compressed in the extracted tree and is decompressed only when seeding a new cache. Builds include it when ESM sources total at least 256 KiB. Bytecode increases the executable and cache sizes in exchange for avoiding repeated compilation; application code is never evaluated during the build.
+The pack remains compressed in the extracted tree and is decompressed only when seeding a new cache. Builds include it when the ESM sources it covers total at least 256 KiB. Bytecode increases the executable and cache sizes in exchange for avoiding repeated compilation; application code is never evaluated during the build.
+
+The body of a large entry is left out of it. The pack holds every function of a module, also those that no start calls, and Node reads all of a module's cache each time. The [[compile-architecture#Code cache written after a start|cache that the first start writes]] holds what ran. TypeScript is one entry of 8 MB: later starts of a program that uses it take 97 ms with the written cache and 149 with a packed one. The first start takes 353 ms and 273, and the executable is 4 MB smaller. A program of many chunks keeps the pack for them, because the written cache covers the entry alone.
 
 ## Code cache written after a start
 
@@ -206,7 +208,7 @@ A program that runs from memory, as a single executable or with `--smol`, keeps 
 
 The build never runs the program, so a cross-compiled artifact gains the same as a native one. The script's cache is one more file in Node's directory, whose name carries the Node version, the V8 flags, the architecture and the user. It ends in a checksum, because V8 trusts the bytes it is given and a power loss can leave a file without its content; one that fails the check is ignored and written again. Turning Node's compile cache off, or running under `NODE_V8_COVERAGE`, turns this off too.
 
-A chunk ships as the plain module when the script cannot mean the same thing: it reassigns an export, re-exports another module, calls `eval` directly, reads `arguments` outside a function, or is imported back by a chunk it statically imports. So do entries under 256 KiB, builds with source maps, `--smol` artifacts that carry no files, and targets below Node 22.3. An artifact with a build-time cache keeps that one, because its first start is faster with it.
+A chunk ships as the plain module when the script cannot mean the same thing: it reassigns an export, re-exports another module, calls `eval` directly, reads `arguments` outside a function, or is imported back by a chunk it statically imports. So do entries under 256 KiB, builds with source maps, `--smol` artifacts that carry no files, and targets below Node 22.3.
 
 ## Process identity
 
