@@ -4808,6 +4808,21 @@ fn a_compiled_program_runs_without_the_types_it_imports_by_name() {
             "list.ts",
             "export { Orders, Order, } from './orders.service.ts';\n",
         ),
+        // Nothing else loads the module here.
+        ("edge.ts", "export { Order } from './all.ts';\n"),
+        ("all.ts", "export * from './orders.service.ts';\n"),
+        (
+            "edge-app.ts",
+            "import * as edge from './edge.ts';\nimport { seen } from './seen.ts';\nconsole.log(seen.join(), typeof edge);\n",
+        ),
+        (
+            "misspelled.ts",
+            "export { Ordre } from './orders.service.ts';\nexport const one = 1;\n",
+        ),
+        (
+            "misspelled-app.ts",
+            "import * as all from './misspelled.ts';\nconsole.log(all);\n",
+        ),
         (
             "app.ts",
             "import { Only } from './types.ts';\n\
@@ -4875,6 +4890,7 @@ fn a_compiled_program_runs_without_the_types_it_imports_by_name() {
             "app.ts",
             "types service Object,Object,Object,Object Orders 0",
         ),
+        ("edge-app.ts", "service object"),
         ("es/fixed.ts", "function"),
     ] {
         let (_, out, err) = nub(&[entry]);
@@ -4889,9 +4905,13 @@ fn a_compiled_program_runs_without_the_types_it_imports_by_name() {
         assert_eq!(out.trim(), expected, "{entry}: {ran:?}");
     }
     let advice = "`Order` is only used as a type here. Import it with `import type`, or through a namespace import.";
-    for (entry, advised) in [("es/app.ts", true), ("mistake.ts", false)] {
+    for (entry, name, advised) in [
+        ("es/app.ts", "Order", true),
+        ("mistake.ts", "Order", false),
+        ("misspelled-app.ts", "Ordre", false),
+    ] {
         let (built, said) = compile(entry);
-        let refused = !built && said.contains("\"Order\" is not exported by");
+        let refused = !built && said.contains(&format!("\"{name}\" is not exported by"));
         assert!(refused, "{entry}: {said}");
         assert_eq!(said.contains(advice), advised, "{entry}: {said}");
     }
