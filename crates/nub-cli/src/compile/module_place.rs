@@ -14,8 +14,8 @@ use std::sync::{Arc, Mutex};
 use nub_phantom_core::builtins::is_builtin;
 use nub_phantom_core::module_syntax::ModuleSyntax;
 use oxc_ast::ast::{
-    Argument, CallExpression, Expression, MemberExpression, NewExpression, SimpleAssignmentTarget,
-    StaticMemberExpression, UnaryExpression,
+    Argument, AssignmentTarget, CallExpression, Expression, MemberExpression, NewExpression,
+    Program, SimpleAssignmentTarget, Statement, StaticMemberExpression, UnaryExpression,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::Scoping;
@@ -128,7 +128,9 @@ impl Found {
         }
         let parsed = Parsed::read(path, source)?;
         let program = parsed.program();
-        if !node_classifies_as_commonjs(path, ModuleSyntax::of(program), untyped) {
+        if !node_classifies_as_commonjs(path, ModuleSyntax::of(program), untyped)
+            || makes_a_module(program)
+        {
             return None;
         }
         let mut reads = Reads {
@@ -187,6 +189,17 @@ impl Found {
     }
 }
 
+/// Whether the file goes on with a `module` of its own, as after
+/// `var module = { exports: {} }`, which is an assignment by now.
+fn makes_a_module(program: &Program<'_>) -> bool {
+    program.body.iter().any(|it| {
+        matches!(it, Statement::ExpressionStatement(it)
+            if matches!(&it.expression, Expression::AssignmentExpression(it)
+                if matches!(&it.left, AssignmentTarget::AssignmentTargetIdentifier(id) if id.name == "module")
+                    && matches!(it.right, Expression::ObjectExpression(_))))
+    })
+}
+
 struct Reads<'s> {
     scoping: &'s Scoping,
     found: Vec<Read>,
@@ -206,6 +219,13 @@ impl Reads<'_> {
     fn name(&self, it: &StaticMemberExpression<'_>) -> Option<&'static str> {
         let (_, name) = NAMES.iter().find(|(name, _)| it.property.name == *name)?;
         self.is_module(&it.object).then_some(name)
+    }
+
+    /// The same for what is written to, `module["require"]` included.
+    fn written(&self, it: &MemberExpression<'_>) -> Option<&'static str> {
+        let property = it.static_property_name()?;
+        let (_, name) = NAMES.iter().find(|(name, _)| property == *name)?;
+        self.is_module(it.object()).then_some(name)
     }
 
     /// Whether `name` is something else where `it` stands.
@@ -232,8 +252,8 @@ impl Reads<'_> {
 
 impl<'a> Visit<'a> for Reads<'_> {
     fn visit_simple_assignment_target(&mut self, it: &SimpleAssignmentTarget<'a>) {
-        if let SimpleAssignmentTarget::StaticMemberExpression(member) = it {
-            self.changed.extend(self.name(member));
+        if let Some(member) = it.as_member_expression() {
+            self.changed.extend(self.written(member));
         }
         walk::walk_simple_assignment_target(self, it);
     }
@@ -322,10 +342,12 @@ mod tests {
         for source in [
             "module.require = other;\nmodule.require('dep');\nload(module);",
             "[module.require] = others;\nmodule.require('dep');",
+            "module['require'] = other;\nmodule.require('dep');",
             "module.require++;\nmodule.require('dep');",
             "delete module.require;\nmodule.require('dep');",
             "delete module?.require;\nmodule.require('dep');",
             "function require() {}\nmodule.require('dep');\nload(module);",
+            "module = { require: other, exports: {} };\nmodule.require('dep');",
         ] {
             assert_eq!(written(source), None, "{source}");
         }
