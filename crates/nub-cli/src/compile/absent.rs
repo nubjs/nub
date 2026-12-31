@@ -168,10 +168,9 @@ impl Absent {
     ///
     /// A static import and a `require` end in CommonJS, because a missing export of an ES
     /// module is a build error and nothing here says which names the importer asks for. It
-    /// is an accessor rather than a `throw` at the top level: the bundler's CommonJS wrapper
-    /// keeps the module object it made before the body ran, so a body that throws once
-    /// hands an empty object to every later `require`. The static form puts an ES module in
-    /// front, since `export *` straight from CommonJS does not evaluate its target.
+    /// is an accessor rather than a `throw`, since the `module` in it is what tells the
+    /// bundler that this is CommonJS. The static form puts an ES module in front, since
+    /// `export *` straight from CommonJS does not evaluate its target.
     fn source(&self, id: &str) -> String {
         let error = self.error_expression();
         let accessor = format!(

@@ -11122,6 +11122,17 @@ mod tests {
 
     /// What the bundle of `entry`, written to `out`, prints under Node.
     fn run_bundled(entry: &Path, out: &Path, o: &BundleOptions) -> String {
+        let run = start_bundled(entry, out, o);
+        assert!(
+            run.status.success(),
+            "{}: {}",
+            entry.display(),
+            String::from_utf8_lossy(&run.stderr)
+        );
+        String::from_utf8(run.stdout).unwrap()
+    }
+
+    fn start_bundled(entry: &Path, out: &Path, o: &BundleOptions) -> std::process::Output {
         std::fs::create_dir_all(out).unwrap();
         let res = bundle(entry, o).unwrap();
         for file in res
@@ -11137,21 +11148,14 @@ mod tests {
         {
             std::fs::write(out.join(name), bytes).unwrap();
         }
-        let run = std::process::Command::new("node")
+        std::process::Command::new("node")
             .arg(out.join(&res.entry))
             .env(
                 "__NUB_COMPILED_BOOTSTRAP",
                 out.join(nub_core::compile::COMPILE_BOOTSTRAP_NAME),
             )
             .output()
-            .expect("Node is required by the compile test suite");
-        assert!(
-            run.status.success(),
-            "{}: {}",
-            entry.display(),
-            String::from_utf8_lossy(&run.stderr)
-        );
-        String::from_utf8(run.stdout).unwrap()
+            .expect("Node is required by the compile test suite")
     }
 
     /// TypeScript compiles these files to CommonJS, and `nub <file>` runs that output, so
@@ -11592,6 +11596,33 @@ mod tests {
         assert_eq!(
             run_bundled(&dir.join("main.mjs"), &dir.join("out"), &opts()),
             "once\n2 1\ntrue own,size\n3 4\n"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Node takes the line from the throw that nothing caught, and for one in a callback that is
+    /// where the last `throw` stands.
+    #[test]
+    fn a_commonjs_file_that_fails_is_shown_with_the_line_that_threw() {
+        let dir = fixture_dir("failing-line");
+        std::fs::write(
+            dir.join("main.cjs"),
+            "setTimeout(() => {\n  require('./settings.cjs');\n}, 1);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("settings.cjs"),
+            "exports.name = 'x';\nif (exports.name) throw new Error('no settings');\n",
+        )
+        .unwrap();
+        let run = start_bundled(&dir.join("main.cjs"), &dir.join("out"), &opts());
+        let errors = String::from_utf8(run.stderr).unwrap();
+        let lines: Vec<&str> = errors.lines().map(str::trim).collect();
+        let at = lines.iter().position(|line| *line == "^");
+        assert_eq!(
+            at.map(|at| lines[at - 1]),
+            Some("if (exports.name) throw new Error(\"no settings\");"),
+            "{errors}"
         );
         let _ = std::fs::remove_dir_all(dir);
     }

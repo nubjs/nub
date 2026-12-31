@@ -3609,6 +3609,53 @@ fn a_compiled_program_gets_from_a_required_es_module_what_node_gives() {
     }
 }
 
+/// `flaky` fails the first time it runs, after it has set some of its exports.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compiled_program_runs_a_file_that_failed_again() {
+    let files = [
+        (
+            "node_modules/dep/flaky.js",
+            "const runs = (globalThis.runs = (globalThis.runs || 0) + 1);\nexports.runs = runs;\n\
+             exports.beside = require('./beside.js').seen();\n\
+             if (runs === 1) throw new Error('not yet');\nexports.done = true;\n",
+        ),
+        (
+            "node_modules/dep/beside.js",
+            "let asked = 0;\n\
+             exports.seen = () => ++asked + Object.keys(require('./flaky.js')).join();\n",
+        ),
+        (
+            "node_modules/dep/index.js",
+            "const load = () => {\n  try { return require('./flaky.js'); }\n  \
+             catch (error) { return error.message; }\n};\n\
+             module.exports = [load(), JSON.stringify(load()), load() === load(), globalThis.runs];\n",
+        ),
+        ("node_modules/dep/package.json", r#"{"name":"dep"}"#),
+        (
+            "node_modules/host/package.json",
+            r#"{"name":"host","version":"1.0.0","dependencies":{"dep":"*"}}"#,
+        ),
+        (
+            "node_modules/host/index.js",
+            "module.exports = require('dep');\n",
+        ),
+        ("app.cjs", "console.log(...require('host'));\n"),
+    ];
+    for (case, flags) in [
+        ("every package bundled", &[][..]),
+        ("one package as files", &["--unbundled", "host"]),
+    ] {
+        assert_compiled_prints_what_node_prints(
+            case,
+            &files,
+            "app.cjs",
+            flags,
+            r#"not yet {"runs":2,"beside":"2runs","done":true} true 2"#,
+        );
+    }
+}
+
 /// `inject` reads the names of a function's parameters out of its source text, and passes what
 /// it holds under those names. The function is the program's own, or one of `inner`, which
 /// is bundled for `host`, a package that ships as files.
