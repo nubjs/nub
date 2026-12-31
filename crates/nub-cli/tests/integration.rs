@@ -4676,6 +4676,44 @@ if (args[0] === "child") {
     }
 }
 
+/// A tool that ships as installed and starts its own file again starts the program again, with
+/// what the build put into it.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compiled_tool_that_starts_its_own_file_starts_the_program() {
+    let files = [
+        ("package.json", r#"{"name":"app"}"#),
+        (
+            "node_modules/tool/package.json",
+            r#"{"name":"tool","version":"1.0.0"}"#,
+        ),
+        (
+            "node_modules/tool/bin/cli.js",
+            "const { fork, spawnSync } = require('node:child_process');\n\
+             const { argv, execPath } = process;\nconst limit = String(Error.stackTraceLimit);\n\
+             if (argv[2] === 'child') {\n  if (process.send) process.send(limit);\n  else console.log(limit);\n\
+             } else {\n  const { stdout } = spawnSync(execPath, [argv[1], 'child'], { encoding: 'utf8' });\n  \
+             fork(__filename, ['child']).on('message', (forked) => {\n    \
+             console.log(stdout.trim() === limit, forked === limit);\n  });\n}\n",
+        ),
+    ];
+    for shape in [&[][..], &["--smol"]] {
+        let own = [
+            "--unbundled",
+            "tool",
+            "--node-options=--stack-trace-limit=7",
+        ];
+        assert_compiled_in(
+            &unique_test_cache(),
+            &format!("{shape:?}"),
+            &files,
+            "node_modules/tool/bin/cli.js",
+            &[&own, shape].concat(),
+            "true true",
+        );
+    }
+}
+
 /// A word that a program gives its own executable is an argument of the program, also when the
 /// program's file has that name and is in the folder that the child starts in.
 #[cfg(feature = "compile")]
