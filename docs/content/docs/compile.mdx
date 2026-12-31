@@ -747,6 +747,17 @@ A path or a `file:` URL loads what it does with `node`. A package name finds wha
 
 This takes Node 22.15 or newer, other than 23.0 through 23.4. The build fails for an older one.
 
+An installed package can also name one that isn't installed, such as a database driver it loads when you pick it. That import fails when the program gets to it, as it does with `node`. The build lists it:
+
+```console wide
+$ nub compile server.js
+nub 0.11.9 · compiling server.js → server
+note: left out optional imports that are not installed:
+  @aws-sdk/client-s3 (imported by unzipper)
+```
+
+The build still fails when the program can't start without the package.
+
 A dependency can also ask for a file of its own that was never published, often one it only uses in development. Nub names the flag that ships the package as installed, where a missing file matters only when it is asked for:
 
 ```console wide
