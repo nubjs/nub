@@ -205,6 +205,8 @@ pub enum Reason {
     /// Imports modules by a name it works out when it runs, at these places in its files.
     /// Found in the modules that shipped — see `bundle::computed_imports`.
     ComputedImport(Vec<ImportSite>),
+    /// Holds the program's entry, and uses a package with a [`Reason::ComputedImport`].
+    UsesComputedImport,
     /// Named by the user, not by any rule.
     ///
     /// No detector reaches every package — a pure-JS package handing a worker a
@@ -256,6 +258,10 @@ impl Reason {
             Reason::ComputedImport(_) => {
                 "it works out the name of a module it imports when it runs".to_string()
             }
+            Reason::UsesComputedImport => {
+                "the program starts in it, and it uses a package that works out what it imports"
+                    .to_string()
+            }
             Reason::Forced => "you asked for it with --unbundled".to_string(),
         }
     }
@@ -269,6 +275,11 @@ impl Reason {
 /// the only one that reads the package tree, so it never runs for a package a
 /// declaration already settled.
 pub fn classify(root: &Path, manifest: &Value) -> Option<Reason> {
+    declared(manifest).or_else(|| computed_asset_read(root, manifest))
+}
+
+/// The rules of [`classify`] that take the manifest's word.
+pub fn declared(manifest: &Value) -> Option<Reason> {
     // Checked first: an entry here is a fact somebody established by hand, where
     // every rule below is an inference from a declaration.
     if let Some(name) = manifest.get("name").and_then(Value::as_str) {
@@ -290,10 +301,7 @@ pub fn classify(root: &Path, manifest: &Value) -> Option<Reason> {
     if let Some(count) = napi_platform_fan(manifest) {
         return Some(Reason::NapiPlatformFan(count));
     }
-    if let Some(marker) = build_marker(manifest) {
-        return Some(Reason::BuildMarker(marker));
-    }
-    computed_asset_read(root, manifest)
+    build_marker(manifest).map(Reason::BuildMarker)
 }
 
 fn resolver_dependency(manifest: &Value) -> Option<String> {

@@ -579,6 +579,34 @@ impl NativeAddons {
             .clone()
     }
 
+    /// Ship `package`, which holds the program's entry, for the bundle to start `entry` there.
+    /// Where that lands.
+    pub fn start(
+        &self,
+        package: &Path,
+        name: &str,
+        entry: &Path,
+        reason: &Reason,
+    ) -> Option<String> {
+        let within = |dir: &Path, path: &Path| path.strip_prefix(dir).ok().map(payload_path);
+        let anchor = install_tree_root(package)?;
+        let rel = package.strip_prefix(&anchor).ok()?;
+        let at = flattened_root(rel).unwrap_or_else(|| payload_path(rel));
+        let file = within(package, entry)?;
+        if let Ok(mut reached) = self.reached_subpaths.lock() {
+            let subpaths = reached.entry(package.to_path_buf()).or_default();
+            subpaths.insert(file.clone());
+        }
+        if let (Reason::Forced, Ok(mut seen)) = (reason, self.forced_seen.lock()) {
+            seen.extend(super::bundle::flagged(&self.forced_unbundled, name).cloned());
+        }
+        if let Ok(mut roots) = self.unbundled.lock() {
+            let summary = format!("{name} — {}", reason.describe());
+            roots.insert(package.to_path_buf(), summary);
+        }
+        Some(format!("{at}/{file}"))
+    }
+
     /// The plugin that watches what bundled modules look for. See [`super::own_files`].
     pub fn own_files(&self) -> SharedPluginable {
         Arc::clone(&self.own_files) as SharedPluginable
@@ -1801,6 +1829,10 @@ pub struct Early {
     external: Option<SharedPluginable>,
     shape: super::closure::Shape,
     computed: ComputedImports,
+    /// The installed package that holds the entry, unless it stays in the bundle.
+    started: Option<PathBuf>,
+    /// The Node has what a package with a computed `import()` needs to ship as installed.
+    guarded: bool,
     found: Mutex<Option<Found>>,
 }
 
@@ -1828,6 +1860,8 @@ impl Early {
         external: Option<SharedPluginable>,
         shape: super::closure::Shape,
         computed: ComputedImports,
+        started: Option<PathBuf>,
+        guarded: bool,
     ) -> Self {
         Self {
             addons,
@@ -1835,6 +1869,8 @@ impl Early {
             external,
             shape,
             computed,
+            started,
+            guarded,
             found: Mutex::default(),
         }
     }
@@ -1847,7 +1883,31 @@ impl Early {
     fn ask(&self, modules: BTreeSet<String>) -> Result<Found> {
         let mut leave = self.addons.look_beside(modules.iter().map(String::as_str));
         leave.extend(self.addons.out_of_reach(&self.entry));
-        leave.extend((self.computed)(&modules));
+        let computed = (self.computed)(&modules);
+        if let Some(package) = &self.started {
+            // A tool that runs from the bundle stays there, so it takes a file that the
+            // tool names. That it ships some and builds paths says too little.
+            if let Some(Reason::ComputedAssetRead { .. }) = leave.get(package) {
+                leave.remove(package);
+            }
+            if !leave.contains_key(package) {
+                let named = super::own_files::OwnFiles::named_beside(&modules, package);
+                leave.extend(named.map(|reason| (package.clone(), reason)));
+            }
+            // What it uses may look for it: `version-guard` reads the manifest beside the
+            // file that was started, and loads the rest of the tool from there.
+            if self.guarded && !computed.is_empty() {
+                leave
+                    .entry(package.clone())
+                    .or_insert(Reason::UsesComputedImport);
+            }
+            if !self.guarded && computed.contains_key(package) {
+                leave.remove(package);
+            }
+        }
+        if self.guarded {
+            leave.extend(computed);
+        }
         if !leave.is_empty() {
             return Ok(Found::Move(leave));
         }

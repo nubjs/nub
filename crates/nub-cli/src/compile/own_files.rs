@@ -22,9 +22,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use oxc_allocator::Allocator;
-use oxc_ast::ast::{Argument, CallExpression, Expression, NewExpression, TryStatement};
+use oxc_ast::ast::{
+    Argument, BindingPattern, CallExpression, Expression, NewExpression, TryStatement,
+    VariableDeclarator,
+};
 use oxc_ast_visit::{Visit, walk};
 use oxc_parser::Parser;
+use oxc_semantic::SymbolId;
 use oxc_span::SourceType;
 use rolldown::plugin::{
     HookTransformArgs, HookTransformReturn, HookUsage, Plugin, SharedTransformPluginContext,
@@ -87,6 +91,47 @@ impl OwnFiles {
                 Some((name, root, reason))
             })
             .collect()
+    }
+
+    /// A file that lies beside one of the entry package's modules in `shipped` and is not
+    /// one of them, when that module holds its name and asks where it is itself. Which of
+    /// its strings it adds to that place can take more than reading the module: TypeScript
+    /// picks the libraries it loads from a table.
+    ///
+    /// Only for `package`, the one that holds the program's entry. In any other this is too
+    /// little to go by, and there it costs the bundle a package.
+    pub fn named_beside(shipped: &BTreeSet<String>, package: &Path) -> Option<Reason> {
+        let own = shipped
+            .iter()
+            .map(|id| Path::new(clean_url(id)))
+            .filter(|module| module.starts_with(package));
+        for module in own {
+            let source = std::fs::read_to_string(module).unwrap_or_default();
+            let asks = ["__dirname", "__filename", "import.meta"];
+            if !asks.iter().any(|own| source.contains(own)) {
+                continue;
+            }
+            let mut names: Vec<String> = std::fs::read_dir(module.parent()?)
+                .ok()?
+                .flatten()
+                .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+                .filter(|entry| !shipped.contains(&*entry.path().to_string_lossy()))
+                .filter_map(|entry| entry.file_name().into_string().ok())
+                .filter(|name| name != "package.json" && source.contains(name.as_str()))
+                .collect();
+            names.sort();
+            let named = names
+                .into_iter()
+                .find(|name| holds_as_a_value(module, &source, name));
+            if let Some(name) = named {
+                let within = |path: &Path| path.strip_prefix(package).ok().map(slash_path);
+                return Some(Reason::OwnFile {
+                    code: within(module)?,
+                    file: within(&module.with_file_name(name))?,
+                });
+            }
+        }
+        None
     }
 
     /// A package with a module in `shipped` that looks for a `package.json` other than its
@@ -207,9 +252,17 @@ pub fn holds_as_a_value(module: &Path, source: &str, name: &str) -> bool {
     values.found
 }
 
+/// Whether `code` may make a function that imports what it is given out of a string, as
+/// `new Function("name", "return import(name)")` does. It is written to keep the `import()`
+/// away from a compiler to CommonJS, and it is kept from the bundler too.
+pub fn may_hide_an_import(code: &str) -> bool {
+    code.contains("Function(") && code.contains("return import(")
+}
+
 /// The cheap reject: most modules hold none of these, and this pass parses.
 fn may_apply(code: &str) -> bool {
     computes_a_name(code, &["require("])
+        || may_hide_an_import(code)
         || hands_on_require(code)
         || (code.contains("./") && is_among_the_given(code, "require"))
         || (code.contains("./") && (code.contains(".resolve(") || code.contains("createRequire")))
@@ -261,6 +314,7 @@ fn looks(package: &Path, module: &Path, source: &str) -> Option<Looks> {
         module,
         package,
         only_loads: false,
+        hidden: BTreeSet::new(),
         trying: 0,
         placed: 0,
         looks: Looks::default(),
@@ -284,6 +338,8 @@ struct Calls<'p, 'm, 's> {
     /// Whether only what `require` itself gets counts. A function that resolves the name it
     /// is given does so for its caller, and mostly tries `./name` as one of several places.
     only_loads: bool,
+    /// The functions that [`may_hide_an_import`] speaks of.
+    hidden: BTreeSet<SymbolId>,
     /// How many `try` blocks the walk is in.
     trying: usize,
     /// How many paths from where the module is the walk is in.
@@ -363,6 +419,8 @@ impl Calls<'_, '_, '_> {
         };
         let makers = self.makers;
         let known = self.names.of(argument);
+        let hidden = matches!(callee.get_inner_expression(), Expression::Identifier(id)
+            if makers.symbol(id).is_some_and(|symbol| self.hidden.contains(&symbol)));
         let resolves = !self.only_loads
             && matches!(callee.get_inner_expression(),
             Expression::StaticMemberExpression(member) if member.property.name == "resolve"
@@ -371,7 +429,7 @@ impl Calls<'_, '_, '_> {
         let fixed = static_specifier(argument).is_some();
         let requires = !fixed && makers.is_require(callee);
         let given = fixed && makers.is_given_require(callee);
-        if arguments.len() == 1 && (resolves || requires || given) {
+        if arguments.len() == 1 && (resolves || requires || given || hidden) {
             let own = known
                 .into_iter()
                 .filter_map(|known| match known.is_placed() {
@@ -422,6 +480,23 @@ impl<'a> Visit<'a> for Calls<'_, '_, '_> {
         self.placed += usize::from(placed);
         walk::walk_expression(self, it);
         self.placed -= usize::from(placed);
+    }
+
+    fn visit_variable_declarator(&mut self, it: &VariableDeclarator<'a>) {
+        let made = match &it.init {
+            Some(Expression::NewExpression(made)) => Some((&made.callee, &made.arguments)),
+            Some(Expression::CallExpression(made)) => Some((&made.callee, &made.arguments)),
+            _ => None,
+        };
+        if let Some((Expression::Identifier(maker), arguments)) = made
+            && maker.name == "Function"
+            && let Some(body) = arguments.last().and_then(Argument::as_expression)
+            && static_specifier(body).is_some_and(|body| body.contains("return import("))
+            && let BindingPattern::BindingIdentifier(name) = &it.id
+        {
+            self.hidden.extend(name.symbol_id.get());
+        }
+        walk::walk_variable_declarator(self, it);
     }
 
     fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
@@ -621,6 +696,15 @@ mod tests {
             ),
             ("define(function (require) { require('./missing'); })", None),
             ("define(function (require) { require('loader'); })", None),
+            // Through a function made from a string.
+            (
+                "const load = new Function('name', 'return import(name)'); load('./loader.js')",
+                Some("lib/loader.js"),
+            ),
+            (
+                "const load = new Function('n', 'return n'); load('./loader.js')",
+                None,
+            ),
             // What a bundler follows, or what is not there.
             ("require('./loader')", None),
             ("require.resolve('./missing')", None),
