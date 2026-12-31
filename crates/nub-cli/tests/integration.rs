@@ -1884,6 +1884,33 @@ __exportStar(require("leaf"), exports);
     assert_eq!(compiled, node);
 }
 
+/// The flag that gives a program `sessionStorage` makes Node 22.4 to 24 throw at any look at
+/// `localStorage`, `typeof` included. A package left out of the bundle looks before the
+/// program's own code runs.
+#[cfg(feature = "compile")]
+#[test]
+fn an_unbundled_package_can_look_for_local_storage() {
+    let (node, compiled) = uncompiled_and_compiled(
+        &[
+            (
+                "app.mjs",
+                "import { kept } from \"store\";\nconsole.log(kept);\n",
+            ),
+            (
+                "node_modules/store/package.json",
+                r#"{"name":"store","version":"1.0.0","type":"module","main":"index.js"}"#,
+            ),
+            (
+                "node_modules/store/index.js",
+                "export const kept = `localStorage: ${typeof localStorage}`;\n",
+            ),
+        ],
+        &["store"],
+    );
+    // Node 25 and newer add a warning, which a compiled program leaves out.
+    assert_eq!(compiled.lines().next(), node.lines().next());
+}
+
 /// Two dependents each have their own equal copy of `data`, which reads a file beside
 /// itself and so ships as files. One copy ships, and the bundled dependent loads it too.
 #[cfg(feature = "compile")]
