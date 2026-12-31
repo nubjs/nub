@@ -24,10 +24,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use rolldown::plugin::{
-    HookResolveIdArgs, HookResolveIdOutput, HookResolveIdReturn, HookUsage, Plugin, PluginContext,
-    PluginContextResolveOptions,
+    HookLoadArgs, HookLoadOutput, HookLoadReturn, HookResolveIdArgs, HookResolveIdOutput,
+    HookResolveIdReturn, HookUsage, Plugin, PluginContext, PluginContextResolveOptions,
+    SharedLoadPluginContext,
 };
-use rolldown_common::{ImportKind, ModuleDefFormat, ResolvedId};
+use rolldown_common::{ImportKind, ModuleDefFormat, ModuleType, ResolvedId};
 use rolldown_utils::url::clean_url;
 
 use super::absent::package_of;
@@ -43,6 +44,10 @@ use super::native::resolve_package_root;
 pub fn fields() -> Option<Vec<String>> {
     Some(vec!["main".to_string()])
 }
+
+/// After a `module` file's path, the id of a module that has what the file exports and all of
+/// it as its default. That is what an `import` gets from the `main` file in Node.
+const WITH_DEFAULT: &str = "?default";
 
 type Answers<T> = Mutex<HashMap<String, T>>;
 
@@ -132,6 +137,12 @@ impl MainFile {
         Some((canonicalize_for_bundler(&dir), module))
     }
 
+    fn is_from_module(&self, file: &str) -> bool {
+        self.from_module.lock().map_or(true, |all| {
+            all.iter().any(|dir| Path::new(file).starts_with(dir))
+        })
+    }
+
     fn is_unbundlable(&self, file: &str) -> bool {
         once(&self.unbundlable, file, || {
             std::fs::read_to_string(clean_url(file))
@@ -152,14 +163,7 @@ impl MainFile {
     /// is compiled to CommonJS has `require` calls for imports, and its compiler's rule for
     /// them is the one the bundler has without a type, whatever the package says.
     fn type_for_imports(&self, found: &ResolvedId) -> Option<&'static str> {
-        let path = Path::new(found.id.as_str());
-        let from_module = |all: &BTreeSet<PathBuf>| all.iter().any(|dir| path.starts_with(dir));
-        if !goes_by_type(path)
-            || self
-                .from_module
-                .lock()
-                .map_or(true, |all| from_module(&all))
-        {
+        if !goes_by_type(Path::new(found.id.as_str())) || self.is_from_module(&found.id) {
             return None;
         }
         let commonjs = self.emit(&found.id).is_some();
@@ -224,7 +228,22 @@ impl Plugin for MainFile {
     }
 
     fn register_hook_usage(&self) -> HookUsage {
-        HookUsage::ResolveId
+        HookUsage::ResolveId | HookUsage::Load
+    }
+
+    async fn load(&self, _ctx: SharedLoadPluginContext, args: &HookLoadArgs<'_>) -> HookLoadReturn {
+        let Some(file) = args.id.strip_suffix(WITH_DEFAULT) else {
+            return Ok(None);
+        };
+        let file = serde_json::to_string(file)?;
+        Ok(Some(HookLoadOutput {
+            code: format!(
+                "import * as all from {file};\nexport * from {file};\nexport {{ all as default }};\n"
+            )
+            .into(),
+            module_type: Some(ModuleType::Js),
+            ..Default::default()
+        }))
     }
 
     async fn resolve_id(
@@ -271,10 +290,24 @@ impl Plugin for MainFile {
                 })
             });
         if let Some((dir, module)) = module {
+            let node_imports = kind != ImportKind::Require
+                && !args.importer.is_some_and(|file| self.is_from_module(file));
+            let manifest = dir.join("package.json");
             if let Ok(mut all) = self.from_module.lock() {
                 all.insert(dir);
             }
             found = resolve(&module.to_string_lossy(), kind).await?;
+            if let Ok(file) = &found
+                && node_imports
+            {
+                let id = format!("{}{WITH_DEFAULT}", file.id);
+                // It counts for as much as the file does, where the package says that an
+                // import nothing is taken from can go.
+                return Ok(Some(HookResolveIdOutput {
+                    id: id.into(),
+                    ..answer_from(file.clone(), &manifest)
+                }));
+            }
         }
         let Ok(found) = found else {
             return Ok(None);

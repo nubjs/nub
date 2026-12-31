@@ -3307,8 +3307,9 @@ fn a_compiled_program_loads_the_file_main_names() {
         ),
         (
             "app.mjs",
-            "import both from 'both';\nimport { format } from 'umd';\nimport 'quiet';\nimport host from 'host';\n\
-             console.log(typeof both, format('a'), host());\n",
+            "import both from 'both';\nimport umd, { format } from 'umd';\nimport 'quiet';\nimport host from 'host';\n\
+             const later = await import('umd');\n\
+             console.log(typeof both, format('a'), host(), umd.format('c'), later.default === umd);\n",
         ),
     ];
     for (case, flags) in [
@@ -3320,7 +3321,7 @@ fn a_compiled_program_loads_the_file_main_names() {
             &files,
             "app.mjs",
             flags,
-            "function <a> function main <b>",
+            "function <a> function main <b> <c> true",
         );
     }
 }
