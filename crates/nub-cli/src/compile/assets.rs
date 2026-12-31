@@ -30,7 +30,7 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::{Context, Result, bail};
 
 /// One file to embed verbatim.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Asset {
     /// Where the file is on the build machine.
     pub source: PathBuf,
@@ -66,6 +66,27 @@ impl Layout {
             name.to_string()
         } else {
             format!("{}/{name}", self.entry_prefix)
+        }
+    }
+
+    /// Where something goes that the bundler left as a file. A package that ships as
+    /// installed is at the top, where a file finds it that `--include` ships from anywhere.
+    pub fn native_path(&self, name: &str) -> String {
+        if name.starts_with("node_modules/") || name.starts_with("__nub_closure/") {
+            name.to_string()
+        } else {
+            self.bundle_path(name)
+        }
+    }
+
+    /// This layout for an entry that only starts a file of a package: beside `node_modules`,
+    /// and not among the files of that package.
+    pub fn starting_a_package(&self) -> Self {
+        Self {
+            anchor: self.anchor.clone(),
+            entry_prefix: String::new(),
+            assets: self.assets.clone(),
+            manifest: self.manifest.clone(),
         }
     }
 

@@ -475,6 +475,13 @@ fn build(
             (bundled, &with_named)
         }
     };
+    let beside;
+    let layout = if bundled.starts_a_package {
+        beside = layout.starting_a_package();
+        &beside
+    } else {
+        layout
+    };
     // Written as soon as the bundle exists, not at the end: everything after this
     // point can fail on the network or on the target's launcher, and a report of
     // what the bundler produced is exactly what someone diagnosing a size problem
@@ -491,7 +498,7 @@ fn build(
     let mut shipped_sources: Vec<(String, String)> = bundled
         .shipped_sources
         .iter()
-        .map(|(at, source)| (layout.bundle_path(at), source.clone()))
+        .map(|(at, source)| (layout.native_path(at), source.clone()))
         .filter(|(at, source)| at != source)
         .collect();
     shipped_sources.sort_by_key(|(at, _)| std::cmp::Reverse(at.len()));
@@ -2873,6 +2880,21 @@ fn assemble_app(
     worker_wrappers: &[(String, Vec<u8>)],
     target: &TargetPlatform,
 ) -> Result<AppFiles> {
+    // A package can ship because the program uses it and by `--include node_modules` too.
+    // The file the user asked for is the one to keep.
+    let included: BTreeSet<String> = layout
+        .assets
+        .iter()
+        .map(|asset| collision_key(&asset.rel, target.os))
+        .collect();
+    let native_files = bundled
+        .native_files
+        .iter()
+        .map(|f| (layout.native_path(&f.name), f))
+        .filter(|(name, _)| {
+            !name.starts_with("node_modules/")
+                || !included.contains(&collision_key(name, target.os))
+        });
     // Root support files are compiler/launcher-private bootstrap inputs. They
     // stay at the payload root even when the entry and ordinary bundle output
     // live under a nested layout prefix.
@@ -2891,8 +2913,8 @@ fn assemble_app(
         // write order is unchanged. They are separate only because an island is a
         // verbatim copy of an installed package and so is the one bundler output
         // that can carry an executable — `esbuild`'s Go binary, a vendored helper.
-        .chain(bundled.native_files.iter().map(|f| AppFile {
-            name: layout.bundle_path(&f.name),
+        .chain(native_files.map(|(name, f)| AppFile {
+            name,
             plain_size: Some(f.bytes.len() as u64),
             bytes: f.bytes.clone(),
             executable: f.executable,
@@ -6594,6 +6616,7 @@ mod tests {
             bootstrap_optional: false,
             dynamic_import_sites: 0,
             computed_in_packages: false,
+            starts_a_package: false,
             seeks_manifest: None,
             native_addons: Vec::new(),
             external_imports: Vec::new(),
@@ -6677,6 +6700,7 @@ mod tests {
             bootstrap_optional: false,
             dynamic_import_sites: 0,
             computed_in_packages: false,
+            starts_a_package: false,
             seeks_manifest: None,
             native_addons: Vec::new(),
             external_imports: Vec::new(),
@@ -6737,6 +6761,7 @@ mod tests {
             bootstrap_optional: false,
             dynamic_import_sites: 0,
             computed_in_packages: false,
+            starts_a_package: false,
             seeks_manifest: None,
             native_addons: Vec::new(),
             external_imports: Vec::new(),
@@ -6814,6 +6839,7 @@ mod tests {
             bootstrap_optional: false,
             dynamic_import_sites: 0,
             computed_in_packages: false,
+            starts_a_package: false,
             seeks_manifest: None,
             native_addons: Vec::new(),
             external_imports: Vec::new(),
@@ -6863,6 +6889,7 @@ mod tests {
             bootstrap_optional: false,
             dynamic_import_sites: 0,
             computed_in_packages: false,
+            starts_a_package: false,
             seeks_manifest: None,
             native_addons: Vec::new(),
             external_imports: Vec::new(),
@@ -6919,6 +6946,7 @@ mod tests {
                 bootstrap_optional: false,
                 dynamic_import_sites: 0,
                 computed_in_packages: false,
+                starts_a_package: false,
                 seeks_manifest: None,
                 native_addons: Vec::new(),
                 external_imports: Vec::new(),

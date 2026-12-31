@@ -246,6 +246,9 @@ pub struct BundleResult {
     /// imports. What it finds by a plain name then has to be in the payload: see
     /// [`super::external`].
     pub computed_in_packages: bool,
+    /// The program is a file of a package that ships as installed, and the bundle only
+    /// starts it.
+    pub starts_a_package: bool,
     /// A package that looks for the program's `package.json` when it runs.
     pub seeks_manifest: Option<String>,
     /// Owning package identities plus `.node` names, for the compile summary.
@@ -1354,6 +1357,7 @@ fn bundle_once(
         native_files,
         dynamic_import_sites,
         computed_in_packages,
+        starts_a_package: start.is_some(),
         seeks_manifest: native_plugin
             .as_ref()
             .and_then(|plugin| plugin.own_files.seeks_a_manifest(&emitted)),

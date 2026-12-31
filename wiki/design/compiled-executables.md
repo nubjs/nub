@@ -55,7 +55,7 @@ Startup cost is dominated by file count, not file size. Measured on synthetic tr
 
 The extra cost of a package is its `package.json` open and parse. The relationship is linear out to a thousand files, and per-byte cost is roughly 18 ns — so splitting a bundle into more files is close to byte-neutral and costs only in file count.
 
-Hence the rule: every module that can be bundled is bundled. A package that cannot be ships **exactly as it sits on disk**, under `node_modules/` beside the bundle, at the path it already occupied.
+Hence the rule: every module that can be bundled is bundled. A package that cannot be ships **exactly as it sits on disk**, under the `node_modules/` at the top of the program's files, at the path it already occupied there. The bundle finds it from any folder it is in, and so does a file that `--include` ships from another one.
 
 The question is asked of **every package in the ejected package's dependency closure, one at a time**. It used to be asked once, at the root, and the rest of the closure inherited the answer — an inheritance nothing justified. `pdfkit` has to ship as files because it reads its fonts through `__dirname`; `fontkit` never did, and `@swc/helpers` was shipping 438 files so that two of them could be loaded. On a `pdfkit` program the payload goes from **1204 files to 249**, and on `geoip-lite` from **166 to 27**, with byte-identical output.
 
