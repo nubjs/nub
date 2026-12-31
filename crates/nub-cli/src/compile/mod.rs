@@ -36,6 +36,7 @@ use unicode_casefold::UnicodeCaseFold;
 use unicode_normalization::UnicodeNormalization;
 
 mod absent;
+mod absent_types;
 mod assets;
 pub mod bundle;
 mod closure;
@@ -443,6 +444,7 @@ fn build(
         mirror
     };
     opts.bundle.module_mirror = mirror(layout);
+    opts.bundle.absent_types = Default::default();
 
     let shape = if opts.smol { Shape::Smol } else { Shape::Embed };
     let (os, arch, musl) = dist_platform(&target);
@@ -5629,6 +5631,7 @@ mod tests {
                 metafile: false,
                 target_node: None,
                 eager_startup: false,
+                absent_types: Default::default(),
             },
         }
     }

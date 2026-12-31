@@ -71,6 +71,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use string_wizard::{Hires, MagicString, SourceMapOptions};
 
+use super::absent_types::{self, AbsentTypes};
 use super::dropped::Dropped;
 use super::loads::{Loads, untyped};
 use super::module_parent::ModuleParent;
@@ -205,6 +206,8 @@ pub struct BundleOptions {
     /// an option rather than a version rule inside the bundler so a test can hold
     /// the target fixed and vary only the shape.
     pub eager_startup: bool,
+    /// Compile-driven, and new for each platform: a package can have another file for each.
+    pub absent_types: AbsentTypes,
 }
 
 /// One emitted file: a chunk, or a source map that travels with it.
@@ -439,6 +442,7 @@ pub fn bundle_worker_scope(opts: &BundleOptions) -> Result<Vec<u8>> {
         metafile: false,
         target_node: opts.target_node,
         eager_startup: opts.eager_startup,
+        absent_types: Default::default(),
     };
     let built =
         bundle_for_compile(&entry, &scope, dir.path()).context("bundling the worker scope")?;
@@ -871,6 +875,9 @@ fn bundle_once(
         Arc::new(UriChecks) as SharedPluginable,
         Arc::new(StarExports) as SharedPluginable,
     ]);
+    if !opts.absent_types.is_empty() {
+        plugins.push(Arc::new(opts.absent_types.clone()) as SharedPluginable);
+    }
     if let Some(plugin) = &native_plugin {
         plugins.push(Arc::clone(plugin) as SharedPluginable);
     }
@@ -894,7 +901,8 @@ fn bundle_once(
         .enable_all()
         .build()
         .context("building the bundler runtime")?;
-    let output = rt.block_on(async move {
+    let mut found_types = false;
+    let output = rt.block_on(async {
         let mut bundler = BundlerBuilder::default()
             .with_options(options)
             .with_plugins(plugins)
@@ -903,6 +911,7 @@ fn bundle_once(
             // vendored bundler's name is not a thing the user can act on.
             .map_err(|e| anyhow!("preparing the bundler:\n{}", render_diagnostics(&e)))?;
         bundler.generate().await.map_err(|e| {
+            found_types = opts.absent_types.learn(&e, opts.tsconfig.as_deref());
             anyhow!(
                 "the bundler failed:\n{}{}",
                 render_diagnostics(&e),
@@ -935,6 +944,9 @@ fn bundle_once(
         ),
         None => None,
     };
+    if found_types {
+        return again(BTreeMap::new());
+    }
     // A case-mismatched extension fails inside Rolldown with a diagnostic that
     // names neither loaders nor the flag that fixes it, and a plugin cannot
     // improve that from the hook — Rolldown replaces a plugin error with its own
@@ -4314,7 +4326,7 @@ pub(super) fn loads_as_commonjs(
 /// and a `.ts` or `.tsx` file whose tsconfig says `"module": "commonjs"`, outside a
 /// `"type": "module"` package. It holds nothing CommonJS can't express. `require`,
 /// `module`, `__filename` and `__dirname` are its own whatever statements it is written in.
-fn emits_commonjs(path: &str, program: &Program<'_>, tsconfig: Option<&Path>) -> bool {
+pub(super) fn emits_commonjs(path: &str, program: &Program<'_>, tsconfig: Option<&Path>) -> bool {
     asks_for_commonjs(path, tsconfig) && !evaluates_as_esm(program)
 }
 
@@ -7606,9 +7618,11 @@ pub(super) fn render_diagnostics(err: &rolldown_error::BatchedBuildDiagnostic) -
             // prints, so they are converted rather than passed through.
             match diagnostic.get_primary_location() {
                 Some((file, line, column, _)) => {
+                    let hint = absent_types::hint(d).map(|it| format!("\n\x20\x20\x20\x20{it}"));
                     format!(
-                        "\x20\x20{file}:{line}:{}\n\x20\x20\x20\x20{message}",
-                        column + 1
+                        "\x20\x20{file}:{line}:{}\n\x20\x20\x20\x20{message}{}",
+                        column + 1,
+                        hint.unwrap_or_default()
                     )
                 }
                 // No label — a config or resolve error, not a source position.
@@ -8500,6 +8514,7 @@ mod tests {
             metafile: false,
             target_node: None,
             eager_startup: false,
+            absent_types: Default::default(),
         }
     }
 
