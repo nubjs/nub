@@ -51,6 +51,8 @@ pub struct Use {
     pub exported: Option<String>,
     /// What is there runs, as a process, a thread or a module.
     pub runs: bool,
+    /// The place in a global variable that it starts from. See [`Known::shared`].
+    pub shared: Option<PathBuf>,
 }
 
 #[derive(Debug, Default)]
@@ -253,6 +255,7 @@ impl<'a> Scan<'_, '_> {
                 at: (at.start as usize, at.end as usize),
                 exported: exported.map(str::to_string),
                 runs: self.runs || is_script && !self.reads,
+                shared: path.shared().map(Path::to_path_buf),
             });
         }
     }
@@ -278,6 +281,11 @@ impl<'a> Scan<'_, '_> {
         paths.retain(Known::is_placed);
         if paths.is_empty() || self.inside {
             return false;
+        }
+        // The bundle can have the module already, and a second copy has a state of its own.
+        if paths.iter().any(|path| path.shared().is_some()) {
+            self.within(name);
+            return true;
         }
         let runs = std::mem::replace(&mut self.runs, true);
         self.count(&paths, name.span(), Some(self.read(&paths, NO_MODULE)));
