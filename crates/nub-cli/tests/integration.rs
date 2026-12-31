@@ -4291,6 +4291,72 @@ fn a_compiled_program_runs_without_the_types_it_imports_by_name() {
     let _ = std::fs::remove_dir_all(&work);
 }
 
+/// Node warns of `Buffer()` where the program calls it, and not where a package does.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compiled_program_warns_of_its_own_deprecations_only() {
+    let runtime = compile_test_runtime();
+    let work = unique_test_cache();
+    let old = "node_modules/old";
+    let worker = "import { Worker } from 'node:worker_threads';\nnew Worker(new URL('./old.js', import.meta.url));\n";
+    for (path, text) in [
+        ("package.json", r#"{"name":"app"}"#),
+        (
+            &format!("{old}/package.json"),
+            r#"{"name":"old","version":"1.0.0","main":"i.js"}"#,
+        ),
+        (
+            &format!("{old}/i.js"),
+            "module.exports = () => new Buffer(1).length;\n",
+        ),
+        ("old.js", "console.log(require('old')());\n"),
+        ("worker.mjs", worker),
+        (
+            "own.js",
+            "console.log(require('old')(), new Buffer(2).length);\n",
+        ),
+    ] {
+        let path = work.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    let artifact = work.join(format!("artifact{}", std::env::consts::EXE_SUFFIX));
+    for (entry, expected, warns) in [
+        ("old.js", "1", false),
+        ("worker.mjs", "1", false),
+        ("own.js", "1 2", true),
+    ] {
+        let node = scratch::command("node")
+            .arg(entry)
+            .current_dir(&work)
+            .output()
+            .expect("spawn node");
+        let compiled = scratch::nub()
+            .args(["compile", entry, "--smol", "--target"])
+            .arg(&runtime.node_target)
+            .arg("--out")
+            .arg(&artifact)
+            .current_dir(&work)
+            .env("XDG_CACHE_HOME", cache_with_a_node(&runtime))
+            .env("__NUB_LAUNCHER_TEMPLATE", &runtime.launcher)
+            .output()
+            .expect("spawn nub compile");
+        assert!(compiled.status.success(), "{entry}: {compiled:?}");
+        let mut run = scratch::command(&artifact);
+        run.current_dir(&work)
+            .env("XDG_CACHE_HOME", work.join("run-cache"));
+        let limit = std::time::Duration::from_secs(20);
+        let ran = run_compiled_artifact_command_with_timeout(run, limit);
+        for (of, output) in [("node", &node), ("compiled", &ran)] {
+            let out = String::from_utf8_lossy(&output.stdout);
+            let err = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(out.trim(), expected, "{of} {entry}: {err}");
+            assert_eq!(err.contains("DEP0005"), warns, "{of} {entry}: {err}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&work);
+}
+
 /// Everyone who compiles a project gets the same program: only the project's `nub.jsonc`
 /// counts. The global file doesn't, and neither does what an outer `nub run` made of both in
 /// the folder it was started in.

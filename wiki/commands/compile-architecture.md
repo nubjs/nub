@@ -247,6 +247,8 @@ The path of a script alone means Node, also when the program was given that path
 
 With `shell: true` the arguments still come as a list and are read in the same way, and the paths put in are quoted if they need it. A command line in one string, as `exec` takes it, is not read. A limit on how often a program can start itself was not used: it would refuse a daemon that restarts itself, after months, on a start like any other.
 
+Node doesn't print some deprecations where a file under `node_modules` causes them: `Buffer()`, `url.parse()` and the `punycode` module. A bundle has no such place for its packages, so the program gets `--disable-warning` for each code that the text of a package in it may cause. The flag would also hide what the program's own files cause, so there is none for a code that the text of one of those may cause. [[crates/nub-cli/src/compile/deprecations.rs#KNOWN]] lists the codes, and from which Node on each is printed for a program only.
+
 The `process.execArgv` array truthfully exposes the flags passed to the underlying Node, including the version-dependent flags and, when it is preloaded, the private bootstrap. It is runtime plumbing rather than a stable API. Combining the outer `process.execPath` with those underlying Node flags alone is not a plain-Node re-execution recipe.
 
 ## Forks and workers

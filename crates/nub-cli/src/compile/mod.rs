@@ -28,6 +28,7 @@ use nub_core::compile::{
 };
 use nub_core::kept;
 use nub_core::node::discovery;
+use nub_core::node::flags;
 use nub_core::node::version::{NodeVersion, VersionPin};
 use nub_core::version_management::{self, NodeArch, NodeOs};
 use rayon::prelude::*;
@@ -41,6 +42,7 @@ mod assets;
 pub mod bundle;
 mod closure;
 mod code_cache;
+mod deprecations;
 mod dropped;
 mod entry_script;
 mod external;
@@ -504,6 +506,14 @@ fn build(
     } else {
         layout
     };
+    let mut node_flags = node_flags.to_vec();
+    if gate_version >= flags::MIN_DISABLE_WARNING {
+        // A range leaves open which Node a `--smol` program finds.
+        let is_known = !opts.smol || smol_requires_exact_target(pin);
+        let node = opts.bundle.target_node.filter(|_| is_known);
+        let shipped = layout.assets.iter().map(|it| it.source.as_path());
+        node_flags.extend(bundled.deprecations.flags(node, shipped));
+    }
     // Written as soon as the bundle exists, not at the end: everything after this
     // point can fail on the network or on the target's launcher, and a report of
     // what the bundler produced is exactly what someone diagnosing a size problem
@@ -987,7 +997,7 @@ fn build(
         app_dirs,
         minify: opts.bundle.minify,
         install_message: Some(install_message(opts)),
-        node_flags: node_flags.to_vec(),
+        node_flags,
         // Sealed only when Node can parse no module the bundler did not. Two
         // channels can hand runtime Node a file it never saw: the shim plan
         // (`--external` packages, surviving computed `import()`) and ANY
@@ -6782,6 +6792,7 @@ mod tests {
             module_dirs: Default::default(),
             worker_roots: Vec::new(),
             uses_worker: false,
+            deprecations: Default::default(),
             opens_its_own_path: false,
             metafile: None,
         };
@@ -6866,6 +6877,7 @@ mod tests {
             module_dirs: Default::default(),
             worker_roots: Vec::new(),
             uses_worker: false,
+            deprecations: Default::default(),
             opens_its_own_path: false,
             metafile: None,
         };
@@ -6927,6 +6939,7 @@ mod tests {
             module_dirs: Default::default(),
             worker_roots: Vec::new(),
             uses_worker: false,
+            deprecations: Default::default(),
             opens_its_own_path: false,
             metafile: None,
         };
@@ -7005,6 +7018,7 @@ mod tests {
             module_dirs: Default::default(),
             worker_roots: Vec::new(),
             uses_worker: false,
+            deprecations: Default::default(),
             opens_its_own_path: false,
             metafile: None,
         };
@@ -7058,6 +7072,7 @@ mod tests {
                 chunk: "worker-a-code.mjs".into(),
             }],
             uses_worker: false,
+            deprecations: Default::default(),
             opens_its_own_path: false,
             metafile: None,
         };
@@ -7112,6 +7127,7 @@ mod tests {
                 module_dirs: Default::default(),
                 worker_roots: Vec::new(),
                 uses_worker: false,
+                deprecations: Default::default(),
                 opens_its_own_path: false,
                 metafile: None,
             },
