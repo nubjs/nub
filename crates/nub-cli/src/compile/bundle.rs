@@ -72,6 +72,7 @@ use sha2::{Digest, Sha256};
 use string_wizard::{Hires, MagicString, SourceMapOptions};
 
 use super::absent_types::{self, AbsentTypes};
+use super::deprecations::Causes;
 use super::dropped::Dropped;
 use super::import_calls::ImportCalls;
 use super::loads::{Loads, untyped};
@@ -283,6 +284,8 @@ pub struct BundleResult {
     /// Whether an application module (or native island) can name `Worker`, so the
     /// artifact needs the preamble-only chunk [`bundle_worker_scope`] builds.
     pub uses_worker: bool,
+    /// The deprecations that modules in the bundle may cause.
+    pub deprecations: Arc<Causes>,
     /// Whether a bundled module hands its own file or directory to something that
     /// looks for it on disk. See [`opens_its_own_path`].
     pub opens_its_own_path: bool,
@@ -1397,6 +1400,7 @@ fn bundle_once(
         shipped_sources,
         worker_roots: new_urls.worker_roots(),
         uses_worker: prelude.app_uses_worker.load(AtomicOrdering::Relaxed),
+        deprecations: Arc::clone(&prelude.deprecations),
         opens_its_own_path: output.assets.iter().any(|asset| match asset {
             Output::Chunk(chunk) => {
                 let openers = prelude.own_path_openers.lock().expect("no plugin panics");
@@ -2821,6 +2825,7 @@ struct CompilePreamble {
     /// See [`strip_unused_bootstrap_regions`].
     app_uses_child_process: AtomicBool,
     app_uses_worker: AtomicBool,
+    deprecations: Arc<Causes>,
     /// Whether the bootstrap keeps the `node:http` import from loading `fetch`. See
     /// [`super::http_import`].
     skips_fetch: AtomicBool,
@@ -3087,6 +3092,7 @@ impl CompilePreamble {
             root_support_files: Vec::new(),
             app_uses_child_process: AtomicBool::new(false),
             app_uses_worker: AtomicBool::new(false),
+            deprecations: Arc::default(),
             skips_fetch: AtomicBool::new(false),
             own_path_openers: Mutex::default(),
             eager: false,
@@ -3133,6 +3139,7 @@ impl CompilePreamble {
         if id.starts_with('\0') || Path::new(clean_url(id)).starts_with(&self.runtime_dir) {
             return;
         }
+        self.deprecations.note(clean_url(id), code);
         if opens_its_own_path(clean_url(id), code) {
             let mut openers = self.own_path_openers.lock().expect("no plugin panics");
             openers.insert(id.to_string());
