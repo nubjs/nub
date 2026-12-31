@@ -5541,20 +5541,32 @@ fn node_builtin_import_bindings(
             };
             Some(import)
         })
-        .flat_map(|import| import.specifiers.iter().flatten().filter_map(move |specifier| {
-            let ImportDeclarationSpecifier::ImportSpecifier(specifier) = specifier else {
-                return None;
-            };
-            let imported_url = matches!(&specifier.imported, ModuleExportName::IdentifierName(name) if name.name == "URL");
-            let identity = (import.source.value == "node:url" && imported_url)
-                .then_some("URL")
-                .or_else(|| {
-                    let imported_worker = matches!(&specifier.imported, ModuleExportName::IdentifierName(name) if name.name == "Worker");
-                    (import.source.value == "node:worker_threads" && imported_worker)
-                        .then_some("Worker")
-                })?;
-            specifier.local.symbol_id.get().map(|symbol| (symbol, identity))
-        }))
+        .flat_map(|import| {
+            import
+                .specifiers
+                .iter()
+                .flatten()
+                .filter_map(move |specifier| {
+                    let ImportDeclarationSpecifier::ImportSpecifier(specifier) = specifier else {
+                        return None;
+                    };
+                    let ModuleExportName::IdentifierName(imported) = &specifier.imported else {
+                        return None;
+                    };
+                    let source = import.source.value.as_str();
+                    let builtin = source.strip_prefix("node:").unwrap_or(source);
+                    let identity = match (builtin, imported.name.as_str()) {
+                        ("url", "URL") => "URL",
+                        ("worker_threads", "Worker") => "Worker",
+                        _ => return None,
+                    };
+                    specifier
+                        .local
+                        .symbol_id
+                        .get()
+                        .map(|symbol| (symbol, identity))
+                })
+        })
         .collect()
 }
 
@@ -14644,6 +14656,8 @@ const pkg = require("./package.json");
         for source in [
             "import { URL } from 'node:url'; new Worker(new URL('./worker.ts', import.meta.url));",
             "import { Worker } from 'node:worker_threads'; new Worker(new URL('./worker.ts', import.meta.url));",
+            "import { Worker } from 'worker_threads'; new Worker(new URL('./worker.ts', import.meta.url));",
+            "import { URL } from 'url'; new Worker(new URL('./worker.ts', import.meta.url));",
             "import { URL as NodeUrl } from 'node:url'; new Worker(new NodeUrl('./worker.ts', import.meta.url));",
             "import { Worker as NodeWorker } from 'node:worker_threads'; new NodeWorker(new URL('./worker.ts', import.meta.url));",
             concat!(
