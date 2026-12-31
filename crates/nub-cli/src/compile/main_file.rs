@@ -63,14 +63,28 @@ fn once<T: Copy>(answers: &Answers<T>, file: &str, ask: impl FnOnce() -> T) -> T
     answer
 }
 
+/// Which files are TypeScript that is compiled to CommonJS.
 #[derive(Debug, Default)]
-pub struct MainFile {
+pub struct Emits {
     /// `--tsconfig`.
     tsconfig: Option<PathBuf>,
+    known: Answers<Option<CommonJsEmit>>,
+}
+
+impl Emits {
+    pub(super) fn of(&self, file: &str) -> Option<CommonJsEmit> {
+        once(&self.known, file, || {
+            compiles_to_commonjs(file, self.tsconfig.as_deref())
+        })
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct MainFile {
     manifests: Mutex<HashMap<PathBuf, Option<Manifest>>>,
     /// Per file a `main` led to, whether a bundle can't hold it.
     unbundlable: Answers<bool>,
-    emits: Answers<Option<CommonJsEmit>>,
+    pub emits: Arc<Emits>,
     /// The packages taken from their `module` file. Node never loads one, so it is written
     /// for what a bundler makes of its imports.
     from_module: Mutex<BTreeSet<PathBuf>>,
@@ -92,7 +106,10 @@ impl MainFile {
             ..Loads::default()
         };
         Self {
-            tsconfig,
+            emits: Arc::new(Emits {
+                tsconfig,
+                ..Emits::default()
+            }),
             loads: Arc::new(Mutex::new(loads)),
             ..Self::default()
         }
@@ -150,12 +167,6 @@ impl MainFile {
         })
     }
 
-    fn emit(&self, file: &str) -> Option<CommonJsEmit> {
-        once(&self.emits, file, || {
-            compiles_to_commonjs(file, self.tsconfig.as_deref())
-        })
-    }
-
     /// The `"type"` the bundler has to read for a file's imports of CommonJS to give what
     /// they give when the file isn't compiled. `None` where the package's own is right.
     ///
@@ -166,7 +177,7 @@ impl MainFile {
         if !goes_by_type(Path::new(found.id.as_str())) || self.is_from_module(&found.id) {
             return None;
         }
-        let commonjs = self.emit(&found.id).is_some();
+        let commonjs = self.emits.of(&found.id).is_some();
         match found.module_def_format {
             ModuleDefFormat::Unknown if !commonjs => Some("module"),
             ModuleDefFormat::CjsPackageJson if commonjs => Some("none"),
@@ -264,7 +275,7 @@ impl Plugin for MainFile {
             };
             ctx.resolve(specifier, args.importer, Some(options)).await
         };
-        let importer = args.importer.and_then(|file| self.emit(file));
+        let importer = args.importer.and_then(|file| self.emits.of(file));
         let kind = match (args.kind, importer) {
             (ImportKind::Import, Some(_)) => ImportKind::Require,
             (ImportKind::DynamicImport, Some(importer)) if importer.requires_dynamic => {

@@ -82,6 +82,7 @@ use super::parsed::Parsed;
 use super::program_path::{ProgramPath, Role, Roles};
 use super::required_modules::RequiredModules;
 use super::scope;
+use super::shipped_requires::ShippedRequires;
 use super::star_exports::StarExports;
 use super::unbundlable::{ImportSite, Reason};
 use super::uri_checks::UriChecks;
@@ -844,6 +845,11 @@ fn bundle_once(
         Arc::clone(&new_urls) as SharedPluginable,
     ]);
     if let Some(plugin) = &native_plugin {
+        // Ahead of the one that leaves a package to Node.
+        plugins.push(Arc::new(ShippedRequires {
+            emits: Arc::clone(&main_file.emits),
+            target_node: opts.target_node,
+        }) as SharedPluginable);
         // Between those that turn a path into something the bundle carries and those that
         // rewrite where a module says it is.
         plugins.push(plugin.own_files());
@@ -4413,7 +4419,7 @@ fn conditions(entry: &Path, opts: &BundleOptions) -> Vec<String> {
 
 /// Whether Node can `require` an ES module without a flag. A package can have a file for
 /// that alone, under the condition `module-sync`.
-fn requires_es_modules(target_node: Option<(u64, u64, u64)>) -> bool {
+pub(super) fn requires_es_modules(target_node: Option<(u64, u64, u64)>) -> bool {
     target_node.is_none_or(|it| {
         it >= (23, 0, 0)
             || ((22, 12, 0)..(23, 0, 0)).contains(&it)
@@ -4474,6 +4480,11 @@ enum PackageType {
     Module,
     CommonJs,
     Unsaid,
+}
+
+/// Whether the package in `dir` says that its files are ES modules.
+pub(super) fn is_es_package(dir: &Path) -> bool {
+    package_type(&dir.join("package.json").to_string_lossy()) == PackageType::Module
 }
 
 fn package_type(path: &str) -> PackageType {
