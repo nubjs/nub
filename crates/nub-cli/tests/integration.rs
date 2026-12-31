@@ -5654,6 +5654,18 @@ fn a_compiled_program_is_told_which_files_its_require_will_not_find() {
             "src/part-asked.mjs",
             "import part from './part.cjs';\nconsole.log(part('a'));\n",
         ),
+        (
+            "load.cjs",
+            "module.exports = (name) => require('./part-' + name);\n",
+        ),
+        (
+            "part-bad.js",
+            "module.exports = require('not-installed');\n",
+        ),
+        (
+            "project.mjs",
+            "import load from './load.cjs';\nconsole.log(typeof load);\n",
+        ),
     ];
     let folder = [
         "src/core/load.cjs:2 ",
@@ -5661,18 +5673,335 @@ fn a_compiled_program_is_told_which_files_its_require_will_not_find() {
         "--include src/plugins",
     ];
     let package = ["src/part.cjs:1 ", "parts/bad.js", "--unbundled dep"];
+    let project = [
+        " load.cjs:1 loads files from ., ",
+        "not-installed",
+        "--include .\n",
+    ];
     for (entry, flags, expected, warns) in [
         ("src/beside.mjs", &[][..], "part home", None),
         ("src/unasked.mjs", &[], "function", Some(folder)),
+        ("project.mjs", &[], "function", Some(project)),
         ("src/asked.mjs", &["--include", "src/plugins"], "ok", None),
         ("src/part.mjs", &[], "unasked", Some(package)),
         ("src/part-asked.mjs", &["--unbundled", "dep"], "part", None),
     ] {
         let said = assert_compiled_prints_what_node_prints(entry, &files, entry, flags, expected);
-        for part in folder.iter().chain(&package) {
+        for part in folder.iter().chain(&package).chain(&project) {
             let expected = warns.is_some_and(|warning| warning.contains(part));
             assert_eq!(said.contains(part), expected, "{entry}, {part}: {said}");
         }
+    }
+}
+
+/// A module that a program requires by its path on disk is the one it already has: what the
+/// entry puts in `state` is there. A second copy from the file would have a state of its own,
+/// and no packages beside it.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compiled_program_has_one_copy_of_a_module_that_it_requires_by_its_path() {
+    let files = [
+        (
+            "node_modules/dep/package.json",
+            r#"{"name":"dep","version":"1.0.0"}"#,
+        ),
+        ("node_modules/dep/index.js", "module.exports = 'dep';\n"),
+        (
+            "index.js",
+            "require('./lib/state').count = 5;\n\
+             for (const name of ['guarded', 'forms', 'listed', 'nested', 'passed', 'dotted', 'chosen', 'asked', 'resolved', 'again'])\n\
+             \x20 console.log(name, require('./lib/' + name));\n",
+        ),
+        ("lib/state.js", "module.exports = { count: 0 };\n"),
+        (
+            "lib/guarded.js",
+            "const path = require('path');\nlet state;\n\
+             try { state = require(path.join(__dirname, 'state')); }\n\
+             catch { state = require('./state'); }\n\
+             module.exports = state.count;\n",
+        ),
+        (
+            "lib/forms.js",
+            "const path = require('path');\nconst lib = path.join(__dirname, '..', 'lib');\n\
+             module.exports = [\n\
+             \x20 require(__dirname + '/state.js'),\n\
+             \x20 require(`${__dirname}/state`),\n\
+             \x20 require(path.resolve(__dirname, '../lib/state')),\n\
+             \x20 require(path.join(lib, 'state')),\n\
+             ].map((state) => state.count).join('');\n",
+        ),
+        (
+            "lib/listed.js",
+            "const fs = require('fs');\nconst path = require('path');\n\
+             const routes = path.join(__dirname, '..', 'routes');\n\
+             const load = (file) => require(path.join(routes, file));\n\
+             module.exports = fs.readdirSync(routes).sort().map(load).join();\n",
+        ),
+        (
+            "lib/nested.js",
+            "const path = require('path');\n\
+             const load = (name) => require(path.join(__dirname, '..', 'routes', name));\n\
+             module.exports = ['admin', 'admin/users', path.join('admin', 'users.js')].map(load).join();\n",
+        ),
+        // One name is written in a call, and the others aren't.
+        (
+            "lib/passed.js",
+            "const path = require('path');\n\
+             const routes = path.join(__dirname, '..', 'routes');\n\
+             const load = (name) => require(path.join(routes, name));\n\
+             const nested = (name) => require(path.join(routes, name));\n\
+             module.exports = [\n\
+             \x20 load('home'), ...['admin', 'user.js'].map(load),\n\
+             \x20 nested('admin/users'), ...['admin', 'home'].map(nested),\n\
+             ].join();\n",
+        ),
+        // Not every dot in a name starts its extension.
+        (
+            "lib/dotted.js",
+            "const path = require('path');\n\
+             const load = (name) => require(path.join(__dirname, '../models', name));\n\
+             const one = (name) => require(`../models/${name}.model`);\n\
+             module.exports = [load('pet.model'), load(`${'shop'}.model`), one('pet')].join();\n",
+        ),
+        (
+            "models/pet.model.js",
+            "module.exports = 'pet ' + require('../lib/state').count;\n",
+        ),
+        (
+            "models/shop.model/index.js",
+            "module.exports = 'shop ' + require('../../lib/state').count;\n",
+        ),
+        (
+            "routes/admin/index.js",
+            "module.exports = 'admin ' + require('../../lib/state').count;\n",
+        ),
+        (
+            "routes/admin/users.js",
+            "module.exports = 'users ' + require('../../lib/state').count;\n",
+        ),
+        (
+            "routes/home.js",
+            "module.exports = 'home ' + require('../lib/state').count;\n",
+        ),
+        (
+            "routes/user.js",
+            "module.exports = require('dep') + ' ' + require('../lib/state').count;\n",
+        ),
+        (
+            "lib/chosen.js",
+            "const path = require('path');\n\
+             const name = process.env.NUB_TEST_NO_SUCH_VARIABLE || 'main';\n\
+             const load = (folder, name) => require(path.join(folder, name));\n\
+             module.exports = [\n\
+             \x20 require(path.join(__dirname, '..', 'config', `${name}.js`)),\n\
+             \x20 load(path.join(__dirname, '../routes'), 'home'),\n\
+             ].join();\n",
+        ),
+        (
+            "config/main.js",
+            "module.exports = 'main ' + require('../lib/state').count;\n",
+        ),
+        (
+            "lib/asked.js",
+            "const { existsSync } = require('fs');\nconst path = require('path');\n\
+             const file = path.join(__dirname, '..', 'extra', 'more.js');\n\
+             module.exports = existsSync(file) ? require(file) : 'nothing';\n",
+        ),
+        (
+            "extra/more.js",
+            "module.exports = 'more ' + require('../lib/state').count;\n",
+        ),
+        // `require.resolve` looks for the file, whatever becomes of the path.
+        (
+            "lib/resolved.js",
+            "const path = require('path');\nconst root = path.join(__dirname, '..');\n\
+             const own = require('module').createRequire(__filename);\n\
+             const fixed = path.join(root, 'fixed');\n\
+             const load = (name) => require(require.resolve(path.join(fixed, name)));\n\
+             const one = require.resolve(path.join(root, 'one', 'x'));\nlet extra = 'none';\n\
+             try { extra = path.basename(require.resolve(path.join(root, 'extras', 'y'))); } catch {}\n\
+             try { extra += require.resolve(path.join(root, 'extras', 'z')); } catch {}\n\
+             const name = process.env.NUB_TEST_NO_SUCH_VARIABLE || 'x';\n\
+             module.exports = [\n\
+             \x20 require(require.resolve(path.join(__dirname, '..', 'line', 'x'))),\n\
+             \x20 path.basename(one), require(one),\n\
+             \x20 load('x'), load('deep'),\n\
+             \x20 require(require.resolve(path.join(root, 'folder'))),\n\
+             \x20 require(require.resolve(path.join(root, 'computed', name))),\n\
+             \x20 require(own.resolve(path.join(root, 'made', 'x'))), extra,\n\
+             ].join();\n",
+        ),
+        (
+            "line/x.js",
+            "module.exports = 'line ' + require('../lib/state').count;\n",
+        ),
+        (
+            "one/x.js",
+            "module.exports = 'one ' + require('../lib/state').count;\n",
+        ),
+        (
+            "fixed/x.js",
+            "module.exports = 'fixed ' + require('../lib/state').count;\n",
+        ),
+        (
+            "fixed/deep/index.js",
+            "module.exports = 'deep ' + require('../../lib/state').count;\n",
+        ),
+        (
+            "folder/index.js",
+            "module.exports = 'folder ' + require('../lib/state').count;\n",
+        ),
+        (
+            "computed/x.js",
+            "module.exports = 'computed ' + require('../lib/state').count;\n",
+        ),
+        (
+            "made/x.js",
+            "module.exports = 'made ' + require('../lib/state').count;\n",
+        ),
+        ("extras/y.js", "module.exports = {};\n"),
+        (
+            "es/resolved.mjs",
+            "import { createRequire } from 'node:module';\n\
+             import { basename, dirname, join } from 'node:path';\n\
+             import { fileURLToPath } from 'node:url';\nimport state from '../lib/state.js';\n\
+             state.count = 5;\nconst here = dirname(fileURLToPath(import.meta.url));\n\
+             const file = createRequire(import.meta.url).resolve(join(here, 'only/x'));\n\
+             console.log(basename(file), createRequire(import.meta.url)(file));\n",
+        ),
+        (
+            "es/only/x.js",
+            "module.exports = 'es ' + require('../../lib/state').count;\n",
+        ),
+        // What is taken out of the cache is read again.
+        (
+            "lib/again.js",
+            "const file = require('path').join(__dirname, '../fresh/one.js');\n\
+             const first = require(file);\ndelete require.cache[require.resolve(file)];\n\
+             module.exports = first === require(file);\n",
+        ),
+        ("fresh/one.js", "module.exports = {};\n"),
+        (
+            "es/index.mjs",
+            "import state from '../lib/state.js';\nimport load from './load.mjs';\n\
+             state.count = 5;\nconsole.log(load('home'), load('user.js'));\n",
+        ),
+        (
+            "es/load.mjs",
+            "import { createRequire } from 'node:module';\n\
+             import { dirname, join } from 'node:path';\n\
+             import { fileURLToPath } from 'node:url';\n\
+             const require = createRequire(import.meta.url);\n\
+             const here = dirname(fileURLToPath(import.meta.url));\n\
+             export default (name) =>\n\
+             \x20 `${require(join(here, '../lib/state')).count} ${require(join(here, '../routes', name))}`;\n",
+        ),
+    ];
+    let expected = "guarded 5\nforms 5555\nlisted admin 5,home 5,dep 5\n\
+                    nested admin 5,users 5,users 5\n\
+                    passed home 5,admin 5,dep 5,users 5,admin 5,home 5\n\
+                    dotted pet 5,shop 5,pet 5\n\
+                    chosen main 5,home 5\nasked more 5\n\
+                    resolved line 5,x.js,one 5,fixed 5,deep 5,folder 5,computed 5,made 5,y.js\nagain false";
+    for (entry, flags, expected) in [
+        ("index.js", &["--smol"][..], expected),
+        ("es/index.mjs", &[], "5 home 5 5 dep 5"),
+        ("es/resolved.mjs", &[], "x.js es 5"),
+    ] {
+        let said = assert_compiled_in(&unique_test_cache(), entry, &files, entry, flags, expected);
+        for part in ["load twice", "don't find", "not run them", "state.js"] {
+            assert!(!said.contains(part), "{entry}, {part}: {said}");
+        }
+    }
+}
+
+/// `require(path.join(__dirname, name))` can lead to anything there, so `--include` tells
+/// what it does lead to. That has one copy as well.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compiled_program_has_one_copy_of_what_is_included_beside_its_loader() {
+    let files = [
+        (
+            "index.js",
+            "require('./state').count = 5;\nconsole.log(require('./models').join());\n",
+        ),
+        ("state.js", "module.exports = { count: 0 };\n"),
+        (
+            "models/index.js",
+            "const fs = require('fs');\nconst path = require('path');\n\
+             const names = fs.readdirSync(__dirname).filter((name) => name !== 'index.js').sort();\n\
+             module.exports = names.map((name) => require(path.join(__dirname, name)));\n\
+             for (const name of ['pet', 'shop'])\n\
+             \x20 module.exports.push(require(path.join(__dirname, name, 'routes.js')));\n",
+        ),
+        (
+            "models/user.js",
+            "module.exports = 'user ' + require('../state').count;\n",
+        ),
+        ("models/pet/package.json", r#"{"main":"lib/pet.js"}"#),
+        (
+            "models/pet/lib/pet.js",
+            "module.exports = 'pet ' + require('../../../state').count;\n",
+        ),
+        (
+            "models/pet/routes.js",
+            "module.exports = 'pets ' + require('../../state').count;\n",
+        ),
+        (
+            "models/shop/index.js",
+            "module.exports = 'shop ' + require('../../state').count;\n",
+        ),
+        (
+            "models/shop/routes.js",
+            "module.exports = 'shops ' + require('../../state').count;\n",
+        ),
+    ];
+    let expected = "pet 5,shop 5,user 5,pets 5,shops 5";
+    let flags = ["--smol", "--include", "models"];
+    assert_compiled_in(
+        &unique_test_cache(),
+        "included",
+        &files,
+        "index.js",
+        &flags,
+        expected,
+    );
+}
+
+/// The files a program requires by their place run from there when one of them can't be
+/// bundled, and the build tells which of its modules that loads again.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compile_tells_which_modules_load_twice() {
+    let files = [
+        (
+            "index.js",
+            "require('./lib/state').count = 5;\nconsole.log(require('./lib/load')('ok'));\n",
+        ),
+        ("lib/state.js", "module.exports = { count: 0 };\n"),
+        (
+            "lib/load.js",
+            "const path = require('path');\n\n\
+             module.exports = (name) => require(path.join(__dirname, '../routes', name));\n\
+             module.exports.first = (name) => require(`${__dirname}/../routes/${name}`);\n",
+        ),
+        (
+            "routes/ok.js",
+            "module.exports = typeof require('../lib/state');\n",
+        ),
+        (
+            "routes/bad.js",
+            "module.exports = require('not-installed');\n",
+        ),
+    ];
+    let said = assert_compiled_prints_what_node_prints("twice", &files, "index.js", &[], "object");
+    for part in [
+        "note: lib/load.js:3 and 1 more load files by their path. They run as the files they are",
+        "Could not resolve 'not-installed' in routes/bad.js",
+        "load twice",
+        "lib/state.js (by routes/ok.js)",
+    ] {
+        assert_eq!(said.matches(part).count(), 1, "{part}: {said}");
     }
 }
 
