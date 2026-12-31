@@ -1926,6 +1926,49 @@ fn a_commonjs_file_that_declares_its_module_exports_what_it_does_under_node() {
     assert_eq!(compiled, node);
 }
 
+/// `module.require` is a second name for a file's `require`, and one that a helper can be
+/// given with the `module`. What a file loads by it is in the program, and what isn't
+/// installed doesn't stop the build. Also in the small bundle of a dependency.
+#[cfg(feature = "compile")]
+#[test]
+fn a_commonjs_file_loads_through_its_module() {
+    let (node, compiled) = uncompiled_and_compiled(
+        &[
+            (
+                "app.mjs",
+                "import own from \"./own.cjs\";\nimport { inside } from \"host\";\nconsole.log(...own, inside);\n",
+            ),
+            (
+                "own.cjs",
+                "\"use strict\";\nfunction load(mod, name) {\n  return mod.require(name);\n}\nmodule.exports = [load(module, \"path\").sep, typeof module.require === \"function\" ? module.require(\"dep\") : \"none\"];\nmodule.exports.never = () => module.require(\"not-installed\");\n",
+            ),
+            (
+                "node_modules/dep/package.json",
+                r#"{"name":"dep","version":"1.0.0","main":"index.js"}"#,
+            ),
+            ("node_modules/dep/index.js", "module.exports = \"dep\";\n"),
+            (
+                "node_modules/host/package.json",
+                r#"{"name":"host","version":"1.0.0","main":"index.js","dependencies":{"loads":"*"}}"#,
+            ),
+            (
+                "node_modules/host/index.js",
+                "exports.inside = require(\"loads\");\n",
+            ),
+            (
+                "node_modules/loads/package.json",
+                r#"{"name":"loads","version":"1.0.0","main":"index.js","dependencies":{"dep":"*"}}"#,
+            ),
+            (
+                "node_modules/loads/index.js",
+                "module.exports = module.require(\"path\").sep + module.require(\"dep\");\n",
+            ),
+        ],
+        &["host"],
+    );
+    assert_eq!(compiled, node);
+}
+
 /// The flag that gives a program `sessionStorage` makes Node 22.4 to 24 throw at any look at
 /// `localStorage`, `typeof` included. A package left out of the bundle looks before the
 /// program's own code runs.
