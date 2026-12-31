@@ -529,6 +529,8 @@ pub struct NativeAddons {
     reached_subpaths: Mutex<BTreeMap<PathBuf, BTreeSet<String>>>,
     /// Per installed package, what [`Self::cannot_bundle`] found.
     judged: Mutex<BTreeMap<PathBuf, Arc<OnceLock<Option<Reason>>>>>,
+    /// Where the modules are that Nub adds to every program.
+    runtime_dir: PathBuf,
 }
 
 impl NativeAddons {
@@ -539,6 +541,7 @@ impl NativeAddons {
         forced_bundled: Vec<String>,
         external: Vec<String>,
         moved: BTreeMap<PathBuf, Reason>,
+        runtime_dir: PathBuf,
     ) -> Self {
         Self {
             target,
@@ -560,6 +563,7 @@ impl NativeAddons {
             external_edges: Mutex::new(BTreeSet::new()),
             reached_subpaths: Mutex::new(BTreeMap::new()),
             judged: Mutex::default(),
+            runtime_dir,
         }
     }
 
@@ -1189,15 +1193,69 @@ impl NativeAddons {
         external: Option<&SharedPluginable>,
         shape: &super::closure::Shape,
     ) -> Result<Placed> {
-        let peers = self.picked_by_name(in_bundle.iter().copied());
+        self.ship(self.picked_by_name(in_bundle.iter().copied()));
+        let named = self.named_by_the_program(in_bundle.iter().copied(), entry);
+        if named.is_empty() {
+            return self.place_shipped(in_bundle, entry, external, shape);
+        }
+        // One of them may be unable to ship, such as an addon for another platform. The
+        // program may well not load it, so the build goes on without them.
+        let before = self.shipping();
+        self.ship(named);
+        self.place_shipped(in_bundle, entry, external, shape)
+            .or_else(|_| {
+                self.set_shipping(before);
+                self.place_shipped(in_bundle, entry, external, shape)
+            })
+    }
+
+    /// Everything [`Self::place_shipped`] adds to as it goes.
+    fn shipping(&self) -> Shipping {
+        (
+            self.unbundled
+                .lock()
+                .map(|it| it.clone())
+                .unwrap_or_default(),
+            self.stranded
+                .lock()
+                .map(|it| it.clone())
+                .unwrap_or_default(),
+            self.hoisted.lock().map(|it| it.clone()).unwrap_or_default(),
+        )
+    }
+
+    fn set_shipping(&self, (unbundled, stranded, hoisted): Shipping) {
+        if let Ok(mut it) = self.unbundled.lock() {
+            *it = unbundled;
+        }
+        if let Ok(mut it) = self.stranded.lock() {
+            *it = stranded;
+        }
+        if let Ok(mut it) = self.hoisted.lock() {
+            *it = hoisted;
+        }
+    }
+
+    /// Have `packages` ship as files, each with its line for the build's output. The ones
+    /// that didn't already.
+    fn ship(&self, packages: BTreeMap<PathBuf, String>) {
         if let Ok(mut unbundled) = self.unbundled.lock() {
             let held: Vec<PathBuf> = unbundled.keys().map(|root| real_path(root)).collect();
-            for (root, summary) in peers {
+            for (root, summary) in packages {
                 if !held.contains(&real_path(&root)) {
                     unbundled.insert(root, summary);
                 }
             }
         }
+    }
+
+    fn place_shipped(
+        &self,
+        in_bundle: &BTreeSet<&str>,
+        entry: &Path,
+        external: Option<&SharedPluginable>,
+        shape: &super::closure::Shape,
+    ) -> Result<Placed> {
         let selected = Selected {
             roots: self
                 .unbundled
@@ -1556,38 +1614,89 @@ impl NativeAddons {
                 continue;
             };
             for (name, peer) in peers {
-                if peer["optional"] != true
-                    || self.is_external(name)
-                    || super::bundle::flagged(&self.forced_bundled, name).is_some()
-                {
+                if peer["optional"] != true {
                     continue;
                 }
-                let Some(root) = resolve_package_root(&real_path(&dir).join("x"), name) else {
-                    continue;
-                };
-                let names_it = own.iter().map(|id| Path::new(clean_url(id))).any(|module| {
-                    std::fs::read_to_string(module).is_ok_and(|source| {
-                        super::own_files::holds_as_a_value(module, &source, name)
-                    })
-                });
-                if !names_it {
-                    continue;
-                }
-                let real = real_path(&root);
-                let holds_code = super::unbundlable::loadable_code(&real)
-                    .is_none_or(|code| !code.is_empty())
-                    || first_addon(&real).is_some();
-                let bundled = modules
-                    .clone()
-                    .filter_map(super::absent::owning_package)
-                    .any(|(owner, at)| owner == *name && real_path(&at) == real);
-                if holds_code && !bundled {
+                let own = own.iter().copied();
+                let from = real_path(&dir).join("x");
+                if let Some(root) = self.named_and_left_out(name, &from, own, modules.clone()) {
                     let reason = Reason::PickedByName(package.clone()).describe();
                     picked.insert(root, format!("{name} — {reason}"));
                 }
             }
         }
         picked
+    }
+
+    /// The program's own dependencies that nothing imports and whose name its source holds,
+    /// when something in the bundle loads what it is told to: Express loads the engine named
+    /// in `app.set("view engine", "hbs")`, and a program can go through a list of plugins.
+    ///
+    /// The name can be there for another reason, as `"debug"` is where a log level is meant.
+    /// Then the program carries a package it doesn't load. It must never fail to build over
+    /// that: see [`Self::place`].
+    fn named_by_the_program<'m>(
+        &self,
+        modules: impl Iterator<Item = &'m str> + Clone,
+        entry: &Path,
+    ) -> BTreeMap<PathBuf, String> {
+        let mut named = BTreeMap::new();
+        let modules =
+            modules.filter(|module| !Path::new(clean_url(module)).starts_with(&self.runtime_dir));
+        if !self.own_files.loads_by_name(modules.clone()) {
+            return named;
+        }
+        let lists = ["dependencies", "optionalDependencies"];
+        let mut manifests = entry.ancestors().skip(1).filter_map(read_package_json);
+        let Some(manifest) =
+            manifests.find(|manifest| lists.iter().any(|list| manifest[list].is_object()))
+        else {
+            return named;
+        };
+        let own = modules
+            .clone()
+            .filter(|module| super::absent::owning_package(module).is_none());
+        for name in lists
+            .iter()
+            .filter_map(|list| manifest[list].as_object())
+            .flat_map(|it| it.keys())
+        {
+            if let Some(root) = self.named_and_left_out(name, entry, own.clone(), modules.clone()) {
+                let reason = Reason::NamedByTheProgram.describe();
+                named.insert(root, format!("{name} — {reason}"));
+            }
+        }
+        named
+    }
+
+    /// Where `importer` finds the package `name`, when one of `own` holds that name as a
+    /// value and none of `modules` is from the package.
+    fn named_and_left_out<'m>(
+        &self,
+        name: &str,
+        importer: &Path,
+        own: impl Iterator<Item = &'m str>,
+        mut modules: impl Iterator<Item = &'m str>,
+    ) -> Option<PathBuf> {
+        if self.is_external(name) || super::bundle::flagged(&self.forced_bundled, name).is_some() {
+            return None;
+        }
+        let root = resolve_package_root(importer, name)?;
+        let real = real_path(&root);
+        let bundled = modules.any(|module| {
+            super::absent::owning_package(module)
+                .is_some_and(|(owner, at)| owner == name && real_path(&at) == real)
+        });
+        let named = !bundled
+            && own.map(|id| Path::new(clean_url(id))).any(|module| {
+                std::fs::read_to_string(module)
+                    .is_ok_and(|source| super::own_files::holds_as_a_value(module, &source, name))
+            });
+        let holds_code = || {
+            super::unbundlable::loadable_code(&real).is_none_or(|code| !code.is_empty())
+                || first_addon(&real).is_some()
+        };
+        (named && holds_code()).then_some(root)
     }
 
     /// Whether a package reached INSIDE an eject closure has to ship verbatim too.
@@ -1858,6 +1967,13 @@ impl Member {
         }
     }
 }
+
+/// `NativeAddons::{unbundled, stranded, hoisted}`.
+type Shipping = (
+    BTreeMap<PathBuf, String>,
+    BTreeSet<PathBuf>,
+    BTreeSet<PathBuf>,
+);
 
 /// What the bundle itself left to planning. Every pass starts from exactly this:
 /// the roots nothing imports, the transports and the `--unbundled` names a closure

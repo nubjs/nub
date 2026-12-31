@@ -99,6 +99,12 @@ impl OwnFiles {
         Some(owning_package(seeker)?.0)
     }
 
+    /// Whether a module in `shipped` loads another by a name that can be anything.
+    pub fn loads_by_name<'m>(&self, mut shipped: impl Iterator<Item = &'m str>) -> bool {
+        let by_name = self.by_name.lock();
+        by_name.is_ok_and(|by_name| shipped.any(|module| by_name.contains(module)))
+    }
+
     /// The packages with a module in `shipped` that loads another by a name that can be
     /// anything: name and real directory, with all of their modules in `shipped`.
     pub fn loading_by_name<'m>(
@@ -143,8 +149,12 @@ impl Plugin for OwnFiles {
             args.module_type,
             ModuleType::Js | ModuleType::Jsx | ModuleType::Ts | ModuleType::Tsx
         ) && may_apply(args.code)
-            && let Some((_, root)) = owning_package(args.id)
-            && let Some(looks) = looks(&root, Path::new(clean_url(args.id)), args.code)
+            && let package = owning_package(args.id)
+            && let module = Path::new(clean_url(args.id))
+            && let Some(root) = package
+                .as_ref()
+                .map_or(module.parent(), |(_, root)| Some(root))
+            && let Some(looks) = looks(root, module, args.code)
             && let (Ok(mut found), Ok(mut by_name), Ok(mut builds), Ok(mut manifests)) = (
                 self.found.lock(),
                 self.by_name.lock(),
@@ -153,10 +163,13 @@ impl Plugin for OwnFiles {
             )
         {
             let id = || args.id.to_string();
-            found.extend(looks.own_file.map(|file| (id(), file)));
             by_name.extend(looks.by_name.then(id));
-            builds.extend(builds_a_path(args.code).then(id));
-            manifests.extend(looks.manifest.then(id));
+            // The program's own files are for [`super::own_folder`] to find.
+            if package.is_some() {
+                found.extend(looks.own_file.map(|file| (id(), file)));
+                builds.extend(builds_a_path(args.code).then(id));
+                manifests.extend(looks.manifest.then(id));
+            }
         }
         Ok(None)
     }

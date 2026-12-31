@@ -4202,6 +4202,93 @@ fn a_compiled_program_holds_what_its_packages_load_without_a_dependency_on_it() 
     }
 }
 
+/// `server` is bundled and loads whatever engine it is told to. The program depends on
+/// `engine`, imports it nowhere and says its name, once itself and once in a file it
+/// bundles, and once in a list it loads itself. `broken` can't ship: its addon is no addon.
+/// Its name is there for another reason, so the build may not fail over it. `typescript` is a
+/// name that only the modules Nub adds say.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compiled_program_holds_a_dependency_it_only_names() {
+    let files = [
+        (
+            "package.json",
+            r#"{"name":"app","dependencies":{"server":"*","engine":"*","broken":"*","typescript":"*"}}"#,
+        ),
+        (
+            "node_modules/server/package.json",
+            r#"{"name":"server","version":"1.0.0","main":"index.js"}"#,
+        ),
+        (
+            "node_modules/server/index.js",
+            "exports.render = (engine) => require(engine).render('page');\n",
+        ),
+        (
+            "node_modules/engine/package.json",
+            r#"{"name":"engine","version":"1.0.0","main":"index.js","dependencies":{"part":"*"}}"#,
+        ),
+        (
+            "node_modules/engine/index.js",
+            "exports.render = (what) => `${what} by ${require('part')}`;\n",
+        ),
+        (
+            "node_modules/part/package.json",
+            r#"{"name":"part","version":"1.0.0","main":"index.js"}"#,
+        ),
+        ("node_modules/part/index.js", "module.exports = 'part';\n"),
+        (
+            "node_modules/broken/package.json",
+            r#"{"name":"broken","version":"1.0.0","main":"index.js"}"#,
+        ),
+        (
+            "node_modules/broken/index.js",
+            "module.exports = require('./broken.node');\n",
+        ),
+        ("node_modules/broken/broken.node", "no addon\n"),
+        (
+            "node_modules/typescript/package.json",
+            r#"{"name":"typescript","version":"1.0.0","main":"index.js"}"#,
+        ),
+        (
+            "node_modules/typescript/index.js",
+            "module.exports = 'typescript';\n",
+        ),
+        (
+            "named.mjs",
+            "import server from 'server';\nconsole.log(server.render('engine'));\n",
+        ),
+        ("settings.mjs", "export default { view: 'engine' };\n"),
+        (
+            "set.mjs",
+            "import server from 'server';\n\
+             import settings from './settings.mjs';\n\
+             console.log(server.render(settings.view));\n",
+        ),
+        (
+            "list.cjs",
+            "console.log(['engine', 'server'].map((name) => Object.keys(require(name))).join());\n",
+        ),
+        (
+            "word.mjs",
+            "import server from 'server';\n\
+             const state = Date.now() ? 'fine' : 'broken';\n\
+             console.log(typeof server.render, state);\n",
+        ),
+    ];
+    let named = "engine — your program names it and imports it nowhere";
+    for (entry, expected, ships) in [
+        ("named.mjs", "page by part", true),
+        ("set.mjs", "page by part", true),
+        ("list.cjs", "render,render", true),
+        ("word.mjs", "function fine", false),
+    ] {
+        let said = assert_compiled_prints_what_node_prints(entry, &files, entry, &[], expected);
+        assert_eq!(said.contains(named), ships, "{entry}: {said}");
+        assert!(!said.contains("typescript"), "{entry}: {said}");
+        assert!(!said.contains("broken"), "{entry}: {said}");
+    }
+}
+
 /// A pino transport is named by a string and resolved by pino at run time, so no
 /// import reaches it and the bundle alone ships without it. The stand-in `pino`
 /// resolves a target the way the real one does, `createRequire(caller)` from the

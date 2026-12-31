@@ -714,6 +714,7 @@ fn bundle_once(
             opts.bundled.clone(),
             opts.external.clone(),
             moved.clone(),
+            prelude.runtime_dir.clone(),
         ))
     });
     let external_plugin = launch_root

@@ -91,6 +91,8 @@ Its code looks for other packages when it runs, by the names it holds, so whatev
 
 A bundled package needs neither, because the bundler follows its imports. The exception is one that is told which package to load: sequelize calls `require(moduleName)` with the driver of the chosen database. When its own code holds the name of an optional peer that is installed and nowhere in the binary, [[crates/nub-cli/src/compile/native.rs#NativeAddons#picked_by_name|the peer ships as files]]. The list alone doesn't count: typeorm lists `ts-node`, which a project installs for its build, and never loads it. Ordinary dependencies are not counted there: one that no code names is mostly one the package stopped using, and Express, which also has such a `require`, would lose its single-file executable over it.
 
+The program's own dependencies are looked at the same way when a bundled package, or the program itself, has such a `require`: one that is imported nowhere and [[crates/nub-cli/src/compile/native.rs#NativeAddons#named_by_the_program|named in the program's source]] ships as files. Express finds the engine of `app.set("view engine", "hbs")` like that. The name may be there for another reason, and then the binary holds a package that nothing loads. The program behaves no differently, and the build goes on without the package when it can't ship.
+
 ### Two install shapes, one of which cannot be copied verbatim
 
 That holds exactly as written for a flat `node_modules`, where every package already sits somewhere its dependents reach by walking up.
@@ -203,7 +205,7 @@ What is left ships the package as files. That is a name with too little fixed te
 - The name starts with `./` or `../`, in the call itself or in the variable the call uses.
 - It leads to something the package ships, outside any `node_modules`.
 
-A name that starts any other way says nothing about whose file it is. Express calls `require(mod)` with the extension of a view, to find an engine the application chose, and nearly every program that uses Express never gets there. The build stays silent about such a call, because a line about it would appear for programs that work.
+A name that starts any other way says nothing about whose file it is. Express calls `require(mod)` with the extension of a view, to find an engine the application chose, and nearly every program that uses Express never gets there. One that does names the engine: see [[design/compiled-executables#Compiled executables#Bundle everything possible, and no more#What travels with a package that ships as files]]. The build stays silent about such a call, because a line about it would appear for programs that work.
 
 The question is asked of the modules that reached the output. A command-line tool that a package ships and the program never imports doesn't count.
 
