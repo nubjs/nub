@@ -13,6 +13,8 @@ use nub_core::node::version::NodeVersion;
 use nub_core::unpacked;
 use serde::{Deserialize, Serialize};
 
+use super::libatomic::Libatomic;
+
 const NODE: &str = "node";
 const LICENSE: &str = "LICENSE";
 const RECORD: &str = "node.json";
@@ -23,6 +25,7 @@ pub struct Record {
     pub blake3: String,
     pub size: u64,
     pub license_blake3: String,
+    pub libatomic: Libatomic,
     /// What the build said while it made this Node, for the later ones to say too.
     pub notes: Vec<String>,
 }
@@ -34,6 +37,7 @@ pub fn dir(
     version: &NodeVersion,
     triple: &str,
     icu: Option<&[String]>,
+    may_unpack: bool,
     installed: &Path,
     tool: Option<&Path>,
 ) -> Option<PathBuf> {
@@ -46,7 +50,7 @@ pub fn dir(
         Some(format!("{path:?} {} {:?}", found.len(), date.ok()?))
     };
     let made_from = format!(
-        "{} {triple} {icu:?} {} {:?}",
+        "{} {triple} {icu:?} {may_unpack} {} {:?}",
         env!("CARGO_PKG_VERSION"),
         identity(installed)?,
         tool.map(identity),
@@ -119,7 +123,7 @@ mod tests {
         fs::write(&installed, "node").unwrap();
         let version = "26.0.0".parse::<NodeVersion>().unwrap();
         let place = |triple, icu: Option<&[String]>, tool| {
-            dir(cache.path(), &version, triple, icu, &installed, tool).unwrap()
+            dir(cache.path(), &version, triple, icu, true, &installed, tool).unwrap()
         };
         let kept = place("linux-x64", None, None);
         assert_eq!(kept, place("linux-x64", None, None));
@@ -140,6 +144,7 @@ mod tests {
             blake3: hash(b"stripped"),
             size: 8,
             license_blake3: hash(b"license"),
+            libatomic: Libatomic::Brought,
             notes: vec!["Trimmed".to_string()],
         };
         assert!(read(&kept).is_none(), "nothing is there yet");

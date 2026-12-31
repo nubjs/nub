@@ -49,6 +49,7 @@ mod inline;
 mod kept_node;
 mod known_imports;
 mod launcher;
+mod libatomic;
 mod loaders;
 mod loads;
 mod main_file;
@@ -73,6 +74,8 @@ mod sea;
 mod unbundlable;
 mod uri_checks;
 mod version_info;
+
+use libatomic::Libatomic;
 
 pub use bundle::{BundleOptions, SourcemapMode};
 pub use icu::parse_locales as parse_icu_locales;
@@ -296,9 +299,9 @@ pub fn run(mut opts: CompileOptions) -> Result<i32> {
                 eprintln!("{}", stopped_line(&output.path, color));
             }
         })?;
-        if let Some((headline, body)) = target_requirement(&facts.node_version, target) {
+        if let Some((headline, body)) = &facts.libatomic_warning {
             warn(
-                &headline,
+                headline,
                 &body.iter().map(String::as_str).collect::<Vec<_>>(),
             );
         }
@@ -621,8 +624,8 @@ fn build(
     // computed `import()`, `--include`d files, a native addon, a module that opens its
     // own file, a linked source map) still extracts, and the eligibility pass that
     // decides is the one the inline shape already uses. So does a program with a stored
-    // option that a single executable doesn't honour, see `needs_a_started_node`, and one
-    // for a Node without room for it, see `sea::has_room`.
+    // option that a single executable doesn't honour, see `needs_a_started_node`, one for a
+    // Node without room for it, see `sea::has_room`, and one whose Node links `libatomic`.
     let sea_capable = !opts.smol && sea::supports_blob_exec_argv(&gate_version);
     let mut sea_decline = if !sea_capable {
         None
@@ -635,18 +638,34 @@ fn build(
     // to the newest satisfying release, so the Node embedded is the one the bundle was
     // stripped against. (`build_node_blob` → provisioning prints the `Using Node.js …
     // (resolved from …)` line, the same surface nub run uses.)
+    let may_unpack = !sea_capable || sea_decline.is_some() || !inline::gives_up_rights(&app_files);
     let embedded_node = |delivery| {
         phase("runtime", "");
         external::check_node_support(&gate_version, source, &shim_plan)?;
-        let icu = opts.icu.as_deref();
-        build_node_blob(&gate_version, &target, cache_root, source, icu, delivery)
+        build_node_blob(
+            &gate_version,
+            &target,
+            cache_root,
+            source,
+            opts.icu.as_deref(),
+            may_unpack,
+            delivery,
+        )
     };
-    // Fetched this early only here, because nothing but the Node tells whether it has room.
+    // Fetched this early only here, because nothing but the Node tells whether it has room,
+    // or links a library that the machine may lack.
     let mut early_node = None;
-    if sea_capable && sea_decline.is_none() && target.format() == ContainerFormat::MachO {
+    let only_node_tells = match target.os {
+        TargetOs::Darwin => true,
+        TargetOs::Linux => !target.musl,
+        TargetOs::Win32 => false,
+    };
+    if sea_capable && sea_decline.is_none() && only_node_tells {
         let node = embedded_node(NodeDelivery::Verbatim)?;
         if !sea::has_room(&target, &node.blob)? {
             sea_decline = Some(inline::Decline::NodeHeader);
+        } else if node.libatomic == Libatomic::Brought {
+            sea_decline = Some(inline::Decline::NodeLibrary);
         }
         early_node = Some(node);
     }
@@ -837,6 +856,16 @@ fn build(
         .cloned()
         .collect();
     let app_sha = sha256_of_app(&app_files);
+    let links_libatomic = |file: &&nub_core::compile::AppFile<Vec<u8>>| {
+        target.os == TargetOs::Linux && !target.musl && libatomic::is_linked_by(&file.bytes)
+    };
+    let addon = app_files.iter().find(links_libatomic).map(|file| {
+        let package = file.name.rfind("node_modules/").unwrap_or(0);
+        &file.name[package..]
+    });
+    let embedded = (!opts.smol).then_some(node.libatomic);
+    let libatomic_warning = (addon.is_some() || needs_libatomic(embedded, &node_version, &target))
+        .then(|| libatomic_warning(&node_version, addon));
 
     // Compress AFTER `sha256_of_app` above: that hash is the extraction cache key
     // and must stay over the semantic content, not over whatever this zstd version
@@ -943,6 +972,8 @@ fn build(
         node_size: node.size,
         node_frames: node.frames,
         node_icu: node.icu,
+        node_brings_libatomic: node.libatomic == Libatomic::Brought,
+        unpacks_for_node: sea_decline == Some(inline::Decline::NodeLibrary),
         app_compressed: !inline_app,
         app_sha256: app_sha,
         app_dirs,
@@ -1091,41 +1122,53 @@ fn build(
         deferred: bundled.dynamic_import_sites,
         app_delivery,
         report: output.metafile.clone(),
-        node_version,
+        libatomic_warning,
         elapsed: started.elapsed(),
     };
     Ok((facts, runtime_summary))
 }
 
-/// What the machine that runs the artifact must have installed before its Node starts.
+/// Whether the artifact's Node starts only on a machine with a `libatomic.so.1` of its own.
 ///
-/// Said here because it can't always be said there: a single executable IS that Node, so
-/// the system's loader ends it before anything of ours runs. `version` is the floor
-/// under `--smol`, where a range that reaches an older line leaves the launcher a Node
-/// that starts.
-fn target_requirement(
+/// `version` is the floor under `--smol`, which has no `embedded` Node. A range that reaches
+/// an older line leaves the launcher a Node that starts.
+fn needs_libatomic(
+    embedded: Option<Libatomic>,
     version: &NodeVersion,
     target: &TargetPlatform,
-) -> Option<(String, Vec<String>)> {
-    if target.os != TargetOs::Linux || target.musl {
-        return None;
+) -> bool {
+    match embedded {
+        Some(libatomic) => libatomic == Libatomic::Needed,
+        None => {
+            target.os == TargetOs::Linux
+                && !target.musl
+                && nub_core::node::startup::links_libatomic(version)
+        }
     }
-    let needed = nub_core::node::startup::requirement(version)?;
+}
+
+/// Said here because it can't always be said there: a single executable IS its Node, so the
+/// system's loader ends it before anything of ours runs. An `addon` that links the library
+/// ends the program too, at the first function that the launcher's doesn't have.
+fn libatomic_warning(version: &NodeVersion, addon: Option<&str>) -> (String, Vec<String>) {
+    let needed = nub_core::node::startup::libatomic_requirement();
     let mut body = vec!["Install it on the machine that runs this executable:".to_string()];
     for (distributions, command) in needed.commands {
         body.push(format!("{distributions}: {command}"));
     }
-    body.push(format!(
-        "Or compile with --target {}, which doesn't need it.",
-        needed.other_line
-    ));
-    Some((
-        format!(
-            "Node {} needs {}, which most Linux images don't have",
-            version.0.major, needed.library
-        ),
-        body,
-    ))
+    let what = match addon {
+        Some(addon) => addon.to_string(),
+        None => {
+            body.push(format!(
+                "Or compile with --target {}, which doesn't need it.",
+                needed.other_line
+            ));
+            format!("Node {}", version.0.major)
+        }
+    };
+    let library = needed.library;
+    let headline = format!("{what} needs {library}, which most Linux images don't have");
+    (headline, body)
 }
 
 /// The runtime row, split where its two tiers are.
@@ -2169,8 +2212,8 @@ struct BuildFacts {
     app_delivery: AppDelivery,
     /// Where `--metafile` wrote the build report, if it was asked for.
     report: Option<PathBuf>,
-    /// The version the bundle was stripped against: the floor under `--smol`.
-    node_version: NodeVersion,
+    /// Headline and body, for an artifact that needs the library from the machine.
+    libatomic_warning: Option<(String, Vec<String>)>,
     elapsed: std::time::Duration,
 }
 
@@ -3230,6 +3273,8 @@ struct EmbeddedNode {
     /// The locales `--icu` kept, comma-joined, or empty for an untrimmed Node.
     /// Reaches the manifest, where it gates the launcher's official-Node dedup.
     icu: String,
+    /// Reaches the manifest too, where it has the launcher bring its own library.
+    libatomic: Libatomic,
 }
 
 /// Provision the official Node for `target`, strip it per the target's policy,
@@ -3242,6 +3287,7 @@ fn build_node_blob(
     cache_root: &Path,
     resolved_from: &str,
     icu: Option<&[String]>,
+    may_unpack: bool,
     delivery: NodeDelivery,
 ) -> Result<EmbeddedNode> {
     let store = node_store_root(cache_root, target);
@@ -3255,6 +3301,7 @@ fn build_node_blob(
             version,
             &triple,
             icu,
+            may_unpack,
             &node_bin,
             strip.as_deref(),
         )
@@ -3280,6 +3327,7 @@ fn build_node_blob(
             frames,
             license,
             icu: icu.map(|l| l.join(",")).unwrap_or_default(),
+            libatomic: record.libatomic,
         })
     };
 
@@ -3308,14 +3356,20 @@ fn build_node_blob(
             node_bin.display()
         );
     }
-    let PreparedNode { bytes, notes } =
+    let PreparedNode { mut bytes, notes } =
         prepare_node_bytes(&node_bin, target, strip.as_deref(), icu)?;
+    // Last, because a tool that rewrites the file may move what this adds.
+    let libatomic = match target.format() {
+        ContainerFormat::Elf => libatomic::prepare(&mut bytes, may_unpack),
+        ContainerFormat::MachO | ContainerFormat::Pe => Libatomic::Unused,
+    };
     let hash = |bytes: &[u8]| blake3::hash(bytes).to_hex().to_string();
     let record = kept_node::Record {
         sha256: crate::cli::sha256_hex(&bytes),
         blake3: hash(&bytes),
         size: bytes.len() as u64,
         license_blake3: hash(&license),
+        libatomic,
         notes: notes.clone().unwrap_or_default(),
     };
     if notes.is_some()
@@ -4627,26 +4681,32 @@ mod tests {
     }
 
     #[test]
-    fn a_glibc_linux_target_is_told_what_its_node_needs() {
-        let told = |major, triple: &str| {
-            target_requirement(
-                &NodeVersion::new(major, 0, 0),
-                &TargetPlatform::parse(triple).unwrap(),
-            )
+    fn only_a_program_that_brings_no_libatomic_says_that_it_needs_one() {
+        let needs = |embedded, major, triple| {
+            let target = TargetPlatform::parse(triple).unwrap();
+            needs_libatomic(embedded, &NodeVersion::new(major, 0, 0), &target)
         };
         for triple in ["linux-x64", "linux-arm64"] {
-            let (headline, body) = told(26, triple).unwrap();
-            assert!(
-                headline.starts_with("Node 26 needs libatomic.so.1"),
-                "{headline}"
-            );
-            assert!(body.iter().any(|line| line.contains("libatomic1")));
-            assert!(body.last().unwrap().contains("--target 24"));
-            assert!(told(24, triple).is_none());
+            assert!(needs(Some(Libatomic::Needed), 26, triple));
+            assert!(!needs(Some(Libatomic::Brought), 26, triple));
+            assert!(needs(None, 26, triple), "--smol");
+            assert!(!needs(None, 24, triple), "--smol");
         }
         for triple in ["linux-x64-musl", "darwin-arm64", "win32-x64"] {
-            assert!(told(26, triple).is_none(), "{triple}");
+            assert!(!needs(None, 26, triple), "{triple}");
         }
+        let (headline, body) = libatomic_warning(&NodeVersion::new(26, 0, 0), None);
+        assert!(
+            headline.starts_with("Node 26 needs libatomic.so.1"),
+            "{headline}"
+        );
+        assert!(body.iter().any(|line| line.contains("libatomic1")));
+        for text in [body.last().unwrap(), inline::Decline::NodeLibrary.reason()] {
+            assert!(text.contains("--target 24"), "{text}");
+        }
+        let (headline, body) = libatomic_warning(&NodeVersion::new(26, 0, 0), Some("a.node"));
+        assert!(headline.starts_with("a.node needs"), "{headline}");
+        assert!(!body.iter().any(|line| line.contains("--target")));
     }
 
     /// `--icon` is checked before anything expensive runs, and by CONTENT rather
@@ -5495,6 +5555,8 @@ mod tests {
             node_size: 0,
             node_frames: Vec::new(),
             node_icu: String::new(),
+            node_brings_libatomic: false,
+            unpacks_for_node: false,
             app_compressed: false,
             app_sha256: "app".into(),
             app_dirs: Vec::new(),
@@ -5521,6 +5583,8 @@ mod tests {
             node_blake3: String::new(),
             node_size: 0,
             node_icu: String::new(),
+            node_brings_libatomic: false,
+            unpacks_for_node: false,
             app_compressed: false,
             ..manifest
         };
@@ -5956,12 +6020,12 @@ mod tests {
                 ("sharp".to_string(), "--external"),
             ],
             deferred: 3,
+            libatomic_warning: None,
             // Consistent with the rest of these facts rather than an arbitrary
             // pick: `--external` and a surviving computed import are exactly what
             // leaves the graph unsealed, and this build has both.
             app_delivery: AppDelivery::Extracted(inline::Decline::UnsealedGraph.reason()),
             report: Some(PathBuf::from("report.json")),
-            node_version: NodeVersion::new(26, 8, 1),
             elapsed: std::time::Duration::from_millis(8_880),
         }
     }
@@ -6082,7 +6146,7 @@ mod tests {
             deferred: 0,
             app_delivery: AppDelivery::Inline,
             report: None,
-            node_version: NodeVersion::new(24, 0, 0),
+            libatomic_warning: None,
             elapsed: std::time::Duration::from_millis(2_400),
         };
         assert_eq!(

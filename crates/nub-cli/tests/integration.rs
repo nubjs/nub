@@ -549,6 +549,7 @@ fn an_external_package_resolves_where_the_artifact_runs() {
 /// The blob's `execArgv` field is what the container needs and it reached release
 /// as three backports, so the band is not one floor: 24.7 and later, or the 22.20
 /// line, with 23.x excluded because it went end of life before any of them landed.
+/// The glibc builds of Node 25 and later link `libatomic`, which only a launcher can bring.
 /// Kept here rather than reached for through the compiler so a test asserting what
 /// the compiler chose cannot agree with it by construction.
 #[cfg(feature = "compile")]
@@ -556,6 +557,9 @@ fn sea_container_is_available(target: &str) -> bool {
     let Some((major, minor, patch)) = parse_node_version(target) else {
         return false;
     };
+    if cfg!(all(target_os = "linux", target_env = "gnu")) && major >= 25 {
+        return false;
+    }
     let version = (major, minor, patch);
     version >= (24, 7, 0) || (version >= (22, 20, 0) && major < 23)
 }

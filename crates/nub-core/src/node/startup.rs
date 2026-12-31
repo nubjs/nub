@@ -30,7 +30,7 @@ const STARTED_MARKER: &str = ".nub-started";
 
 /// Give this an upper bound once a release carries the library itself
 /// (nodejs/node#63270).
-fn links_libatomic(version: &NodeVersion) -> bool {
+pub fn links_libatomic(version: &NodeVersion) -> bool {
     *version >= LINKS_LIBATOMIC_SINCE
 }
 
@@ -40,7 +40,7 @@ pub(crate) fn lacked_library(version: &NodeVersion) -> Option<&'static str> {
     (links_libatomic(version) && !system_has_libatomic()).then_some(LIBATOMIC)
 }
 
-/// What a glibc machine needs before nodejs.org's build of a release starts on it.
+/// What a glibc machine needs before a Node that links `libatomic` starts on it.
 pub struct Requirement {
     pub library: &'static str,
     /// The distributions that share a command, and the command.
@@ -50,15 +50,15 @@ pub struct Requirement {
 }
 
 /// For a program built here to run on another machine, where nothing can be asked.
-pub fn requirement(version: &NodeVersion) -> Option<Requirement> {
-    links_libatomic(version).then(|| Requirement {
+pub fn libatomic_requirement() -> Requirement {
+    Requirement {
         library: LIBATOMIC,
         commands: [Family::Debian, Family::Fedora]
             .into_iter()
             .filter_map(|family| Some((family.name(), family.command(&[LIBATOMIC])?)))
             .collect(),
         other_line: LINE_WITHOUT_LIBATOMIC,
-    })
+    }
 }
 
 /// What to install where nothing is pinned: `latest`, unless this machine can't start it.
@@ -73,7 +73,7 @@ pub(crate) fn unpinned_spec() -> &'static str {
 /// Asks the loader that will start Node, so the search path is the real one:
 /// `/etc/ld.so.conf`, `LD_LIBRARY_PATH` and the distribution's defaults.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
-fn system_has_libatomic() -> bool {
+pub fn system_has_libatomic() -> bool {
     static FOUND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *FOUND.get_or_init(|| {
         // SAFETY: the name is NUL-terminated, and libatomic runs no code of consequence
@@ -92,7 +92,7 @@ fn system_has_libatomic() -> bool {
 /// Only nodejs.org's glibc builds link it. Nub's musl binary is static and has no loader
 /// to ask, and the Node it downloads is a musl build.
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
-fn system_has_libatomic() -> bool {
+pub fn system_has_libatomic() -> bool {
     true
 }
 
@@ -340,8 +340,9 @@ mod tests {
 
     #[test]
     fn a_release_that_links_libatomic_says_so_for_another_machine() {
-        assert!(requirement(&NodeVersion::new(24, 24, 0)).is_none());
-        let needed = requirement(&NodeVersion::new(25, 0, 0)).unwrap();
+        assert!(!links_libatomic(&NodeVersion::new(24, 24, 0)));
+        assert!(links_libatomic(&NodeVersion::new(25, 0, 0)));
+        let needed = libatomic_requirement();
         assert_eq!(
             needed.commands,
             [
@@ -356,7 +357,7 @@ mod tests {
             ]
         );
         let other: u32 = needed.other_line.parse().unwrap();
-        assert!(requirement(&NodeVersion::new(other, 0, 0)).is_none());
+        assert!(!links_libatomic(&NodeVersion::new(other, 0, 0)));
     }
 
     #[test]

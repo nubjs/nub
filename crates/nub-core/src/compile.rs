@@ -57,6 +57,10 @@ pub const INLINE_LOCATOR_MAGIC: &[u8; 16] = b"\x00nub-inline-app\x00";
 /// Magic + `u64` back-distance + `u64` app-region length.
 pub const INLINE_LOCATOR_LEN: usize = 16 + 8 + 8;
 
+/// Every function in the `libatomic.so.1` that the launcher brings
+/// (`crates/nub-launcher/src/libatomic.c`).
+pub const LIBATOMIC_FUNCTIONS: &[&str] = &["__atomic_compare_exchange"];
+
 const MAGIC: &[u8; 4] = b"NUBC";
 const FORMAT_VERSION_V1: u8 = 1;
 const FORMAT_VERSION_V2: u8 = 2;
@@ -207,6 +211,15 @@ pub struct Manifest {
     /// and the publisher would be unable to reproduce their own user's bug.
     #[serde(default)]
     pub node_icu: String,
+    /// Whether the embedded Node links `libatomic.so.1` and also looks for it in its own
+    /// folder. The launcher puts [its own](LIBATOMIC_FUNCTIONS) there for a machine that has
+    /// none. Never set where that one lacks a function this Node takes.
+    #[serde(default)]
+    pub node_brings_libatomic: bool,
+    /// Whether only that Node has the program unpacked. With one that doesn't link the library
+    /// the same program is a single executable.
+    #[serde(default)]
+    pub unpacks_for_node: bool,
     /// Whether each app file's bytes are individually zstd-compressed.
     ///
     /// Per FILE, not per region: this module is a pure container (see the header —
@@ -1039,6 +1052,8 @@ mod tests {
             node_size: 0,
             node_frames: Vec::new(),
             node_icu: String::new(),
+            node_brings_libatomic: false,
+            unpacks_for_node: false,
             app_compressed: false,
             app_sha256: "def456".into(),
             app_dirs: Vec::new(),
@@ -1074,6 +1089,8 @@ mod tests {
             node_size: 0,
             node_frames: Vec::new(),
             node_icu: String::new(),
+            node_brings_libatomic: false,
+            unpacks_for_node: false,
             app_compressed: false,
             app_sha256: "def456".into(),
             app_dirs: Vec::new(),
@@ -1135,6 +1152,8 @@ mod tests {
             node_size: 0,
             node_frames: Vec::new(),
             node_icu: String::new(),
+            node_brings_libatomic: false,
+            unpacks_for_node: false,
             app_compressed: false,
             app_sha256: "aa".into(),
             app_dirs: Vec::new(),

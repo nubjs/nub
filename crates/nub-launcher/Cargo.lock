@@ -1101,6 +1101,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "blake3",
+ "cc",
  "libc",
  "libsui",
  "nub-core",

@@ -161,6 +161,9 @@ pub enum Decline {
     /// The target's Node has no space for the program in its header, see
     /// [`super::sea::has_room`].
     NodeHeader,
+    /// The target's Node links a library that the machine may lack. The launcher can bring
+    /// one, and an executable that is that Node can't. See [`super::libatomic`].
+    NodeLibrary,
     /// The build asked for a source map this container cannot honour. Which maps
     /// those are is per container and per mode, and the answer is measured rather
     /// than argued — the same throwing `app.ts`, compiled six ways on Node 26.8:
@@ -208,6 +211,10 @@ impl Decline {
             Self::EmbeddedNode => "it extracts its embedded Node anyway",
             Self::NodeOption => "an option in --node-options needs it",
             Self::NodeHeader => "this Node release has no room for a program",
+            Self::NodeLibrary => {
+                "its Node needs a library that most Linux images don't have; with --target 24 \
+                 nothing is unpacked"
+            }
             Self::SourceMap => "it was built with source maps",
         }
     }
@@ -313,6 +320,30 @@ pub fn rewrite(files: AppFiles, inputs: &Inputs<'_>) -> Result<Rewritten> {
             Ok(Rewritten::Inline(rewritten))
         }
     }
+}
+
+/// Whether the program names a function that takes away the rights it started with. What root
+/// unpacked is closed to every other user, so from there on such a program could load no
+/// chunk and start no worker. In a single executable they are in a file that is open.
+pub fn gives_up_rights(files: &AppFiles) -> bool {
+    const FUNCTIONS: [&str; 6] = [
+        "setuid",
+        "setgid",
+        "seteuid",
+        "setegid",
+        "setgroups",
+        "initgroups",
+    ];
+    files.iter().any(|file| {
+        FUNCTIONS.iter().any(|name| {
+            memchr::memmem::find_iter(&file.bytes, name).any(|at| {
+                let before = file.bytes[..at].trim_ascii_end().last();
+                let after = file.bytes.get(at + name.len());
+                before.is_some_and(|byte| b".{,\"'`".contains(byte))
+                    && !after.is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+            })
+        })
+    })
 }
 
 /// The eligibility half, kept separate so the borrow of `files` ends before the
@@ -578,6 +609,25 @@ mod tests {
         match rewrite(files, &sealed("main.mjs")).expect("classification succeeds") {
             Rewritten::Extract(_, why) => Some(why),
             Rewritten::Inline(_) => None,
+        }
+    }
+
+    #[test]
+    fn a_program_that_gives_up_its_rights_is_seen_in_its_code() {
+        let gives_up = |code: &str| {
+            let file = AppFile::plain("main.mjs".to_string(), code.as_bytes().to_vec());
+            gives_up_rights(&vec![file])
+        };
+        for code in [
+            "process.setuid(1)",
+            "process?.setgid?.(1)",
+            "const { initgroups, setegid: g } = process",
+            r#"process["seteuid"](1)"#,
+        ] {
+            assert!(gives_up(code), "{code}");
+        }
+        for code in ["process.getuid()", "a.setuidBit = 1", "// a setuid program"] {
+            assert!(!gives_up(code), "{code}");
         }
     }
 

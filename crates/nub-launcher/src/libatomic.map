@@ -1,0 +1,4 @@
+LIBATOMIC_1.0 {
+    global: __atomic_compare_exchange;
+    local: *;
+};

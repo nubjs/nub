@@ -43,6 +43,10 @@ sha2 = "0.10"
 # Short cache-directory keys; the warm path does not hash extracted runtimes.
 blake3 = "1"
 
+[build-dependencies]
+# For the small `libatomic.so.1` in `src/libatomic.c`. The `zstd` crate builds with it too.
+cc = "1"
+
 [dev-dependencies]
 nub-core = { path = "../nub-core", features = ["test-support"] }
 

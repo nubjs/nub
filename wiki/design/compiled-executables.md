@@ -300,17 +300,32 @@ The binary carries its own Node, but Node and native addons link a few system li
 
 | target | typically needed |
 | --- | --- |
-| Debian, Ubuntu | `libatomic1`, from Node 25 on |
-| Fedora, RHEL, Amazon Linux | `libatomic`, from Node 25 on |
+| Debian, Ubuntu | `libatomic1` for a `--smol` program, from Node 25 on |
+| Fedora, RHEL, Amazon Linux | `libatomic` for a `--smol` program, from Node 25 on |
 | Alpine | `libgcc`, `libstdc++` |
+
+Node's glibc builds link `libatomic.so.1` since 25.0.0 for one function, `__atomic_compare_exchange`. Compilers ship that library, base images don't. So a program that carries such a Node also carries the function, and starts on a stock Debian, Ubuntu, Fedora or Amazon Linux image:
+
+- **The library.** The launcher has one with that function in it, written from the function's description (`crates/nub-launcher/src/libatomic.c`). [[crates/nub-launcher/src/libatomic.rs#for_node]] puts it beside the Node it unpacks, only where the system's loader finds no `libatomic.so.1`. A native addon can need functions that this one lacks, so a system's own library always goes first. Every start asks the loader again, and a Node with the library beside it has a cache folder of its own.
+- **The place to look.** The build gives Node [[crates/nub-cli/src/compile/libatomic.rs#prepare|its own folder as a search path]]: one entry in a table of the file and one string in unused space. The file keeps its length and its code. A variable such as `LD_LIBRARY_PATH` would do the same, and every program started from this one would inherit it.
+- **The check.** The build reads which functions Node takes from the library. If a later Node takes another one, Nub changes nothing in it, and the build says what the target needs.
+
+So such a program has a launcher. A single executable is Node itself, and the loader ends it for the missing library before any of its code runs.
+
+Two kinds of program still need the library from the system, and the build says so:
+
+- **One that gives up root's rights.** After `process.setuid()` it can't read what root unpacked, so it could load no further chunk and start no worker or fork. [[crates/nub-cli/src/compile/inline.rs#gives_up_rights|The build looks for such a call]] in the bundled code and then keeps the program a single executable, a file that every user can read.
+- **One with a native addon that links `libatomic.so.1` itself.** It can need any function of the library.
+
+A child that a root program forks with a `uid` of its own isn't seen by the build. It can't start the Node that root unpacked, and the program gets `EACCES`. It can in [[compile-architecture#Runtime path#Where no folder can hold Node|an image that holds the unpacked files]] where every user can read them, and with `--target 24`, which keeps the program a single executable.
 
 Nub's own files ask for less than Node does. On both architectures they link only glibc's own libraries and `libgcc_s`, and start on glibc 2.18, where Node's builds need 2.28. The release builds them in a container with an old glibc, because a build on a newer system asks for that system's symbol versions. `scripts/elf-needs.mts` reads both facts out of every glibc file: in the release before anything is published, and for x64 in `compile-native.yml` on a pull request.
 
 On Windows, Nub's own files need nothing that a stock system lacks. Rust loads the Visual C++ runtime from `VCRUNTIME140.dll` by default, and a fresh Windows Server doesn't have it, so every Windows build links that runtime in (`.cargo/config.toml`). The native addon still takes its C library, and with it the heap, from Windows, because it runs inside Node beside other addons. `scripts/pe-imports.mts` reads the DLLs out of every Windows file: in the release before anything is published, and on a pull request.
 
-When the Node a launcher starts cannot run for this reason, Nub names the missing library and the package that provides it rather than passing the loader's message through. A single executable cannot do that: it is that Node, and the system's loader ends it before any of its code runs. So [[crates/nub-cli/src/compile/mod.rs#target_requirement|the build says it]] for a glibc Linux target whose Node links `libatomic`, with the command per distribution and the newest Node line that does without. The list is the one the runtime uses for the same question ([[research/node-version-discovery]]), so it ends in one place when Node carries the library itself.
+When the Node a launcher starts cannot run because a library is missing, Nub names the library and the package that provides it rather than passing the loader's message through. [[crates/nub-cli/src/compile/mod.rs#libatomic_warning|The build says it]] where it knows that the target needs `libatomic`, with the command per distribution and the newest Node line that does without. The list is the one the runtime uses for the same question ([[research/node-version-discovery]]), so it ends in one place when Node carries the library itself.
 
-An addon that fails the same way is reported by Node, which names the library but not the package to install — the failure happens inside a process Nub has already handed control to.
+An addon that lacks another library is reported by Node, which names the library but not the package to install — the failure happens inside a process Nub has already handed control to.
 
 ## Verification
 
@@ -513,6 +528,8 @@ Those figures are warm — the cache is already populated. The first run of an *
 On Linux the whole first run costs between one and three hundred milliseconds, depending on the number of CPUs; on macOS it is closer to a second, because the system validates a newly written executable before running it. `--smol` carries no Node, so its first run is close to its warm one.
 
 That matters wherever the cache is not reused. A developer pays it once; continuous integration, containers and short-lived serverless instances start from an empty cache every time and pay it on every run. `--smol` is the shape for those, provided a compatible Node is present or can be provisioned.
+
+So in a container the first start is the one that counts. With Node 26, a one-line program takes 115 ms there on eight CPUs and 260 on one, and an Express server 170 and 330. Later starts take 30 and 70 to 85. An image whose build ran the program once [[compile-architecture#Runtime path#Where no folder can hold Node|holds the unpacked files]], and its containers have only later starts.
 
 Decompressing the Node takes between 60 and 200 ms of it, because [[compile-architecture#Runtime path#Unpacking Node|up to four CPUs share the work]]. No start [[compile-architecture#Runtime path#Files that never reached the disk|waits for the disk]]. The rest is the first execution of that file, which is paid by whichever code runs it first — so moving work around inside the launcher does not reduce it.
 
