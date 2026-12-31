@@ -264,7 +264,8 @@
     const OriginalWorker = threads.Worker;
     // The payload root as a PATH, derived rather than written down: on Windows
     // `file:///N:/$nub/` is `N:\$nub\`.
-    const rootPath = process.getBuiltinModule("node:url").fileURLToPath(root);
+    const { fileURLToPath } = process.getBuiltinModule("node:url");
+    const rootPath = fileURLToPath(root);
     const { program, startOf } = ownStarts();
     const workers = new Set(workerNames);
 
@@ -283,7 +284,10 @@
     // reaching that file.
     const findWorker = (asked) => {
       const spec = asked instanceof URL ? asked.href : typeof asked === "string" ? asked : "";
-      const file = spec.startsWith(root) ? rootPath + spec.slice(root.length) : spec;
+      let file = spec.startsWith(root) ? rootPath + spec.slice(root.length) : spec;
+      if (file === spec && asked instanceof URL && asked.protocol === "file:") {
+        file = fileURLToPath(asked);
+      }
       if (file !== program && !file.startsWith(rootPath)) return { name: null, target: asked };
       const start = startOf(file) ?? file;
       if (start === program) {
