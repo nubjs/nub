@@ -1400,7 +1400,7 @@ impl<'s> Makers<'s> {
 
     /// The name `createRequire(…)` calls it by, when that is a name of its own.
     fn maker(&self, expr: &Expression<'_>) -> Option<SymbolId> {
-        let Expression::CallExpression(call) = expr.get_inner_expression() else {
+        let Expression::CallExpression(call) = made_on_the_spot(expr) else {
             return None;
         };
         let Expression::Identifier(id) = call.callee.get_inner_expression() else {
@@ -1495,7 +1495,7 @@ impl<'s> Makers<'s> {
 
     /// `createRequire(<this module's own location>)`.
     fn makes_require(&self, expr: &Expression<'_>) -> bool {
-        let Expression::CallExpression(call) = expr.get_inner_expression() else {
+        let Expression::CallExpression(call) = made_on_the_spot(expr) else {
             return false;
         };
         let named = match called_as(call) {
@@ -1572,6 +1572,21 @@ fn called_as<'b, 'a>(call: &'b CallExpression<'a>) -> &'b Expression<'a> {
             .map_or(&call.callee, Expression::get_inner_expression),
         callee => callee,
     }
+}
+
+/// `value` in `(() => value)()`, which is how Rolldown writes one that may go unused.
+fn made_on_the_spot<'b, 'a>(expr: &'b Expression<'a>) -> &'b Expression<'a> {
+    let expr = expr.get_inner_expression();
+    if let Expression::CallExpression(call) = expr
+        && call.arguments.is_empty()
+        && let Expression::ArrowFunctionExpression(it) = call.callee.get_inner_expression()
+        && !it.r#async
+        && it.params.is_empty()
+        && let Some(value) = it.get_expression().or_else(|| only_return(&it.body))
+    {
+        return value.get_inner_expression();
+    }
+    expr
 }
 
 fn is_module_builtin(name: &str) -> bool {

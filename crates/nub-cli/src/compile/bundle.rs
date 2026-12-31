@@ -10575,6 +10575,15 @@ mod tests {
                 .to_string(),
         ));
         entry.push_str("import esm from './lib/esm.mjs';\nconsole.log('esm', ...esm);\n");
+        // As Rolldown writes the `require` of an ES module.
+        files.push((
+            "lib/built.mjs".to_string(),
+            "import { createRequire } from 'node:module';\n\
+             var __require = /* #__PURE__ */ (() => createRequire(import.meta.url))();\n\
+             export default [__require('dep'), __require('./data.json').from];"
+                .to_string(),
+        ));
+        entry.push_str("import built from './lib/built.mjs';\nconsole.log('built', ...built);\n");
         files.push(("entry.mjs".to_string(), entry));
         let files: Vec<_> = files.iter().map(|(at, body)| (&**at, &**body)).collect();
         let Some((expected, actual)) = run_source_and_bundle("own-place", &files) else {
@@ -10582,7 +10591,7 @@ mod tests {
         };
         assert_eq!(
             expected.matches(" dep lib\n").count(),
-            forms.len() + 1,
+            forms.len() + 2,
             "the fixture itself, under Node: {expected}"
         );
         assert_eq!(actual, expected);
