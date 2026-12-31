@@ -265,7 +265,7 @@ pub struct BundleResult {
     /// starts it.
     pub starts_a_package: bool,
     /// A package that looks for the program's `package.json` when it runs.
-    pub seeks_manifest: Option<String>,
+    pub seeks_manifest: Option<super::own_files::SeeksManifest>,
     /// Owning package identities plus `.node` names, for the compile summary.
     pub native_addons: Vec<String>,
     /// The anchor-relative directory of each module whose text was pointed at its
