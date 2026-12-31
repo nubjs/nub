@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react';
 import { GitHubStarPill } from './github-star-pill';
 
 /* An OPTIONAL "scribbled onto the page" nudge on the homepage: a handwritten "Leave a star!" note
@@ -5,11 +6,17 @@ import { GitHubStarPill } from './github-star-pill';
    CENTER of the GitHub star pill's bottom edge, as if someone annotated the site by hand. To take it
    away, drop `note` from the homepage's `SiteShell`.
 
-   ALL CSS. The note hangs from a hidden copy of the pill, laid out as the bar lays out the real one,
+   Drawn once the page is in a browser: it is an ornament, and its words would otherwise be the first
+   a reader of the HTML meets. It takes no height, so nothing moves.
+
+   PLACED BY CSS ALONE. The note hangs from a hidden copy of the pill, laid out as the bar lays out the real one,
    so its tip is on the pill at every width. `.star-nudge` (app/marketing.css) keeps it beside the
    sticky bar and fades it out over the first 90px of scroll, in a browser with scroll-driven
    animations; in any other it scrolls away with the page. */
 export function StarNudge({ stars }: { stars: string | null }) {
+  const [mounted, setMounted] = useState(false);
+  useEffect(() => setMounted(true), []);
+  if (!mounted) return null;
   return (
     <div className="star-nudge max-md:hidden" aria-hidden="true">
       <div className="mx-auto flex h-14 max-w-[1400px] items-center justify-end px-4">

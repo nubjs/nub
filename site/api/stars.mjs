@@ -165,13 +165,16 @@ function renderSvg(count) {
 
 export async function GET() {
   const count = await getStarCount();
+  // ~1h fresh at the edge, serve-stale-while-revalidating for a day. Keeps the count
+  // approximately current without hammering the unauthenticated GitHub API. The fallback
+  // stands in for five minutes, not the hour. Named twice, since Vercel takes `s-maxage` out
+  // of a `Cache-Control` it reads itself, and GitHub's image proxy reads it too.
+  const fresh = count === null ? 300 : 3600;
   return new Response(renderSvg(count ?? FALLBACK), {
     headers: {
       'Content-Type': 'image/svg+xml; charset=utf-8',
-      // ~1h fresh at the edge, serve-stale-while-revalidating for a day. Keeps the count
-      // approximately current without hammering the unauthenticated GitHub API. The fallback
-      // stands in for five minutes, not the hour.
-      'Cache-Control': `public, max-age=0, s-maxage=${count === null ? 300 : 3600}, stale-while-revalidate=86400`,
+      'Cache-Control': `public, max-age=0, s-maxage=${fresh}, stale-while-revalidate=86400`,
+      'Vercel-CDN-Cache-Control': `max-age=${fresh}, stale-while-revalidate=86400`,
     },
   });
 }

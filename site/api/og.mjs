@@ -12,8 +12,8 @@ export function GET(request) {
     {
       siteDir,
       // The address names everything the card shows, and a deploy empties Vercel's cache, so each
-      // card is drawn once per deploy.
-      headers: { 'Cache-Control': 'public, max-age=0, s-maxage=31536000' },
+      // card is drawn once per deploy. In lower case, as the name it replaces in @vercel/og's own headers.
+      headers: { 'cache-control': 'public, max-age=0, must-revalidate', 'vercel-cdn-cache-control': 'public, max-age=31536000' },
     },
   );
 }
