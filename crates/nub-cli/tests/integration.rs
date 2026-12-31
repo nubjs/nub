@@ -1884,6 +1884,58 @@ __exportStar(require("leaf"), exports);
     assert_eq!(compiled, node);
 }
 
+/// Two dependents each have their own equal copy of `data`, which reads a file beside
+/// itself and so ships as files. One copy ships, and the bundled dependent loads it too.
+#[cfg(feature = "compile")]
+#[test]
+fn a_bundled_package_loads_the_shipped_copy_of_its_own_dependency() {
+    let manifest = r#"{"name":"data","version":"1.0.0","type":"module","main":"lib/index.js"}"#;
+    let code = r#"import { createRequire } from "node:module";
+export const { name } = createRequire(import.meta.url)("../patch.json");
+"#;
+    let (node, compiled) = uncompiled_and_compiled(
+        &[
+            (
+                "app.mjs",
+                "import { names } from \"host\";\nconsole.log(names);\n",
+            ),
+            (
+                "node_modules/host/package.json",
+                r#"{"name":"host","version":"1.0.0","type":"module","main":"index.js","dependencies":{"data":"*","middle":"*"}}"#,
+            ),
+            (
+                "node_modules/host/index.js",
+                "import { name } from \"data\";\nimport { own } from \"middle\";\nexport const names = [name, own];\n",
+            ),
+            ("node_modules/host/node_modules/data/package.json", manifest),
+            ("node_modules/host/node_modules/data/lib/index.js", code),
+            (
+                "node_modules/host/node_modules/data/patch.json",
+                r#"{"name":"patch"}"#,
+            ),
+            (
+                "node_modules/middle/package.json",
+                r#"{"name":"middle","version":"1.0.0","type":"module","main":"index.js","dependencies":{"data":"*"}}"#,
+            ),
+            (
+                "node_modules/middle/index.js",
+                "import { name } from \"data\";\nexport const own = `middle ${name}`;\n",
+            ),
+            (
+                "node_modules/middle/node_modules/data/package.json",
+                manifest,
+            ),
+            ("node_modules/middle/node_modules/data/lib/index.js", code),
+            (
+                "node_modules/middle/node_modules/data/patch.json",
+                r#"{"name":"patch"}"#,
+            ),
+        ],
+        &["host"],
+    );
+    assert_eq!(compiled, node);
+}
+
 /// `--unbundled p` covers `p/bin/run`: that file runs as itself, where a bundled module
 /// has no `module.id`, and a package only it imports ships with it.
 #[cfg(feature = "compile")]
