@@ -41,6 +41,7 @@ use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context, Result, anyhow, bail};
+use nub_core::node::version::NodeVersion;
 use nub_phantom_core::module_syntax::{ModuleSyntax, evaluates_as_esm, is_type_only};
 use oxc_ast::ast::{BinaryExpression, BinaryOperator, Expression, NewExpression, Program};
 use oxc_span::SourceType;
@@ -78,7 +79,7 @@ use super::own_programs::{Programs, Started, programs};
 use super::program_path::{ProgramPath, Role, Roles};
 use super::required_modules::RequiredModules;
 use super::scope;
-use super::unbundlable::Reason;
+use super::unbundlable::{ImportSite, Reason};
 use super::uri_checks::UriChecks;
 use super::{
     absent, assets, known_imports, loaders, main_file, metafile, native, native_layout, own_folder,
@@ -241,6 +242,10 @@ pub struct BundleResult {
     /// empties still counts. The over-approximation can only ship a hook nothing
     /// uses; it can never omit one something needs.
     pub dynamic_import_sites: usize,
+    /// Whether a package ships as installed because it works out the name of a module it
+    /// imports. What it finds by a plain name then has to be in the payload: see
+    /// [`super::external`].
+    pub computed_in_packages: bool,
     /// A package that looks for the program's `package.json` when it runs.
     pub seeks_manifest: Option<String>,
     /// Owning package identities plus `.node` names, for the compile summary.
@@ -660,6 +665,11 @@ fn bundle_once(
     };
 
     let working_dir = working_dir();
+    let package_flags = (
+        opts.allow_dynamic_import.clone(),
+        opts.bundled.clone(),
+        working_dir.clone(),
+    );
     let guards = absent::Guards::default();
     let scan = Arc::new(DynamicImportScan {
         guards: Arc::clone(&guards),
@@ -748,6 +758,18 @@ fn bundle_once(
                 keep_names: opts.keep_names,
                 target_node: opts.target_node,
                 conditions,
+            },
+            {
+                let scan = Arc::clone(&scan);
+                let flags = package_flags.clone();
+                let guarded = supports_resolve_hooks(opts.target_node);
+                Box::new(move |modules| {
+                    if !guarded {
+                        return BTreeMap::new();
+                    }
+                    let sites = scan.sites.lock().map(|sites| sites.clone());
+                    computed_imports(&sites.unwrap_or_default(), modules, &flags)
+                })
             },
         ))
     });
@@ -922,6 +944,15 @@ fn bundle_once(
     // having it absorbed silently here. Do NOT widen this to the runtime directory.
     // Deadness rests on that missing caller, not on the chain being unset.
     let runtime_dir = compile_runtime_dir().ok();
+    let emitted: BTreeSet<&str> = output
+        .assets
+        .iter()
+        .filter_map(|asset| match asset {
+            Output::Chunk(chunk) => Some(chunk.modules.keys.iter().map(|id| id.as_str())),
+            Output::Asset(_) => None,
+        })
+        .flatten()
+        .collect();
     let sites: Vec<DynamicSite> = scan
         .take()
         .into_iter()
@@ -933,20 +964,12 @@ fn bundle_once(
             let dead_preload_chain = module
                 .file_name()
                 .is_some_and(|n| n == "preload-common.cjs");
-            !(in_runtime && dead_preload_chain)
+            // What a package has in a module that the bundle leaves out can't run.
+            let left_out = site.kind != SiteKind::Indirect
+                && !emitted.contains(site.module.as_str())
+                && absent::owning_package(&site.module).is_some();
+            !(in_runtime && dead_preload_chain) && !left_out
         })
-        .collect();
-    // The anchor for the `--allow-dynamic-import` globs. Read once: a pattern must
-    // mean the same thing for every site, and `current_dir` can in principle move
-    // under a build.
-    let emitted: BTreeSet<&str> = output
-        .assets
-        .iter()
-        .filter_map(|asset| match asset {
-            Output::Chunk(chunk) => Some(chunk.modules.keys.iter().map(|id| id.as_str())),
-            Output::Asset(_) => None,
-        })
-        .flatten()
         .collect();
     let survivors = absent_plugin.survivors(&emitted);
     let fatal = absent_plugin.required_at_startup(COMPILE_ROOT_ID, &survivors);
@@ -958,7 +981,24 @@ fn bundle_once(
         &working_dir,
         uses_plug_n_play(entry_abs),
         nothing_installed(entry_abs),
-    )?;
+    )
+    .map_err(|refused| match opts.target_node {
+        Some(node) if !supports_resolve_hooks(opts.target_node) => {
+            let modules = emitted.iter().map(ToString::to_string).collect();
+            if computed_imports(&sites, &modules, &package_flags).is_empty() {
+                return refused;
+            }
+            let version = node_version(node);
+            anyhow!(
+                "{refused}\n\n\
+                 \x20\x20An installed package may work out what it imports, if the binary's Node has\n\
+                 \x20\x20module.registerHooks. This build targets Node {version}, which does not have it.\n\
+                 \x20\x20{}.",
+                super::external::newer_target(&version)
+            )
+        }
+        _ => refused,
+    })?;
     let left_out = survivors
         .into_values()
         .chain(scan.take_left(&emitted))
@@ -1154,6 +1194,7 @@ fn bundle_once(
     if !deferred.is_empty() {
         warn_deferred_imports(&deferred);
     }
+    let computed_in_packages = report_computed_imports(moved);
     planned_native.warn_dropped();
     let native_files = planned_native.files;
     let native_addons = planned_native.summaries;
@@ -1214,7 +1255,11 @@ fn bundle_once(
         prelude.note_island_usage(&file.bytes);
     }
     // An `--external` or a computed `import()` loads code that is not here to read.
-    if opts.eager_startup && opts.external.is_empty() && dynamic_import_sites == 0 {
+    if opts.eager_startup
+        && opts.external.is_empty()
+        && dynamic_import_sites == 0
+        && !computed_in_packages
+    {
         let code: BTreeMap<&str, &[u8]> = files
             .iter()
             .map(|file| (file.name.as_str(), file.bytes.as_slice()))
@@ -1249,6 +1294,7 @@ fn bundle_once(
         bootstrap_optional: prelude.bootstrap_optional(),
         native_files,
         dynamic_import_sites,
+        computed_in_packages,
         seeks_manifest: native_plugin
             .as_ref()
             .and_then(|plugin| plugin.own_files.seeks_a_manifest(&emitted)),
@@ -6648,6 +6694,93 @@ impl DynamicImportScan {
         }
         edits
     }
+}
+
+/// Whether the target Node has `module.registerHooks`, which the hook of
+/// [`super::external`] needs. A build that names no Node is for the newest.
+fn supports_resolve_hooks(target_node: Option<(u64, u64, u64)>) -> bool {
+    target_node.is_none_or(|node| node_version(node).supports_augmentation())
+}
+
+fn node_version((major, minor, patch): (u64, u64, u64)) -> NodeVersion {
+    let part = |part| u32::try_from(part).unwrap_or(u32::MAX);
+    NodeVersion::new(part(major), part(minor), part(patch))
+}
+
+/// The installed packages with an `import()` among `modules` that the bundler can't follow,
+/// by real directory.
+///
+/// What such a call gets is known when it runs: a file of the user's, one of the package's
+/// own, or a package it can do without. As installed, the package finds each as it does
+/// under Node. `flags` are `--allow-dynamic-import`, `--bundled` and the folder that the
+/// patterns of the first are relative to.
+fn computed_imports(
+    sites: &[DynamicSite],
+    modules: &BTreeSet<String>,
+    (allowed, bundled, cwd): &(Vec<String>, Vec<String>, PathBuf),
+) -> BTreeMap<PathBuf, Reason> {
+    let mut found: BTreeMap<PathBuf, Vec<ImportSite>> = BTreeMap::new();
+    for site in sites {
+        if site.kind == SiteKind::Indirect
+            || !modules.contains(&site.module)
+            || dynamic_import_allowed(allowed, cwd, &site.module)
+        {
+            continue;
+        }
+        let Some((name, root)) = absent::owning_package(&site.module) else {
+            continue;
+        };
+        let code = Path::new(clean_url(&site.module)).strip_prefix(&root);
+        let (Ok(code), Ok(real)) = (code, canonicalize(&root)) else {
+            continue;
+        };
+        if flagged(bundled, &name).is_none() {
+            found.entry(real).or_default().push(ImportSite {
+                code: slash_path(code),
+                line: site.line,
+                call: site.snippet.clone(),
+            });
+        }
+    }
+    let as_reason = |mut sites: Vec<ImportSite>| {
+        sites.sort_by(|a, b| (&a.code, a.line).cmp(&(&b.code, b.line)));
+        Reason::ComputedImport(sites)
+    };
+    found
+        .into_iter()
+        .map(|(package, sites)| (package, as_reason(sites)))
+        .collect()
+}
+
+/// Name each `import()` that made a package ship as installed. Whether there is one.
+fn report_computed_imports(moved: &BTreeMap<PathBuf, Reason>) -> bool {
+    const MAX: usize = 6;
+    let sites: Vec<String> = moved
+        .iter()
+        .filter_map(|(package, reason)| match reason {
+            Reason::ComputedImport(sites) => Some((package, sites)),
+            _ => None,
+        })
+        .flat_map(|(package, sites)| {
+            let name = absent::owning_package(&package.join("x").to_string_lossy());
+            let name = name.map(|(name, _)| name).unwrap_or_default();
+            sites.iter().map(move |site| {
+                let ImportSite { code, line, call } = site;
+                format!("  {name}/{code}:{line} {call}")
+            })
+        })
+        .collect();
+    if sites.is_empty() {
+        return false;
+    }
+    let mut lines =
+        vec!["note: imports whose name is worked out when the program runs (--include ships a file of your own that one loads):".to_string()];
+    lines.extend(sites.iter().take(MAX).cloned());
+    if sites.len() > MAX {
+        lines.push(format!("  and {} more", sites.len() - MAX));
+    }
+    super::note(&lines.join("\n"));
+    true
 }
 
 impl Plugin for DynamicImportScan {
@@ -13274,18 +13407,6 @@ globalThis.value = read();
                     ),
                 ],
             ),
-            // The package it names may be installed, which nothing here can tell.
-            (
-                "computed",
-                vec![
-                    ("entry.mjs", "import 'host';"),
-                    ("node_modules/host/package.json", HOST),
-                    (
-                        "node_modules/host/index.js",
-                        "exports.load = (gone) => import(gone).catch(() => {});",
-                    ),
-                ],
-            ),
             (
                 "installed",
                 vec![
@@ -14572,6 +14693,49 @@ const pkg = require("./package.json");
                 "the author's own is"
             );
         }
+    }
+
+    /// A package with a computed `import()` ships as installed behind the resolve hook, so
+    /// a Node without `module.registerHooks` keeps the refusal, and is named.
+    #[test]
+    fn a_dependencys_computed_import_needs_a_node_with_resolve_hooks() {
+        let dir = fixture_dir("computed-import-node");
+        let package = dir.join("node_modules/loader");
+        std::fs::create_dir_all(&package).unwrap();
+        for (path, text) in [
+            (package.join("package.json"), r#"{"name":"loader"}"#),
+            (
+                package.join("index.js"),
+                "exports.load = (name) => import(name);\n",
+            ),
+            (
+                dir.join("app.mjs"),
+                "import { load } from 'loader';\nload(process.argv[2]);\n",
+            ),
+        ] {
+            std::fs::write(path, text).unwrap();
+        }
+        let built = |target_node, bundled: &[&str]| {
+            let mut opts = opts();
+            opts.native_target = Some(nub_core::compile::TargetPlatform::host().unwrap());
+            opts.target_node = target_node;
+            opts.bundled = bundled.iter().map(ToString::to_string).collect();
+            bundle_for_compile(&dir.join("app.mjs"), &opts, &dir)
+        };
+        assert!(built(Some((22, 15, 0)), &[]).unwrap().computed_in_packages);
+        for (node, way_out) in [
+            ((20, 19, 0), "--target 22.15.0"),
+            ((23, 4, 0), "--target 23.5.0"),
+        ] {
+            let refusal = built(Some(node), &[]).err().unwrap().to_string();
+            assert!(refusal.contains(way_out), "{refusal}");
+        }
+        let refusal = built(Some((24, 0, 0)), &["loader"])
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(!refusal.contains("registerHooks"), "{refusal}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// An unresolved `.node` require is pointed at BOTH flags, and told nothing
