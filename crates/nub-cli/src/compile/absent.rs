@@ -482,7 +482,7 @@ impl Plugin for AbsentImports {
                 .resolve(&record.specifier, importer.as_deref(), Some(options))
                 .await?
             {
-                return Ok(Some(answer_with(resolved)));
+                return Ok(Some(answer_with(ctx, resolved)));
             }
             // The form comes last: the bundler takes an id that ends in `.cjs` for CommonJS.
             let id = format!(
