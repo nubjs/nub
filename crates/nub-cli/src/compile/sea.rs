@@ -527,6 +527,23 @@ fn main_source(
     Ok(out)
 }
 
+/// `runtime/node-options.cjs` as an expression, with the file it requires.
+fn node_options_grammar() -> Result<String> {
+    let mut files = String::new();
+    for name in ["primordials.cjs", "node-options.cjs"] {
+        let source = String::from_utf8(bundle::compile_runtime_file(name)?)?;
+        files.push_str(&format!(
+            "\"./{name}\"(module, require) {{\n{source}\n}},\n"
+        ));
+    }
+    Ok(format!(
+        "((files) => {{\n\
+         const load = (name) => {{ const module = {{}}; files[name](module, load); return module.exports; }};\n\
+         return load(\"./node-options.cjs\");\n\
+         }})({{\n{files}}})"
+    ))
+}
+
 /// The compile cache's per-artifact subdirectory, resolved against nub's cache
 /// root by the loader. Matches what the launcher passes as `NODE_COMPILE_CACHE`
 /// for the extracted shape, so the two containers do not each grow their own tree.
@@ -562,6 +579,10 @@ fn neutralize_preload_arg(bootstrap: &str) -> Result<String> {
 /// license region does. The private `__NUB_COMPILED_LAUNCHER_MODE=licenses` channel
 /// prints it back out.
 pub(super) const LICENSE_ASSET: &str = "__nub_node_license";
+
+/// The payload name of [`node_options_grammar`], which the loader reads when `NODE_OPTIONS`
+/// may name a file to import.
+const NODE_OPTIONS_ASSET: &str = "__nub_node_options";
 
 /// Everything the blob is built from.
 pub struct Inputs<'a> {
@@ -604,6 +625,8 @@ pub fn build_blob(inputs: &Inputs<'_>) -> Result<Vec<u8>> {
     )?;
     let mut assets = payload.assets;
     assets.push((LICENSE_ASSET.to_string(), inputs.node_license.to_vec()));
+    let grammar = node_options_grammar()?;
+    assets.push((NODE_OPTIONS_ASSET.to_string(), grammar.into_bytes()));
 
     Blob {
         // Node's "this is experimental" line is for someone who built a SEA; a

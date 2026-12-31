@@ -550,6 +550,83 @@ fn a_single_executable_starts_child_processes() {
     }
 }
 
+/// Node checks the `--import` of a single executable's `NODE_OPTIONS` and imports nothing, which
+/// leaves it to the loader: for the program, for its workers, and for a child that runs a source.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compiled_program_imports_what_node_options_names() {
+    let runtime = compile_test_runtime();
+    let work = unique_test_cache();
+    let started_in = work.join("started in");
+    let artifact = work.join(format!("imports{}", std::env::consts::EXE_SUFFIX));
+    std::fs::create_dir_all(&started_in).expect("create the work dir");
+    for (name, source) in [
+        (
+            "app.mjs",
+            r#"import { spawnSync } from "node:child_process";
+import { Worker } from "node:worker_threads";
+console.log("program", seen.join());
+new Worker(new URL("./worker.mjs", import.meta.url)).on("exit", () => {
+  const args = ["--import", "./third.mjs", "-e", "console.log('child', seen.join())"];
+  spawnSync(process.execPath, args, { stdio: "inherit" });
+});
+"#,
+        ),
+        ("worker.mjs", "console.log('worker', seen.join());\n"),
+        (
+            "started in/required.cjs",
+            "globalThis.seen = ['required'];\n",
+        ),
+        (
+            "started in/first.mjs",
+            "await new Promise(setImmediate);\nseen.push('first');\n",
+        ),
+        ("started in/the second.mjs", "seen.push('second');\n"),
+        ("started in/third.mjs", "seen.push('third');\n"),
+        ("started in/fails.mjs", "throw new Error('on purpose');\n"),
+    ] {
+        std::fs::write(work.join(name), source).expect("write a file");
+    }
+    let compiled = scratch::nub()
+        .args(["compile", "--target", &runtime.node_target, "--out"])
+        .arg(&artifact)
+        .arg("app.mjs")
+        .current_dir(&work)
+        .env("__NUB_LAUNCHER_TEMPLATE", &runtime.launcher)
+        .output()
+        .expect("spawn nub compile");
+    assert!(
+        compiled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+
+    let run = |node_options: &str| {
+        let ran = scratch::command(&artifact)
+            .current_dir(&started_in)
+            .env("NODE_OPTIONS", node_options)
+            .output()
+            .expect("start the program");
+        (
+            ran.status.code(),
+            String::from_utf8_lossy(&ran.stdout).replace('\r', ""),
+            String::from_utf8_lossy(&ran.stderr).into_owned(),
+        )
+    };
+    let (code, out, err) =
+        run(r#"--import ./first.mjs --import="./the second.mjs" --require ./required.cjs"#);
+    assert_eq!(
+        out,
+        "program required,first,second\nworker required,first,second\n\
+         child required,first,second,third\n",
+        "{err}"
+    );
+    assert_eq!(code, Some(0));
+    let (code, out, err) = run("--import=./fails.mjs");
+    assert_eq!((code, &*out), (Some(1), ""), "{err}");
+    assert!(err.contains("Error: on purpose"), "{err}");
+}
+
 /// Node writes its code cache when a program ends by itself, and a server is stopped by a
 /// signal. Two files are expected: the entry's, which holds the functions the start ran, and
 /// the one Node keeps for the module beside it.
