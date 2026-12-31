@@ -5,7 +5,7 @@
 //! its value. What takes it tells how it is used: see [`How`].
 
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use oxc_allocator::{Allocator, Vec as ArenaVec};
 use oxc_ast::ast::{
@@ -22,7 +22,8 @@ use oxc_span::{GetSpan, SourceType, Span};
 use rustc_hash::FxHashMap;
 
 use super::bundle::{loads_as_commonjs, static_specifier};
-use super::own_path::{Known, NITRO_META, Named, Names};
+use super::own_links::Links;
+use super::own_path::{Known, Named, Names};
 use super::own_programs::programs;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,6 +46,15 @@ pub struct Use {
     pub how: How,
     /// Where the module has it, as byte offsets.
     pub at: (usize, usize),
+    /// It is only exported here, under this name.
+    pub exported: Option<String>,
+}
+
+#[derive(Debug, Default)]
+pub struct Uses {
+    pub uses: Vec<Use>,
+    /// The exports of other modules it uses the paths of.
+    pub taken: BTreeSet<(PathBuf, String)>,
 }
 
 /// Calls whose first argument is a file to make, change or remove.
@@ -93,24 +103,23 @@ const NOT_THERE: &str = "ENOENT";
 const NO_MODULE: &str = "MODULE_NOT_FOUND";
 
 /// Everything `module` does with paths from its own folder.
-pub fn uses(module: &Path, source: &str, tsconfig: Option<&Path>) -> Vec<Use> {
-    if !["__dirname", "__filename", "import.meta", NITRO_META]
-        .iter()
-        .any(|base| source.contains(base))
-    {
-        return Vec::new();
-    }
+pub fn uses(module: &Path, source: &str, links: &Links<'_>) -> Uses {
     let allocator = Allocator::default();
     let source_type = SourceType::from_path(module).unwrap_or_else(|_| SourceType::mjs());
     let parsed = Parser::new(&allocator, source, source_type).parse();
     if parsed.panicked {
-        return Vec::new();
+        return Uses::default();
     }
     let semantic = SemanticBuilder::new().build(&parsed.program).semantic;
-    let commonjs = loads_as_commonjs(module, &parsed.program, tsconfig);
-    let bundled = programs(module, source, tsconfig).started;
+    let commonjs = loads_as_commonjs(module, &parsed.program, links.tsconfig);
+    let bundled = programs(module, source, links.tsconfig).started;
     let mut scan = Scan {
-        names: Names::read(&parsed.program, module, semantic.scoping(), commonjs, true),
+        names: Names::read(
+            &parsed.program,
+            module,
+            semantic.scoping(),
+            links.around(commonjs, true),
+        ),
         bundled: bundled.into_iter().map(|it| it.at.0).collect(),
         databases: BTreeSet::new(),
         inside: false,
@@ -122,7 +131,14 @@ pub fn uses(module: &Path, source: &str, tsconfig: Option<&Path>) -> Vec<Use> {
         uses: Vec::new(),
     };
     scan.visit_program(&parsed.program);
-    scan.uses
+    let taken = scan.names.taken.into_iter().filter_map(|(from, name)| {
+        let from = links.resolve(module, &from)?;
+        Some((from.to_path_buf(), name))
+    });
+    Uses {
+        taken: taken.collect(),
+        uses: scan.uses,
+    }
 }
 
 /// What the expression that is being walked does with a path in it.
@@ -168,6 +184,10 @@ impl<'a> Scan<'_, '_> {
     }
 
     fn count(&mut self, paths: &[Known], at: Span, how: Option<How>) {
+        self.count_as(paths, at, how, None);
+    }
+
+    fn count_as(&mut self, paths: &[Known], at: Span, how: Option<How>, exported: Option<&str>) {
         let how = how.unwrap_or(match self.takes {
             Takes::Nothing => return,
             Takes::Writes => How::Written,
@@ -185,6 +205,7 @@ impl<'a> Scan<'_, '_> {
                 computed: path.path().is_none(),
                 how,
                 at: (at.start as usize, at.end as usize),
+                exported: exported.map(str::to_string),
             });
         }
     }
@@ -407,13 +428,11 @@ impl<'a> Visit<'a> for Scan<'_, '_> {
     // What another module does with a path isn't known here.
     fn visit_export_named_declaration(&mut self, it: &ExportNamedDeclaration<'a>) {
         if let Some(Declaration::VariableDeclaration(declared)) = &it.declaration {
-            for value in declared
-                .declarations
-                .iter()
-                .filter_map(|it| it.init.as_ref())
-            {
-                let paths = self.paths(value);
-                self.count(&paths, value.span(), None);
+            for one in &declared.declarations {
+                if let (Some(id), Some(value)) = (one.id.get_binding_identifier(), &one.init) {
+                    let paths = self.paths(value);
+                    self.count_as(&paths, value.span(), None, Some(&id.name));
+                }
             }
         }
         walk::walk_export_named_declaration(self, it);
@@ -421,9 +440,9 @@ impl<'a> Visit<'a> for Scan<'_, '_> {
 
     fn visit_export_specifier(&mut self, it: &ExportSpecifier<'a>) {
         if let ModuleExportName::IdentifierReference(id) = &it.local {
-            let mut paths = self.names.held(id);
+            let mut paths = self.names.held(self.names.symbol(id));
             paths.retain(Known::is_placed);
-            self.count(&paths, it.span, None);
+            self.count_as(&paths, it.span, None, Some(&it.exported.name()));
         }
     }
 

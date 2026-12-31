@@ -34,7 +34,7 @@ use rolldown_utils::url::clean_url;
 use super::absent::owning_package;
 use super::bundle::{canonicalize, slash_path, static_specifier};
 use super::known_imports::{Makers, computes_a_name, hands_on_require};
-use super::own_path::{Known, Names};
+use super::own_path::{Around, Known, Names};
 use super::unbundlable::{Reason, builds_a_path, first_asset};
 
 /// Behind every plugin that turns such a call into something the bundler follows, so
@@ -210,8 +210,10 @@ fn looks(package: &Path, module: &Path, source: &str) -> Option<Looks> {
             &parsed.program,
             module,
             semantic.scoping(),
-            makers.commonjs,
-            false,
+            Around {
+                commonjs: makers.commonjs,
+                ..Around::default()
+            },
         ),
         module,
         package,

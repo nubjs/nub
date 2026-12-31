@@ -10,13 +10,13 @@
 //! the two is up to who asks: [`super::own_files`] for a package, and [`super::own_folder`]
 //! for the program's own modules.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use oxc_ast::ast::{
     Argument, AssignmentExpression, AssignmentTarget, BindingIdentifier, BindingPattern,
-    Expression, IdentifierReference, ImportSpecifier, NewExpression, ObjectExpression,
-    ObjectPropertyKind, Program, VariableDeclarator,
+    Expression, IdentifierReference, ImportDeclaration, ImportDeclarationSpecifier, NewExpression,
+    ObjectExpression, ObjectPropertyKind, Program, VariableDeclarator,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::{Scoping, SymbolId};
@@ -24,6 +24,7 @@ use rustc_hash::FxHashMap;
 
 use super::assets::normalize;
 use super::bundle::{has_url_scheme, percent_decode, static_specifier};
+use super::own_links::Links;
 use super::own_shipment::is_secret;
 use super::program_path::own_member;
 
@@ -321,20 +322,32 @@ pub const NITRO_META: &str = "_importMeta_";
 /// What an object holds: the names that lead to a value, and what it can be.
 type Table = Vec<(Vec<String>, Vec<Known>)>;
 
+/// What a module doesn't say itself.
+#[derive(Clone, Copy, Default)]
+pub struct Around<'l> {
+    /// Node loads it as CommonJS, so it is given `__dirname`.
+    pub commonjs: bool,
+    /// The bundle puts a file that `new URL("./x", import.meta.url)` names beside the
+    /// chunk and points the URL there, so it is no path to that file.
+    pub places_urls: bool,
+    /// The module that gives [`NITRO_META`] its value.
+    pub nitro: Option<&'l Path>,
+    /// What the modules it imports export.
+    pub links: Option<&'l Links<'l>>,
+}
+
 /// What the variables of a module are given, for those that hold a name or a part of one.
 pub struct Names<'m, 's> {
     module: &'m Path,
     scoping: &'s Scoping,
-    /// Node loads the module as CommonJS, so it is given `__dirname`.
-    commonjs: bool,
+    around: Around<'m>,
     /// The name a function has where it comes from, when it has another here.
     renamed: BTreeMap<SymbolId, String>,
     held: FxHashMap<SymbolId, Vec<Known>>,
     /// What an object written out in full holds, by the names that lead to it.
     tables: BTreeMap<SymbolId, Table>,
-    /// The bundle puts a file that `new URL("./x", import.meta.url)` names beside the
-    /// chunk and points the URL there, so it is no path to that file.
-    places_urls: bool,
+    /// The exports it imports, as the import names the module.
+    pub taken: BTreeSet<(String, String)>,
     /// What the reading that is under way has found so far.
     seen: FxHashMap<SymbolId, Vec<Known>>,
     /// The variable being given a value.
@@ -346,17 +359,16 @@ impl<'m, 's> Names<'m, 's> {
         program: &Program<'_>,
         module: &'m Path,
         scoping: &'s Scoping,
-        commonjs: bool,
-        places_urls: bool,
+        around: Around<'m>,
     ) -> Self {
         let mut names = Self {
             module,
             scoping,
-            commonjs,
+            around,
             renamed: BTreeMap::new(),
             held: FxHashMap::default(),
             tables: BTreeMap::new(),
-            places_urls,
+            taken: BTreeSet::new(),
             seen: FxHashMap::default(),
             giving: None,
         };
@@ -437,9 +449,9 @@ impl<'m, 's> Names<'m, 's> {
             Expression::LogicalExpression(it) => either(of(&it.left), of(&it.right)),
             Expression::Identifier(id) => match self.symbol(id) {
                 Some(symbol) if self.giving == Some(symbol) => Vec::new(),
-                Some(_) => self.held(id),
-                None if self.commonjs && id.name == "__dirname" => self.own("dirname"),
-                None if self.commonjs && id.name == "__filename" => self.own("filename"),
+                symbol @ Some(_) => self.held(symbol),
+                None if self.around.commonjs && id.name == "__dirname" => self.own("dirname"),
+                None if self.around.commonjs && id.name == "__filename" => self.own("filename"),
                 None => Vec::new(),
             },
             Expression::StaticMemberExpression(member) => match member.property.name.as_str() {
@@ -448,7 +460,7 @@ impl<'m, 's> Names<'m, 's> {
                     Expression::StaticMemberExpression(meta)
                         if meta.property.name == NITRO_META =>
                     {
-                        self.own(name)
+                        self.location(self.around.nitro.unwrap_or(self.module), name)
                     }
                     _ => Vec::new(),
                 },
@@ -460,7 +472,7 @@ impl<'m, 's> Names<'m, 's> {
                 let bases = placed(argument(&new.arguments, 1), Known::url_folder);
                 if bases.is_empty()
                     || self.makes_absolute(new)
-                    || (self.places_urls && self.is_placed(new))
+                    || (self.around.places_urls && self.is_placed(new))
                 {
                     return Vec::new();
                 }
@@ -596,26 +608,40 @@ impl<'m, 's> Names<'m, 's> {
 
     /// `import.meta.<name>`.
     fn own(&self, name: &str) -> Vec<Known> {
+        self.location(self.module, name)
+    }
+
+    fn location(&self, module: &Path, name: &str) -> Vec<Known> {
         let place = match name {
-            "url" | "filename" => Some(self.module),
-            "dirname" => self.module.parent(),
+            "url" | "filename" => Some(module),
+            "dirname" => module.parent(),
             _ => None,
         };
         place.map(Known::place).into_iter().collect()
     }
 
     /// What a variable can hold.
-    pub fn held(&self, id: &IdentifierReference<'_>) -> Vec<Known> {
-        let held = self
-            .symbol(id)
-            .and_then(|symbol| self.held.get(&symbol).or_else(|| self.seen.get(&symbol)));
+    pub fn held(&self, symbol: Option<SymbolId>) -> Vec<Known> {
+        let held = symbol.and_then(|it| self.held.get(&it).or_else(|| self.seen.get(&it)));
         held.cloned().unwrap_or_default()
     }
 
-    fn symbol(&self, id: &IdentifierReference<'_>) -> Option<SymbolId> {
+    pub fn symbol(&self, id: &IdentifierReference<'_>) -> Option<SymbolId> {
         self.scoping
             .get_reference(id.reference_id.get()?)
             .symbol_id()
+    }
+
+    /// Give a variable the export `name` of another module.
+    fn import(&mut self, id: &BindingIdentifier<'_>, from: &str, name: &str) {
+        let links = self.around.links;
+        let exports = links.and_then(|it| it.exports(self.module, from));
+        if let Some(values) = exports.and_then(|it| it.get(name))
+            && let Some(symbol) = id.symbol_id.get()
+        {
+            self.taken.insert((from.to_string(), name.to_string()));
+            self.seen.insert(symbol, values.clone());
+        }
     }
 
     fn rename(&mut self, id: &BindingIdentifier<'_>, name: &str) {
@@ -688,8 +714,14 @@ impl<'a> Visit<'a> for Names<'_, '_> {
         walk::walk_variable_declarator(self, it);
     }
 
-    fn visit_import_specifier(&mut self, it: &ImportSpecifier<'a>) {
-        self.rename(&it.local, &it.imported.name());
+    fn visit_import_declaration(&mut self, it: &ImportDeclaration<'a>) {
+        for specifier in it.specifiers.iter().flatten() {
+            if let ImportDeclarationSpecifier::ImportSpecifier(one) = specifier {
+                let name = one.imported.name();
+                self.rename(&one.local, &name);
+                self.import(&one.local, &it.source.value, &name);
+            }
+        }
     }
 
     fn visit_assignment_expression(&mut self, it: &AssignmentExpression<'a>) {
