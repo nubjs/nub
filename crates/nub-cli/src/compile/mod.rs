@@ -52,6 +52,7 @@ mod launcher;
 mod loaders;
 mod main_file;
 mod metafile;
+mod module_parent;
 mod names;
 mod native;
 mod native_layout;

@@ -17,7 +17,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use rolldown::plugin::{
     HookResolveIdArgs, HookResolveIdOutput, HookResolveIdReturn, HookUsage, Plugin, PluginContext,
@@ -31,6 +31,7 @@ use super::bundle::{
     answer_from, answer_with, canonicalize_for_bundler, compiles_to_commonjs,
     requires_through_a_parameter,
 };
+use super::module_parent::Loads;
 use super::native::resolve_package_root;
 
 /// What the bundler's own resolver reads. [`MainFile`] holds the rest of the rule, so a
@@ -65,6 +66,7 @@ pub struct MainFile {
     /// The packages taken from their `module` file. Node never loads one, so it is written
     /// for what a bundler makes of its imports.
     from_module: Mutex<BTreeSet<PathBuf>>,
+    pub loads: Arc<Mutex<Loads>>,
     typed: OnceLock<Option<tempfile::TempDir>>,
 }
 
@@ -237,6 +239,19 @@ impl Plugin for MainFile {
         let Ok(found) = found else {
             return Ok(None);
         };
+        if let Ok(mut loads) = self.loads.lock() {
+            let id = found.id.to_string();
+            match (args.kind, args.importer) {
+                (ImportKind::Require, _) => {
+                    loads.required.insert(id);
+                }
+                (ImportKind::Import, Some(importer)) => {
+                    let files = loads.imported.entry(id).or_default();
+                    files.insert(importer.to_string());
+                }
+                _ => {}
+            }
+        }
         Ok(self.answer(found))
     }
 }

@@ -68,6 +68,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use string_wizard::{Hires, MagicString, SourceMapOptions};
 
+use super::module_parent::ModuleParent;
 use super::names::{ReservedNames, generated_base};
 use super::one_spelling::OneSpelling;
 use super::own_folder::Found;
@@ -740,6 +741,7 @@ fn bundle_once(
     // `__dirname`/`__filename` from the virtual `\0nub-path-globals` module), and its
     // rewrite blanks bytes in place without moving any position.
     let mut plugins: Vec<SharedPluginable> = Vec::new();
+    let main_file = main_file::MainFile::new(opts.tsconfig.clone());
     let early = native_plugin.as_ref().map(|addons| {
         Arc::new(native::Early::new(
             Arc::clone(addons),
@@ -799,6 +801,12 @@ fn bundle_once(
             started: format!("{stem}.mjs"),
         }) as SharedPluginable,
         Arc::clone(&prelude) as SharedPluginable,
+        Arc::new(ModuleParent {
+            roles: Arc::clone(&prelude),
+            loads: Arc::clone(&main_file.loads),
+            tsconfig: opts.tsconfig.clone(),
+            asking: Mutex::default(),
+        }) as SharedPluginable,
         Arc::new(CjsPathGlobals {
             mirror: mirror.clone(),
             tsconfig: opts.tsconfig.clone(),
@@ -811,7 +819,7 @@ fn bundle_once(
     }
     // Behind every other resolver, so these are asked only about what none of them claimed.
     plugins.extend([
-        Arc::new(main_file::MainFile::new(opts.tsconfig.clone())) as SharedPluginable,
+        Arc::new(main_file) as SharedPluginable,
         Arc::clone(&absent_plugin) as SharedPluginable,
     ]);
     if cfg!(windows) {
@@ -3884,7 +3892,8 @@ fn name_the_main_module(path: &str, source: &str, tsconfig: Option<&Path>) -> Op
         source,
         vec![SourceEdit::insert(
             splice_point(&parsed.program, source),
-            ";try { process.mainModule = Object.assign(module, { id: \".\", filename: __filename }); } catch {}"
+            ";try { process.mainModule = Object.assign(module, \
+              { id: \".\", filename: __filename, parent: null }); } catch {}"
                 .into(),
         )],
     ))
@@ -11014,11 +11023,18 @@ mod tests {
         };
         std::fs::write(dir.join("lib/esm.mjs"), ask("esm")).unwrap();
         let cjs = "console.log('cjs', __filename === process.argv[1]);\n";
-        std::fs::write(dir.join("lib/cjs.cjs"), cjs).unwrap();
+        std::fs::write(
+            dir.join("lib/cjs.cjs"),
+            format!("{cjs}console.log('cjs', module.parent !== undefined);\n"),
+        )
+        .unwrap();
         std::fs::write(
             dir.join("main.mjs"),
             format!(
-                "import './lib/esm.mjs';\nimport './lib/cjs.cjs';\n{}",
+                "import './lib/esm.mjs';\nimport './lib/cjs.cjs';\n\
+                 import {{ createRequire }} from 'node:module';\n\
+                 const require = createRequire(import.meta.url);\n\
+                 require('./lib/cjs.cjs');\nrequire('./lib/asks.cjs');\n{}",
                 ask("main")
             ),
         )
@@ -11031,11 +11047,28 @@ mod tests {
             ),
         )
         .unwrap();
+        std::fs::write(
+            dir.join("lib/asks.cjs"),
+            "console.log('cjs', !module.parent);\n",
+        )
+        .unwrap();
+        // This `import` is a `require` once TypeScript has compiled the file.
+        std::fs::write(
+            dir.join("tsconfig.json"),
+            r#"{"compilerOptions":{"module":"commonjs"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("typed.ts"),
+            "import './lib/asks.cjs';\nconsole.log('main', require.main === module);\n",
+        )
+        .unwrap();
         // A CommonJS program has a module object to ask instead.
         std::fs::write(
             dir.join("lib/tool.cjs"),
             "console.log('cjs', require.main === module);\n\
              console.log('cjs', module.id === '.');\n\
+             console.log('cjs', !module.parent);\n\
              module.exports = require.main;\n",
         )
         .unwrap();
@@ -11045,6 +11078,7 @@ mod tests {
              console.log('main', require.main === module);\n\
              console.log('main', require.main && require.main.filename === __filename);\n\
              console.log('main', module.id === '.');\n\
+             console.log('main', module.parent === null);\n\
              console.log('main', process.mainModule === module);\n\
              console.log('main', require('./lib/tool.cjs') === module);\n",
         )
@@ -11061,7 +11095,7 @@ mod tests {
         std::fs::write(dir.join("uses.mjs"), "import './shared.mjs';\n").unwrap();
         let mut o = opts();
         o.target_node = host_node_version();
-        for entry in ["main.mjs", "cli.cjs", "tool.cjs", "shared.mjs"] {
+        for entry in ["main.mjs", "cli.cjs", "tool.cjs", "typed.ts", "shared.mjs"] {
             let out = dir.join("out");
             let extracted = run_bundled(&dir.join(entry), &out, &o);
             let bundled = bundle(&dir.join(entry), &o).unwrap();
