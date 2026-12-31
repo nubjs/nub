@@ -47,6 +47,8 @@ pub struct OwnFiles {
     by_name: Mutex<BTreeSet<String>>,
     /// The modules that build a path from where they are, whatever it leads to.
     builds: Mutex<BTreeSet<String>>,
+    /// The modules that look for a `package.json` other than their own.
+    manifests: Mutex<BTreeSet<String>>,
 }
 
 impl OwnFiles {
@@ -83,6 +85,16 @@ impl OwnFiles {
                 Some((name, root, reason))
             })
             .collect()
+    }
+
+    /// A package with a module in `shipped` that looks for a `package.json` other than its
+    /// own.
+    pub fn seeks_a_manifest(&self, shipped: &BTreeSet<&str>) -> Option<String> {
+        let manifests = self.manifests.lock().ok()?;
+        let seeker = manifests
+            .iter()
+            .find(|module| shipped.contains(module.as_str()))?;
+        Some(owning_package(seeker)?.0)
     }
 
     /// The packages with a module in `shipped` that loads another by a name that can be
@@ -131,13 +143,18 @@ impl Plugin for OwnFiles {
         ) && may_apply(args.code)
             && let Some((_, root)) = owning_package(args.id)
             && let Some(looks) = looks(&root, Path::new(clean_url(args.id)), args.code)
-            && let (Ok(mut found), Ok(mut by_name), Ok(mut builds)) =
-                (self.found.lock(), self.by_name.lock(), self.builds.lock())
+            && let (Ok(mut found), Ok(mut by_name), Ok(mut builds), Ok(mut manifests)) = (
+                self.found.lock(),
+                self.by_name.lock(),
+                self.builds.lock(),
+                self.manifests.lock(),
+            )
         {
             let id = || args.id.to_string();
             found.extend(looks.own_file.map(|file| (id(), file)));
             by_name.extend(looks.by_name.then(id));
             builds.extend(builds_a_path(args.code).then(id));
+            manifests.extend(looks.manifest.then(id));
         }
         Ok(None)
     }
@@ -180,7 +197,7 @@ fn may_apply(code: &str) -> bool {
     computes_a_name(code, &["require("])
         || hands_on_require(code)
         || (code.contains("./") && (code.contains(".resolve(") || code.contains("createRequire")))
-        || ["__dirname", "__filename", "import.meta"]
+        || ["__dirname", "__filename", "import.meta", "package.json"]
             .iter()
             .any(|own| code.contains(own))
 }
@@ -192,6 +209,8 @@ struct Looks {
     own_file: Option<String>,
     /// Something whose name can be anything.
     by_name: bool,
+    /// A `package.json`, and not by a path from where the module is.
+    manifest: bool,
 }
 
 fn looks(package: &Path, module: &Path, source: &str) -> Option<Looks> {
@@ -218,6 +237,7 @@ fn looks(package: &Path, module: &Path, source: &str) -> Option<Looks> {
         module,
         package,
         trying: 0,
+        placed: 0,
         looks: Looks::default(),
     };
     calls.visit_program(&parsed.program);
@@ -231,6 +251,8 @@ struct Calls<'p, 'm, 's> {
     package: &'p Path,
     /// How many `try` blocks the walk is in.
     trying: usize,
+    /// How many paths from where the module is the walk is in.
+    placed: usize,
     looks: Looks,
 }
 
@@ -344,12 +366,18 @@ impl Calls<'_, '_, '_> {
 
 impl<'a> Visit<'a> for Calls<'_, '_, '_> {
     fn visit_expression(&mut self, it: &Expression<'a>) {
+        let mut placed = false;
         if !matches!(it, Expression::Identifier(_)) {
             for known in self.names.of(it).iter().filter(|known| known.is_placed()) {
                 self.look(known, false);
+                placed = true;
             }
         }
+        self.looks.manifest |=
+            self.placed == 0 && static_specifier(it).is_some_and(|text| text == "package.json");
+        self.placed += usize::from(placed);
         walk::walk_expression(self, it);
+        self.placed -= usize::from(placed);
     }
 
     fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
@@ -390,6 +418,20 @@ mod tests {
         ));
         assert!(!holds("import driver from 'driver'; driver()"));
         assert!(!holds("// needs 'driver'"));
+    }
+
+    #[test]
+    fn a_manifest_is_the_packages_own_when_the_path_starts_from_the_module() {
+        let package = Path::new("/packages/dep");
+        for (source, seeks) in [
+            ("findUp('package.json', { cwd })", true),
+            ("for (;;) read(path.join(dir, 'package.json'))", true),
+            ("read(path.join(__dirname, '..', 'package.json'))", false),
+            ("require('../package.json')", false),
+        ] {
+            let looks = looks(package, &package.join("lib/index.js"), source).unwrap();
+            assert_eq!(looks.manifest, seeks, "{source}");
+        }
     }
 
     #[test]

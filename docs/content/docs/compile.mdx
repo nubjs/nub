@@ -430,6 +430,19 @@ $ nub compile src/index.ts --include assets  # `assets` is a sibling of
 
 Relative distances survive that either way, which is the point of rooting it there.
 
+## Your `package.json`
+
+Some packages look for your program's `package.json`. `meow` prints your `version` for `--version`, and `conf` names its folder after your `name`.
+
+A program that unpacks files has one with your `name`, `version` and `description`. A program that unpacks nothing has none, and the build names the package that looks for it:
+
+```
+note: read-pkg-up looks for the program's package.json when it runs.
+  That file isn't in the program. To add it: --include package.json
+```
+
+`--include package.json` ships the whole file. So does your own code when it reads the file by a path from its folder.
+
 ## CommonJS dependencies keep `__dirname`
 
 The output is an ES module, but a CommonJS dependency bundled into it still has `__dirname` and `__filename`. Your own code gets the mirrored directory described above. A dependency does not: bundling dissolves its `node_modules` directory, so there is nothing to mirror, and both names resolve against the entry's directory instead.

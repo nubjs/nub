@@ -259,6 +259,8 @@ A launcher that embeds a Node stores it under `compile-node/<version>-<hash>`, k
 
 The extracted app mirrors the source tree, rooted at the deepest directory holding the entry and every file that ships with it. A bundled module under that root that reads `__dirname`, `import.meta.dirname` or `import.meta.url` gets the place it had in the source, whenever the payload carries a file beside the chunks: an `--include`, a file the program names, an imported asset, or an unbundled package. A directory that holds only code is named in the manifest and created empty, because a path like `__dirname + "/../data"` resolves only through a directory that exists. A payload with no such file gives every module the entry's directory instead, which lets it run without being extracted. A dependency bundled into the entry's own chunk always gets the entry's directory.
 
+An extracted app has a `package.json` at its root with the program's `name`, `version` and `description`, for a package that climbs from the program's folder to find it. The other fields can name private packages and paths, and whoever runs the program can read the file. An `--include`d `package.json` takes its place, and so does one that the program names by a path from its own folder. A program that unpacks nothing has no such file, so the build prints a note when a bundled package names a `package.json` without a path from its own folder.
+
 A single-executable artifact extracts nothing, and still writes Node's compile cache — exactly as `node app.js` does.
 
 ## Files a program names by path

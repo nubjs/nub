@@ -661,6 +661,18 @@ fn build(
     if !layout.assets.is_empty() {
         phase("embedding", &format!("{} files", layout.assets.len()));
     }
+    // An extracted program has its manifest beside it: see [`assets::Layout::manifest`].
+    if !matches!(app_delivery, AppDelivery::Extracted(_))
+        && let Some(package) = &bundled.seeks_manifest
+        && let Some((path, _)) = assets::own_manifest(entry_dir)
+    {
+        let path = pathdiff::diff_paths(&path, bundle::working_dir()).unwrap_or(path);
+        note(&format!(
+            "note: {package} looks for the program's package.json when it runs.\n\
+             \x20\x20That file isn't in the program. To add it: --include {}",
+            bundle::slash_path(&path)
+        ));
+    }
 
     // What did NOT get sealed into the bundle, collected for the closing block.
     //
@@ -2428,35 +2440,30 @@ fn load_version_info(
 /// entry's directory — the same boundary Node itself resolves against.
 fn nearest_package_metadata(entry_dir: &Path) -> std::collections::BTreeMap<String, String> {
     let mut out = std::collections::BTreeMap::new();
-    let mut dir = Some(entry_dir);
-    while let Some(current) = dir {
-        let manifest = current.join("package.json");
-        if let Ok(json) = nub_core::package_json::load::<serde_json::Value>(&manifest) {
-            let field = |name: &str| {
-                json.get(name)
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-            };
-            let mut set = |key: &str, value: Option<String>| {
-                if let Some(value) = value {
-                    out.insert(key.to_string(), value);
-                }
-            };
-            set("ProductName", field("name"));
-            set("InternalName", field("name"));
-            set(
-                "FileDescription",
-                field("description").or_else(|| field("name")),
-            );
-            set("FileVersion", field("version"));
-            set("ProductVersion", field("version"));
-            set("CompanyName", package_author(&json));
-            return out;
+    let Some((_, json)) = assets::own_manifest(entry_dir) else {
+        return out;
+    };
+    let field = |name: &str| {
+        json.get(name)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let mut set = |key: &str, value: Option<String>| {
+        if let Some(value) = value {
+            out.insert(key.to_string(), value);
         }
-        dir = current.parent();
-    }
+    };
+    set("ProductName", field("name"));
+    set("InternalName", field("name"));
+    set(
+        "FileDescription",
+        field("description").or_else(|| field("name")),
+    );
+    set("FileVersion", field("version"));
+    set("ProductVersion", field("version"));
+    set("CompanyName", package_author(&json));
     out
 }
 
@@ -2936,7 +2943,7 @@ fn assemble_app(
     {
         files.push(AppFile::plain(
             "package.json".to_string(),
-            b"{\"private\":true}\n".to_vec(),
+            layout.manifest.clone(),
         ));
         origins.push(Origin::Generated);
     }
@@ -6543,6 +6550,7 @@ mod tests {
             root_support_files: Vec::new(),
             bootstrap_optional: false,
             dynamic_import_sites: 0,
+            seeks_manifest: None,
             native_addons: Vec::new(),
             external_imports: Vec::new(),
             shipped_sources: Vec::new(),
@@ -6559,6 +6567,7 @@ mod tests {
                 source,
                 rel: "a\\..\\..\\escaped".into(),
             }],
+            manifest: b"{\"private\":true}\n".to_vec(),
         };
 
         let win = TargetPlatform::parse("win32-x64").unwrap();
@@ -6623,6 +6632,7 @@ mod tests {
             root_support_files: Vec::new(),
             bootstrap_optional: false,
             dynamic_import_sites: 0,
+            seeks_manifest: None,
             native_addons: Vec::new(),
             external_imports: Vec::new(),
             shipped_sources: Vec::new(),
@@ -6639,6 +6649,7 @@ mod tests {
                 source,
                 rel: "package.json".into(),
             }],
+            manifest: b"{\"private\":true}\n".to_vec(),
         };
 
         let files = assemble_app(&bundled, &layout, &[], &target)
@@ -6680,6 +6691,7 @@ mod tests {
             }],
             bootstrap_optional: false,
             dynamic_import_sites: 0,
+            seeks_manifest: None,
             native_addons: Vec::new(),
             external_imports: Vec::new(),
             shipped_sources: Vec::new(),
@@ -6695,6 +6707,7 @@ mod tests {
                 anchor: PathBuf::new(),
                 entry_prefix: "src/app".into(),
                 assets: Vec::new(),
+                manifest: b"{\"private\":true}\n".to_vec(),
             },
             &[],
             &target,
@@ -6754,6 +6767,7 @@ mod tests {
             }],
             bootstrap_optional: false,
             dynamic_import_sites: 0,
+            seeks_manifest: None,
             native_addons: Vec::new(),
             external_imports: Vec::new(),
             shipped_sources: Vec::new(),
@@ -6770,6 +6784,7 @@ mod tests {
                 anchor: PathBuf::new(),
                 entry_prefix: String::new(),
                 assets: Vec::new(),
+                manifest: b"{\"private\":true}\n".to_vec(),
             },
             &[],
             &target,
@@ -6800,6 +6815,7 @@ mod tests {
             root_support_files: Vec::new(),
             bootstrap_optional: false,
             dynamic_import_sites: 0,
+            seeks_manifest: None,
             native_addons: Vec::new(),
             external_imports: Vec::new(),
             shipped_sources: Vec::new(),
@@ -6819,6 +6835,7 @@ mod tests {
                 anchor: PathBuf::new(),
                 entry_prefix: String::new(),
                 assets: Vec::new(),
+                manifest: b"{\"private\":true}\n".to_vec(),
             },
             &wrappers,
             &target,
@@ -6853,6 +6870,7 @@ mod tests {
                 root_support_files: Vec::new(),
                 bootstrap_optional: false,
                 dynamic_import_sites: 0,
+                seeks_manifest: None,
                 native_addons: Vec::new(),
                 external_imports: Vec::new(),
                 shipped_sources: Vec::new(),
@@ -6869,6 +6887,7 @@ mod tests {
                     source,
                     rel: rel.to_string(),
                 }],
+                manifest: b"{\"private\":true}\n".to_vec(),
             },
         )
     }

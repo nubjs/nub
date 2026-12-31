@@ -237,6 +237,8 @@ pub struct BundleResult {
     /// empties still counts. The over-approximation can only ship a hook nothing
     /// uses; it can never omit one something needs.
     pub dynamic_import_sites: usize,
+    /// A package that looks for the program's `package.json` when it runs.
+    pub seeks_manifest: Option<String>,
     /// Owning package identities plus `.node` names, for the compile summary.
     pub native_addons: Vec<String>,
     /// The anchor-relative directory of each module whose text was pointed at its
@@ -1252,6 +1254,9 @@ fn bundle_once(
         bootstrap_optional: prelude.bootstrap_optional(),
         native_files,
         dynamic_import_sites,
+        seeks_manifest: native_plugin
+            .as_ref()
+            .and_then(|plugin| plugin.own_files.seeks_a_manifest(&emitted)),
         native_addons,
         module_dirs,
         external_imports,
@@ -3200,7 +3205,7 @@ pub(super) fn canonicalize_for_bundler(path: &Path) -> PathBuf {
 
 /// The folder that nub was started in, as the module ids of the files below it spell it.
 /// Windows can hand over a short name for it, `C:\Users\RUNNER~1`, or `c:` for `C:`.
-fn working_dir() -> PathBuf {
+pub(super) fn working_dir() -> PathBuf {
     canonicalize_for_bundler(&std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
 }
 

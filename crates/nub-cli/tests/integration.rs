@@ -3537,6 +3537,67 @@ fn a_module_beside_the_entrys_folder_finds_its_files_and_its_packages() {
     assert_compiled_prints_what_node_prints("beside", &files, "src/app.mjs", &[], "hello text");
 }
 
+/// A package climbs from the program's folder to its `package.json`. The program carries one
+/// when it unpacks files, and says how to add it when it unpacks none.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compiled_programs_package_json_is_found_by_a_package() {
+    let files = [
+        (
+            "package.json",
+            r#"{"name":"tool","version":"4.5.6","private":true}"#,
+        ),
+        ("src/table.txt", "table\n"),
+        (
+            "src/app.cjs",
+            "const { name, version } = require('closest')(__dirname);\nconsole.log(name, version);\n",
+        ),
+        (
+            "node_modules/closest/package.json",
+            r#"{"name":"closest","version":"1.0.0"}"#,
+        ),
+        (
+            "node_modules/closest/index.js",
+            "const { dirname, join } = require('path');\n\
+             module.exports = (dir) => {\n  \
+               const file = join(dir, 'package.json');\n  \
+               const found = require('fs').existsSync(file);\n  \
+               return found ? JSON.parse(require('fs').readFileSync(file)) : module.exports(dirname(dir));\n\
+             };\n",
+        ),
+    ];
+    let note = "note: closest looks for the program's package.json when it runs.";
+    let flags = ["--include", "src/table.txt"];
+    let said = assert_compiled_prints_what_node_prints(
+        "climbs",
+        &files,
+        "src/app.cjs",
+        &flags,
+        "tool 4.5.6",
+    );
+    assert!(!said.contains(note), "{said}");
+
+    let work = unique_test_cache();
+    for (path, text) in files {
+        let path = work.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    let output = compile_smol_artifact(
+        &compile_test_runtime(),
+        &work,
+        &work.join("cache"),
+        Path::new("src/app.cjs"),
+        &work.join("artifact"),
+    );
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        said.contains(note) && said.contains("To add it: --include package.json\n"),
+        "{said}"
+    );
+    let _ = std::fs::remove_dir_all(&work);
+}
+
 /// `parts` and `src/load.cjs` each lead to a file that can't be bundled, so the bundle is made
 /// three times, and a failure after the last is no reason to speak. `words` looks for a file of
 /// its own too, but ships with it.

@@ -520,7 +520,7 @@ pub struct NativeAddons {
     hoisted: Mutex<BTreeSet<PathBuf>>,
     /// What the bundled modules look for in their own packages when they run. One for the
     /// bundle and for those [`super::closure`] makes.
-    own_files: Arc<OwnFiles>,
+    pub(super) own_files: Arc<OwnFiles>,
     /// Every external this bundle kept: the specifier, who named it, and the install
     /// that importer resolves.
     external_edges: Mutex<BTreeSet<(String, String, PathBuf)>>,
