@@ -7,21 +7,30 @@
 //! `module` is the way out for a package whose `main` a bundle can't hold. A UMD file
 //! passes `require` to a function, and a `require("./part")` through that parameter is a
 //! plain call: nothing says which file it means until it runs.
+//!
+//! The file it takes also decides what `import d from "./file.cjs"` gives. Node says
+//! `module.exports`, whatever the package calls itself. A bundler says `exports.default`
+//! when the file marks itself as compiled from an ES module, unless the importing file's
+//! package says `"type": "module"`. Node needs no `type` for a file that is written as an
+//! ES module, so [`MainFile::type_for_imports`] says which files get Node's answer.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use rolldown::plugin::{
-    HookResolveIdArgs, HookResolveIdReturn, HookUsage, Plugin, PluginContext,
+    HookResolveIdArgs, HookResolveIdOutput, HookResolveIdReturn, HookUsage, Plugin, PluginContext,
     PluginContextResolveOptions,
 };
-use rolldown_common::ImportKind;
+use rolldown_common::{ImportKind, ModuleDefFormat, ResolvedId};
 use rolldown_utils::url::clean_url;
 
 use super::absent::package_of;
-use super::bundle::{answer_with, canonicalize_for_bundler, requires_through_a_parameter};
+use super::bundle::{
+    answer_from, answer_with, canonicalize_for_bundler, compiles_to_commonjs,
+    requires_through_a_parameter,
+};
 use super::native::resolve_package_root;
 
 /// What the bundler's own resolver reads. [`MainFile`] holds the rest of the rule, so a
@@ -30,11 +39,33 @@ pub fn fields() -> Option<Vec<String>> {
     Some(vec!["main".to_string()])
 }
 
+type Answers = Mutex<HashMap<String, bool>>;
+
+/// What `ask` says of `file`, which is read for it the first time only.
+fn once(answers: &Answers, file: &str, ask: impl FnOnce() -> bool) -> bool {
+    if let Some(known) = answers.lock().ok().and_then(|all| all.get(file).copied()) {
+        return known;
+    }
+    let answer = ask();
+    if let Ok(mut all) = answers.lock() {
+        all.insert(file.to_string(), answer);
+    }
+    answer
+}
+
 #[derive(Debug, Default)]
 pub struct MainFile {
+    /// `--tsconfig`.
+    tsconfig: Option<PathBuf>,
     manifests: Mutex<HashMap<PathBuf, Option<Manifest>>>,
     /// Per file a `main` led to, whether a bundle can't hold it.
-    unbundlable: Mutex<HashMap<String, bool>>,
+    unbundlable: Answers,
+    /// Per TypeScript file, whether it is compiled to CommonJS.
+    commonjs: Answers,
+    /// The packages taken from their `module` file. Node never loads one, so it is written
+    /// for what a bundler makes of its imports.
+    from_module: Mutex<BTreeSet<PathBuf>>,
+    typed: OnceLock<Option<tempfile::TempDir>>,
 }
 
 #[derive(Debug, Clone)]
@@ -44,6 +75,13 @@ struct Manifest {
 }
 
 impl MainFile {
+    pub fn new(tsconfig: Option<PathBuf>) -> Self {
+        Self {
+            tsconfig,
+            ..Self::default()
+        }
+    }
+
     fn manifest(&self, dir: &Path) -> Option<Manifest> {
         let mut known = self.manifests.lock().ok()?;
         if let Some(found) = known.get(dir) {
@@ -79,16 +117,74 @@ impl MainFile {
     }
 
     fn is_unbundlable(&self, file: &str) -> bool {
-        let known = |known: &HashMap<String, bool>| known.get(file).copied();
-        if let Some(answer) = self.unbundlable.lock().ok().and_then(|all| known(&all)) {
-            return answer;
+        once(&self.unbundlable, file, || {
+            std::fs::read_to_string(clean_url(file))
+                .is_ok_and(|source| requires_through_a_parameter(file, &source))
+        })
+    }
+
+    /// The `"type"` the bundler has to read for a file's imports of CommonJS to give what
+    /// they give when the file isn't compiled. `None` where the package's own is right.
+    ///
+    /// In a package that names none, Node goes by how the file is written. TypeScript that
+    /// is compiled to CommonJS has `require` calls for imports, and its compiler's rule for
+    /// them is the one the bundler has without a type, whatever the package says.
+    fn type_for_imports(&self, found: &ResolvedId) -> Option<&'static str> {
+        let path = Path::new(found.id.as_str());
+        let script = path
+            .extension()
+            .is_some_and(|ext| ["js", "jsx", "ts", "tsx"].iter().any(|one| ext == *one));
+        let from_module = |all: &BTreeSet<PathBuf>| all.iter().any(|dir| path.starts_with(dir));
+        if !script
+            || self
+                .from_module
+                .lock()
+                .map_or(true, |all| from_module(&all))
+        {
+            return None;
         }
-        let answer = std::fs::read_to_string(clean_url(file))
-            .is_ok_and(|source| requires_through_a_parameter(file, &source));
-        if let Ok(mut all) = self.unbundlable.lock() {
-            all.insert(file.to_string(), answer);
+        let commonjs = once(&self.commonjs, &found.id, || {
+            compiles_to_commonjs(&found.id, self.tsconfig.as_deref())
+        });
+        match found.module_def_format {
+            ModuleDefFormat::Unknown if !commonjs => Some("module"),
+            ModuleDefFormat::CjsPackageJson if commonjs => Some("none"),
+            _ => None,
         }
-        answer
+    }
+
+    /// `found` as the plugin's answer. `None` where an answer can't hold all of it, and the
+    /// bundler has to look it up again: a built-in, and a file with a query.
+    ///
+    /// The bundler reads the type from the manifest a file comes with, so the file gets
+    /// another one where that isn't right. A `"module"` has the same meaning for a CommonJS
+    /// file, whose only imports are the `import()` calls Node treats alike everywhere.
+    fn answer(&self, found: ResolvedId) -> Option<HookResolveIdOutput> {
+        if found.external.is_external()
+            || !Path::new(found.id.as_str()).is_absolute()
+            || clean_url(&found.id).len() != found.id.len()
+        {
+            return None;
+        }
+        let manifest = self
+            .type_for_imports(&found)
+            .and_then(|named| self.typed_manifest(named));
+        Some(match manifest {
+            Some(manifest) => answer_from(found, &manifest),
+            None => answer_with(found),
+        })
+    }
+
+    fn typed_manifest(&self, named: &str) -> Option<PathBuf> {
+        let dir = self.typed.get_or_init(|| {
+            let dir = tempfile::tempdir().ok()?;
+            for named in ["module", "none"] {
+                let manifest = format!(r#"{{"type":"{named}"}}"#);
+                std::fs::write(dir.path().join(named), manifest).ok()?;
+            }
+            Some(dir)
+        });
+        Some(dir.as_ref()?.path().join(named))
     }
 }
 
@@ -112,12 +208,6 @@ impl Plugin for MainFile {
         ) {
             return Ok(None);
         }
-        let Some((dir, module)) = args
-            .importer
-            .and_then(|importer| self.module_file(args.specifier, importer))
-        else {
-            return Ok(None);
-        };
         let resolve = async |specifier: &str| {
             let options = PluginContextResolveOptions {
                 import_kind: args.kind,
@@ -125,16 +215,28 @@ impl Plugin for MainFile {
             };
             ctx.resolve(specifier, args.importer, Some(options)).await
         };
+        let mut found = resolve(args.specifier).await?;
         // An alias or a tsconfig path can lead out of the package, and then this isn't the
         // one being loaded.
-        if let Ok(main) = resolve(args.specifier).await?
-            && (main.external.is_external()
-                || !Path::new(main.id.as_str()).starts_with(&dir)
-                || !self.is_unbundlable(&main.id))
-        {
-            return Ok(None);
+        let module = args
+            .importer
+            .and_then(|importer| self.module_file(args.specifier, importer))
+            .filter(|(dir, _)| {
+                found.as_ref().map_or(true, |main| {
+                    !main.external.is_external()
+                        && Path::new(main.id.as_str()).starts_with(dir)
+                        && self.is_unbundlable(&main.id)
+                })
+            });
+        if let Some((dir, module)) = module {
+            if let Ok(mut all) = self.from_module.lock() {
+                all.insert(dir);
+            }
+            found = resolve(&module.to_string_lossy()).await?;
         }
-        let module = resolve(&module.to_string_lossy()).await?;
-        Ok(module.ok().map(answer_with))
+        let Ok(found) = found else {
+            return Ok(None);
+        };
+        Ok(self.answer(found))
     }
 }

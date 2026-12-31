@@ -811,7 +811,7 @@ fn bundle_once(
     }
     // Behind every other resolver, so these are asked only about what none of them claimed.
     plugins.extend([
-        Arc::new(main_file::MainFile::default()) as SharedPluginable,
+        Arc::new(main_file::MainFile::new(opts.tsconfig.clone())) as SharedPluginable,
         Arc::clone(&absent_plugin) as SharedPluginable,
     ]);
     if cfg!(windows) {
@@ -4232,9 +4232,14 @@ pub(super) fn loads_as_commonjs(
 /// `"type": "module"` package. It holds nothing CommonJS can't express. `require`,
 /// `module`, `__filename` and `__dirname` are its own whatever statements it is written in.
 fn emits_commonjs(path: &str, program: &Program<'_>, tsconfig: Option<&Path>) -> bool {
+    asks_for_commonjs(path, tsconfig) && !evaluates_as_esm(program)
+}
+
+/// The part of [`emits_commonjs`] that the file's own text has no say in.
+fn asks_for_commonjs(path: &str, tsconfig: Option<&Path>) -> bool {
     let file = Path::new(clean_url(path));
     if file.extension().is_some_and(|ext| ext == "cts") {
-        return !evaluates_as_esm(program);
+        return true;
     }
     let (Some("ts" | "tsx"), Some(dir)) = (
         file.extension().and_then(|ext| ext.to_str()),
@@ -4247,7 +4252,21 @@ fn emits_commonjs(path: &str, program: &Program<'_>, tsconfig: Option<&Path>) ->
         .and_then(|options| options.module)
         .is_some_and(|module| module.eq_ignore_ascii_case("commonjs"))
         && package_type(path) != PackageType::Module
-        && !evaluates_as_esm(program)
+}
+
+/// [`emits_commonjs`] for a file that isn't at hand.
+pub(super) fn compiles_to_commonjs(path: &str, tsconfig: Option<&Path>) -> bool {
+    let path = clean_url(path);
+    if !asks_for_commonjs(path, tsconfig) {
+        return false;
+    }
+    let Ok(source) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let allocator = oxc_allocator::Allocator::default();
+    let source_type = SourceType::from_path(path).unwrap_or_else(|_| SourceType::ts());
+    let parsed = oxc_parser::Parser::new(&allocator, &source, source_type).parse();
+    !evaluates_as_esm(&parsed.program)
 }
 
 /// `found` as the answer of a plugin that looked it up.
@@ -10865,6 +10884,99 @@ mod tests {
             std::fs::write(&entry, source).unwrap();
             assert_eq!(run_bundled(&entry, &dir.join("out"), &opts()), printed);
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `marked` is used for nothing, and says what may be left out for that. `parts` is
+    /// taken from its `module` file, which Node never loads.
+    #[test]
+    fn a_script_whose_package_names_no_type_imports_commonjs_as_node_does() {
+        let dir = fixture_dir("typeless-imports");
+        let files = [
+            ("package.json", "{}"),
+            (
+                "main.js",
+                "import d from 'compiled';\nimport 'marked';\nimport 'marked/loud.js';\n\
+                 import { kind } from 'parts';\nimport './typed.ts';\n\
+                 import './commonjs/typed.ts';\n\
+                 import './commonjs/later/later.ts';\nimport './later.js';\n\
+                 console.log('import', typeof d, d.default(), kind);\n",
+            ),
+            (
+                "later.js",
+                "import('compiled').then(({ default: d }) => \
+                 console.log('import()', typeof d, d.default()));\n",
+            ),
+            (
+                "typed.ts",
+                "import d from 'compiled';\nconst kind: string = typeof d;\n\
+                 console.log('.ts', kind);\n",
+            ),
+            (
+                "commonjs/tsconfig.json",
+                r#"{"compilerOptions":{"module":"commonjs"}}"#,
+            ),
+            (
+                "commonjs/typed.ts",
+                "import d from 'compiled';\nconst kind: string = typeof d;\n\
+                 console.log('.ts compiled to CommonJS', kind);\n",
+            ),
+            ("commonjs/later/package.json", r#"{"type":"commonjs"}"#),
+            (
+                "commonjs/later/later.ts",
+                "import('compiled').then(({ default: d }: any) => \
+                 console.log('import() compiled to CommonJS', typeof d, d()));\n",
+            ),
+            (
+                "node_modules/compiled/package.json",
+                r#"{"name":"compiled"}"#,
+            ),
+            (
+                "node_modules/compiled/index.js",
+                "Object.defineProperty(exports, '__esModule', { value: true });\n\
+                 exports.default = () => 'called';\n",
+            ),
+            (
+                "node_modules/marked/package.json",
+                r#"{"name":"marked","sideEffects":["loud.js"]}"#,
+            ),
+            (
+                "node_modules/marked/index.js",
+                "console.log('left out');\nexport {};\n",
+            ),
+            (
+                "node_modules/marked/loud.js",
+                "console.log('kept');\nexport {};\n",
+            ),
+            (
+                "node_modules/parts/package.json",
+                r#"{"name":"parts","main":"main.js","module":"module.js"}"#,
+            ),
+            (
+                "node_modules/parts/main.js",
+                "(function (factory) { factory(require, exports); })(\
+                 function (require, exports) { exports.kind = require('./kind').kind; });\n",
+            ),
+            (
+                "node_modules/parts/kind.js",
+                "exports.kind = typeof require('compiled').default;\n",
+            ),
+            (
+                "node_modules/parts/module.js",
+                "import d from 'compiled';\nexport const kind = typeof d;\n",
+            ),
+        ];
+        for (name, body) in files {
+            let path = dir.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        }
+        assert_eq!(
+            run_bundled(&dir.join("main.js"), &dir.join("out"), &opts()),
+            "kept\n.ts object\n.ts compiled to CommonJS function\n\
+             import object called function\n\
+             import() compiled to CommonJS function called\nimport() object called\n"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
