@@ -2245,7 +2245,12 @@ fn probe_node_version(
         }
     }
     phase_with(|| format!("  PROBE EXEC: {}", path.display()));
-    let (version, direct) = probe_node_version_inner(path)?;
+    let ProbedNode {
+        version,
+        direct,
+        env_flags,
+    } = probe_node_version_inner(path)?;
+    discovery::remember_accepted_env_flags(path, &version, &env_flags);
     // A version manager's shim is one path serving whichever Node the directory
     // selects, so only a path that IS the binary that answered may be remembered.
     if let Some(stamp) = stamp.as_ref().filter(|_| direct) {
@@ -2278,23 +2283,43 @@ fn node_binary_stamp(path: &Path) -> Option<String> {
     Some(format!("{mtime}:{}", metadata.len()))
 }
 
-/// The version of the Node at `path`, and whether `path` is that Node itself rather
-/// than a shim that ran it, from `process.execPath`. A binary that cannot answer the
-/// `-e` probe still reports `--version`, counted as not itself since nothing about
-/// its identity was learned.
-fn probe_node_version_inner(path: &Path) -> Option<(NodeVersion, bool)> {
+/// What a Node said about itself.
+#[derive(Debug, PartialEq)]
+struct ProbedNode {
+    version: NodeVersion,
+    /// Whether the path that was started is that Node rather than a shim that ran it.
+    direct: bool,
+    /// The flags it accepts, asked for with the rest because `discovery::accepted_env_flags`
+    /// would start it once more for them. Empty when it didn't say.
+    env_flags: String,
+}
+
+/// Start the Node at `path` and ask it. A binary that cannot answer the `-e` probe still
+/// reports `--version`, counted as not direct since nothing about its identity was learned.
+fn probe_node_version_inner(path: &Path) -> Option<ProbedNode> {
     let mut probe = Command::new(path);
     probe
         .arg("-e")
-        .arg("process.stdout.write(process.version + \"\\n\" + process.execPath)")
+        .arg(
+            "process.stdout.write([process.version, process.execPath, \
+             ...process.allowedNodeEnvironmentFlags].join(\"\\n\"))",
+        )
         .env_remove("NODE_OPTIONS");
     hidden::apply(&mut probe);
     if let Ok(out) = probe.output()
         && out.status.success()
-        && let Some((version, exec_path)) = String::from_utf8_lossy(&out.stdout).split_once('\n')
-        && let Ok(version) = version.trim().parse()
     {
-        return Some((version, same_file(path, Path::new(exec_path.trim()))));
+        let answer = String::from_utf8_lossy(&out.stdout);
+        let mut lines = answer.splitn(3, '\n');
+        if let (Some(version), Some(exec_path)) = (lines.next(), lines.next())
+            && let Ok(version) = version.trim().parse()
+        {
+            return Some(ProbedNode {
+                version,
+                direct: same_file(path, Path::new(exec_path.trim())),
+                env_flags: lines.next().unwrap_or_default().to_string(),
+            });
+        }
     }
     let mut probe = Command::new(path);
     probe.arg("--version");
@@ -2303,10 +2328,11 @@ fn probe_node_version_inner(path: &Path) -> Option<(NodeVersion, bool)> {
     if !out.status.success() {
         return None;
     }
-    Some((
-        String::from_utf8_lossy(&out.stdout).trim().parse().ok()?,
-        false,
-    ))
+    Some(ProbedNode {
+        version: String::from_utf8_lossy(&out.stdout).trim().parse().ok()?,
+        direct: false,
+        env_flags: String::new(),
+    })
 }
 
 /// Whether two paths name one file, hard links included where the platform says.
@@ -5553,7 +5579,7 @@ mod tests {
         let node = fake_version_manager_node(
             &base,
             "24.14.0",
-            "#!/bin/sh\nprintf 'v24.14.0\\n%s' \"$0\"\n",
+            "#!/bin/sh\nprintf 'v24.14.0\\n%s\\n--one\\n--two' \"$0\"\n",
         );
         let shim = base.join("shim-node");
         nub_core::test_support::write_executable(
@@ -5561,12 +5587,13 @@ mod tests {
             &format!("#!/bin/sh\nexec '{}' \"$@\"\n", node.display()),
         );
 
-        let version = NodeVersion::new(24, 14, 0);
-        assert_eq!(
-            probe_node_version_inner(&node),
-            Some((version.clone(), true))
-        );
-        assert_eq!(probe_node_version_inner(&shim), Some((version, false)));
+        let answered = |direct| ProbedNode {
+            version: NodeVersion::new(24, 14, 0),
+            direct,
+            env_flags: "--one\n--two".to_string(),
+        };
+        assert_eq!(probe_node_version_inner(&node), Some(answered(true)));
+        assert_eq!(probe_node_version_inner(&shim), Some(answered(false)));
         let _ = fs::remove_dir_all(&base);
     }
 
