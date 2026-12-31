@@ -47,7 +47,7 @@ export var __toCommonJS = (mod, view) => {
   if (!(view = __required.get(mod))) {
     view = {};
     if (__hasOwnProp.call(mod, "default") && !__hasOwnProp.call(mod, "__esModule"))
-      __defProp(view, "__esModule", { value: true });
+      __defProp(view, "__esModule", { value: true, enumerable: true });
     __required.set(mod, view);
   }
   return __copyProps(view, mod);

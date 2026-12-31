@@ -3579,7 +3579,8 @@ fn a_compiled_program_gets_from_a_required_es_module_what_node_gives() {
             "const named = require('./named.mjs');\nconst standard = require('./standard.mjs');\n\
              module.exports = [\n  named.name, named.__esModule,\n  \
              standard.name, standard.__esModule, standard === require('./standard.mjs'),\n  \
-             require('./marked.mjs').__esModule, require('./whole.mjs'),\n];\n",
+             require('./marked.mjs').__esModule, require('./whole.mjs'),\n  \
+             Object.keys(standard).sort().join('+'),\n];\n",
         ),
         ("node_modules/dep/package.json", r#"{"name":"dep"}"#),
         (
@@ -3604,7 +3605,7 @@ fn a_compiled_program_gets_from_a_required_es_module_what_node_gives() {
             &files,
             "app.cjs",
             flags,
-            "named,undefined,named,true,true,its own,whole",
+            "named,undefined,named,true,true,its own,whole,__esModule+default+name",
         );
     }
 }
