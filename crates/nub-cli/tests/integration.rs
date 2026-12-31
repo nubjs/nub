@@ -749,11 +749,11 @@ new Worker(new URL("./worker.mjs", import.meta.url)).on("exit", () => {
     );
 
     let run = |node_options: &str| {
-        let ran = scratch::command(&artifact)
+        let mut command = scratch::command(&artifact);
+        command
             .current_dir(&started_in)
-            .env("NODE_OPTIONS", node_options)
-            .output()
-            .expect("start the program");
+            .env("NODE_OPTIONS", node_options);
+        let ran = run_compiled_artifact_command(command);
         (
             ran.status.code(),
             String::from_utf8_lossy(&ran.stdout).replace('\r', ""),
@@ -887,7 +887,7 @@ fn a_program_started_without_a_home_keeps_no_code_cache() {
             command.env(name, &temporary);
         }
         command.envs(cache.map(|cache| ("XDG_CACHE_HOME", cache)));
-        let ran = command.output().expect("start the program");
+        let ran = run_compiled_artifact_command(command);
         String::from_utf8_lossy(&ran.stdout).trim().to_string()
     };
     assert_eq!(run(None), "cache: undefined");
