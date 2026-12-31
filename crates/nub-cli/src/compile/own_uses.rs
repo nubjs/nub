@@ -23,6 +23,7 @@ use rustc_hash::FxHashMap;
 
 use super::bundle::{loads_as_commonjs, static_specifier};
 use super::own_path::{Known, NITRO_META, Named, Names};
+use super::own_programs::programs;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum How {
@@ -107,8 +108,10 @@ pub fn uses(module: &Path, source: &str, tsconfig: Option<&Path>) -> Vec<Use> {
     }
     let semantic = SemanticBuilder::new().build(&parsed.program).semantic;
     let commonjs = loads_as_commonjs(module, &parsed.program, tsconfig);
+    let bundled = programs(module, source, tsconfig).started;
     let mut scan = Scan {
         names: Names::read(&parsed.program, module, semantic.scoping(), commonjs, true),
+        bundled: bundled.into_iter().map(|it| it.at.0).collect(),
         databases: BTreeSet::new(),
         inside: false,
         takes: Takes::Reads,
@@ -133,6 +136,8 @@ enum Takes {
 
 struct Scan<'m, 's> {
     names: Names<'m, 's>,
+    /// Where the path of a script starts that is bundled, which leaves no path to it.
+    bundled: BTreeSet<usize>,
     /// What the module calls the packages in [`SQLITE`].
     databases: BTreeSet<String>,
     /// The walk is in a path that is already counted, or is the value of a variable.
@@ -261,6 +266,9 @@ impl<'a> Scan<'_, '_> {
             return self.taking(Takes::Reads, |scan| scan.call(name, object, arguments));
         }
         for (at, argument) in arguments.iter().enumerate() {
+            if self.bundled.contains(&(argument.span().start as usize)) {
+                continue;
+            }
             let how = name.and_then(|name| match at {
                 0 if WRITES.contains(&name) => Some(How::Written),
                 1 if WRITES_TO.contains(&name) => Some(How::Written),
