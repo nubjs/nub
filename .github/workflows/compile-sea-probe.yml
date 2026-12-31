@@ -19,7 +19,6 @@ on:
     paths-ignore:
       - 'wiki/**'
       - 'site/**'
-      - 'docs/**'
       - '**/*.md'
   workflow_dispatch:
 

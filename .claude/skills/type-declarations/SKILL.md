@@ -126,7 +126,7 @@ Before every release, set `PREV=$(git describe --tags --abbrev=0)` and inspect `
 ```bash
 git diff --name-only "$PREV"..HEAD -- \
   runtime/ crates/nub-core/src/node/feature_matrix.rs npm/nub-types/ \
-  wiki/runtime/ docs/content/docs/
+  wiki/runtime/ site/content/docs/
 ```
 
 For every added or changed API, record one conclusion while working:

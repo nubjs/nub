@@ -53,7 +53,7 @@
 
      ```console wide
 
-   Shiki and fumadocs ignore the token, so the block renders unchanged and
+   The site ignores the token, so the block renders unchanged and
    scrolls. It is ONLY for verbatim output that is not ours to rewrap — never
    for an authored example that could simply be shorter. The run prints how
    many blocks use it, so the count stays visible instead of drifting.
@@ -124,7 +124,6 @@ function renderedColumns(line, lang) {
 }
 
 const files = [
-  ...globSync('docs/content/**/*.{md,mdx}', { cwd: repoRoot }),
   ...globSync('site/content/**/*.{md,mdx}', { cwd: repoRoot }),
 ].sort();
 

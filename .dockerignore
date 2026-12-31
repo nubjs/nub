@@ -6,7 +6,7 @@ node_modules/
 .git/
 .vercel/
 site/node_modules/
-site/.next/
+site/build/
 **/*.log
 
 # Generic production-bundle exclusions, maintained by `untracked`
@@ -918,7 +918,7 @@ yarn.lock
 !.cargo
 !.npmrc
 !crates/nub-native/.cargo
-!docs/content/docs
+!site/content/docs
 !tests/docker-smoke
 !tests/lib
 !tests/reference-answers

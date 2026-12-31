@@ -26,7 +26,7 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 
-const OUT = new URL('../site/src/data/package-extensions.json', import.meta.url);
+const OUT = new URL('../site/data/package-extensions.json', import.meta.url);
 const API = 'https://api.npmjs.org/downloads/point';
 const args = process.argv.slice(2);
 // Reshaping a row costs ~365 registry requests otherwise. `--reuse-downloads`

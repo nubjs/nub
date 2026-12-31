@@ -47,7 +47,7 @@
       ".cargo",
       "crates/nub-native/.cargo",
       "vendor/aube/.cargo",
-      "docs/content/docs",
+      "site/content/docs",
       "tests/docker-smoke",
       "tests/lib",
       "tests/reference-answers"

@@ -14,8 +14,8 @@
 //
 // writeChart() emits the light/dark/opaque triple the site expects. See SKILL.md.
 //
-// Every color is a token from site/src/app/global.css: the page and text pair from the
-// fumadocs `--color-fd-*` set, the accents from the `--color-ember/acid/sky/orchid/pink`
+// Every color is a token from site/app/global.css: the page and text pair from the
+// `--color-dk-*` set, the accents from the `--color-ember/acid/sky/orchid/pink`
 // quintet (light mode carries the darkened AA variants, dark mode the bright ones). Do not
 // add a color that is not in that file.
 
