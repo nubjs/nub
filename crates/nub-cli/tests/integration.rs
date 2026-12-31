@@ -4687,7 +4687,7 @@ fn a_compiled_program_has_the_settings_of_nub_jsonc() {
   "jsxFragmentFactory": "all",
   "decorators": "legacy",
   "emitDecoratorMetadata": true,
-  "loader": { ".rules": "yaml", ".json": "text" }, // not the JSON of a package
+  "loader": { ".rules": "yaml", ".json": "text", ".tpl.js": "text" }, // not a package's files
   "nodeOptions": ["--no-deprecation"],
   "v8Flags": ["--expose-gc"],
 }"#,
@@ -4706,9 +4706,13 @@ fn a_compiled_program_has_the_settings_of_nub_jsonc() {
         ),
         (
             "node_modules/told/custom.js",
-            "import it from './it.json' with { type: 'json' };\nexport const told = it.told;\n",
+            "import it from './it.json' with { type: 'json' };\nimport { name } from './name.tpl.js';\nexport const told = it[name];\n",
         ),
         ("node_modules/told/it.json", r#"{"told":"custom"}"#),
+        (
+            "node_modules/told/name.tpl.js",
+            "export const name = 'told';\n",
+        ),
         (
             "node_modules/told/index.js",
             "export const told = 'default';\n",
