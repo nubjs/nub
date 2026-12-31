@@ -81,6 +81,7 @@ use super::own_programs::{Programs, Started, programs};
 use super::program_path::{ProgramPath, Role, Roles};
 use super::required_modules::RequiredModules;
 use super::scope;
+use super::star_exports::StarExports;
 use super::unbundlable::{ImportSite, Reason};
 use super::uri_checks::UriChecks;
 use super::{
@@ -867,6 +868,7 @@ fn bundle_once(
         Arc::new(ReservedNames) as SharedPluginable,
         Arc::new(RequiredModules) as SharedPluginable,
         Arc::new(UriChecks) as SharedPluginable,
+        Arc::new(StarExports) as SharedPluginable,
     ]);
     if let Some(plugin) = &native_plugin {
         plugins.push(Arc::clone(plugin) as SharedPluginable);
@@ -11602,6 +11604,48 @@ mod tests {
             "kept\n.ts object\n.ts compiled to CommonJS function\n\
              import object called function object\n\
              import() compiled to CommonJS function called\nimport() object called\n"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_commonjs_file_runs_where_only_its_names_are_passed_on() {
+        let dir = fixture_dir("passed-on");
+        for (name, body) in [
+            (
+                "main.mjs",
+                "import './all.mjs';\nimport { own } from './named.mjs';\n\
+                 import { deep } from './deep.mjs';\nconsole.log('main', own, deep);\n",
+            ),
+            ("all.mjs", "export * from './one.cjs'\n"),
+            (
+                "named.mjs",
+                "export * from './two.cjs';\nexport * from 'package';\n\
+                 export const own = 1;\n",
+            ),
+            (
+                "deep.mjs",
+                "export * from './all.mjs';\nexport * from './deeper.mjs';\n",
+            ),
+            (
+                "deeper.mjs",
+                "export * from './three.cjs';\nexport const deep = 2;\n",
+            ),
+            ("one.cjs", "console.log('one');\n"),
+            ("two.cjs", "console.log('two');\nexports.two = 2;\n"),
+            ("three.cjs", "console.log('three');\nexports.three = 3;\n"),
+            (
+                "node_modules/package/index.js",
+                "console.log('a package');\n",
+            ),
+        ] {
+            let path = dir.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        }
+        assert_eq!(
+            run_bundled(&dir.join("main.mjs"), &dir.join("out"), &opts()),
+            "one\ntwo\na package\nthree\nmain 1 2\n"
         );
         let _ = std::fs::remove_dir_all(dir);
     }

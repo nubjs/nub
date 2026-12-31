@@ -72,6 +72,7 @@ mod project;
 mod required_modules;
 mod scope;
 mod sea;
+mod star_exports;
 mod unbundlable;
 mod uri_checks;
 mod version_info;
