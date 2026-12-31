@@ -37,6 +37,8 @@ pub struct Known {
     from: Option<PathBuf>,
     /// The text after it. Between two of these is something only known when it runs.
     text: Vec<String>,
+    /// The place that a module put into a global variable, when it starts from there.
+    shared: Option<PathBuf>,
 }
 
 impl Known {
@@ -44,6 +46,7 @@ impl Known {
         Self {
             from: None,
             text: vec![text.to_string()],
+            shared: None,
         }
     }
 
@@ -51,6 +54,7 @@ impl Known {
         Self {
             from: None,
             text: vec![String::new(); 2],
+            shared: None,
         }
     }
 
@@ -72,6 +76,7 @@ impl Known {
             return next.clone();
         }
         let mut both = self.clone();
+        both.shared = both.shared.or_else(|| next.shared.clone());
         let mut more = next.text.iter();
         match (next.from.is_none(), both.text.last_mut(), more.next()) {
             (true, Some(end), Some(start)) => {
@@ -90,6 +95,11 @@ impl Known {
     /// Whether it starts from where the module is.
     pub fn is_placed(&self) -> bool {
         self.from.is_some()
+    }
+
+    /// The place of another module that it starts from, when that one is in a global.
+    pub fn shared(&self) -> Option<&Path> {
+        self.shared.as_deref()
     }
 
     fn is_whole(&self) -> bool {
@@ -157,7 +167,15 @@ impl Known {
 
     /// The folder it is in.
     fn parent(&self) -> Option<Self> {
-        Some(Self::place(self.path()?.parent()?))
+        Some(self.at(self.path()?.parent()?))
+    }
+
+    /// Another place that this one leads to.
+    fn at(&self, place: &Path) -> Self {
+        Self {
+            shared: self.shared.clone(),
+            ..Self::place(place)
+        }
     }
 
     /// The folder a `require` that `createRequire` makes for this place looks from.
@@ -173,7 +191,7 @@ impl Known {
     /// The folder that a URL's relative references start from.
     fn url_folder(&self) -> Option<Self> {
         if self.is_whole() && self.start().ends_with('/') {
-            Some(Self::place(&self.path()?))
+            Some(self.at(&self.path()?))
         } else {
             self.parent()
         }
@@ -192,6 +210,7 @@ impl Known {
         let mut beside = Self {
             from: None,
             text: decoded.collect::<Option<_>>()?,
+            shared: None,
         };
         let last = self.start().rsplit('/').next();
         if self.is_whole() && matches!(last, Some("." | "..")) {
@@ -259,13 +278,13 @@ const VALUES: usize = 8;
 /// they have in common.
 fn distinct(values: impl IntoIterator<Item = Known>) -> Vec<Known> {
     let mut each = Vec::new();
-    let mut shared: BTreeMap<Option<PathBuf>, String> = BTreeMap::new();
+    let mut shared: BTreeMap<_, String> = BTreeMap::new();
     for value in values {
         if each.len() <= VALUES && !each.contains(&value) {
             each.push(value.clone());
         }
         let start = value.start().to_string();
-        let folder = shared.entry(value.from).or_insert(start);
+        let folder = shared.entry((value.from, value.shared)).or_insert(start);
         let same = folder
             .bytes()
             .zip(value.text[0].bytes())
@@ -287,9 +306,10 @@ fn distinct(values: impl IntoIterator<Item = Known>) -> Vec<Known> {
     if each.len() <= VALUES {
         return each;
     }
-    let folders = shared.into_iter().map(|(from, folder)| Known {
+    let folders = shared.into_iter().map(|((from, shared), folder)| Known {
         from,
         text: vec![folder, String::new()],
+        shared,
     });
     folders.collect()
 }
@@ -334,11 +354,11 @@ const SAME_PATH: &[&str] = &[
     "realpathSync",
 ];
 
-/// Where Nitro, which builds Nuxt's server, keeps the `import.meta` of its entry.
-pub const NITRO_META: &str = "_importMeta_";
+/// Where Nitro 2, which builds Nuxt's server, keeps the `import.meta` of its entry.
+const NITRO_META: &str = "_importMeta_";
 
 /// What an object holds: the names that lead to a value, and what it can be.
-type Table = Vec<(Vec<String>, Vec<Known>)>;
+pub type Table = Vec<(Vec<String>, Vec<Known>)>;
 
 /// What a module doesn't say itself.
 #[derive(Clone, Copy, Default)]
@@ -348,9 +368,7 @@ pub struct Around<'l> {
     /// The bundle puts a file that `new URL("./x", import.meta.url)` names beside the
     /// chunk and points the URL there, so it is no path to that file.
     pub places_urls: bool,
-    /// The module that gives [`NITRO_META`] its value.
-    pub nitro: Option<&'l Path>,
-    /// What the modules it imports export.
+    /// What the modules of the program export, and the globals they set.
     pub links: Option<&'l Links<'l>>,
     /// A parameter holds what the module calls the function with, though another module can
     /// call it with something else.
@@ -372,6 +390,8 @@ pub struct Names<'m, 's> {
     held: FxHashMap<SymbolId, Vec<Known>>,
     /// What an object written out in full holds, by the names that lead to it.
     tables: BTreeMap<SymbolId, Table>,
+    /// The global variables that it tells where it is, as `globalThis` holds them.
+    pub globals: Table,
     /// What a function returns that takes nothing and does nothing else.
     results: BTreeMap<SymbolId, Vec<Known>>,
     /// The exports it imports, as the import names the module.
@@ -398,6 +418,7 @@ impl<'m, 's> Names<'m, 's> {
             renamed: BTreeMap::new(),
             held: FxHashMap::default(),
             tables: BTreeMap::new(),
+            globals: Table::new(),
             results: BTreeMap::new(),
             taken: BTreeSet::new(),
             seen: FxHashMap::default(),
@@ -416,6 +437,7 @@ impl<'m, 's> Names<'m, 's> {
         giving.visit_program(program);
         // A variable can be read above where it is given its value.
         for _ in 0..ROUNDS {
+            names.globals.clear();
             for it in &giving.all {
                 names.take_in(it);
             }
@@ -512,10 +534,11 @@ impl<'m, 's> Names<'m, 's> {
                 "filename" if self.is_module(&member.object) => self.own("filename"),
                 "path" if self.is_module(&member.object) => self.own("dirname"),
                 name => match member.object.get_inner_expression() {
+                    // Where the module that sets it isn't known, this one's folder is near.
                     Expression::StaticMemberExpression(meta)
                         if meta.property.name == NITRO_META =>
                     {
-                        self.location(self.around.nitro.unwrap_or(self.module), name)
+                        self.own(name)
                     }
                     _ => Vec::new(),
                 },
@@ -651,6 +674,15 @@ impl<'m, 's> Names<'m, 's> {
 
     /// What `files[id].path` or `folders.views` can be, when the object is written out.
     fn listed(&self, expr: &Expression<'_>) -> Option<Vec<Known>> {
+        let found = self.under(expr)?.into_iter();
+        let values = found.filter(|(below, _)| below.is_empty());
+        let values = distinct(values.flat_map(|(_, values)| values.iter().cloned()));
+        (!values.is_empty()).then_some(values)
+    }
+
+    /// What the object that `expr` leads to holds: what is left of the names that lead to
+    /// each value, and what it can be.
+    fn under(&self, expr: &Expression<'_>) -> Option<Vec<(&[String], &[Known])>> {
         let mut names = Vec::new();
         let mut at = expr.get_inner_expression();
         let table = loop {
@@ -666,21 +698,45 @@ impl<'m, 's> Names<'m, 's> {
                     });
                     member.object.get_inner_expression()
                 }
-                Expression::Identifier(id) => break self.tables.get(&self.symbol(id)?)?,
+                Expression::Identifier(id) => match self.symbol(id) {
+                    Some(symbol) => break self.tables.get(&symbol)?,
+                    None if self.around.commonjs && COMMONJS.contains(&id.name.as_str()) => {
+                        return None;
+                    }
+                    None => {
+                        if !is_global_object(id) {
+                            names.push(Some(id.name.as_str()));
+                        }
+                        // `globalThis[name]` can be anything.
+                        names.last().copied().flatten()?;
+                        break &self.around.links?.globals;
+                    }
+                },
                 _ => return None,
             }
         };
         names.reverse();
-        let leads = |path: &[String]| {
-            path.len() == names.len()
-                && path
-                    .iter()
-                    .zip(&names)
-                    .all(|(one, name)| name.is_none_or(|name| name == one))
-        };
-        let found = table.iter().filter(|(path, _)| leads(path));
-        let values = distinct(found.flat_map(|(_, values)| values.iter().cloned()));
-        (!values.is_empty()).then_some(values)
+        let found = table.iter().filter_map(|(path, values)| {
+            let (first, below) = path.split_at_checked(names.len())?;
+            let mut each = first.iter().zip(&names);
+            each.all(|(one, name)| name.is_none_or(|name| name == one))
+                .then_some((below, &values[..]))
+        });
+        Some(found.collect())
+    }
+
+    /// What a variable holds that is given a part of an object: `const file = files[id]`.
+    fn part(&self, expr: &Expression<'_>) -> Table {
+        let mut parts: BTreeMap<&[String], Vec<Known>> = BTreeMap::new();
+        for (below, values) in self.under(expr).into_iter().flatten() {
+            if !below.is_empty() {
+                parts.entry(below).or_default().extend_from_slice(values);
+            }
+        }
+        let parts = parts.into_iter();
+        parts
+            .map(|(below, values)| (below.to_vec(), distinct(values)))
+            .collect()
     }
 
     /// What `object` holds, for the objects in it too.
@@ -781,12 +837,22 @@ impl<'m, 's> Names<'m, 's> {
                     }
                 }
             }
-            AstKind::AssignmentExpression(it) => {
-                if let AssignmentTarget::AssignmentTargetIdentifier(id) = &it.left {
+            AstKind::AssignmentExpression(it) => match &it.left {
+                AssignmentTarget::AssignmentTargetIdentifier(id) => {
                     let added = it.operator.as_str() == "+=";
                     self.hold(self.symbol(id), &it.right, added);
                 }
-            }
+                AssignmentTarget::StaticMemberExpression(member) => {
+                    if let Expression::Identifier(id) = member.object.get_inner_expression()
+                        && matches!(it.operator.as_str(), "=" | "||=" | "??=")
+                        && is_global_object(id)
+                        && self.symbol(id).is_none()
+                    {
+                        self.share(&member.property.name, &it.right);
+                    }
+                }
+                _ => {}
+            },
             AstKind::CallExpression(it) => {
                 if let Expression::Identifier(id) = it.callee.get_inner_expression()
                     && let Some(parameters) =
@@ -826,6 +892,10 @@ impl<'m, 's> Names<'m, 's> {
                     }
                     _ => {}
                 }
+                let part = self.part(init);
+                if let Some(symbol) = id.symbol_id.get().filter(|_| !part.is_empty()) {
+                    self.tables.insert(symbol, part);
+                }
                 self.hold(id.symbol_id.get(), init, false);
             }
             (BindingPattern::ObjectPattern(taken), _) => {
@@ -838,6 +908,31 @@ impl<'m, 's> Names<'m, 's> {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Note the global variable `name` when it is told where this module is, or a folder
+    /// around it. A path to anything else ships where it is put together.
+    fn share(&mut self, name: &str, value: &Expression<'_>) {
+        let mut path = vec![name.to_string()];
+        let mut given = Table::new();
+        if let Expression::ObjectExpression(object) = value.get_inner_expression() {
+            self.list(object, &mut path, &mut given);
+        } else {
+            let part = self.part(value).into_iter();
+            given.extend(part.map(|(below, values)| ([path.clone(), below].concat(), values)));
+            given.push((path, self.of(value)));
+        }
+        for (names, values) in given {
+            let places = values.into_iter().filter_map(|value| {
+                let place = value.path().filter(|it| self.module.starts_with(it))?;
+                let shared = Some(place);
+                Some(Known { shared, ..value })
+            });
+            let values: Vec<_> = places.collect();
+            if !values.is_empty() {
+                self.globals.push((names, values));
+            }
         }
     }
 
@@ -866,6 +961,14 @@ impl<'m, 's> Names<'m, 's> {
         };
         self.seen.insert(symbol, values);
     }
+}
+
+/// What Node gives each CommonJS module, whatever a global of that name holds.
+const COMMONJS: &[&str] = &["__dirname", "__filename", "exports", "module", "require"];
+
+/// Whether `id` is what the global object is called, where no variable has that name.
+fn is_global_object(id: &IdentifierReference<'_>) -> bool {
+    matches!(id.name.as_str(), "global" | "globalThis")
 }
 
 /// How deep an expression is followed.

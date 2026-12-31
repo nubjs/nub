@@ -297,7 +297,7 @@ serve(join(import.meta.dirname, "..", "public"));               // the folder
 readFile(join(import.meta.dirname, "pages", `${name}.html`));   // pages/*.html
 ```
 
-[[crates/nub-cli/src/compile/own_uses.rs#uses]] follows the module's location through its variables to the call that uses the path, and [[crates/nub-cli/src/compile/own_links.rs#Links]] through the named exports that another of the program's modules imports by a relative path. A program that would run from memory is extracted when it ships files this way, since the files have to be on disk.
+[[crates/nub-cli/src/compile/own_uses.rs#uses]] follows the module's location through its variables to the call that uses the path, and [[crates/nub-cli/src/compile/own_links.rs#Links]] follows it from one of the program's modules to another: through a named export that is imported by a relative path, and through a global variable that holds where the module that sets it is, which is how Nitro finds the public files beside a server's entry. A program that would run from memory is extracted when it ships files this way, since the files have to be on disk.
 
 Nobody asked for these files, so [[crates/nub-cli/src/compile/own_shipment.rs#Rules]] holds back what may not belong in a program. Each case prints a note with the `--include` that ships it:
 

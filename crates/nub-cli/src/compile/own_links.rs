@@ -1,13 +1,17 @@
-//! Paths that one module of a program exports and another uses.
+//! Paths that one module of a program hands to another.
 //!
 //! ```text
 //! export const dir = dirname(fileURLToPath(import.meta.url));   // paths.js
 //! import { dir } from "./paths.js"; serve(`${dir}/client`);     // server.js
+//!
+//! globalThis.__nitro_main__ = import.meta.url;                  // index.mjs, as Nitro does
+//! readFile(resolve(dirname(fileURLToPath(__nitro_main__)), "../public/a.txt"));
 //! ```
 //!
 //! Only an export and an import by name are followed, and a relative import: every other one
 //! is a package's, or needs what the bundler knows. A path that is exported and isn't
-//! followed counts as used where it is exported.
+//! followed counts as used where it is exported. A global variable is followed when it holds
+//! the place of the module that sets it, or a folder around that one.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -20,7 +24,7 @@ use rayon::prelude::*;
 
 use super::assets::{Flags, normalize};
 use super::bundle::loads_as_commonjs;
-use super::own_path::{Around, Known, NITRO_META, Names};
+use super::own_path::{Around, Known, Names, Table};
 use super::scope;
 
 /// How many modules a path is handed on through.
@@ -36,7 +40,8 @@ pub struct Links<'m> {
     pub tsconfig: Option<&'m Path>,
     pub flags: &'m Flags,
     exports: BTreeMap<PathBuf, Exports>,
-    nitro: Option<&'m Path>,
+    /// The global variables that hold where a module is, as `globalThis` holds them.
+    pub globals: Table,
 }
 
 impl<'m> Links<'m> {
@@ -45,33 +50,49 @@ impl<'m> Links<'m> {
         tsconfig: Option<&'m Path>,
         flags: &'m Flags,
     ) -> Self {
-        let sets = format!("{NITRO_META}={{url:import.meta.url");
-        let nitro = modules.iter().find(|(_, source)| source.contains(&sets));
         let mut links = Self {
             modules,
             tsconfig,
             flags,
             exports: BTreeMap::new(),
-            nitro: nitro.map(|(module, _)| module.as_path()),
+            globals: Table::new(),
         };
         // The others only take, so there is nothing to parse them for here.
-        let giving: Vec<_> = modules.iter().filter(|it| exports_values(it.1)).collect();
-        for _ in 0..ROUNDS {
-            let read = giving.par_iter().filter(|it| links.may_have_paths(it.1));
-            let exports: BTreeMap<_, _> = read
-                .filter_map(|(module, source)| {
-                    let exports = links.exported(module, source)?;
-                    let has_path = exports.values().flatten().any(Known::is_placed);
-                    has_path.then(|| (module.to_path_buf(), exports))
-                })
-                .collect();
-            let settled = links.exports == exports;
-            links.exports = exports;
-            if settled {
-                break;
-            }
+        let gives = |it: &(&PathBuf, &String)| exports_values(it.1) || it.1.contains("global");
+        let giving: Vec<_> = modules.iter().filter(gives).collect();
+        // What goes into a global is read without knowing any: in a loop that looks for the
+        // project's folder, each round would take it for one folder higher.
+        let globals = links.settle(&giving);
+        if !globals.is_empty() {
+            links.globals = globals;
+            links.settle(&giving);
         }
         links
+    }
+
+    /// Follow the exports of the modules in `giving` to each other, and tell what those put
+    /// into global variables.
+    fn settle(&mut self, giving: &[(&PathBuf, &String)]) -> Table {
+        let mut globals = Table::new();
+        for _ in 0..ROUNDS {
+            let read = giving.par_iter().filter(|it| self.may_have_paths(it.1));
+            let given: Vec<_> = read
+                .filter_map(|(module, source)| Some((*module, self.given(module, source)?)))
+                .collect();
+            let mut exports = BTreeMap::new();
+            globals.clear();
+            for (module, (exported, set)) in given {
+                if exported.values().flatten().any(Known::is_placed) {
+                    exports.insert(module.clone(), exported);
+                }
+                globals.extend(set);
+            }
+            if self.exports == exports {
+                break;
+            }
+            self.exports = exports;
+        }
+        globals
     }
 
     /// The cheap reject: most modules know no path, and reading one parses it.
@@ -82,9 +103,11 @@ impl<'m> Links<'m> {
             "import.meta",
             "module.filename",
             "module.path",
-            NITRO_META,
         ];
-        own.iter().any(|own| source.contains(own))
+        let globals = self.globals.iter().map(|(names, _)| names[0].as_str());
+        own.into_iter()
+            .chain(globals)
+            .any(|name| source.contains(name))
             || self.exports.keys().any(|module| {
                 let stem = |path: &Path| path.file_stem()?.to_str().map(str::to_string);
                 let name = stem(module).filter(|name| name != "index");
@@ -123,13 +146,13 @@ impl<'m> Links<'m> {
         Around {
             commonjs,
             places_urls,
-            nitro: self.nitro,
             links: Some(self),
             ..Around::default()
         }
     }
 
-    fn exported(&self, module: &Path, source: &str) -> Option<Exports> {
+    /// What `module` exports, and the global variables that it tells where it is.
+    fn given(&self, module: &Path, source: &str) -> Option<(Exports, Table)> {
         let allocator = Allocator::default();
         let source_type = SourceType::from_path(module).unwrap_or_else(|_| SourceType::mjs());
         let parsed = Parser::new(&allocator, source, source_type).parse();
@@ -140,7 +163,8 @@ impl<'m> Links<'m> {
         let commonjs = loads_as_commonjs(module, &parsed.program, self.tsconfig);
         let around = self.around(commonjs, true);
         let names = Names::read(&parsed.program, module, semantic.scoping(), around);
-        Some(self.listed(module, &parsed.program, &names))
+        let exports = self.listed(module, &parsed.program, &names);
+        Some((exports, names.globals))
     }
 
     fn listed(&self, module: &Path, program: &Program<'_>, names: &Names<'_, '_>) -> Exports {
