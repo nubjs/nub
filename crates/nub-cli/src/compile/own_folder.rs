@@ -54,6 +54,8 @@ pub struct Found {
     search: Option<Search>,
     /// Those of the shipped files that the program runs.
     scripts: BTreeSet<PathBuf>,
+    /// The packages that ship as files.
+    packages: BTreeSet<String>,
     commands: Option<Commands>,
 }
 
@@ -216,6 +218,7 @@ fn look(
     }
     let shipped = found.files();
     found.held.retain(|path, _| !shipped.contains(path));
+    found.packages.clone_from(&program.shipped);
     let oclif = program.shipped.contains("@oclif/core");
     found.commands = oclif.then(|| commands(program)).flatten();
     found
@@ -391,7 +394,7 @@ impl Found {
         files.extend(flags.included.iter().cloned());
         let partial: Vec<String> = files
             .iter()
-            .filter(|file| !flags.included.contains(*file))
+            .filter(|file| !flags.included.contains(*file) && !self.scripts.contains(*file))
             .filter(|file| missing(file, &files).iter().any(|it| !it.guarded))
             .map(|file| shown(file))
             .collect();
@@ -402,25 +405,32 @@ impl Found {
                 some_of(partial)
             ));
         }
+        let mut packages = BTreeSet::new();
         let without = self.scripts.iter().filter_map(|script| {
             let mut missing = missing(script, &files);
             missing.retain(|it| match (&it.file, script.parent()) {
                 (Some(file), _) => !flags.excludes.cover(file),
-                (None, Some(folder)) => {
-                    package_of(&it.name).is_none_or(|package| !flags.ship_package(folder, package))
-                }
+                (None, Some(folder)) => package_of(&it.name).is_none_or(|package| {
+                    !self.packages.contains(package) && !flags.ship_package(folder, package)
+                }),
                 (None, None) => true,
             });
-            let guarded = missing.iter().all(|it| it.guarded);
+            let here = missing.iter().filter(|it| it.file.is_none() && it.is_there);
+            packages.extend(here.filter_map(|it| Some(package_of(&it.name)?.to_string())));
             let names: BTreeSet<_> = missing.into_iter().map(|it| it.name).collect();
-            let some = guarded && !names.is_empty();
+            let some = !names.is_empty();
             some.then(|| format!("{} ({})", shown(script), some_of(Vec::from_iter(names))))
         });
         let without: Vec<String> = without.collect();
         if !without.is_empty() {
+            let packages = packages.iter().map(|it| format!(" --unbundled {it}"));
+            let to_add = match packages.collect::<String>() {
+                flags if flags.is_empty() => flags,
+                flags => format!("\n  To add the packages:{flags}"),
+            };
             notes.push(format!(
                 "note: these scripts run as the files they are, and don't find a module they \
-                 import there: {}",
+                 import there: {}{to_add}",
                 some_of(without)
             ));
         }
@@ -852,8 +862,8 @@ mod tests {
             (
                 "fork(join(__dirname, '../jobs', name + '.js'))",
                 "2 files the program names by path, 38 B:\n  jobs/*.js  2 files, 38 B\n\
-                 note: the program can read these files but not run them, because they import \
-                 modules that are not beside them: jobs/mail.js",
+                 note: these scripts run as the files they are, and don't find a module they \
+                 import there: jobs/mail.js (./missing)",
             ),
         ] {
             assert_eq!(project.says(source, &[], &[]), listed(expected), "{source}");
@@ -904,6 +914,10 @@ mod tests {
                     "{guard} {{ require('./two'); require('dep'); require('no'); require('./no') }}"
                 ),
             ),
+            (
+                "jobs/needs.js",
+                "require('dep'); require('no'); require('there')",
+            ),
             ("jobs/two.js", "require('./steps/' + name)"),
             ("jobs/steps/one.js", "0"),
             (
@@ -925,6 +939,7 @@ mod tests {
         let source = "fork(join(__dirname, '../jobs/mail.js'))";
         let ships = |said: &str| -> Vec<String> {
             let lines = said.lines().filter_map(|line| line.strip_prefix("  "));
+            let lines = lines.filter(|line| !line.starts_with("To add"));
             let names = lines.filter_map(|line| line.split_whitespace().next());
             names.map(str::to_string).collect()
         };
@@ -941,7 +956,7 @@ mod tests {
             "{said}"
         );
         let without = "note: these scripts run as the files they are, and don't find a module \
-                       they import there: jobs/more.js (dep)";
+                       they import there: jobs/more.js (dep)\n  To add the packages: --unbundled dep";
         assert!(said.ends_with(without), "{said}");
         // Whichever way it ships.
         let said = project.says(source, &["jobs/mail.js"], &[]);
@@ -989,6 +1004,22 @@ mod tests {
                 "{source}"
             );
         }
+        // What takes it can run it.
+        for source in [
+            "new Pool({ filename: join(__dirname, '../jobs/mail.js') })",
+            "const at = join(__dirname, '../jobs/mail.js'); spawn('node', [at])",
+        ] {
+            let said = project.says(source, &[], &[]);
+            assert!(ships(&said).contains(&"text/a.txt".to_string()), "{said}");
+        }
+        let said = project.says(
+            "new Pool(join(__dirname, '../jobs/needs.js'))",
+            &["jobs/two.js"],
+            &[],
+        );
+        let without =
+            "import there: jobs/needs.js (dep, no)\n  To add the packages: --unbundled dep";
+        assert!(said.ends_with(without), "{said}");
         // Read, and not run.
         let said = project.says("readFile(join(__dirname, '../jobs/mail.js'))", &[], &[]);
         assert_eq!(ships(&said), ["jobs/mail.js"], "{said}");

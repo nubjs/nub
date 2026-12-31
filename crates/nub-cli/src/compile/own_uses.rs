@@ -21,7 +21,7 @@ use oxc_semantic::ScopeFlags;
 use oxc_span::{GetSpan, SourceType, Span};
 use rustc_hash::FxHashMap;
 
-use super::bundle::{loads_as_commonjs, static_specifier};
+use super::bundle::{is_module_extension, loads_as_commonjs, static_specifier};
 use super::own_links::Links;
 use super::own_path::{Known, Named, Names};
 use super::own_programs::programs;
@@ -89,6 +89,26 @@ const WRITES_TO: &[&str] = &[
     "renameSync",
 ];
 
+/// Calls that only read the file they are given. What else gets a script can run it: a pool of
+/// workers, or a class of the program's own.
+const READS: &[&str] = &[
+    "copy",
+    "copyFile",
+    "copyFileSync",
+    "cp",
+    "cpSync",
+    "createReadStream",
+    "lstat",
+    "lstatSync",
+    "open",
+    "openSync",
+    "readFile",
+    "readFileSync",
+    "sendFile",
+    "stat",
+    "statSync",
+];
+
 /// Calls that answer whether a file is there.
 const EXISTS: &[&str] = &["exists", "existsSync"];
 
@@ -136,6 +156,7 @@ pub fn uses(module: &Path, source: &str, links: &Links<'_>, as_written: bool) ->
         databases: BTreeSet::new(),
         inside: false,
         runs: false,
+        reads: false,
         takes: Takes::Reads,
         spared: Vec::new(),
         there: Vec::new(),
@@ -176,6 +197,7 @@ struct Scan<'m, 's> {
     /// The walk is in a path that is already counted, or is the value of a variable.
     inside: bool,
     runs: bool,
+    reads: bool,
     takes: Takes,
     /// The errors that the program goes on after here: the `code` of each, once for every
     /// `try` and `.catch()` around.
@@ -223,13 +245,14 @@ impl<'a> Scan<'_, '_> {
             };
             let made = self.made.iter().find(|(made, _)| made == path);
             let at = made.map_or(at, |(_, at)| *at);
+            let is_script = named.pattern.is_none() && is_module_extension(&named.path);
             self.uses.push(Use {
                 named,
                 computed: path.path().is_none(),
                 how,
                 at: (at.start as usize, at.end as usize),
                 exported: exported.map(str::to_string),
-                runs: self.runs,
+                runs: self.runs || is_script && !self.reads,
             });
         }
     }
@@ -354,7 +377,10 @@ impl<'a> Scan<'_, '_> {
                 self.within(argument);
             } else {
                 self.runs = at == 0 && matches!(name, Some("fork" | "Worker"));
+                let reads = at == 0 && name.is_some_and(|name| READS.contains(&name));
+                let before = std::mem::replace(&mut self.reads, reads);
                 self.visit_argument(argument);
+                self.reads = before;
                 self.runs = false;
             }
         }

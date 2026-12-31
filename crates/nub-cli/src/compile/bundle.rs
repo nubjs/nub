@@ -362,7 +362,7 @@ pub fn bundle_or_name_files(
 pub enum Bundled {
     Done(Box<BundleResult>),
     /// Files to add to the layout.
-    Names(Found),
+    Names(Box<Found>),
 }
 
 impl Bundled {
@@ -1235,7 +1235,7 @@ fn bundle_once(
                     .collect(),
             });
             if !found.files().is_empty() {
-                return Ok(Bundled::Names(found));
+                return Ok(Bundled::Names(Box::new(found)));
             }
             &found
         }
