@@ -5181,6 +5181,68 @@ fn a_compiled_program_runs_without_the_types_it_imports_by_name() {
     let _ = std::fs::remove_dir_all(&work);
 }
 
+/// A worker that ships as a file has no `package.json` that calls it an ES module, as its
+/// project has. Node says so, and nobody who runs the program can do anything about it.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compiled_program_says_nothing_of_a_script_without_a_module_type() {
+    let runtime = compile_test_runtime();
+    let work = unique_test_cache();
+    for (path, text) in [
+        ("package.json", r#"{"name":"app","type":"module"}"#),
+        (
+            "app.js",
+            "import { fork } from 'node:child_process';\nimport { join } from 'node:path';\n\
+             import { Worker } from 'node:worker_threads';\n\
+             const start = (by, file) => new Promise((done) => by(file).once('exit', done));\n\
+             await start((file) => new Worker(file), join(import.meta.dirname, 'jobs/worker.js'));\n\
+             await start((file) => fork(file), join(import.meta.dirname, 'jobs/child.js'));\n",
+        ),
+        (
+            "jobs/worker.js",
+            "import { say } from './say.js';\nsay('worker');\n",
+        ),
+        (
+            "jobs/child.js",
+            "import { say } from './say.js';\nsay('child');\n",
+        ),
+        (
+            "jobs/say.js",
+            "export const say = (it) => console.log(it);\n",
+        ),
+    ] {
+        let path = work.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    let artifact = work.join(format!("artifact{}", std::env::consts::EXE_SUFFIX));
+    let compiled = scratch::nub()
+        .args(["compile", "app.js", "--smol", "--target"])
+        .arg(&runtime.node_target)
+        .arg("--out")
+        .arg(&artifact)
+        .current_dir(&work)
+        .env("XDG_CACHE_HOME", cache_with_a_node(&runtime))
+        .env("__NUB_LAUNCHER_TEMPLATE", &runtime.launcher)
+        .output()
+        .expect("spawn nub compile");
+    let said = String::from_utf8_lossy(&compiled.stderr);
+    assert!(compiled.status.success(), "{said}");
+    assert!(
+        said.contains("jobs/worker.js"),
+        "it ships as a file: {said}"
+    );
+    let mut run = scratch::command(&artifact);
+    run.current_dir(&work)
+        .env("XDG_CACHE_HOME", work.join("run-cache"));
+    let ran = run_compiled_artifact_command(run);
+    let out = String::from_utf8_lossy(&ran.stdout);
+    let words: Vec<&str> = out.split_whitespace().collect();
+    assert_eq!(words, ["worker", "child"]);
+    assert_eq!(String::from_utf8_lossy(&ran.stderr), "");
+    let _ = std::fs::remove_dir_all(work);
+}
+
 /// Node warns of `Buffer()` where the program calls it, and not where a package does.
 #[cfg(feature = "compile")]
 #[test]

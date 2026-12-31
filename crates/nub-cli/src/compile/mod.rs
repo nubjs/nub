@@ -516,6 +516,8 @@ fn build(
         let node = opts.bundle.target_node.filter(|_| is_known);
         let shipped = layout.assets.iter().map(|it| it.source.as_path());
         node_flags.extend(bundled.deprecations.flags(node, shipped));
+        let shipped = layout.assets.iter().map(|it| it.source.as_path());
+        node_flags.extend(deprecations::typeless(shipped, &bundled.assets));
     }
     // Written as soon as the bundle exists, not at the end: everything after this
     // point can fail on the network or on the target's launcher, and a report of
