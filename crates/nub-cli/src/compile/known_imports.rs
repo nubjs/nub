@@ -44,7 +44,7 @@ use oxc_ast::ast::{
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_parser::Parser;
-use oxc_semantic::{ScopeFlags, Scoping, SemanticBuilder, SymbolId};
+use oxc_semantic::{ScopeFlags, Scoping, SymbolId};
 use oxc_span::{GetSpan, SourceType};
 use rolldown::plugin::{
     HookTransformArgs, HookTransformOutput, HookTransformOutputMap, HookTransformReturn, HookUsage,
@@ -60,6 +60,7 @@ use super::bundle::{
     argument_is_one_static_string, dynamic_import_allowed, is_package_specifier,
     node_classifies_as_commonjs, slash_path, static_specifier,
 };
+use super::scope;
 
 /// Which calls to follow. See the module comment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1031,7 +1032,7 @@ impl KnownImports {
             return Found::default();
         }
         let program = &parsed.program;
-        let semantic = SemanticBuilder::new().build(program).semantic;
+        let semantic = scope::names(program);
         let scoping = semantic.scoping();
 
         let mut makers = Makers::imported(program, scoping, path);

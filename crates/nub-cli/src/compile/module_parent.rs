@@ -19,7 +19,7 @@ use oxc_allocator::Allocator;
 use oxc_ast::ast::{Expression, StaticMemberExpression};
 use oxc_ast_visit::{Visit, walk};
 use oxc_parser::Parser;
-use oxc_semantic::{Scoping, SemanticBuilder};
+use oxc_semantic::Scoping;
 use oxc_span::SourceType;
 use rolldown::plugin::{
     HookRenderChunkArgs, HookRenderChunkOutput, HookRenderChunkReturn, HookTransformArgs,
@@ -34,6 +34,7 @@ use super::bundle::{
     splice_point,
 };
 use super::program_path::{Role, Roles};
+use super::scope;
 
 /// Who loads each module.
 #[derive(Debug, Default)]
@@ -85,7 +86,7 @@ impl<R: Roles + 'static> Plugin for ModuleParent<R> {
             let required = placeholder(*asking.entry(args.id.to_string()).or_insert(next));
             let parent = format!(
                 ";module.parent = {required} \
-                 ? process.mainModule ?? {{ id: __filename, filename: __filename }} : undefined;"
+                 ? globalThis.process.mainModule ?? {{ id: __filename, filename: __filename }} : undefined;"
             );
             let insert = SourceEdit::insert(at, parent);
             Some(apply_source_inserts(args.code, vec![insert]))
@@ -142,12 +143,9 @@ fn asks(path: &str, source: &str) -> Option<usize> {
     if parsed.panicked || !node_classifies_as_commonjs(path, ModuleSyntax::of(&parsed.program)) {
         return None;
     }
-    let semantic = SemanticBuilder::new().build(&parsed.program).semantic;
+    let semantic = scope::names(&parsed.program);
     let scoping = semantic.scoping();
-    if ["module", "process", "__filename"]
-        .into_iter()
-        .any(|name| scoping.get_root_binding(name.into()).is_some())
-    {
+    if scope::declares_one_of(scoping, &["module", "globalThis", "__filename"]) {
         return None;
     }
     let mut reads = Reads {
@@ -166,10 +164,8 @@ struct Reads<'s> {
 impl<'a> Visit<'a> for Reads<'_> {
     fn visit_static_member_expression(&mut self, it: &StaticMemberExpression<'a>) {
         let own = |object: &Expression<'_>| {
-            matches!(object, Expression::Identifier(id) if id.name == "module"
-            && id.reference_id.get().is_some_and(|id| {
-                self.scoping.get_reference(id).symbol_id().is_none()
-            }))
+            matches!(object, Expression::Identifier(id)
+                if id.name == "module" && scope::is_free(self.scoping, id))
         };
         self.found |= it.property.name == "parent" && own(it.object.get_inner_expression());
         walk::walk_static_member_expression(self, it);

@@ -11,7 +11,7 @@ use oxc_allocator::Allocator;
 use oxc_ast::ast::{CallExpression, Expression};
 use oxc_ast_visit::{Visit, walk};
 use oxc_parser::Parser;
-use oxc_semantic::{Scoping, SemanticBuilder};
+use oxc_semantic::Scoping;
 use oxc_span::SourceType;
 use rolldown::plugin::{
     HookTransformArgs, HookTransformOutput, HookTransformOutputMap, HookTransformReturn, HookUsage,
@@ -21,6 +21,7 @@ use rolldown_common::ModuleType;
 use rolldown_utils::url::clean_url;
 
 use super::bundle::{SourceEdit, apply_source_inserts};
+use super::scope;
 
 #[derive(Debug)]
 pub struct UriChecks;
@@ -64,7 +65,7 @@ fn call_as_member(path: &str, source: &str) -> Option<String> {
     if parsed.panicked {
         return None;
     }
-    let semantic = SemanticBuilder::new().build(&parsed.program).semantic;
+    let semantic = scope::names(&parsed.program);
     let scoping = semantic.scoping();
     if scoping.symbol_names().any(|name| name == "globalThis") {
         return None;
@@ -94,10 +95,7 @@ impl<'a> Visit<'a> for Calls<'_> {
                 id.name.as_str(),
                 "decodeURI" | "decodeURIComponent" | "encodeURI" | "encodeURIComponent"
             )
-            && id
-                .reference_id
-                .get()
-                .is_some_and(|id| self.scoping.get_reference(id).symbol_id().is_none())
+            && scope::is_free(self.scoping, id)
         {
             self.found.push(id.span.start as usize);
         }

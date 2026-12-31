@@ -17,7 +17,7 @@ use oxc_ast::ast::{
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_parser::Parser;
-use oxc_semantic::{ScopeFlags, SemanticBuilder};
+use oxc_semantic::ScopeFlags;
 use oxc_span::{GetSpan, SourceType, Span};
 use rustc_hash::FxHashMap;
 
@@ -25,6 +25,7 @@ use super::bundle::{loads_as_commonjs, static_specifier};
 use super::own_links::Links;
 use super::own_path::{Known, Named, Names};
 use super::own_programs::programs;
+use super::scope;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum How {
@@ -110,7 +111,7 @@ pub fn uses(module: &Path, source: &str, links: &Links<'_>) -> Uses {
     if parsed.panicked {
         return Uses::default();
     }
-    let semantic = SemanticBuilder::new().build(&parsed.program).semantic;
+    let semantic = scope::names(&parsed.program);
     let commonjs = loads_as_commonjs(module, &parsed.program, links.tsconfig);
     let bundled = programs(module, source, links.tsconfig).started;
     let mut scan = Scan {

@@ -66,6 +66,7 @@ mod own_programs;
 mod own_shipment;
 mod own_uses;
 mod program_path;
+mod scope;
 mod sea;
 mod unbundlable;
 mod uri_checks;

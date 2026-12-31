@@ -28,12 +28,12 @@ use std::sync::Arc;
 use nub_phantom_core::module_syntax::ModuleSyntax;
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    BindingIdentifier, BindingPattern, CallExpression, Expression, IdentifierReference,
-    MetaProperty, NewExpression, ObjectProperty, StaticMemberExpression, UnaryExpression,
-    VariableDeclarator,
+    BindingPattern, CallExpression, Expression, IdentifierReference, MetaProperty, NewExpression,
+    ObjectProperty, StaticMemberExpression, UnaryExpression, VariableDeclarator,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_parser::Parser;
+use oxc_semantic::{Scoping, Semantic};
 use oxc_span::{GetSpan, SourceType, Span};
 use rolldown::plugin::{
     HookLoadArgs, HookLoadOutput, HookLoadReturn, HookResolveIdArgs, HookResolveIdOutput,
@@ -44,8 +44,11 @@ use rolldown::plugin::{
 use rolldown_common::ModuleType;
 use rolldown_utils::url::clean_url;
 
-use super::bundle::{SourceEdit, apply_source_inserts, node_classifies_as_commonjs, splice_point};
+use super::bundle::{
+    SourceEdit, apply_source_inserts, node_classifies_as_commonjs, splice_point, take,
+};
 use super::own_path::called;
+use super::scope;
 
 /// What a module is to the program, which decides the location it asks with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -171,18 +174,23 @@ fn own_location(path: &str, source: &str, role: Role, started: &str) -> Option<S
     if parsed.panicked || !parsed.diagnostics.is_empty() {
         return None;
     }
+    let names = names_program.then(|| scope::names(&parsed.program));
     let mut scan = Scan {
         names_program,
+        scoping: names.as_ref().map(|names| names.scoping()),
         ..Scan::default()
     };
     scan.visit_program(&parsed.program);
-    // `__filename` is the location of a CommonJS file that has no binding of that name.
-    if !scan.module && !scan.binds_filename {
+    // `__filename` is the location of a CommonJS file.
+    if !scan.module {
         let filenames = std::mem::take(&mut scan.filenames);
         scan.asks
             .extend(filenames.into_iter().map(|span| (span, "path")));
     }
-    if scan.asks.is_empty() {
+    // The declaration below calls `require`, and an `import` in its place would make an ES
+    // module of the file.
+    let own_require = |names: &Semantic<'_>| scope::declares_one_of(names.scoping(), &["require"]);
+    if scan.asks.is_empty() || (!scan.module && names.as_ref().is_some_and(own_require)) {
         return None;
     }
 
@@ -202,30 +210,24 @@ fn own_location(path: &str, source: &str, role: Role, started: &str) -> Option<S
             text: format!("__nub_own_{export}__({}, {about})", &source[start..end]),
         });
     }
-    let bindings = |separator: &str| {
-        let named: Vec<_> = used
-            .iter()
-            .map(|export| format!("{export}{separator}__nub_own_{export}__"))
-            .collect();
-        named.join(", ")
-    };
-    // An `import` would make an ES module of a file that has none. The id is written raw,
-    // because an escape in a `require()` reads as a computed specifier, which costs the
-    // program the shape that unpacks nothing.
-    let declaration = if scan.module {
-        format!(";import {{ {} }} from \"{ID}\";", bindings(" as "))
-    } else {
-        let mut declaration = format!(";const {{ {} }} = require(\"{ID}\");", bindings(": "));
-        // `require.main.filename === __filename` has to compare like with like.
-        if role == Role::Entry
-            && node_classifies_as_commonjs(path, ModuleSyntax::of(&parsed.program))
-        {
-            declaration.push_str(&format!(
-                "module.filename = __nub_own_path__(__filename, {about});"
-            ));
-        }
-        declaration
-    };
+    let used: Vec<_> = used
+        .into_iter()
+        .map(|export| (export, format!("__nub_own_{export}__")))
+        .collect();
+    let used: Vec<_> = used
+        .iter()
+        .map(|(name, own)| (*name, own.as_str()))
+        .collect();
+    let mut declaration = take(ID, &used, scan.module);
+    // `require.main.filename === __filename` has to compare like with like.
+    if !scan.module
+        && role == Role::Entry
+        && node_classifies_as_commonjs(path, ModuleSyntax::of(&parsed.program))
+    {
+        declaration.push_str(&format!(
+            "module.filename = __nub_own_path__(__filename, {about});"
+        ));
+    }
     edits.push(SourceEdit::insert(
         splice_point(&parsed.program, source),
         declaration,
@@ -282,17 +284,19 @@ pub(super) fn own_member<'a>(expression: &'a Expression<'_>) -> Option<(&'a str,
 }
 
 #[derive(Default)]
-struct Scan {
+struct Scan<'s> {
     names_program: bool,
+    /// The names of a module that names the program.
+    scoping: Option<&'s Scoping>,
     /// Whether the file is written as an ES module.
     module: bool,
     /// Each location to correct, and the export of [`SOURCE`] that does it.
     asks: Vec<(Span, &'static str)>,
+    /// Each `__filename` that is not a name of the module's own.
     filenames: Vec<Span>,
-    binds_filename: bool,
 }
 
-impl Scan {
+impl Scan<'_> {
     fn ask(&mut self, name: &str, span: Span) {
         match name {
             "url" => self.asks.push((span, "url")),
@@ -302,7 +306,7 @@ impl Scan {
     }
 }
 
-impl<'a> Visit<'a> for Scan {
+impl<'a> Visit<'a> for Scan<'_> {
     fn visit_statement(&mut self, it: &oxc_ast::ast::Statement<'a>) {
         self.module |= it.is_module_declaration();
         walk::walk_statement(self, it);
@@ -383,13 +387,10 @@ impl<'a> Visit<'a> for Scan {
     }
 
     fn visit_identifier_reference(&mut self, it: &IdentifierReference<'a>) {
-        if self.names_program && it.name == "__filename" {
+        let free = |scoping: &Scoping| scope::is_free(scoping, it);
+        if self.names_program && it.name == "__filename" && self.scoping.is_some_and(free) {
             self.filenames.push(it.span);
         }
-    }
-
-    fn visit_binding_identifier(&mut self, it: &BindingIdentifier<'a>) {
-        self.binds_filename |= it.name == "__filename";
     }
 
     // Neither place takes a call: `{ __filename }` and `typeof __filename`.
@@ -417,5 +418,15 @@ mod tests {
         assert!(asks("isMain(import.meta.url)").is_some());
         assert_eq!(asks("fileURLToPath(import.meta.url)"), None);
         assert_eq!(asks("(0, url_1.fileURLToPath)(import.meta.url)"), None);
+    }
+
+    /// Next to the file's own, a function can have a `__filename` too.
+    #[test]
+    fn a_filename_is_the_files_own_where_nothing_else_has_the_name() {
+        let source = "const log = (__filename) => print(__filename);\n\
+                      if (process.argv[1] === __filename) log('main');\n";
+        let code = own_location("/app/a.cjs", source, Role::Module, "a.cjs").unwrap();
+        assert!(code.contains("print(__filename)"), "{code}");
+        assert!(code.contains("=== __nub_own_path__(__filename"), "{code}");
     }
 }

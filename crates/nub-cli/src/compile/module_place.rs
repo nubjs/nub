@@ -11,7 +11,7 @@ use oxc_allocator::Allocator;
 use oxc_ast::ast::{AssignmentTarget, Expression, StaticMemberExpression};
 use oxc_ast_visit::{Visit, walk};
 use oxc_parser::Parser;
-use oxc_semantic::{Scoping, SemanticBuilder};
+use oxc_semantic::Scoping;
 use oxc_span::{GetSpan, SourceType, Span};
 use rolldown::plugin::{
     HookTransformArgs, HookTransformOutput, HookTransformOutputMap, HookTransformReturn, HookUsage,
@@ -21,6 +21,7 @@ use rolldown_common::ModuleType;
 use rolldown_utils::url::clean_url;
 
 use super::bundle::{SourceEdit, apply_source_inserts, node_classifies_as_commonjs};
+use super::scope;
 
 const NAMES: [(&str, &str); 2] = [("filename", "__filename"), ("path", "__dirname")];
 
@@ -71,14 +72,8 @@ fn by_free_name(path: &str, source: &str) -> Option<String> {
     if parsed.panicked || !node_classifies_as_commonjs(path, ModuleSyntax::of(&parsed.program)) {
         return None;
     }
-    let semantic = SemanticBuilder::new().build(&parsed.program).semantic;
+    let semantic = scope::names(&parsed.program);
     let scoping = semantic.scoping();
-    if scoping
-        .symbol_names()
-        .any(|name| NAMES.iter().any(|(_, free)| name == *free))
-    {
-        return None;
-    }
     let mut reads = Reads {
         scoping,
         found: Vec::new(),
@@ -111,13 +106,24 @@ impl Reads<'_> {
         let Expression::Identifier(id) = it.object.get_inner_expression() else {
             return None;
         };
-        let free = id.name == "module"
-            && id
-                .reference_id
-                .get()
-                .is_some_and(|id| self.scoping.get_reference(id).symbol_id().is_none());
         let (_, name) = NAMES.iter().find(|(name, _)| it.property.name == *name)?;
-        free.then_some(name)
+        (id.name == "module" && scope::is_free(self.scoping, id)).then_some(name)
+    }
+
+    /// Whether `name` is something else where `it` stands.
+    fn is_taken(&self, it: &StaticMemberExpression<'_>, name: &'static str) -> bool {
+        let Expression::Identifier(id) = it.object.get_inner_expression() else {
+            return false;
+        };
+        let reference = id
+            .reference_id
+            .get()
+            .map(|id| self.scoping.get_reference(id));
+        reference.is_some_and(|at| {
+            self.scoping
+                .find_binding(at.scope_id(), name.into())
+                .is_some()
+        })
     }
 }
 
@@ -130,9 +136,24 @@ impl<'a> Visit<'a> for Reads<'_> {
     }
 
     fn visit_static_member_expression(&mut self, it: &StaticMemberExpression<'a>) {
-        if let Some(name) = self.name(it) {
+        if let Some(name) = self.name(it)
+            && !self.is_taken(it, name)
+        {
             self.found.push((it.span(), name));
         }
         walk::walk_static_member_expression(self, it);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_function_can_have_the_name_that_stands_for_the_files() {
+        let source = "const at = (__dirname) => [__dirname, module.path];\nat(module.path);\n";
+        let code = by_free_name("/app/a.cjs", source).unwrap();
+        assert!(code.contains("[__dirname, module.path]"), "{code}");
+        assert!(code.contains("at(__dirname"), "{code}");
     }
 }

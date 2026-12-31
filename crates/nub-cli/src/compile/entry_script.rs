@@ -25,8 +25,10 @@ use oxc_ast::ast::{
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_parser::Parser;
-use oxc_semantic::{NodeId, Semantic, SemanticBuilder};
+use oxc_semantic::{NodeId, Semantic};
 use oxc_span::{GetSpan, SourceType, Span};
+
+use super::scope;
 
 /// The module half, with placeholders for the pieces that differ per chunk.
 const MODULE: &str = include_str!("entry_script.mjs");
@@ -135,10 +137,7 @@ fn split(code: &str, script_name: &str, container: Container) -> Option<Split> {
     if parsed.panicked {
         return None;
     }
-    let semantic = SemanticBuilder::new()
-        .with_build_nodes(true)
-        .build(&parsed.program)
-        .semantic;
+    let semantic = scope::names_and_nodes(&parsed.program);
 
     let nodes = semantic.nodes();
     let scoping = semantic.scoping();

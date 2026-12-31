@@ -34,7 +34,7 @@ use oxc_allocator::Allocator;
 use oxc_ast::AstKind;
 use oxc_ast::ast::Expression;
 use oxc_parser::Parser;
-use oxc_semantic::{SemanticBuilder, SymbolId};
+use oxc_semantic::SymbolId;
 use oxc_span::{GetSpan, SourceType};
 use rolldown::plugin::{
     HookTransformArgs, HookTransformOutput, HookTransformOutputMap, HookTransformReturn, HookUsage,
@@ -42,6 +42,8 @@ use rolldown::plugin::{
 };
 use rolldown_common::ModuleType;
 use rolldown_utils::url::clean_url;
+
+use super::scope;
 
 /// Applies [`rename_reserved`] to every module of a bundle.
 #[derive(Debug)]
@@ -89,10 +91,7 @@ fn rename_reserved(path: &str, source: &str) -> Option<String> {
     if parsed.panicked {
         return None;
     }
-    let semantic = SemanticBuilder::new()
-        .with_build_nodes(true)
-        .build(&parsed.program)
-        .semantic;
+    let semantic = scope::names_and_nodes(&parsed.program);
     let (scoping, nodes) = (semantic.scoping(), semantic.nodes());
     let root = scoping.root_scope_id();
     // Rolldown compares an ES module's top-level names with the rest of the chunk.

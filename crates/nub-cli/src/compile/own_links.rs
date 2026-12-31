@@ -15,13 +15,13 @@ use std::path::{Path, PathBuf};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{Declaration, ModuleExportName, Program, Statement};
 use oxc_parser::Parser;
-use oxc_semantic::SemanticBuilder;
 use oxc_span::SourceType;
 use rayon::prelude::*;
 
 use super::assets::normalize;
 use super::bundle::loads_as_commonjs;
 use super::own_path::{Around, Known, NITRO_META, Names};
+use super::scope;
 
 /// How many modules a path is handed on through.
 const ROUNDS: usize = 4;
@@ -129,7 +129,7 @@ impl<'m> Links<'m> {
         if parsed.panicked {
             return None;
         }
-        let semantic = SemanticBuilder::new().build(&parsed.program).semantic;
+        let semantic = scope::names(&parsed.program);
         let commonjs = loads_as_commonjs(module, &parsed.program, self.tsconfig);
         let around = self.around(commonjs, true);
         let names = Names::read(&parsed.program, module, semantic.scoping(), around);
