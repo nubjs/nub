@@ -114,6 +114,8 @@ Node compiles the blob's main as an ordinary CommonJS wrapper — `exports`, `re
 
 The chunks travel verbatim: at a real URL each one keeps its own `import.meta.url` and its own relative specifiers, so there is no specifier substitution pass and no re-encoding. That is also the difference that decides start time. The inline (`no-extract`) shape has to make each chunk a `data:` URL because it has nothing on disk and no hook API on its floor, and inside a blob that same choice costs 8.3 ms on a 60 KB chunk — a base64 encode, a URL parse and a base64 decode, none of which any cache covers. Serving `sea.getRawAsset` through hooks avoids the copy as well: the source is handed to Node as the ArrayBuffer the blob is already mapped at.
 
+Node watches the evaluation of its own main module, and an entry that a loader imports isn't one. So where the program runs from memory, here and in the inline shape, the bootstrap watches it. An entry that throws is an uncaught exception, and one whose top-level await never settles ends the process with 13. The program's `exit` listeners get that 13 as well. Node has begun to call them with 0 by the time the bootstrap can tell, so it calls the rest itself and ends the process there.
+
 The remaining steps describe a launcher artifact. The cache is chosen before anything is extracted, because whether the artifact needs an executable mount depends on whether that cache will have to supply Node.
 
 1. The launcher decodes its payload. No argument spelling is reserved at any argument count; the embedded Node notice is reached only through the private `__NUB_COMPILED_LAUNCHER_MODE=licenses` channel with no application arguments (release CI's gate), which prints it before cache resolution or Node startup.

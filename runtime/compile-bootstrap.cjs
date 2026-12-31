@@ -148,6 +148,7 @@ function watchEntry(entry, url, getBuiltin) {
   // The parsed `--no-warnings`, which is all that Node goes by. `NODE_NO_WARNINGS=1` only
   // removes its `warning` listener, and a `--require` preload can add one.
   const warningsEnabled = !process.noProcessWarnings;
+  const { exit } = process;
   let settled = false;
   const unsettled = () => {
     if (settled || process.exitCode || exitWasCalled()) return;
@@ -160,6 +161,13 @@ function watchEntry(entry, url, getBuiltin) {
         `Warning: Detected unsettled top-level await at ${url}\n`,
       );
     }
+    // The program's own listeners come after this one, and this round gives them 0. Node
+    // gives them 13, so they are called here, and the process ends before the round goes on.
+    const listeners = process.rawListeners("exit");
+    for (const listener of listeners.slice(listeners.indexOf(unsettled) + 1)) {
+      Reflect.apply(listener, process, [13]);
+    }
+    exit();
   };
   const done = () => {
     settled = true;
