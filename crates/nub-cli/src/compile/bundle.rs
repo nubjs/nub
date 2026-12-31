@@ -5103,12 +5103,15 @@ impl Plugin for NewUrlAssets {
         };
         self.note_worker_refusals(scan.worker_refusals);
         let mut edits = scan.edits;
-        // One that can hold a secret only ships when a flag says so, and then to where the
-        // module finds it: see [`own_folder`].
-        let is_secret = |source: &Path| {
-            self.is_own(args.id) && own_shipment::is_secret(Path::new(clean_url(args.id)), source)
+        // [`own_folder`] ships those, to where the module finds them. A URL of the program's
+        // entry leads to a copy, because what is in its place starts the program.
+        let keeps_its_place = |source: &Path| {
+            let is_entry = || self.prelude.role(&source.to_string_lossy()) == Role::Entry;
+            self.is_own(args.id)
+                && own_shipment::keeps_its_place(Path::new(clean_url(args.id)), source)
+                && !is_entry()
         };
-        edits.retain(|edit| edit.worker || !is_secret(&edit.source));
+        edits.retain(|edit| edit.worker || !keeps_its_place(&assets::normalize(&edit.source)));
         let programs = if scannable {
             self.programs(args.id, args.code)
         } else {
@@ -5206,6 +5209,14 @@ fn has_word(source: &str, word: &str) -> bool {
     source.match_indices(word).any(|(at, _)| {
         !source[..at].ends_with(in_a_name) && !source[at + word.len()..].starts_with(in_a_name)
     })
+}
+
+/// The files that `module` names with `new URL(<literal>, import.meta.url)`, other than the
+/// workers it starts right there.
+pub(super) fn url_files(module: &Path, source: &str) -> impl Iterator<Item = PathBuf> {
+    let edits = scan_new_urls(&module.to_string_lossy(), source).edits;
+    let named = edits.into_iter().filter(|edit| !edit.worker);
+    named.map(|edit| assets::normalize(&edit.source))
 }
 
 /// Every embeddable `new URL(<literal>, import.meta.url)` in `source`, in source
