@@ -169,17 +169,21 @@ pub fn find_on_path_in(
     names: &[&str],
 ) -> Option<std::path::PathBuf> {
     let path = path?;
-    for name in names {
-        for dir in path_dirs(path) {
-            if let Some(found) = command_candidates(&dir, name)
-                .into_iter()
-                .find(|candidate| is_executable_file(candidate))
-            {
-                return Some(found);
-            }
-        }
-    }
-    None
+    names
+        .iter()
+        .find_map(|name| all_on_path_in(path, name).next())
+}
+
+/// Every executable file `name` resolves to on `path`, one for each folder that has it.
+pub fn all_on_path_in<'a>(
+    path: &'a std::ffi::OsStr,
+    name: &'a str,
+) -> impl Iterator<Item = std::path::PathBuf> + 'a {
+    path_dirs(path).filter_map(move |dir| {
+        command_candidates(&dir, name)
+            .into_iter()
+            .find(|candidate| is_executable_file(candidate))
+    })
 }
 
 /// [`find_on_path_in`] against this process's own `PATH`.
