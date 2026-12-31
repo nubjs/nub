@@ -377,9 +377,14 @@ fn launch(view: &PayloadView<'_>, launcher_path: &Path) -> Result<ExitStatus> {
     // Compiled launchers need the closed 22.4–<25 experimental flag band for
     // sessionStorage. Their compile preamble can neutralize the flag's throwing
     // localStorage getter, but this launcher never synthesizes a storage file or
-    // claims persistent localStorage is available.
-    let (inject_webstorage, neutralize_localstorage) =
-        compile_webstorage_policy(&version, node_options.as_deref(), accepted.as_ref());
+    // claims persistent localStorage is available. The program can, with a file in
+    // `--node-options`.
+    let (inject_webstorage, neutralize_localstorage) = compile_webstorage_policy(
+        &version,
+        &view.manifest.node_flags,
+        node_options.as_deref(),
+        accepted.as_ref(),
+    );
     if inject_webstorage {
         inject.push("--experimental-webstorage");
     }
@@ -762,10 +767,11 @@ fn configure_compiled_process_identity(cmd: &mut Command, launcher_path: &Path) 
 }
 
 /// The compiled launcher gives Node its entry before every user argument, so
-/// those later values are application argv rather than Node argv. Inherited
-/// `NODE_OPTIONS` is the sole user Node-flag channel for this shape.
+/// those later values are application argv rather than Node argv. Node flags come
+/// from the build, as `node_flags`, and from the inherited `NODE_OPTIONS`.
 fn compile_webstorage_policy(
     node_version: &NodeVersion,
+    node_flags: &[String],
     node_options: Option<&str>,
     accepted_env_flags: Option<&std::collections::BTreeSet<String>>,
 ) -> (bool, bool) {
@@ -775,12 +781,12 @@ fn compile_webstorage_policy(
     // can honor an explicit user polarity, so apply the same intersection here.
     let accepted =
         accepted_env_flags.is_none_or(|flags| flags.contains("--experimental-webstorage"));
-    let inject =
-        accepted && flags::should_inject_experimental_webstorage(node_version, &[], node_options);
+    let inject = accepted
+        && flags::should_inject_experimental_webstorage(node_version, node_flags, node_options);
     let neutralize = inject
         && flags::should_neutralize_experimental_webstorage_localstorage(
             node_version,
-            &[],
+            node_flags,
             node_options,
         );
     (inject, neutralize)
@@ -4203,23 +4209,42 @@ mod tests {
     }
 
     #[test]
-    fn compiled_webstorage_policy_reads_only_node_options() {
+    fn compiled_webstorage_policy_reads_the_flags_of_the_build_and_node_options() {
         let version = NodeVersion::new(22, 15, 0);
         assert_eq!(
-            compile_webstorage_policy(&version, None, None),
+            compile_webstorage_policy(&version, &[], None, None),
             (true, true)
         );
         assert_eq!(
-            compile_webstorage_policy(&version, Some("--localstorage-file=/tmp/store"), None),
+            compile_webstorage_policy(&version, &[], Some("--localstorage-file=/tmp/store"), None),
             (true, false),
             "the launcher injects sessionStorage support but preserves a real user store"
         );
+        let built_with = |flag: &str| [flag.to_string()];
         assert_eq!(
-            compile_webstorage_policy(&version, Some("--no-experimental-webstorage"), None),
+            compile_webstorage_policy(
+                &version,
+                &built_with("--localstorage-file=store"),
+                None,
+                None
+            ),
+            (true, false)
+        );
+        assert_eq!(
+            compile_webstorage_policy(
+                &version,
+                &built_with("--no-experimental-webstorage"),
+                None,
+                None
+            ),
             (false, false)
         );
         assert_eq!(
-            compile_webstorage_policy(&NodeVersion::new(25, 0, 0), None, None),
+            compile_webstorage_policy(&version, &[], Some("--no-experimental-webstorage"), None),
+            (false, false)
+        );
+        assert_eq!(
+            compile_webstorage_policy(&NodeVersion::new(25, 0, 0), &[], None, None),
             (false, false)
         );
     }
@@ -4229,7 +4254,7 @@ mod tests {
         let version = NodeVersion::new(22, 15, 0);
         let absent = std::collections::BTreeSet::from(["--enable-source-maps".to_string()]);
         assert_eq!(
-            compile_webstorage_policy(&version, None, Some(&absent)),
+            compile_webstorage_policy(&version, &[], None, Some(&absent)),
             (false, false),
             "a discovered Node that rejects the flag must not receive it"
         );
@@ -4239,7 +4264,7 @@ mod tests {
             "--experimental-webstorage".to_string(),
         ]);
         assert_eq!(
-            compile_webstorage_policy(&version, None, Some(&present)),
+            compile_webstorage_policy(&version, &[], None, Some(&present)),
             (true, true)
         );
     }
