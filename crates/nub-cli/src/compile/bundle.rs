@@ -7292,7 +7292,8 @@ pub(super) fn snippet(source: &str, start: usize, end: usize) -> String {
 /// the location already; `to_diagnostic_with` is what materializes it.
 pub(super) fn render_diagnostics(err: &rolldown_error::BatchedBuildDiagnostic) -> String {
     let opts = DiagnosticOptions::default();
-    err.iter()
+    in_source_order(err.iter())
+        .into_iter()
         .map(|d| {
             let diagnostic = d.to_diagnostic_with(&opts);
             let message = d.to_message_with(&opts);
@@ -7324,6 +7325,21 @@ pub(super) fn render_diagnostics(err: &rolldown_error::BatchedBuildDiagnostic) -
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// By file, then by position. The bundler reads files side by side, so what it finds in
+/// them arrives in a different order each time, and the same build has to print the same.
+fn in_source_order<'d>(
+    found: impl IntoIterator<Item = &'d BuildDiagnostic>,
+) -> Vec<&'d BuildDiagnostic> {
+    let opts = DiagnosticOptions::default();
+    let mut found: Vec<_> = found.into_iter().collect();
+    found.sort_by_cached_key(|d| {
+        let at = d.to_diagnostic_with(&opts).get_primary_location();
+        let at = at.map(|(_, line, column, _)| (line, column));
+        (d.id(), at, d.to_message_with(&opts))
+    });
+    found
 }
 
 /// The packages in `err` that ask for a file they don't have.
@@ -7463,6 +7479,9 @@ fn reject_unresolved(
     // An `import()` there has two flags for it, and a `require()` one.
     let mut any_dependency_import = false;
     let mut any_dependency_require = false;
+    // As in `in_source_order`.
+    let mut sites: Vec<&DynamicSite> = sites.iter().collect();
+    sites.sort_by_key(|site| (&site.module, site.line, site.column));
     for site in sites {
         any_native |= specifier_names_native_addon(&site.snippet);
         let in_dependency = unresolved_importer_is_dependency(&site.module);
@@ -7501,7 +7520,7 @@ fn reject_unresolved(
     // different failure from one in the author's own source, and every hint below
     // talks past it — see `optional_backend_hint`.
     let mut any_in_dependency = false;
-    for w in warnings {
+    for w in in_source_order(warnings) {
         if !matches!(w.kind(), EventKind::UnresolvedImport) {
             continue;
         }
@@ -14028,6 +14047,57 @@ const pkg = require("./package.json");
             snippet: "import(pluginPath)".into(),
             resolves_to: Vec::new(),
         }
+    }
+
+    #[test]
+    fn what_a_build_refuses_is_listed_in_the_order_of_the_source() {
+        let site = |module: &str, line| DynamicSite {
+            module: module.into(),
+            line,
+            ..dynamic_site()
+        };
+        let source = "import 'b';\nimport 'a';\n";
+        let missing = |file: &str, name: &str| {
+            let at = source.find(name).unwrap() as u32;
+            BuildDiagnostic::resolve_error(
+                source.into(),
+                file.into(),
+                rolldown_error::DiagnosableArcstr::Span(oxc_span::Span::new(at - 1, at + 2)),
+                "Module not found.".into(),
+                EventKind::UnresolvedImport,
+                None,
+            )
+        };
+        let sites = [site("/p/b.js", 1), site("/p/a.js", 9), site("/p/a.js", 3)];
+        let warnings = [
+            missing("d.js", "a"),
+            missing("d.js", "b"),
+            missing("c.js", "b"),
+        ];
+        let said = reject_unresolved(&sites, &warnings, &[], &[], Path::new("/p"), false, false)
+            .unwrap_err()
+            .to_string();
+        let in_order = |said: &str, lines: &[&str]| {
+            let at: Vec<_> = lines.iter().map(|line| said.find(line)).collect();
+            assert!(at.iter().all(Option::is_some) && at.is_sorted(), "{said}");
+        };
+        in_order(
+            &said,
+            &[
+                "/p/a.js:3:",
+                "/p/a.js:9:",
+                "/p/b.js:1:",
+                "'b' in c.js",
+                "'b' in d.js",
+                "'a' in d.js",
+            ],
+        );
+        in_order(
+            &render_diagnostics(&rolldown_error::BatchedBuildDiagnostic::new(
+                warnings.into(),
+            )),
+            &["c.js:1:", "d.js:1:", "d.js:2:"],
+        );
     }
 
     /// The scoped escape hatch: a glob over the file the import is WRITTEN IN.
