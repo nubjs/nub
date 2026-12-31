@@ -19,7 +19,7 @@ use oxc_ast::ast::{
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::Scoping;
-use oxc_span::{GetSpan, Span};
+use oxc_span::Span;
 use rolldown::plugin::{
     HookTransformArgs, HookTransformOutput, HookTransformOutputMap, HookTransformReturn, HookUsage,
     Plugin, PluginContextResolveOptions, SharedTransformPluginContext,
@@ -134,6 +134,7 @@ impl Found {
             return None;
         }
         let mut reads = Reads {
+            source,
             scoping: parsed.names(),
             found: Vec::new(),
             asks: BTreeMap::new(),
@@ -201,10 +202,12 @@ fn makes_a_module(program: &Program<'_>) -> bool {
 }
 
 struct Reads<'s> {
+    source: &'s str,
     scoping: &'s Scoping,
     found: Vec<Read>,
-    /// What each `….require("dep")` asks for, by where it ends.
-    asks: BTreeMap<u32, String>,
+    /// What each `….require("dep")` asks for, by where the `require` ends, and where the
+    /// call goes on.
+    asks: BTreeMap<u32, (String, u32)>,
     /// What the file gives another value, or takes away.
     changed: Vec<&'static str>,
     given: bool,
@@ -278,7 +281,13 @@ impl<'a> Visit<'a> for Reads<'_> {
             && callee.property.name == "require"
             && let Some(name) = name.and_then(static_specifier)
         {
-            self.asks.insert(callee.span.end, name);
+            let end = callee.span.end;
+            // With the `?.` of `module.require?.("dep")`, which isn't a plain `require`.
+            let rest = &self.source[end as usize..];
+            let call = rest.trim_start().strip_prefix("?.");
+            let call = call.filter(|_| it.optional);
+            let goes_on = call.map_or(end, |it| (self.source.len() - it.len()) as u32);
+            self.asks.insert(end, (name, goes_on));
         }
         walk::walk_call_expression(self, it);
     }
@@ -292,10 +301,11 @@ impl<'a> Visit<'a> for Reads<'_> {
         if let Some(name) = self.name(it)
             && !self.is_taken(it, name)
         {
+            let (asks, end) = self.asks.remove(&it.span.end).unzip();
             self.found.push(Read {
-                span: it.span(),
+                span: Span::new(it.span.start, end.unwrap_or(it.span.end)),
                 free: name,
-                asks: self.asks.remove(&it.span.end),
+                asks,
             });
         }
         walk::walk_static_member_expression(self, it);
@@ -325,6 +335,10 @@ mod tests {
             (
                 "typeof module.require && module?.require('dep');",
                 "typeof require        && require        ('dep');",
+            ),
+            (
+                "module.require?.('dep')?.a, module?.require ?.(name);",
+                "require         ('dep')?.a, require         ?.(name);",
             ),
             // The build can't follow it, so it stays.
             (
