@@ -258,7 +258,7 @@ fn user_supplied_either_polarity(user_argv: &[String], flag: &str) -> bool {
 /// a user-supplied `--localstorage-file` leaves it usable instead.
 ///
 /// Callers that place application arguments after the Node entry (such as the
-/// compiled launcher) must pass an empty `user_argv`: those are not Node flags.
+/// compiled launcher) must leave those out of `user_argv`: they are not Node flags.
 /// Such callers still pass inherited `NODE_OPTIONS`, where Node actually reads a
 /// user-provided storage-file option.
 pub fn should_neutralize_experimental_webstorage_localstorage(
