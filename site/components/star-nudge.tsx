@@ -10,9 +10,8 @@ import { GitHubStarPill } from './github-star-pill';
    a reader of the HTML meets. It takes no height, so nothing moves.
 
    PLACED BY CSS ALONE. The note hangs from a hidden copy of the pill, laid out as the bar lays out the real one,
-   so its tip is on the pill at every width. `.star-nudge` (app/marketing.css) keeps it beside the
-   sticky bar and fades it out over the first 90px of scroll, in a browser with scroll-driven
-   animations; in any other it scrolls away with the page. */
+   so its tip is on the pill at every width. `.star-nudge` (app/marketing.css) lays it over the top of
+   the page, and it scrolls away with the page. */
 export function StarNudge({ stars }: { stars: string | null }) {
   const [mounted, setMounted] = useState(false);
   useEffect(() => setMounted(true), []);

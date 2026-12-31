@@ -29,7 +29,7 @@
    and animations to a single near-instant tick rather than removing them
    outright (avoids breaking JS that waits on transitionend). */
 @media (prefers-reduced-motion: reduce) {
-  .nub-site :is(*, *::before, *::after):not(.star-nudge) {
+  .nub-site :is(*, *::before, *::after) {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
@@ -65,29 +65,15 @@
 }
 
 /* "Leave a star!" (components/star-nudge.tsx): laid over the bar at the top of the page, taking no
-   height. Scrolling moves it off with the page, unless the browser can tie an animation to the
-   scroll: then it stays with the sticky bar, bouncing with it on an overscroll, and fades out over
-   the first 90px. */
+   height, and scrolling off with the page. It once stayed with the bar and faded, by a scroll-driven
+   animation, which froze the page for good in Chrome 148 after a visit to the docs and back
+   (2026-12-30): don't bring `animation-timeline` back for an ornament. */
 .star-nudge {
   position: absolute;
   inset: 0 0 auto;
   z-index: 60;
   height: 0;
   pointer-events: none;
-}
-@supports (animation-timeline: scroll()) {
-  .star-nudge {
-    position: sticky;
-    animation: star-nudge-fade linear both;
-    animation-timeline: scroll(root block);
-    animation-range: 0 90px;
-  }
-}
-@keyframes star-nudge-fade {
-  to {
-    opacity: 0;
-    visibility: hidden;
-  }
 }
 
 /* The homepage hero and closing section stand on a dot grid that fades out
