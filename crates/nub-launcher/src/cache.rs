@@ -111,6 +111,8 @@ impl CacheUse {
 pub struct CacheError {
     attempts: Vec<(&'static str, Option<PathBuf>, Reject)>,
     use_: CacheUse,
+    /// Why Node can't start from memory instead.
+    pub not_from_memory: Option<String>,
 }
 
 impl fmt::Display for CacheError {
@@ -127,6 +129,9 @@ impl fmt::Display for CacheError {
                 Some(p) => writeln!(f, "    {label} ({}) — {why}", p.display())?,
                 None => writeln!(f, "    {label} — {why}")?,
             }
+        }
+        if let Some(why) = &self.not_from_memory {
+            writeln!(f, "  Node can't start from memory either: {why}.")?;
         }
         match self.use_ {
             CacheUse::Executable => write!(
@@ -186,6 +191,21 @@ pub fn resolve<T>(
     warm: &dyn Fn(&Path) -> Option<T>,
 ) -> Result<Resolution<T>, CacheError> {
     resolve_from(candidates(), use_, needed, warm)
+}
+
+/// Where a program's files can be if its Node doesn't have to be there too. Containers leave
+/// shared memory writable where everything else is read-only.
+#[cfg(target_os = "linux")]
+pub fn resolve_for_data<T>(
+    needed: u64,
+    warm: &dyn Fn(&Path) -> Option<T>,
+) -> Result<Resolution<T>, CacheError> {
+    let mut candidates = candidates();
+    candidates.push(Candidate {
+        label: "shared memory",
+        path: Some(Path::new("/dev/shm").join(temp_leaf())),
+    });
+    resolve_from(candidates, CacheUse::DataOnly, &|_| needed, warm)
 }
 
 /// Re-run the read-only namespace gate immediately before the launcher hands
@@ -259,7 +279,11 @@ fn resolve_from<T>(
             Err(why) => attempts.push((cand.label, Some(path), why)),
         }
     }
-    Err(CacheError { attempts, use_ })
+    Err(CacheError {
+        attempts,
+        use_,
+        not_from_memory: None,
+    })
 }
 
 /// Where a `--smol` probe verdict is remembered, and the stamp that makes it
@@ -1134,6 +1158,7 @@ mod tests {
         let error = CacheError {
             use_: CacheUse::DataOnly,
             attempts: vec![("TMPDIR", Some(PathBuf::from("/tmp/nub-0")), Reject::NoExec)],
+            not_from_memory: None,
         };
         let message = error.to_string();
         assert!(message.contains("no writable cache directory"), "{message}");
@@ -1303,11 +1328,16 @@ mod tests {
                 ),
                 ("TMPDIR", Some(PathBuf::from("/tmp/nub-0")), Reject::NoExec),
             ],
+            not_from_memory: Some("that takes too much".into()),
         };
         let msg = err.to_string();
         assert!(msg.contains("/root/.cache/nub"), "{msg}");
         assert!(msg.contains("read-only filesystem"), "{msg}");
         assert!(msg.contains("mounted noexec"), "{msg}");
+        assert!(
+            msg.contains("from memory either: that takes too much."),
+            "{msg}"
+        );
         assert!(!msg.contains("NUB_COMPILE_CACHE_DIR"), "{msg}");
         assert!(msg.contains("--smol"), "{msg}");
     }

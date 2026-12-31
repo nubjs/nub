@@ -112,6 +112,8 @@ if (!validExisting) {
     writable: false,
   });
 
+  // A Node that was started from memory has a path that nothing can start.
+  if (process.execPath.startsWith("/memfd:")) process.execPath = `/proc/${process.pid}/exe`;
   if (needsChildProcess) {
     installCompiledChildren(process.execPath, startRealNode(process.execPath), getBuiltin);
   }
@@ -430,12 +432,15 @@ function withBootstrapFirst(flags) {
 // give that Node for itself: it is the script this process was started with.
 function startRealNode(realNode) {
   return (flags, line, options) => {
+    // Right before a child starts it, that child is still this Node. A shell isn't.
+    const inMemory = realNode === `/proc/${process.pid}/exe` && !options?.shell;
+    const node = inMemory ? "/proc/self/exe" : realNode;
     if (requireArg !== undefined || line[0] !== process.argv[1]) {
-      return [realNode, [...flags, ...line], options];
+      return [node, [...flags, ...line], options];
     }
     const env = { ...(options.env ?? process.env), __NUB_COMPILED_EXEC_ARGV: JSON.stringify(flags) };
     return [
-      realNode,
+      node,
       [...flags, "-e", shellWord(process._eval, options), "--", ...line],
       { ...options, env },
     ];

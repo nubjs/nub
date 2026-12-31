@@ -5,7 +5,8 @@
 //! re-signs it. At runtime the launcher:
 //!   1. reads its own payload section,
 //!   2. acquires Node — `embed` shape decompresses the bundled Node into nub's
-//!      shared cache once (skipping when a compatible Node is already cached);
+//!      shared cache once (skipping when a compatible Node is already cached), or on
+//!      Linux into memory where no folder can hold it;
 //!      `smol` shape discovers an existing Node, else downloads one via
 //!      curl/wget and extracts it through nub-core's capped archive reader,
 //!   3. extracts the bundled app into the cache,
@@ -26,6 +27,8 @@
 
 mod cache;
 mod hidden;
+#[cfg(target_os = "linux")]
+mod in_memory;
 mod libatomic;
 mod on_disk;
 mod ui;
@@ -201,10 +204,12 @@ fn launch(view: &PayloadView<'_>, launcher_path: &Path) -> Result<ExitStatus> {
     // noexec volume. Cache-owned Nodes and every provisioning path still require
     // an executable cache. The discovery result is threaded into acquisition so
     // PATH's `node --version` is never spawned twice.
-    let external_smol = match view.manifest.shape {
+    let external_node = match view.manifest.shape {
         Shape::Smol => discover_external_smol_node(&view.manifest)?,
         Shape::Embed => None,
     };
+    #[cfg(target_os = "linux")]
+    let mut node_in_memory = None;
 
     // An INLINE payload materializes no app files at all — the bootstrap arrives as
     // `-e` and every chunk is served to `import()` straight out of this executable
@@ -213,7 +218,7 @@ fn launch(view: &PayloadView<'_>, launcher_path: &Path) -> Result<ExitStatus> {
     // distroless image, a `noexec` mount, a read-only `HOME`, where resolving a
     // cache is itself the failure. Every other combination still resolves one,
     // because the Node has to be unpacked or provisioned into it.
-    let inline_discovered = match (view.manifest.inline_app, &external_smol) {
+    let inline_discovered = match (view.manifest.inline_app, &external_node) {
         (true, Some(found)) => Some(found.clone()),
         _ => None,
     };
@@ -230,7 +235,7 @@ fn launch(view: &PayloadView<'_>, launcher_path: &Path) -> Result<ExitStatus> {
         None => {
             let cache_use = cache_use_for(
                 &view.manifest.shape,
-                external_smol.is_some(),
+                external_node.is_some(),
                 view.has_executable_file(),
             );
 
@@ -239,22 +244,37 @@ fn launch(view: &PayloadView<'_>, launcher_path: &Path) -> Result<ExitStatus> {
             // (a mkdir plus a zero-byte file) is not repeated per payload. A
             // candidate already holding this payload's artifacts skips the write
             // half of that probe.
+            let app_only = |dir: &Path| {
+                app_is_usable(view, &app_cache_dir(dir, &view.manifest))
+                    .then_some(CacheWarm::AppOnly)
+            };
             let needed = |dir: &Path| left_to_unpack(view, dir);
             let resolved = cache::resolve(cache_use, &needed, &|dir: &Path| {
-                if external_smol.is_some() {
-                    app_is_usable(view, &app_cache_dir(dir, &view.manifest))
-                        .then_some(CacheWarm::AppOnly)
+                if external_node.is_some() {
+                    app_only(dir)
                 } else {
                     verify_warm_cache(view, dir).map(CacheWarm::Managed)
                 }
-            })?;
+            });
+            #[cfg(target_os = "linux")]
+            let (resolved, external_node) = match resolved {
+                Err(no_folder) if view.manifest.shape == Shape::Embed => {
+                    let (resolved, node) = in_memory::unpack(view, no_folder, &app_only)?;
+                    let version = view.manifest.node_version.parse()?;
+                    let found = (node.path(), version, NodeOrigin::Managed);
+                    node_in_memory = Some(node);
+                    (Ok(resolved), Some(found))
+                }
+                resolved => (resolved, external_node),
+            };
+            let resolved = resolved?;
             phase("cache::resolve (incl. warm verify)");
             let base = resolved.path;
             clean_cache(&base, &view.manifest);
             phase("cache cleanup");
             let notice = FirstRun::new(view.manifest.install_message.as_deref());
 
-            let (mut node, mut app_dir) = match (external_smol, resolved.warm) {
+            let (mut node, mut app_dir) = match (external_node, resolved.warm) {
                 (Some(found), Some(CacheWarm::AppOnly)) => {
                     (found, Some(app_cache_dir(&base, &view.manifest)))
                 }
@@ -279,7 +299,7 @@ fn launch(view: &PayloadView<'_>, launcher_path: &Path) -> Result<ExitStatus> {
                     phase("  ensure_app done");
                     (n, a)
                 }
-                // The warm callback ties its variant to `external_smol`; retaining
+                // The warm callback ties its variant to `external_node`; retaining
                 // this arm makes a future callback refactor fail closed rather than
                 // executing a cache Node from a data-only cache.
                 _ => bail!("cache warm state did not match the selected Node source"),
@@ -288,12 +308,15 @@ fn launch(view: &PayloadView<'_>, launcher_path: &Path) -> Result<ExitStatus> {
             // already removing one leaves it missing here, and it is unpacked again. A
             // cleanup takes a whole directory in one step, so its marker tells.
             in_use = hold_unpacked(&base, &node.0, app_dir.as_deref());
-            if !node.0.is_file()
+            let node_is_gone = !node.0.is_file();
+            if node_is_gone
                 || app_dir
                     .as_deref()
                     .is_some_and(|dir| !completion_marker_is_ready(dir))
             {
-                node = acquire_node(view, &base, &notice)?;
+                if node_is_gone {
+                    node = acquire_node(view, &base, &notice)?;
+                }
                 app_dir = ensure_app_unless_inline(view, &base)?;
                 in_use = hold_unpacked(&base, &node.0, app_dir.as_deref());
             }
@@ -535,6 +558,10 @@ fn launch(view: &PayloadView<'_>, launcher_path: &Path) -> Result<ExitStatus> {
         }
         // Returns only on failure; success never comes back.
         let error = cmd.exec();
+        #[cfg(target_os = "linux")]
+        if let Some(node) = node_in_memory {
+            return Err(node.did_not_start(view, &error));
+        }
         Err(node_spawn_error(&node_path, base.as_deref(), error))
     }
     // Windows has no exec(2): CreateProcess always makes a child, so the faithful
@@ -883,15 +910,17 @@ fn cached_node(m: &Manifest, dir: &Path) -> Option<PathBuf> {
 fn left_to_unpack(view: &PayloadView<'_>, dir: &Path) -> u64 {
     let m = &view.manifest;
     let has_node = m.shape == Shape::Smol || cached_node(m, dir).is_some();
-    let app: u64 = match m.inline_app {
-        true => 0,
-        false => view
-            .app_files
-            .iter()
-            .filter_map(|file| file.plain_size)
-            .sum(),
-    };
-    app + if has_node { 0 } else { m.node_size }
+    unpacked_app_size(view) + if has_node { 0 } else { m.node_size }
+}
+
+fn unpacked_app_size(view: &PayloadView<'_>) -> u64 {
+    if view.manifest.inline_app {
+        return 0;
+    }
+    view.app_files
+        .iter()
+        .filter_map(|file| file.plain_size)
+        .sum()
 }
 
 /// Publication seals and validates the staged tree before atomically moving it

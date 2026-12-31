@@ -1,6 +1,6 @@
 // Prints where its Node and its libatomic come from, and whether what it starts runs too.
 import { execFileSync, fork, spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { readFileSync, readlinkSync } from "node:fs";
 
 const [role] = process.argv.slice(2);
 if (role === "forked") {
@@ -21,6 +21,7 @@ if (role === "forked") {
   const maps = readFileSync("/proc/self/maps", "utf8");
   console.log(
     JSON.stringify({
+      memory: readlinkSync("/proc/self/exe").startsWith("/memfd:"),
       library: /\S*libatomic\S*/.exec(maps)?.[0],
       forked,
       started: started.stdout.trim() || started.stderr,
