@@ -3509,7 +3509,7 @@ impl Plugin for CompilePreamble {
                 .lock()
                 .map_err(|_| anyhow!("the compile-prelude graph was poisoned by an earlier panic"))?
                 .insert(resolved.id.to_string());
-            Ok(Some(answer_with(resolved)))
+            Ok(Some(answer_with(ctx, resolved)))
         }
     }
 
@@ -4427,7 +4427,19 @@ pub(super) fn requires_es_modules(target_node: Option<(u64, u64, u64)>) -> bool 
 /// manifest that comes with it: the outermost one of an installed package. A folder inside
 /// can have a `"type"` of its own, as `tslib/modules` has, and then the file gets that
 /// folder's manifest.
-pub(super) fn answer_with(found: ResolvedId) -> HookResolveIdOutput {
+///
+/// Nor has it a place for what the bundler knows of a built-in module: that an import can go
+/// when nothing is taken from it. A module keeps the answer its first importer got, and which
+/// importer is first depends on how the bundler's threads run. So a plugin has to say of a
+/// module what the bundler says of it, or two builds of one program differ.
+pub(super) fn answer_with(ctx: &PluginContext, found: ResolvedId) -> HookResolveIdOutput {
+    if found.is_external_without_side_effects {
+        // Without tree shaking the bundler keeps them all.
+        let shakes = ctx.options().treeshake.is_some();
+        let mut answer = HookResolveIdOutput::from_resolved_id(found);
+        answer.side_effects = shakes.then_some(HookSideEffects::False);
+        return answer;
+    }
     let named = match found.module_def_format {
         ModuleDefFormat::EsmPackageJson => Some("module"),
         ModuleDefFormat::CjsPackageJson => Some("commonjs"),
@@ -9897,6 +9909,57 @@ mod tests {
             }
             for gone in ["colleague", "setuid", "sorted", "#region"] {
                 assert!(!code.contains(gone), "minify {minify}, {gone}:\n{code}");
+            }
+        }
+    }
+
+    /// Nub's own start code requires `node:path`, and the program imports it without using it.
+    /// Whichever the bundler looks up first, the chunk has no import of it, or the same program
+    /// would give another chunk in the next build.
+    #[test]
+    fn the_same_program_gives_the_same_chunks_whatever_is_looked_up_first() {
+        for (tree_shake, depth) in [(true, 1), (true, 6), (true, 60), (false, 1), (false, 60)] {
+            // The further down an import is, the later it is looked up.
+            let mut files = vec![(
+                "entry.mjs".to_string(),
+                "console.log((await import('./m1.mjs')).value);\n".to_string(),
+            )];
+            files.extend((1..depth).map(|at| {
+                let next = format!("export {{ value }} from './m{}.mjs';\n", at + 1);
+                (format!("m{at}.mjs"), next)
+            }));
+            files.push((
+                format!("m{depth}.mjs"),
+                "import { join } from 'node:path';\n\
+                 export const value = 'the lazy chunk';\n"
+                    .to_string(),
+            ));
+            let files: Vec<(&str, &str)> = files.iter().map(|(n, s)| (&**n, &**s)).collect();
+            let mut o = opts();
+            o.tree_shake = tree_shake;
+            o.sourcemap = SourcemapMode::None;
+            let build = || {
+                let built = bundle_compile_graph_with("order", "entry.mjs", &files, &o)
+                    .expect("the fixture bundles");
+                built
+                    .files
+                    .into_iter()
+                    .map(|file| (file.name, String::from_utf8(file.bytes).unwrap()))
+                    .collect::<Vec<_>>()
+            };
+            let first = build();
+            let lazy = first
+                .iter()
+                .find(|(_, code)| code.contains("the lazy chunk"))
+                .expect("the lazy chunk is built");
+            assert_eq!(
+                lazy.1.contains("node:path"),
+                !tree_shake,
+                "tree shaking {tree_shake}, {depth} deep:\n{}",
+                lazy.1
+            );
+            for _ in 0..4 {
+                assert_eq!(build(), first, "tree shaking {tree_shake}, {depth} deep");
             }
         }
     }

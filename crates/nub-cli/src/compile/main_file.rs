@@ -191,7 +191,7 @@ impl MainFile {
     /// The bundler reads the type from the manifest a file comes with, so the file gets
     /// another one where that isn't right. A `"module"` has the same meaning for a CommonJS
     /// file, whose only imports are the `import()` calls Node treats alike everywhere.
-    fn answer(&self, mut found: ResolvedId) -> Option<HookResolveIdOutput> {
+    fn answer(&self, ctx: &PluginContext, mut found: ResolvedId) -> Option<HookResolveIdOutput> {
         let path = Path::new(found.id.as_str());
         if found.external.is_external()
             || !path.is_absolute()
@@ -211,7 +211,7 @@ impl MainFile {
             .and_then(|named| self.typed_manifest(named));
         Some(match manifest {
             Some(manifest) => answer_from(found, &manifest),
-            None => answer_with(found),
+            None => answer_with(ctx, found),
         })
     }
 
@@ -331,6 +331,6 @@ impl Plugin for MainFile {
                 _ => false,
             };
         }
-        Ok(self.answer(found))
+        Ok(self.answer(ctx, found))
     }
 }
