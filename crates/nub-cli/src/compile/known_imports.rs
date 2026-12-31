@@ -1179,6 +1179,14 @@ impl<'s> Makers<'s> {
                 if id.name == "require" && self.symbol(id).is_none())
     }
 
+    /// A `require` that a function in the module is given: `function (require, exports) {`.
+    pub(super) fn is_given_require(&self, expr: &Expression<'_>) -> bool {
+        matches!(expr.get_inner_expression(), Expression::Identifier(id)
+        if id.name == "require" && self.symbol(id).is_some_and(|symbol| {
+            self.scoping.symbol_scope_id(symbol) != self.scoping.root_scope_id()
+        }))
+    }
+
     /// This module's `require`, by its own name, held in a variable, or made on the spot.
     pub(super) fn is_require(&self, expr: &Expression<'_>) -> bool {
         self.is_plain_require(expr)

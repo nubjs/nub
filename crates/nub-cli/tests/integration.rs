@@ -3322,7 +3322,7 @@ fn a_compiled_program_loads_the_file_main_names() {
 
 /// `langs` looks its files up by a name it builds, so the bundler can't follow it and the
 /// package has to ship as files. `views` builds a name that says nothing about whose file it
-/// is, and stays in the bundle.
+/// is, and stays in the bundle. `umd` names its file, to a `require` it is handed.
 #[cfg(feature = "compile")]
 #[test]
 fn a_compiled_package_loads_its_own_files_by_a_name_it_builds() {
@@ -3348,16 +3348,26 @@ fn a_compiled_package_loads_its_own_files_by_a_name_it_builds() {
         ),
         (
             "node_modules/host/package.json",
-            r#"{"name":"host","version":"1.0.0","main":"index.js","dependencies":{"langs":"*"}}"#,
+            r#"{"name":"host","version":"1.0.0","main":"index.js","dependencies":{"langs":"*","umd":"*"}}"#,
         ),
         (
             "node_modules/host/index.js",
-            "module.exports = () => require('langs').load('en');\n",
+            "module.exports = () => require('langs').load('en') + require('umd').part;\n",
         ),
         (
+            "node_modules/umd/package.json",
+            r#"{"name":"umd","version":"1.0.0","main":"index.js"}"#,
+        ),
+        (
+            "node_modules/umd/index.js",
+            "(function (factory) {\n  factory(require, exports);\n})(function (require, exports) {\n  \
+             exports.part = require('./part');\n});\n",
+        ),
+        ("node_modules/umd/part.js", "module.exports = ' part';\n"),
+        (
             "bundled.mjs",
-            "import langs from 'langs';\nimport views from 'views';\n\
-             console.log(langs.load('en'), views());\n",
+            "import langs from 'langs';\nimport views from 'views';\nimport umd from 'umd';\n\
+             console.log(langs.load('en') + umd.part, views());\n",
         ),
         (
             "closure.mjs",
@@ -3365,8 +3375,8 @@ fn a_compiled_package_loads_its_own_files_by_a_name_it_builds() {
         ),
     ];
     for (entry, flags, expected) in [
-        ("bundled.mjs", &[][..], "hello no engine"),
-        ("closure.mjs", &["--unbundled", "host"], "hello"),
+        ("bundled.mjs", &[][..], "hello part no engine"),
+        ("closure.mjs", &["--unbundled", "host"], "hello part"),
     ] {
         assert_compiled_prints_what_node_prints(entry, &files, entry, flags, expected);
     }
