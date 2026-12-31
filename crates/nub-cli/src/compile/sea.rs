@@ -276,9 +276,9 @@ fn elf_note(blob: &[u8]) -> Vec<u8> {
 /// `__TEXT` by a page and shifts every later segment, including the three
 /// `__thread_*` sections — and dyld computes its thread-local span across those in
 /// load-command order, so the shifted binary blows a 4 GB sanity check and dies at
-/// exec before any code runs. Stock Intel `node` has 208 bytes of header slack and
-/// a one-section `LC_SEGMENT_64` needs 152, so libsui's writer fits into what is
-/// already there and moves only `__LINKEDIT`.
+/// exec before any code runs. libsui's writer fits a one-section `LC_SEGMENT_64`, 152
+/// bytes, into the slack the header already has, and moves only `__LINKEDIT`. [`has_room`]
+/// says whether there is enough.
 pub fn inject(
     target: &TargetPlatform,
     node_image: &[u8],
@@ -345,6 +345,19 @@ pub fn inject(
             file.write_all(&image)
                 .with_context(|| format!("writing {}", out.display()))
         }
+    }
+}
+
+/// Whether the target's Node can hold a blob at all.
+///
+/// Some releases for Intel Macs can't: 24.24.0 has 112 free bytes between its load commands
+/// and its code, and 25.x and 26.0.0 have still fewer. No list of them would know the next
+/// one, so the Node itself is asked.
+pub fn has_room(target: &TargetPlatform, node_image: &[u8]) -> Result<bool> {
+    match target.format() {
+        ContainerFormat::MachO => libsui::macho_has_room(node_image)
+            .map_err(|e| anyhow!("parsing the target's Node as Mach-O: {e:?}")),
+        ContainerFormat::Elf | ContainerFormat::Pe => Ok(true),
     }
 }
 

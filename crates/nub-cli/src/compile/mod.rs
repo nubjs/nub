@@ -612,21 +612,42 @@ fn build(
     // computed `import()`, `--include`d files, a native addon, a module that opens its
     // own file, a linked source map) still extracts, and the eligibility pass that
     // decides is the one the inline shape already uses. So does a program with a stored
-    // option that a single executable doesn't honour: see `needs_a_started_node`.
+    // option that a single executable doesn't honour, see `needs_a_started_node`, and one
+    // for a Node without room for it, see `sea::has_room`.
     let sea_capable = !opts.smol && sea::supports_blob_exec_argv(&gate_version);
-    let sea_decline = if !sea_capable {
+    let mut sea_decline = if !sea_capable {
         None
     } else if node_flags.iter().any(|flag| needs_a_started_node(flag)) {
         Some(inline::Decline::NodeOption)
     } else {
         inline::classify(&app_files, &no_extract_inputs, inline::Mode::Sea)?.err()
     };
+    // Embed bakes ONE exact version: the gate, where a range/major/alias already collapsed
+    // to the newest satisfying release, so the Node embedded is the one the bundle was
+    // stripped against. (`build_node_blob` → provisioning prints the `Using Node.js …
+    // (resolved from …)` line, the same surface nub run uses.)
+    let embedded_node = |delivery| {
+        phase("runtime", "");
+        external::check_node_support(&gate_version, source, &shim_plan)?;
+        let icu = opts.icu.as_deref();
+        build_node_blob(&gate_version, &target, cache_root, source, icu, delivery)
+    };
+    // Fetched this early only here, because nothing but the Node tells whether it has room.
+    let mut early_node = None;
+    if sea_capable && sea_decline.is_none() && target.format() == ContainerFormat::MachO {
+        let node = embedded_node(NodeDelivery::Verbatim)?;
+        if !sea::has_room(&target, &node.blob)? {
+            sea_decline = Some(inline::Decline::NodeHeader);
+        }
+        early_node = Some(node);
+    }
     let use_sea = sea_capable && sea_decline.is_none();
 
     // The lookup above was skipped for anything that COULD be a SEA, and a decline
     // is how that guess turns out wrong: the payload needs real paths after all, so
     // the launcher is back and its template has to be fetched now. Still ahead of
-    // the Node download, which is the step worth failing before.
+    // the Node download, which is the step worth failing before, unless that Node is
+    // what turned it down.
     let template = match template {
         _ if use_sea => Vec::new(),
         Some(template) => template,
@@ -729,25 +750,23 @@ fn build(
         };
         (floor, newest, EmbeddedNode::default(), summary)
     } else {
-        // Embed bakes ONE exact version: the gate, where a range/major/alias
-        // already collapsed to the newest satisfying release, so the Node embedded
-        // is the one the bundle was stripped against. (`build_node_blob` →
-        // provisioning prints the `Using Node.js … (resolved from …)` line, the
-        // same surface nub run uses.)
+        let node = match early_node {
+            Some(node) if use_sea => node,
+            Some(node) => {
+                let bytes = || Ok(node.blob.clone());
+                let (blob, frames, license) =
+                    compressed_delivery(cache_root, &node.sha256, &node.license, &bytes)?;
+                EmbeddedNode {
+                    blob,
+                    frames,
+                    license,
+                    ..node
+                }
+            }
+            None if use_sea => embedded_node(NodeDelivery::Verbatim)?,
+            None => embedded_node(NodeDelivery::Compressed)?,
+        };
         let exact = gate_version;
-        external::check_node_support(&exact, source, &shim_plan)?;
-        let node = build_node_blob(
-            &exact,
-            &target,
-            cache_root,
-            source,
-            opts.icu.as_deref(),
-            if use_sea {
-                NodeDelivery::Verbatim
-            } else {
-                NodeDelivery::Compressed
-            },
-        )?;
         let summary = RuntimeSummary {
             fact: format!("Node {exact}, embedded"),
             provenance: source.to_string(),
@@ -3221,14 +3240,7 @@ fn build_node_blob(
             // compress and nothing to decompress at start.
             NodeDelivery::Verbatim => (bytes()?, Vec::new(), license),
             NodeDelivery::Compressed => {
-                // The name says how it was compressed, since an earlier nub left other
-                // ones there.
-                let name = format!("{}.{}m.zst", record.sha256, NODE_PART >> 20);
-                let cached = cache_root.join("compile-node-blob").join(name);
-                let (blob, frames) = compressed_node(&cached, bytes)?;
-                let license = zstd::bulk::compress(&license, 19)
-                    .context("zstd-19 compressing Node LICENSE")?;
-                (blob, frames, license)
+                compressed_delivery(cache_root, &record.sha256, &license, bytes)?
             }
         };
         Ok(EmbeddedNode {
@@ -3284,6 +3296,22 @@ fn build_node_blob(
         kept_node::keep(&dir, &record, &license, &bytes);
     }
     package(record, license, &|| Ok(bytes.clone()))
+}
+
+/// What [`NodeDelivery::Compressed`] makes of a Node with this hash and its license: the
+/// blob, the length of each frame in it, and the license.
+fn compressed_delivery(
+    cache_root: &Path,
+    sha256: &str,
+    license: &[u8],
+    bytes: &dyn Fn() -> Result<Vec<u8>>,
+) -> Result<(Vec<u8>, Vec<u64>, Vec<u8>)> {
+    // The name says how it was compressed, since an earlier nub left other ones there.
+    let name = format!("{sha256}.{}m.zst", NODE_PART >> 20);
+    let cached = cache_root.join("compile-node-blob").join(name);
+    let (blob, frames) = compressed_node(&cached, bytes)?;
+    let license = zstd::bulk::compress(license, 19).context("zstd-19 compressing Node LICENSE")?;
+    Ok((blob, frames, license))
 }
 
 /// The Node in `bytes`, compressed, and the length of each frame in it. Compressing it takes

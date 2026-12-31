@@ -161,6 +161,9 @@ pub enum Decline {
     /// `--node-options` holds one that a single executable can't keep, see
     /// [`super::needs_a_started_node`].
     NodeOption,
+    /// The target's Node has no space for the program in its header, see
+    /// [`super::sea::has_room`].
+    NodeHeader,
     /// The build asked for a source map this container cannot honour. Which maps
     /// those are is per container and per mode, and the answer is measured rather
     /// than argued — the same throwing `app.ts`, compiled six ways on Node 26.8:
@@ -206,6 +209,7 @@ impl Decline {
             Self::CyclicChunks => "its chunks import each other in a cycle",
             Self::EmbeddedNode => "it extracts its embedded Node anyway",
             Self::NodeOption => "an option in --node-options needs it",
+            Self::NodeHeader => "this Node release has no room for a program",
             Self::SourceMap => "it was built with source maps",
         }
     }
