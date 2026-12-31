@@ -38,6 +38,13 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(__dirname, "..");
 const DOCS_ROOT = join(REPO_ROOT, "site", "content", "docs");
 
+// The docs lived in docs/content until they joined the rest of the site. Git carries an edit
+// across the move but not always a new file, and nothing builds one left behind.
+if (existsSync(join(REPO_ROOT, "docs", "content"))) {
+  console.error("check-docs-links: docs/content/ is not built any more. Move its pages to site/content/.");
+  process.exit(1);
+}
+
 // github-slugger slugifies headings identically to the rendered site (it is
 // the site's own heading-slug dependency, so anchor matching stays byte-exact).
 // Resolving from site/ keeps it independent of the repo-root install.
