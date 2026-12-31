@@ -890,10 +890,14 @@ fn build(
                     } else {
                         APP_LEVEL
                     };
-                    compressor
-                        .set_compression_level(level)
-                        .and_then(|()| compressor.compress(&file.bytes))
-                        .with_context(|| format!("zstd-compressing {}", file.name))?
+                    if file.bytes.len() > 2 * PART {
+                        compress_in_parts(&file.bytes, level)
+                    } else {
+                        compressor
+                            .set_compression_level(level)
+                            .and_then(|()| compressor.compress(&file.bytes))
+                    }
+                    .with_context(|| format!("zstd-compressing {}", file.name))?
                 };
                 let file = nub_core::compile::AppFile {
                     name: file.name,
@@ -3308,7 +3312,7 @@ fn compressed_delivery(
     bytes: &dyn Fn() -> Result<Vec<u8>>,
 ) -> Result<(Vec<u8>, Vec<u64>, Vec<u8>)> {
     // The name says how it was compressed, since an earlier nub left other ones there.
-    let name = format!("{sha256}.{}m.zst", NODE_PART >> 20);
+    let name = format!("{sha256}.{}m.zst", PART >> 20);
     let cached = cache_root.join("compile-node-blob").join(name);
     let (blob, frames) = compressed_node(&cached, bytes)?;
     let license = zstd::bulk::compress(license, 19).context("zstd-19 compressing Node LICENSE")?;
@@ -3334,7 +3338,7 @@ fn compressed_node(
         "Compressing Node ({:.0} MB) with zstd-19 …",
         bytes.len() as f64 / 1_000_000.0
     ));
-    let blob = compress_node(bytes).context("zstd-19 compressing Node")?;
+    let blob = compress_in_parts(bytes, 19).context("zstd-19 compressing Node")?;
     let frames = frame_lengths(&blob).context("the compressed Node has no whole frames")?;
     // Through a temporary file that is on the disk before it gets the name, so that
     // neither a killed compile nor a power cut leaves a part of it to the next one.
@@ -3349,17 +3353,17 @@ fn compressed_node(
     Ok((blob, frames))
 }
 
-/// How much of Node each zstd frame holds. The launcher unpacks one frame per thread at a
-/// time and keeps what it holds in memory meanwhile. Smaller parts compress worse.
-const NODE_PART: usize = 8 << 20;
+/// How much of Node, or of another large file, each zstd frame holds. The launcher unpacks
+/// one frame of Node per thread at a time and keeps what it holds in memory meanwhile.
+/// Smaller parts compress worse.
+const PART: usize = 8 << 20;
 
-/// Zstd-19 over the Node binary in parts of [`NODE_PART`], each a frame of its own. The
-/// result does not depend on how many threads there are, so two machines still produce the
-/// same artifact.
-fn compress_node(bytes: &[u8]) -> std::io::Result<Vec<u8>> {
+/// `bytes` in parts of [`PART`], each a zstd frame of its own. The result does not depend on
+/// how many threads there are, so two machines still produce the same artifact.
+fn compress_in_parts(bytes: &[u8], level: i32) -> std::io::Result<Vec<u8>> {
     let frames: Vec<Vec<u8>> = bytes
-        .par_chunks(NODE_PART)
-        .map(|part| zstd::bulk::compress(part, 19))
+        .par_chunks(PART)
+        .map(|part| zstd::bulk::compress(part, level))
         .collect::<std::io::Result<_>>()?;
     Ok(frames.concat())
 }
@@ -4521,6 +4525,15 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// The launcher unpacks a file with one call, whatever number of frames it is made of.
+    #[test]
+    fn a_file_compressed_in_parts_is_whole_again() {
+        let file: Vec<u8> = (0..2 * PART as u32 + 1).map(|at| (at >> 9) as u8).collect();
+        let packed = compress_in_parts(&file, 1).unwrap();
+        assert_eq!(frame_lengths(&packed).unwrap().len(), 3);
+        assert!(zstd::bulk::decompress(&packed, file.len()).unwrap() == file);
     }
 
     #[test]
