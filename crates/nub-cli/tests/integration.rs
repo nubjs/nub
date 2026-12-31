@@ -4454,6 +4454,83 @@ fn a_compiled_program_runs_scripts_that_it_started_in_other_ways() {
     }
 }
 
+/// A script starts from its own file only when Node can load all of it. What the build makes a
+/// module of, or compiles, comes with the script in a bundle, whatever else it asks for.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compiled_program_bundles_a_script_that_node_cannot_load_as_it_is() {
+    let main = |script: &str| {
+        format!(
+            "import {{ fork }} from 'node:child_process';\nimport {{ join }} from 'node:path';\n\
+             import {{ Worker }} from 'node:worker_threads';\n\
+             const script = join(import.meta.dirname, 'lib', '{script}');\n\
+             new Worker(script).once('message', (first) => {{\n  \
+             fork(script).once('message', (second) => console.log(first, second));\n}});\n"
+        )
+    };
+    let say = "import { parentPort } from 'node:worker_threads';\n\
+               const say = (it) => parentPort ? parentPort.postMessage(it) : process.send(it);\n";
+    for (name, script, text) in [
+        (
+            "data",
+            "data.mjs",
+            "import settings from './settings.yaml';\nimport { size } from './size.mjs';\n\
+             say(settings.name + size);\n",
+        ),
+        (
+            "compiled",
+            "compiled.mts",
+            "enum Kind { A = 'yaml7' }\n\
+             const near: string = import.meta.resolve('./size.mjs');\n\
+             say(near.endsWith('/size.mjs') ? Kind.A : near);\n",
+        ),
+    ] {
+        let (main, script_text) = (main(script), format!("{say}{text}"));
+        let script = format!("lib/{script}");
+        let files = [
+            ("package.json", r#"{"name":"app"}"#),
+            ("lib/settings.yaml", "name: yaml\n"),
+            ("lib/config.json", r#"{"size":7}"#),
+            (
+                "lib/size.mjs",
+                "import config from './config.json' with { type: 'json' };\nexport const size = config.size;\n",
+            ),
+            (script.as_str(), script_text.as_str()),
+            ("main.ts", main.as_str()),
+        ];
+        for flags in [
+            &[][..],
+            &["--include", "lib"],
+            &["--include", "lib", "--smol"],
+        ] {
+            assert_compiled_in(
+                &unique_test_cache(),
+                &format!("{name} {flags:?}"),
+                &files,
+                "main.ts",
+                flags,
+                "yaml7 yaml7",
+            );
+        }
+    }
+    // One that a `require` loads by its path, and that would rather be a file.
+    let files = [
+        ("package.json", r#"{"name":"app"}"#),
+        (
+            "lib/a.cts",
+            "enum Kind { A = 'compiled' }\nlet near = '';\n\
+             try { near = require.resolve('./missing.js'); } catch {}\nexports.kind = Kind.A;\n",
+        ),
+        (
+            "main.ts",
+            "const { join } = require('node:path');\n\
+             console.log(require(join(__dirname, 'lib', 'a.cts')).kind);\n",
+        ),
+    ];
+    let cache = unique_test_cache();
+    assert_compiled_in(&cache, "required", &files, "main.ts", &[], "compiled");
+}
+
 /// A program can start its own file by any name it has for it, and so can a script that it
 /// starts. The child gets the arguments that it gets under Node.
 #[cfg(feature = "compile")]
