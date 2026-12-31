@@ -543,11 +543,13 @@ const { Worker: Spawn } = globalThis;
 const Spawn = globalThis.Worker ?? NodeWorker; // every arm is a Worker
 ```
 
-A path from the module's own folder is followed for a `node:worker_threads` worker and for `fork`:
+A path from the module's own folder is followed for a `node:worker_threads` worker and for a child process that runs Node:
 
 ```ts
 new NodeWorker(join(import.meta.dirname, "worker.ts"));
 fork(join(import.meta.dirname, "jobs", "mail.ts"));
+spawn(process.execPath, [join(import.meta.dirname, "jobs", "report.ts")]);
+cluster.setupPrimary({ exec: join(import.meta.dirname, "server.ts") });
 ```
 
 The script is bundled with what it imports. A JavaScript file runs as it is on disk when [`--include`](#--include) ships it with everything it imports, or when it calls `require.resolve("./file")` and imports no package.
@@ -573,11 +575,10 @@ A path given as a plain string is a different case again: it neither bundles nor
 
 ```ts
 new Worker("./worker.js");                    // resolved against the cwd
-// a child process, not an import — never bundled
-fork(new URL("./child.js", import.meta.url));
+fork("./child.js");                           // the same
 ```
 
-`child_process.fork` and `spawn` are the same story for the same reason: they start a new process rather than importing a module, so the build has nothing to follow. Ship those scripts alongside the binary, or make the work a worker with an inline `new URL` and let it travel inside.
+Ship those scripts alongside the binary, or build the path from `import.meta.dirname` and let them travel inside.
 
 ## Native addons
 

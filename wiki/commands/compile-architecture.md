@@ -308,12 +308,12 @@ Nobody asked for these files, so [[crates/nub-cli/src/compile/own_shipment.rs#Ru
 
 `--include` and `--exclude` decide before any of these. A path that could lead to any file in a folder the program itself is in ships nothing: the build prints one note with the first place that has one, unless the command has an `--include`. A dependency that reads its own files ships unbundled, with the files: see [[design/compiled-executables]].
 
-A script that the program starts by such a path, with `new Worker` from `node:worker_threads` or `fork`, is bundled when it isn't plain JavaScript or imports a file or a package, under a condition or not. [[crates/nub-cli/src/compile/own_programs.rs#programs]] leaves these as they are:
+A script that the program starts by such a path is bundled when it isn't plain JavaScript, imports a file or a package, under a condition or not, or starts another script that is bundled. [[crates/nub-cli/src/compile/own_programs.rs#programs]] finds it in `new Worker` from `node:worker_threads`, `fork`, `cluster.setupPrimary({ exec })`, and any call with `process.execPath` and an array, whose first word that isn't an option of Node's is the script. It leaves these as they are:
 
 - A script that asks whether it is the program, because only its own file answers that right.
 - A script that imports nothing by name, or that would make the build fail over an `import()` of a computed name. It keeps what a bundle would take away: its own file to read or to start again, sloppy mode, and that `import()`.
 - A script that `--include` ships with every file and package it imports. The flag promises the file as it is on disk. TypeScript is bundled all the same unless a bundle would fail, because Node only strips types.
-- A plain JavaScript script that would fail in a bundle, and imports only files. It asks where a file beside it is, with `require.resolve("./x")` or `import.meta.resolve("./x")`, or it gives a value to a name that nothing declares, as sloppy mode allows.
+- A plain JavaScript script that would fail in a bundle, and imports only files. It asks where a file beside it is, with `require.resolve("./x")` or `import.meta.resolve("./x")`, it starts its own file again, or it gives a value to a name that nothing declares, as sloppy mode allows.
 
 A script that ships as written is read like a module of the bundle. The files it names by a path, the files it imports and the scripts it starts ship with it, and theirs too. A package it imports doesn't, and the build says which.
 
