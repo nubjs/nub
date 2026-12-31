@@ -80,14 +80,33 @@ impl Layout {
     }
 
     /// This layout for an entry that only starts a file of a package: beside `node_modules`,
-    /// and not among the files of that package.
-    pub fn starting_a_package(&self) -> Self {
-        Self {
-            anchor: self.anchor.clone(),
+    /// and not among the files of that package. What `--include` ships of it goes where the
+    /// package is, which is at the top however deep it is installed.
+    pub fn starting_a_package(&self) -> Result<Self> {
+        let parts: Vec<_> = self.anchor.components().collect();
+        let installed = parts
+            .iter()
+            .rposition(|it| it.as_os_str() == "node_modules");
+        let anchor: PathBuf = parts[..installed.unwrap_or(parts.len())].iter().collect();
+        Ok(Self {
             entry_prefix: String::new(),
-            assets: self.assets.clone(),
+            assets: self.assets_from(&anchor)?,
+            anchor,
             manifest: self.manifest.clone(),
-        }
+        })
+    }
+
+    /// The files of this layout as one with its `anchor` further up names them.
+    fn assets_from(&self, anchor: &Path) -> Result<Vec<Asset>> {
+        let below = relative_slash(anchor, &self.anchor)?;
+        let assets = self.assets.iter().map(|asset| Asset {
+            source: asset.source.clone(),
+            rel: match below.as_str() {
+                "" => asset.rel.clone(),
+                below => format!("{below}/{}", asset.rel),
+            },
+        });
+        Ok(assets.collect())
     }
 
     /// This layout with `files` in it, which the program names from where its modules are.
@@ -101,17 +120,12 @@ impl Layout {
                     format!("{} is on another drive than the entry", file.display())
                 })?;
         }
-        let below = relative_slash(&anchor, &self.anchor)?;
-        let below = |rel: &str| match below.as_str() {
-            "" => rel.to_string(),
-            below => format!("{below}/{rel}"),
-        };
         let mut all: BTreeMap<String, PathBuf> = BTreeMap::new();
         for file in files {
             all.insert(relative_slash(&anchor, file)?, file.clone());
         }
-        let included = self.assets.iter();
-        all.extend(included.map(|asset| (below(&asset.rel), asset.source.clone())));
+        let included = self.assets_from(&anchor)?.into_iter();
+        all.extend(included.map(|asset| (asset.rel, asset.source)));
         Ok(Self {
             entry_prefix: relative_slash(&anchor, entry_dir)?,
             anchor,
@@ -124,18 +138,47 @@ impl Layout {
     }
 }
 
-/// What `--include` and `--exclude` settled.
-#[derive(Default)]
+/// What `--include`, `--exclude` and `--unbundled` settled.
+#[derive(Debug, Default)]
 pub struct Flags {
     /// The files `--include` ships, each as [`resolve_parent`] has it.
     pub included: BTreeSet<PathBuf>,
     pub excludes: Excludes,
+    /// The packages `--unbundled` ships.
+    pub unbundled: Vec<String>,
 }
 
 impl Flags {
     /// Whether `path` ships because of a flag.
     pub fn include(&self, path: &Path) -> bool {
         !self.included.is_empty() && self.included.contains(&resolve_parent(path))
+    }
+
+    /// Whether a file in `folder` finds the package `name`, with all that it depends on,
+    /// because of a flag.
+    pub fn ship_package(&self, folder: &Path, name: &str) -> bool {
+        let mut seen = BTreeSet::new();
+        let mut queue = vec![(folder.to_path_buf(), name.to_string())];
+        while let Some((folder, name)) = queue.pop() {
+            // One of these ships with its dependencies, to where every file finds it.
+            if super::bundle::flagged(&self.unbundled, &name).is_some() {
+                continue;
+            }
+            let Some(package) = super::own_shipment::installed(&folder, &name) else {
+                return false;
+            };
+            let manifest = package.join("package.json");
+            if !self.include(&manifest) {
+                return false;
+            }
+            if seen.insert(package.clone()) {
+                let manifest: serde_json::Value =
+                    nub_core::package_json::load(manifest).unwrap_or_default();
+                let needed = manifest["dependencies"].as_object().into_iter().flatten();
+                queue.extend(needed.map(|(name, _)| (package.clone(), name.clone())));
+            }
+        }
+        true
     }
 
     /// Whether a flag says what happens with `path`, or with something in it.
@@ -151,7 +194,7 @@ impl Flags {
 }
 
 /// The `--exclude` tokens of one build.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct Excludes(Vec<Matcher>);
 
 impl Excludes {
@@ -267,6 +310,7 @@ fn manifest(entry_dir: &Path) -> Vec<u8> {
 
 /// One `--include`/`--exclude` token, split into the literal directory it walks
 /// and the optional glob it filters with.
+#[derive(Debug)]
 struct Matcher {
     token: String,
     /// The deepest directory the pattern is rooted at, with its ANCESTORS in the
@@ -632,6 +676,50 @@ mod tests {
         assert_eq!(plan.entry_prefix, "");
         assert_eq!(plan.assets.len(), 1);
         assert_eq!(plan.assets[0].rel, "local.json");
+    }
+
+    /// What each installer lays out, with the package named where it is and through the link.
+    #[test]
+    fn included_files_of_a_package_that_is_started_go_where_the_package_is() {
+        let d = fixture("started");
+        let stored = "node_modules/.pnpm/tool@1.0.0/node_modules/tool";
+        for package in [
+            "node_modules/tool",
+            stored,
+            "node_modules/a/node_modules/tool",
+        ] {
+            fs::create_dir_all(d.join(package).join("bin")).unwrap();
+            fs::write(d.join(package).join("tool.mjs"), "x").unwrap();
+        }
+        let rels = |package: &str, include: &[&str]| -> Vec<String> {
+            let include: Vec<_> = include.iter().map(|it| it.to_string()).collect();
+            let layout = plan(&d.join(package).join("bin"), &d, &include, &[]).unwrap();
+            let layout = layout.starting_a_package().unwrap();
+            assert_eq!(layout.bundle_path("tool.mjs"), "tool.mjs");
+            layout.assets.into_iter().map(|asset| asset.rel).collect()
+        };
+        let tool = "node_modules/tool/tool.mjs";
+        for package in [
+            "node_modules/tool",
+            stored,
+            "node_modules/a/node_modules/tool",
+        ] {
+            assert_eq!(rels(package, &[package]), [tool], "{package}");
+        }
+        assert_eq!(
+            rels(
+                "node_modules/tool",
+                &["node_modules/tool", "src/local.json"]
+            ),
+            [tool, "src/local.json"]
+        );
+        #[cfg(unix)]
+        {
+            fs::remove_dir_all(d.join("node_modules/tool")).unwrap();
+            let store = ".pnpm/tool@1.0.0/node_modules/tool";
+            std::os::unix::fs::symlink(store, d.join("node_modules/tool")).unwrap();
+            assert_eq!(rels(stored, &["node_modules/tool"]), [tool]);
+        }
     }
 
     #[test]

@@ -45,6 +45,7 @@ compile = [
     "dep:rolldown_sourcemap",
     "dep:glob-match",
     "dep:memchr",
+    "dep:self_cell",
     "dep:pathdiff",
     "dep:unicode-casefold",
     "dep:unicode-normalization",
@@ -111,6 +112,9 @@ brotli = { version = "8", optional = true }
 glob-match = { version = "0.2", optional = true }
 # Finds the marker in a 120 MB Node that says whether the executable has a program in it.
 memchr = { version = "2", optional = true }
+# Keeps a parsed module next to the memory it is in. Rolldown keeps its own modules with
+# the same version.
+self_cell = { version = "1.2", optional = true }
 # Full default/non-Turkic folding for Darwin filesystem collision keys. Simple
 # lowercase misses multi-codepoint folds such as `ß` → `ss`.
 unicode-casefold = { version = "0.2", optional = true }

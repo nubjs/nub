@@ -24,7 +24,7 @@
 //! [`crate::compile::external`] for the hook.
 //!
 //! The same reasoning drives the two gates that bracket the bundle. BEFORE it,
-//! [`jsx_override`] refuses to let a tsconfig `jsx: "preserve"` through, because
+//! [`transform_options`] refuses to let a tsconfig `jsx: "preserve"` through, because
 //! preserved JSX is not JavaScript and cannot run anywhere. AFTER it,
 //! [`reject_invalid_chunks`] checks every emitted chunk for syntax errors, a
 //! duplicate declaration included, so ANY future path that emits one fails the
@@ -54,13 +54,15 @@ use rolldown::plugin::{
     SharedTransformPluginContext,
 };
 use rolldown::{BundlerBuilder, BundlerOptions, InputItem};
-use rolldown_common::bundler_options::{BundlerTransformOptions, Either, JsxOptions};
+use rolldown_common::bundler_options::{
+    BundlerTransformOptions, DecoratorOptions, Either, JsxOptions,
+};
 use rolldown_common::side_effects::HookSideEffects;
 use rolldown_common::{
-    EmittedChunk, ImportKind, InnerOptions, IsExternal, ModuleDefFormat, ModuleType, Output,
-    OutputFormat, Platform, RawCompressOptions, RawMangleOptions, RawMinifyOptions,
-    RawMinifyOptionsDetailed, ResolveOptions, ResolvedExternal, ResolvedId, SourceMapPathTransform,
-    SourceMapType, StrOrBytes, TreeshakeOptions, TsConfig,
+    AttachDebugInfo, CommentsOptions, EmittedChunk, ExperimentalOptions, ImportKind, InnerOptions,
+    IsExternal, ModuleDefFormat, ModuleType, Output, OutputFormat, Platform, RawCompressOptions,
+    RawMangleOptions, RawMinifyOptions, RawMinifyOptionsDetailed, ResolveOptions, ResolvedExternal,
+    ResolvedId, SourceMapPathTransform, SourceMapType, StrOrBytes, TreeshakeOptions, TsConfig,
 };
 use rolldown_error::{BuildDiagnostic, DiagnosticOptions, EventKind};
 use rolldown_utils::indexmap::FxIndexMap;
@@ -69,21 +71,30 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use string_wizard::{Hires, MagicString, SourceMapOptions};
 
+use super::absent_types::{self, AbsentTypes};
+use super::deprecations::Causes;
+use super::dropped::Dropped;
+use super::import_calls::ImportCalls;
 use super::loads::{Loads, untyped};
+use super::main_file::FromModule;
 use super::module_parent::ModuleParent;
 use super::module_place::ModulePlace;
 use super::names::{ReservedNames, generated_base};
 use super::one_spelling::OneSpelling;
 use super::own_folder::Found;
 use super::own_programs::{Programs, Started, programs};
+use super::parsed::Parsed;
 use super::program_path::{ProgramPath, Role, Roles};
 use super::required_modules::RequiredModules;
 use super::scope;
+use super::shipped_requires::ShippedRequires;
+use super::star_exports::StarExports;
 use super::unbundlable::{ImportSite, Reason};
 use super::uri_checks::UriChecks;
+use super::wrapper_names::WrapperNames;
 use super::{
-    absent, assets, known_imports, loaders, main_file, metafile, native, native_layout, own_files,
-    own_folder, own_path, own_shipment, unbundlable,
+    absent, assets, import_calls, known_imports, loaders, main_file, metafile, native,
+    native_layout, own_files, own_folder, own_path, own_shipment, unbundlable,
 };
 use nub_core::compile::{NameRules, is_safe_relative_name_for};
 
@@ -108,8 +119,9 @@ pub struct BundleOptions {
     /// `__dirname` in [`CjsPathGlobals`]. Default (both paths empty) disables the
     /// offset entirely, which is what every caller outside `compile` wants.
     pub module_mirror: ModuleMirror,
+    /// Write short code instead of readable code: see [`CodeForm`].
     pub minify: bool,
-    /// Leave every name as written under minification. Default ON, because a program
+    /// Leave every name as written under `minify` too. Default ON, because a program
     /// can read its names, and one that finds a shortened name fails at RUNTIME, inside
     /// a frozen binary, with nothing in the stack trace pointing at the cause. NestJS,
     /// TypeORM and MikroORM key on `Class.name`; awilix and `async.autoInject` find what
@@ -158,11 +170,12 @@ pub struct BundleOptions {
     /// importer's path is known for every site and is the thing an author
     /// controls.
     pub allow_dynamic_import: Vec<String>,
-    /// What `--include` and `--exclude` settled of the files the program names itself: see
-    /// [`own_folder`].
-    pub flags: assets::Flags,
+    /// What the flags settled of the files the program names itself: see [`own_folder`].
+    pub flags: Arc<assets::Flags>,
     /// Explicit tsconfig; `None` keeps Rolldown's auto-discovery.
     pub tsconfig: Option<PathBuf>,
+    /// What `nub.jsonc` says and no option can.
+    pub project: super::project::Settings,
     /// `EXT=TYPE` from `--loader`, applied over nub's defaults. See
     /// [`crate::compile::loaders`].
     pub loaders: Vec<String>,
@@ -175,9 +188,9 @@ pub struct BundleOptions {
     /// self-contained artifact — running from a cache dir with no `node_modules`
     /// in sight — needs the file carried along.
     pub native_target: Option<nub_core::compile::TargetPlatform>,
-    /// `--drop console`: remove every `console.*()` call. A call in statement
-    /// position goes entirely; one whose result is read becomes `void 0`, which
-    /// is the value `console.log` returned anyway.
+    /// `--drop console`: remove every `console.*()` call, see [`Dropped`]. A call in
+    /// statement position goes entirely; one whose result is read becomes `void 0`,
+    /// which is the value `console.log` returned anyway.
     pub drop_console: bool,
     /// `--drop debugger`: remove every `debugger` statement.
     pub drop_debugger: bool,
@@ -196,6 +209,8 @@ pub struct BundleOptions {
     /// an option rather than a version rule inside the bundler so a test can hold
     /// the target fixed and vary only the shape.
     pub eager_startup: bool,
+    /// Compile-driven, and new for each platform: a package can have another file for each.
+    pub absent_types: AbsentTypes,
 }
 
 /// One emitted file: a chunk, or a source map that travels with it.
@@ -267,9 +282,13 @@ pub struct BundleResult {
     /// bundled implementation chunk.  Compile writes a tiny public wrapper for
     /// each pair after it knows whether a runtime resolve hook is needed.
     pub worker_roots: Vec<WorkerRoot>,
+    /// See [`own_files`].
+    pub own_files: OwnFiles,
     /// Whether an application module (or native island) can name `Worker`, so the
     /// artifact needs the preamble-only chunk [`bundle_worker_scope`] builds.
     pub uses_worker: bool,
+    /// The deprecations that modules in the bundle may cause.
+    pub deprecations: Arc<Causes>,
     /// Whether a bundled module hands its own file or directory to something that
     /// looks for it on disk. See [`opens_its_own_path`].
     pub opens_its_own_path: bool,
@@ -346,7 +365,7 @@ pub fn bundle_or_name_files(
 pub enum Bundled {
     Done(Box<BundleResult>),
     /// Files to add to the layout.
-    Names(Found),
+    Names(Box<Found>),
 }
 
 impl Bundled {
@@ -422,6 +441,7 @@ pub fn bundle_worker_scope(opts: &BundleOptions) -> Result<Vec<u8>> {
         allow_dynamic_import: Vec::new(),
         flags: Default::default(),
         tsconfig: None,
+        project: Default::default(),
         loaders: Vec::new(),
         native_target: opts.native_target,
         drop_console: opts.drop_console,
@@ -429,6 +449,7 @@ pub fn bundle_worker_scope(opts: &BundleOptions) -> Result<Vec<u8>> {
         metafile: false,
         target_node: opts.target_node,
         eager_startup: opts.eager_startup,
+        absent_types: Default::default(),
     };
     let built =
         bundle_for_compile(&entry, &scope, dir.path()).context("bundling the worker scope")?;
@@ -480,6 +501,50 @@ pub fn configure_bootstrap_worker_scope(bootstrap: &[u8], traced: &[String]) -> 
     Ok(filled.into_bytes())
 }
 
+/// Name the file that starts the program in the bootstrap, and what leads to it. `own` has the
+/// names that the bundler gives, and `place` those they have in the payload.
+pub fn configure_bootstrap_own_files(
+    bootstrap: &[u8],
+    program: &str,
+    entry: &str,
+    own: &OwnFiles,
+    place: impl Fn(&str) -> String,
+) -> Result<Vec<u8>> {
+    let mut placed = BTreeMap::new();
+    for (name, start) in own {
+        let start = start.as_deref().map(|start| match start == entry {
+            true => program.to_string(),
+            false => place(start),
+        });
+        placed.insert(normal(&place(name)), start);
+    }
+    let text = std::str::from_utf8(bootstrap).context("the compile bootstrap is not utf-8")?;
+    let mut filled = text.to_string();
+    for (needle, value) in [
+        ("const programFile = \"\";", serde_json::to_string(program)?),
+        ("const ownFiles = {};", serde_json::to_string(&placed)?),
+    ] {
+        if filled.matches(needle).count() != 1 {
+            bail!("the compile bootstrap no longer declares `{needle}`");
+        }
+        let (declaration, _) = needle.split_once(" = ").expect("a declaration");
+        filled = filled.replacen(needle, &format!("{declaration} = {value};"), 1);
+    }
+    Ok(filled.into_bytes())
+}
+
+/// A `/`-separated path without `..`, as far as it stays below where it starts.
+fn normal(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            ".." if parts.last().is_some_and(|it| *it != "..") => drop(parts.pop()),
+            _ => parts.push(part),
+        }
+    }
+    parts.join("/")
+}
+
 /// Give the bootstrap Node's options that take a value. It reads the command line of a
 /// program that starts its own executable, and has to find the script in it.
 pub fn name_node_value_options(bootstrap: &[u8]) -> Result<Vec<u8>> {
@@ -509,9 +574,18 @@ fn bundle_inner(
     {
         moved.entry(package.dir).or_insert(reason);
     }
+    let from_module = FromModule::default();
     let build = |scope, why: Option<&anyhow::Error>| {
         let known = known_imports_plugin(entry_abs, opts, scope, why);
-        let built = bundle_once(entry_abs, opts, launch_root, &moved, run, &known);
+        let built = bundle_once(
+            entry_abs,
+            opts,
+            launch_root,
+            &moved,
+            run,
+            &known,
+            &from_module,
+        );
         (built, known)
     };
     // See `known_imports`: what it follows beyond the refused forms builds as written.
@@ -541,6 +615,7 @@ fn known_imports_plugin(
         allow_dynamic: opts.allow_dynamic_import.clone(),
         working_dir: working_dir(),
         external: opts.external.clone(),
+        flags: Arc::clone(&opts.flags),
         root: canonicalize_for_bundler(entry_abs.parent().unwrap_or(Path::new("."))),
         runtime_dir: compile_runtime_dir()
             .ok()
@@ -557,6 +632,7 @@ fn bundle_once(
     moved: &BTreeMap<PathBuf, Reason>,
     run: Run<'_>,
     known: &Arc<known_imports::KnownImports>,
+    from_module: &FromModule,
 ) -> Result<Bundled> {
     let cwd = entry_abs
         .parent()
@@ -566,13 +642,13 @@ fn bundle_once(
     // commonly a `/private/tmp` symlink; keep its output cwd in that same
     // spelling or relative region/map ids fall back to the build-machine path.
     let cwd = canonicalize_for_bundler(&cwd);
-    reject_drop_without_minify(opts)?;
     let stem = entry_abs
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "main".into());
 
-    let loader_plan = loaders::plan(&opts.loaders)?;
+    let package_loaders = loaders::plan(&opts.loaders)?;
+    let loader_plan = loaders::plan(&[&opts.project.loaders[..], &opts.loaders].concat())?;
 
     let conditions = conditions(entry_abs, opts);
     let mut options = BundlerOptions {
@@ -636,15 +712,6 @@ fn bundle_once(
         // load extracted artifacts without a synthetic package boundary.
         entry_filenames: Some("[name].mjs".to_string().into()),
         chunk_filenames: Some("[name]-[hash].mjs".to_string().into()),
-        minify: Some(minify_options(opts)),
-        // Still needed where nothing is mangled: it is what restores `fn.name` where
-        // Rolldown renames one of two functions that share a name. Rolldown threads
-        // this single flag into both the finalizer's `__name` helper and the
-        // minifier's own keep-names, so applying it a second time (e.g. via
-        // `RawMangleOptions::keep_names`) would run the name-preserving transform
-        // twice and break tree-shaking (vitejs/vite#9164). [`minified`] leaves both
-        // nested fields unset for exactly that reason.
-        keep_names: Some(opts.keep_names),
         treeshake: treeshake_options(opts),
         define: Some(defines(opts)?),
         sourcemap: sourcemap_type(opts.sourcemap),
@@ -664,7 +731,7 @@ fn bundle_once(
             main_fields: main_file::fields(),
             ..Default::default()
         }),
-        transform: Some(jsx_override(entry_abs, opts.tsconfig.as_deref())),
+        transform: Some(transform_options(entry_abs, opts)),
         // Left unset for auto-discovery. An explicit path is made absolute
         // first: Rolldown resolves a relative tsconfig against the bundler's
         // `cwd`, which is the ENTRY's directory, not the shell's.
@@ -674,6 +741,7 @@ fn bundle_once(
             .map(|p| TsConfig::Manual(absolutize(p))),
         ..Default::default()
     };
+    CodeForm::of(opts).apply(&mut options);
 
     let working_dir = working_dir();
     let package_flags = (
@@ -697,21 +765,16 @@ fn bundle_once(
         &loader_plan,
         Arc::clone(&collected),
     ));
-    let main_file = main_file::MainFile::new(opts.tsconfig.clone(), opts.target_node);
+    let main_file = main_file::MainFile::new(opts.tsconfig.clone(), opts.target_node, from_module);
     let mut prelude = CompilePreamble::new(entry_abs, opts.target_node, opts.eager_startup)?;
     prelude.tsconfig = opts.tsconfig.clone();
     prelude.loads = Arc::clone(&main_file.loads);
-    if options.sourcemap.is_some() || !opts.minify {
+    if options.sourcemap.is_some() {
         let names = Arc::new(ModuleNames::new(
             &prelude.runtime_dir,
             &canonicalize_for_bundler(launch_root.unwrap_or(&cwd)),
         ));
-        if options.sourcemap.is_some() {
-            options.sourcemap_path_transform = Some(source_map_names(Arc::clone(&names)));
-        }
-        if !opts.minify {
-            prelude.region_cwd = Some(cwd.clone());
-        }
+        options.sourcemap_path_transform = Some(source_map_names(Arc::clone(&names)));
         prelude.module_names = Some(names);
     }
     let prelude = Arc::new(prelude);
@@ -720,6 +783,7 @@ fn bundle_once(
         files: Arc::clone(&files_plugin),
         prelude: Arc::clone(&prelude),
         project_root: cwd.clone(),
+        flags: Arc::clone(&opts.flags),
         workers: Mutex::new(BTreeMap::new()),
         modules: Mutex::new(BTreeMap::new()),
         worker_refusals: Mutex::new(Vec::new()),
@@ -777,8 +841,7 @@ fn bundle_once(
                 .as_ref()
                 .map(|plugin| Arc::clone(plugin) as SharedPluginable),
             super::closure::Shape {
-                minify: opts.minify,
-                keep_names: opts.keep_names,
+                code: CodeForm::of(opts),
                 target_node: opts.target_node,
                 conditions,
             },
@@ -819,7 +882,18 @@ fn bundle_once(
         // Claim raw package requests before aliases and resolver plugins.
         plugins.push(Arc::clone(plugin) as SharedPluginable);
     }
+    if opts.drop_console || opts.drop_debugger {
+        // Ahead of whatever looks at the code, so that nothing sees what is dropped.
+        plugins.push(Arc::new(Dropped {
+            console: opts.drop_console,
+            debugger: opts.drop_debugger,
+        }) as SharedPluginable);
+    }
     plugins.extend([
+        // Ahead of everything that asks whose `module` it is.
+        Arc::new(WrapperNames {
+            loads: Arc::clone(&main_file.loads),
+        }) as SharedPluginable,
         // Ahead of everything that asks for `__filename`.
         Arc::new(ModulePlace {
             loads: Arc::clone(&main_file.loads),
@@ -832,10 +906,15 @@ fn bundle_once(
         // extension into: `plan` has already dropped it from `data` by then, so
         // the two can never both claim one id, and this order keeps the reading
         // of the flag obvious rather than order-dependent.
-        Arc::new(loaders::DataPlugin::new(&loader_plan)) as SharedPluginable,
+        Arc::new(loaders::DataPlugin::new(&loader_plan, &package_loaders)) as SharedPluginable,
         Arc::clone(&new_urls) as SharedPluginable,
     ]);
     if let Some(plugin) = &native_plugin {
+        // Ahead of the one that leaves a package to Node.
+        plugins.push(Arc::new(ShippedRequires {
+            emits: Arc::clone(&main_file.emits),
+            target_node: opts.target_node,
+        }) as SharedPluginable);
         // Between those that turn a path into something the bundle carries and those that
         // rewrite where a module says it is.
         plugins.push(plugin.own_files());
@@ -861,7 +940,12 @@ fn bundle_once(
         Arc::new(ReservedNames) as SharedPluginable,
         Arc::new(RequiredModules) as SharedPluginable,
         Arc::new(UriChecks) as SharedPluginable,
+        Arc::new(StarExports) as SharedPluginable,
+        Arc::new(ImportCalls::default()) as SharedPluginable,
     ]);
+    if !opts.absent_types.is_empty() {
+        plugins.push(Arc::new(opts.absent_types.clone()) as SharedPluginable);
+    }
     if let Some(plugin) = &native_plugin {
         plugins.push(Arc::clone(plugin) as SharedPluginable);
     }
@@ -885,7 +969,8 @@ fn bundle_once(
         .enable_all()
         .build()
         .context("building the bundler runtime")?;
-    let output = rt.block_on(async move {
+    let mut found_types = false;
+    let output = rt.block_on(async {
         let mut bundler = BundlerBuilder::default()
             .with_options(options)
             .with_plugins(plugins)
@@ -894,6 +979,7 @@ fn bundle_once(
             // vendored bundler's name is not a thing the user can act on.
             .map_err(|e| anyhow!("preparing the bundler:\n{}", render_diagnostics(&e)))?;
         bundler.generate().await.map_err(|e| {
+            found_types = opts.absent_types.learn(&e, opts.tsconfig.as_deref());
             anyhow!(
                 "the bundler failed:\n{}{}",
                 render_diagnostics(&e),
@@ -915,8 +1001,10 @@ fn bundle_once(
             &more,
             run.shipping_files(),
             known,
+            from_module,
         )
     };
+    let late = from_module.came_late();
     let placed = match early.and_then(|plugin| plugin.take()) {
         Some(native::Found::Move(more)) => return again(more),
         Some(native::Found::Placing(placing)) => Some(
@@ -926,6 +1014,15 @@ fn bundle_once(
         ),
         None => None,
     };
+    if found_types {
+        return again(BTreeMap::new());
+    }
+    let same =
+        |run: Run<'_>| bundle_once(entry_abs, opts, launch_root, moved, run, known, from_module);
+    // A file was loaded by another rule than the rest of its package: see `FromModule`.
+    if late {
+        return same(run);
+    }
     // A case-mismatched extension fails inside Rolldown with a diagnostic that
     // names neither loaders nor the flag that fixes it, and a plugin cannot
     // improve that from the hook — Rolldown replaces a plugin error with its own
@@ -1181,13 +1278,15 @@ fn bundle_once(
                 tsconfig: opts.tsconfig.as_deref(),
                 flags: &opts.flags,
                 names: opts.module_mirror.rules,
-                oclif: planned_native
+                shipped: planned_native
                     .files
                     .iter()
-                    .any(|file| file.name.starts_with("node_modules/@oclif/core/")),
+                    .filter_map(|file| file.name.strip_prefix("node_modules/"))
+                    .map(|name| super::closure::package_of(name).to_string())
+                    .collect(),
             });
             if !found.files().is_empty() {
-                return Ok(Bundled::Names(found));
+                return Ok(Bundled::Names(Box::new(found)));
             }
             &found
         }
@@ -1204,7 +1303,7 @@ fn bundle_once(
             ships_files: true,
             own: Some(own),
         };
-        return bundle_once(entry_abs, opts, launch_root, moved, run, known);
+        return same(run);
     }
     let module_dirs = if mirror.ships_files {
         module_dirs
@@ -1351,6 +1450,7 @@ fn bundle_once(
         }
     }
 
+    let own_files = own_files(&output.assets, &prelude, &new_urls, &mirror, &entry);
     Ok(Bundled::Done(Box::new(BundleResult {
         entry,
         files,
@@ -1371,7 +1471,9 @@ fn bundle_once(
         external_imports,
         shipped_sources,
         worker_roots: new_urls.worker_roots(),
+        own_files,
         uses_worker: prelude.app_uses_worker.load(AtomicOrdering::Relaxed),
+        deprecations: Arc::clone(&prelude.deprecations),
         opens_its_own_path: output.assets.iter().any(|asset| match asset {
             Output::Chunk(chunk) => {
                 let openers = prelude.own_path_openers.lock().expect("no plugin panics");
@@ -1385,6 +1487,65 @@ fn bundle_once(
         }),
         metafile,
     })))
+}
+
+/// For each name that the program or a script it carries can have for its own file, the file
+/// that starts it, or `None` in a chunk that several of them share.
+pub type OwnFiles = BTreeMap<String, Option<String>>;
+
+/// `__filename` and `import.meta.url` name the chunk a module is in, or the place its source
+/// has among the shipped files. The one is not always a file that Node can start, and the
+/// other is never there. `compile-bootstrap.cjs` starts what this leads to instead.
+fn own_files(
+    outputs: &[Output],
+    prelude: &CompilePreamble,
+    new_urls: &NewUrlAssets,
+    mirror: &ModuleMirror,
+    entry: &str,
+) -> OwnFiles {
+    let workers = new_urls.workers.lock().expect("no plugin panics");
+    let roots = prelude.roots.lock().expect("no plugin panics");
+    let program = roots.get(COMPILE_ROOT_ID).map(|source| (source, entry));
+    let scripts = workers.iter().map(|(name, it)| (&it.source, name.as_str()));
+    let started: Vec<(&PathBuf, &str)> = program.into_iter().chain(scripts).collect();
+
+    let mut own = OwnFiles::new();
+    for (source, start) in &started {
+        own.insert(start.to_string(), Some(start.to_string()));
+        let place = mirror
+            .ships_files
+            .then(|| mirror.offset_to(source))
+            .flatten();
+        if let Some(place) = place.filter(|place| !place.is_empty())
+            && let Some(name) = source.file_name()
+        {
+            let place = format!("{place}/{}", name.to_string_lossy());
+            own.insert(place, Some(start.to_string()));
+        }
+    }
+    own.extend(
+        workers
+            .iter()
+            .map(|(start, it)| (it.chunk.clone(), Some(start.clone()))),
+    );
+    for output in outputs {
+        let Output::Chunk(chunk) = output else {
+            continue;
+        };
+        let holds = |id: &str| chunk.modules.keys.iter().any(|it| clean_url(it) == id);
+        let mut held = started
+            .iter()
+            .filter(|(source, _)| holds(&source.to_string_lossy()))
+            .map(|(_, start)| start.to_string());
+        let start = match (held.next(), held.next()) {
+            (Some(start), None) => Some(start),
+            // A CommonJS file asks a module that others may share.
+            (None, None) if !holds(PATH_GLOBALS_ID) => continue,
+            _ => None,
+        };
+        own.entry(chunk.filename.to_string()).or_insert(start);
+    }
+    own
 }
 
 /// Drop assets that no emitted chunk names.
@@ -1816,10 +1977,7 @@ fn commonjs_source_inserts(
 /// to the behavior every module had before this existed rather than to something
 /// wrong in a new way.
 fn esm_meta_dirname_edits(path: &str, source: &str, mirror: &ModuleMirror) -> Vec<SourceEdit> {
-    use oxc_allocator::Allocator;
     use oxc_ast_visit::Visit;
-    use oxc_parser::Parser;
-    use oxc_span::SourceType;
 
     // Cheap reject first, as the CJS half opens with: this hook sees every module
     // and almost none of them name either.
@@ -1839,16 +1997,13 @@ fn esm_meta_dirname_edits(path: &str, source: &str, mirror: &ModuleMirror) -> Ve
     let Some(offset) = mirror.offset_to(module).filter(|o| !o.is_empty()) else {
         return Vec::new();
     };
-    let allocator = Allocator::default();
-    let source_type = SourceType::from_path(path).unwrap_or_else(|_| SourceType::mjs());
-    let parsed = Parser::new(&allocator, source, source_type).parse();
     // Any diagnostic at all, not merely a panic: the rewrite adds an `import`
     // statement, which is valid ONLY in a module. A source this parse could not
     // agree was one is left exactly as it is, so a build that used to succeed
     // cannot start failing on a file this was never meant to touch.
-    if parsed.panicked || !parsed.diagnostics.is_empty() {
+    let Some(parsed) = Parsed::read(path, source).filter(|parsed| parsed.is_clean()) else {
         return Vec::new();
-    }
+    };
     let mut scan = MetaDirnameScan {
         offset: &offset,
         path,
@@ -1856,7 +2011,7 @@ fn esm_meta_dirname_edits(path: &str, source: &str, mirror: &ModuleMirror) -> Ve
         used: BTreeSet::new(),
         edits: Vec::new(),
     };
-    scan.visit_program(&parsed.program);
+    scan.visit_program(parsed.program());
     if scan.edits.is_empty() || mirror.claim(module).is_none() {
         return Vec::new();
     }
@@ -1866,7 +2021,7 @@ fn esm_meta_dirname_edits(path: &str, source: &str, mirror: &ModuleMirror) -> Ve
     // scope. `splice_point` keeps a hashbang at byte 0.
     let used: Vec<_> = scan.used.iter().copied().collect();
     scan.edits.push(SourceEdit::insert(
-        splice_point(&parsed.program, source),
+        splice_point(parsed.program(), source),
         take(PATH_GLOBALS_ID, &used, true),
     ));
     scan.edits
@@ -1992,7 +2147,7 @@ impl SourceEdit {
 }
 
 /// Take `span` out of `source` without moving a line.
-fn blanked(source: &str, span: oxc_span::Span) -> SourceEdit {
+pub(super) fn blanked(source: &str, span: oxc_span::Span) -> SourceEdit {
     let (at, end) = (span.start as usize, span.end as usize);
     SourceEdit {
         at,
@@ -2020,23 +2175,17 @@ fn blanked(source: &str, span: oxc_span::Span) -> SourceEdit {
 /// included, so the rewrite needs no CommonJS gating: on a module Rolldown
 /// classifies as ESM it is inert rather than wrong.
 fn concise_arrow_require_inserts(path: &str, source: &str) -> Vec<(usize, String)> {
-    use oxc_allocator::Allocator;
     use oxc_ast_visit::Visit;
-    use oxc_parser::Parser;
-    use oxc_span::SourceType;
 
     // Cheap reject first: this runs on every module in the graph.
     if !source.contains("require") || !source.contains("=>") {
         return Vec::new();
     }
-    let allocator = Allocator::default();
-    let source_type = SourceType::from_path(path).unwrap_or_else(|_| SourceType::mjs());
-    let parsed = Parser::new(&allocator, source, source_type).parse();
-    if parsed.panicked {
+    let Some(parsed) = Parsed::read(path, source) else {
         return Vec::new();
-    }
+    };
     let mut scan = ConciseArrowRequireScan::default();
-    scan.visit_program(&parsed.program);
+    scan.visit_program(parsed.program());
     scan.bodies
         .into_iter()
         .flat_map(|(start, end)| [(start, "{return ".to_owned()), (end, ";}".to_owned())])
@@ -2797,11 +2946,8 @@ struct CompilePreamble {
     /// prelude is bundled; otherwise the emitted chunk resolves them from the
     /// extraction directory and fails before application code runs.
     support_files: Vec<(String, Vec<u8>)>,
-    /// What emitted output calls each module. Unset when nothing emits a name.
+    /// What a source map calls each module. Unset without one.
     module_names: Option<Arc<ModuleNames>>,
-    /// The bundler's `cwd`, for [`rename_regions`]. Unset when minifying, which strips
-    /// those comments.
-    region_cwd: Option<PathBuf>,
     /// Runtime bootstrap extracted at the payload root rather than beside the
     /// content-addressed bundle layout. The launcher loads it before the entry.
     root_support_files: Vec<(String, Vec<u8>)>,
@@ -2811,6 +2957,7 @@ struct CompilePreamble {
     /// See [`strip_unused_bootstrap_regions`].
     app_uses_child_process: AtomicBool,
     app_uses_worker: AtomicBool,
+    deprecations: Arc<Causes>,
     /// Whether the bootstrap keeps the `node:http` import from loading `fetch`. See
     /// [`super::http_import`].
     skips_fetch: AtomicBool,
@@ -3074,10 +3221,10 @@ impl CompilePreamble {
             ]))),
             support_files: Vec::new(),
             module_names: None,
-            region_cwd: None,
             root_support_files: Vec::new(),
             app_uses_child_process: AtomicBool::new(false),
             app_uses_worker: AtomicBool::new(false),
+            deprecations: Arc::default(),
             skips_fetch: AtomicBool::new(false),
             own_path_openers: Mutex::default(),
             eager: false,
@@ -3124,6 +3271,7 @@ impl CompilePreamble {
         if id.starts_with('\0') || Path::new(clean_url(id)).starts_with(&self.runtime_dir) {
             return;
         }
+        self.deprecations.note(clean_url(id), code);
         if opens_its_own_path(clean_url(id), code) {
             let mut openers = self.own_path_openers.lock().expect("no plugin panics");
             openers.insert(id.to_string());
@@ -3410,10 +3558,9 @@ impl Plugin for CompilePreamble {
         HookUsage::ResolveId | HookUsage::Load | HookUsage::Transform | HookUsage::RenderChunk
     }
 
-    /// See [`hoist_module_wrappers`] and [`rename_regions`]. No source map is returned:
-    /// the first rewrite is confined to the wrapper's own declaration head and tail and
-    /// the second to comment text, so every line of module code keeps its position and
-    /// the incoming map stays accurate.
+    /// See [`hoist_module_wrappers`]. No source map is returned: the rewrite is confined
+    /// to the wrapper's own declaration head and tail, so every line of module code keeps
+    /// its position and the incoming map stays accurate.
     fn render_chunk(
         &self,
         ctx: &PluginContext,
@@ -3422,16 +3569,7 @@ impl Plugin for CompilePreamble {
         if let Some(names) = &self.module_names {
             names.note_modules(|| ctx.get_module_ids());
         }
-        let rewritten = hoist_module_wrappers(&args.code).map(|hoisted| {
-            let renamed = self
-                .module_names
-                .as_ref()
-                .zip(self.region_cwd.as_ref())
-                .and_then(|(names, cwd)| {
-                    rename_regions(hoisted.as_deref().unwrap_or(&args.code), cwd, names)
-                });
-            renamed.or(hoisted)
-        });
+        let rewritten = hoist_module_wrappers(&args.code);
         async move {
             Ok(rewritten?.map(|code| HookRenderChunkOutput {
                 code,
@@ -3510,7 +3648,7 @@ impl Plugin for CompilePreamble {
                 .lock()
                 .map_err(|_| anyhow!("the compile-prelude graph was poisoned by an earlier panic"))?
                 .insert(resolved.id.to_string());
-            Ok(Some(answer_with(resolved)))
+            Ok(Some(answer_with(ctx, resolved)))
         }
     }
 
@@ -3672,10 +3810,8 @@ fn rewrite_import_meta_main(
     source: &str,
     literal: &str,
 ) -> Option<MagicString<'static>> {
-    use oxc_allocator::Allocator;
     use oxc_ast_visit::{Visit, walk};
-    use oxc_parser::Parser;
-    use oxc_span::{GetSpan, SourceType, Span};
+    use oxc_span::{GetSpan, Span};
 
     // Whitespace and comments are legal between the `import`, `.`, and `meta`
     // tokens (`import /* ... */ . meta`), so a contiguous `import.meta` search
@@ -3686,12 +3822,7 @@ fn rewrite_import_meta_main(
     if !source.contains("import") {
         return None;
     }
-    let allocator = Allocator::default();
-    let source_type = SourceType::from_path(path).unwrap_or_else(|_| SourceType::mjs());
-    let parsed = Parser::new(&allocator, source, source_type).parse();
-    if parsed.panicked {
-        return None;
-    }
+    let parsed = Parsed::read(path, source)?;
 
     struct Scan {
         edits: Vec<Span>,
@@ -3740,7 +3871,7 @@ fn rewrite_import_meta_main(
         main_free: BTreeSet::new(),
         identifiers: BTreeSet::new(),
     };
-    scan.visit_program(&parsed.program);
+    scan.visit_program(parsed.program());
     if scan.edits.is_empty()
         || scan
             .edits
@@ -3770,13 +3901,13 @@ fn rewrite_import_meta_main(
     // remain a prologue. Insert immediately after both when present; otherwise
     // a real prepend gives the common case the simplest generated shape.
     let insertion = parsed
-        .program
+        .program()
         .directives
         .last()
         .map(|directive| directive.span())
         .or_else(|| {
             parsed
-                .program
+                .program()
                 .hashbang
                 .as_ref()
                 .map(|hashbang| hashbang.span())
@@ -3841,23 +3972,16 @@ fn rewrite_main_checks(
     root: bool,
     tsconfig: Option<&Path>,
 ) -> Option<String> {
-    use oxc_allocator::Allocator;
     use oxc_ast_visit::{Visit, walk};
-    use oxc_parser::Parser;
-    use oxc_span::{GetSpan, SourceType, Span};
+    use oxc_span::{GetSpan, Span};
 
     if !source.contains("require") || !source.contains("main") || !source.contains("module") {
         return None;
     }
 
-    let allocator = Allocator::default();
-    let source_type = SourceType::from_path(path).unwrap_or_else(|_| SourceType::mjs());
-    let parsed = Parser::new(&allocator, source, source_type).parse();
-    if parsed.panicked {
-        return None;
-    }
-    let syntax = ModuleSyntax::of(&parsed.program);
-    let emitted = || syntax.is_esm() && emits_commonjs(path, &parsed.program, tsconfig);
+    let parsed = Parsed::read(path, source)?;
+    let syntax = ModuleSyntax::of(parsed.program());
+    let emitted = || syntax.is_esm() && emits_commonjs(path, parsed.program(), tsconfig);
     let answers = if root {
         node_classifies_as_commonjs(path, syntax, false) || emitted()
     } else {
@@ -3866,7 +3990,7 @@ fn rewrite_main_checks(
     if !answers {
         return None;
     }
-    let semantic = scope::names_and_nodes(&parsed.program);
+    let semantic = scope::names(parsed.program());
 
     #[derive(Clone, Copy)]
     struct Edit {
@@ -3943,7 +4067,7 @@ fn rewrite_main_checks(
         edits: Vec::new(),
         semantic: &semantic,
     };
-    scan.visit_program(&parsed.program);
+    scan.visit_program(parsed.program());
     if scan.edits.is_empty() {
         return None;
     }
@@ -4045,10 +4169,6 @@ fn settle_module_kind(
     untyped: bool,
     tsconfig: Option<&Path>,
 ) -> Option<String> {
-    use oxc_allocator::Allocator;
-    use oxc_parser::Parser;
-    use oxc_span::SourceType;
-
     let extension = Path::new(path).extension().and_then(|ext| ext.to_str());
     let script = matches!(
         extension,
@@ -4061,23 +4181,17 @@ fn settle_module_kind(
     if path.starts_with('\0') || (named && extension == Some("cjs")) || !(script || root) {
         return None;
     }
-    let allocator = Allocator::default();
-    let source_type = SourceType::from_path(path).unwrap_or_else(|_| SourceType::mjs());
-    let parsed = Parser::new(&allocator, source, source_type).parse();
-    if parsed.panicked {
-        return None;
-    }
-    let syntax = ModuleSyntax::of(&parsed.program);
+    let parsed = Parsed::read(path, source)?;
+    let syntax = ModuleSyntax::of(parsed.program());
     // An export is the one thing both read first.
     if syntax.export {
         return None;
     }
-    let semantic = scope::names(&parsed.program);
+    let names = parsed.names();
     // Collected as REFERENCE IDS rather than as a yes/no, so the exemption below can
     // require the assignment to target one of THESE and not a local binding that merely
     // shares the name.
-    let unbound: Vec<_> = semantic
-        .scoping()
+    let unbound: Vec<_> = names
         .root_unresolved_references()
         .iter()
         .filter(|(name, _)| matches!(name.as_str(), "module" | "exports"))
@@ -4085,16 +4199,16 @@ fn settle_module_kind(
         .collect();
 
     if node_classifies_as_commonjs(path, syntax, untyped)
-        || (syntax.import && emits_commonjs(path, &parsed.program, tsconfig))
+        || (syntax.import && emits_commonjs(path, parsed.program(), tsconfig))
     {
         // What is left of a type-only `import` or `export` after erasure is an empty
         // export, which would outweigh the marker. An `import` that stays does not.
-        let erased = blank_type_only_statements(source, &parsed.program);
+        let erased = blank_type_only_statements(source, parsed.program());
         if !unbound.is_empty() || named {
             return erased;
         }
         let code = erased.as_deref().unwrap_or(source);
-        let own = semantic.scoping().get_root_binding("module".into());
+        let own = names.get_root_binding("module".into());
         let free = own.map_or("module", |_| "exports");
         return Some(format!("{code}\nvoid {free};\n"));
     }
@@ -4112,7 +4226,7 @@ fn settle_module_kind(
     // construction: run as an ES module the statement throws the first time, so no
     // working package ships one.
     let assigns_the_global = !root
-        && top_level_member_assignment_roots(&parsed.program)
+        && top_level_member_assignment_roots(parsed.program())
             .into_iter()
             .any(|ident| {
                 ident
@@ -4353,7 +4467,7 @@ pub(super) fn loads_as_commonjs(
 /// and a `.ts` or `.tsx` file whose tsconfig says `"module": "commonjs"`, outside a
 /// `"type": "module"` package. It holds nothing CommonJS can't express. `require`,
 /// `module`, `__filename` and `__dirname` are its own whatever statements it is written in.
-fn emits_commonjs(path: &str, program: &Program<'_>, tsconfig: Option<&Path>) -> bool {
+pub(super) fn emits_commonjs(path: &str, program: &Program<'_>, tsconfig: Option<&Path>) -> bool {
     asks_for_commonjs(path, tsconfig) && !evaluates_as_esm(program)
 }
 
@@ -4438,7 +4552,7 @@ fn conditions(entry: &Path, opts: &BundleOptions) -> Vec<String> {
 
 /// Whether Node can `require` an ES module without a flag. A package can have a file for
 /// that alone, under the condition `module-sync`.
-fn requires_es_modules(target_node: Option<(u64, u64, u64)>) -> bool {
+pub(super) fn requires_es_modules(target_node: Option<(u64, u64, u64)>) -> bool {
     target_node.is_none_or(|it| {
         it >= (23, 0, 0)
             || ((22, 12, 0)..(23, 0, 0)).contains(&it)
@@ -4452,7 +4566,19 @@ fn requires_es_modules(target_node: Option<(u64, u64, u64)>) -> bool {
 /// manifest that comes with it: the outermost one of an installed package. A folder inside
 /// can have a `"type"` of its own, as `tslib/modules` has, and then the file gets that
 /// folder's manifest.
-pub(super) fn answer_with(found: ResolvedId) -> HookResolveIdOutput {
+///
+/// Nor has it a place for what the bundler knows of a built-in module: that an import can go
+/// when nothing is taken from it. A module keeps the answer its first importer got, and which
+/// importer is first depends on how the bundler's threads run. So a plugin has to say of a
+/// module what the bundler says of it, or two builds of one program differ.
+pub(super) fn answer_with(ctx: &PluginContext, found: ResolvedId) -> HookResolveIdOutput {
+    if found.is_external_without_side_effects {
+        // Without tree shaking the bundler keeps them all.
+        let shakes = ctx.options().treeshake.is_some();
+        let mut answer = HookResolveIdOutput::from_resolved_id(found);
+        answer.side_effects = shakes.then_some(HookSideEffects::False);
+        return answer;
+    }
     let named = match found.module_def_format {
         ModuleDefFormat::EsmPackageJson => Some("module"),
         ModuleDefFormat::CjsPackageJson => Some("commonjs"),
@@ -4499,6 +4625,11 @@ enum PackageType {
     Module,
     CommonJs,
     Unsaid,
+}
+
+/// Whether the package in `dir` says that its files are ES modules.
+pub(super) fn is_es_package(dir: &Path) -> bool {
+    package_type(&dir.join("package.json").to_string_lossy()) == PackageType::Module
 }
 
 fn package_type(path: &str) -> PackageType {
@@ -4571,6 +4702,7 @@ struct NewUrlAssets {
     prelude: Arc<CompilePreamble>,
     /// Logical root used to name workers independently of checkout location.
     project_root: PathBuf,
+    flags: Arc<assets::Flags>,
     /// Filenames of the worker chunks this build emitted. Read back after the
     /// bundle to keep them out of entry detection — Rolldown marks an emitted
     /// chunk `is_entry`, so without this a worker would be mistaken for the
@@ -4702,7 +4834,7 @@ impl NewUrlAssets {
             return Programs::default();
         }
         let module = Path::new(clean_url(id));
-        let mut programs = programs(module, code, self.prelude.tsconfig.as_deref());
+        let mut programs = programs(module, code, self.prelude.tsconfig.as_deref(), &self.flags);
         programs
             .started
             .retain(|it| self.prelude.role(&it.file.to_string_lossy()) != Role::Entry);
@@ -5046,29 +5178,36 @@ fn rewrite_new_urls(source: &str, edits: &[(NewUrlEdit, String)], splice: (usize
     out
 }
 
+/// Whether `source` has `word`, and not only as a part of a longer name.
+fn has_word(source: &str, word: &str) -> bool {
+    let in_a_name = |next: char| next.is_alphanumeric() || next == '_' || next == '$';
+    source.match_indices(word).any(|(at, _)| {
+        !source[..at].ends_with(in_a_name) && !source[at + word.len()..].starts_with(in_a_name)
+    })
+}
+
 /// Every embeddable `new URL(<literal>, import.meta.url)` in `source`, in source
 /// order — [`rewrite_new_urls`] splices in one forward pass. A parse failure
 /// yields nothing: the bundler's own parse error is the better diagnostic, and
 /// this pass must never be the thing that fails a build.
 fn scan_new_urls(id: &str, source: &str) -> NewUrlScan {
-    use oxc_allocator::Allocator;
     use oxc_ast_visit::{Visit, walk};
-    use oxc_parser::Parser;
-    use oxc_span::{GetSpan, SourceType};
+    use oxc_span::GetSpan;
 
     let Some(dir) = Path::new(clean_url(id)).parent().map(Path::to_path_buf) else {
         return NewUrlScan::default();
     };
-    let allocator = Allocator::default();
-    let source_type = SourceType::from_path(clean_url(id)).unwrap_or_else(|_| SourceType::mjs());
-    let parsed = Parser::new(&allocator, source, source_type).parse();
-    if parsed.panicked {
+    // The cheap reject: nothing this looks for goes without one of the two.
+    if !has_word(source, "Worker") && !has_word(source, "URL") {
         return NewUrlScan::default();
     }
-    let semantic = scope::names_and_nodes(&parsed.program);
-    let node_builtins = node_builtin_import_bindings(&parsed.program);
-    let cjs_worker_bindings = cjs_worker_thread_bindings(&parsed.program, &semantic);
-    let worker_aliases = worker_alias_bindings(&parsed.program, &semantic, &node_builtins);
+    let Some(parsed) = Parsed::read(clean_url(id), source) else {
+        return NewUrlScan::default();
+    };
+    let semantic = scope::names(parsed.program());
+    let node_builtins = node_builtin_import_bindings(parsed.program());
+    let cjs_worker_bindings = cjs_worker_thread_bindings(parsed.program(), &semantic);
+    let worker_aliases = worker_alias_bindings(parsed.program(), &semantic, &node_builtins);
 
     struct Visitor<'a, 's> {
         dir: PathBuf,
@@ -5215,7 +5354,7 @@ fn scan_new_urls(id: &str, source: &str) -> NewUrlScan {
         worker_refusals: Vec::new(),
         claimed: std::collections::HashSet::new(),
     };
-    visitor.visit_program(&parsed.program);
+    visitor.visit_program(parsed.program());
     visitor.found.sort_by_key(|e| e.start);
     NewUrlScan {
         edits: visitor.found,
@@ -5793,11 +5932,8 @@ pub(super) fn static_specifier(expr: &Expression<'_>) -> Option<String> {
 
 // ---- transform --------------------------------------------------------------
 
-/// What Rolldown is told about transforming: the syntax level it may emit, plus a
-/// neutralized tsconfig `compilerOptions.jsx: "preserve"`.
-///
-/// The syntax level is [`SYNTAX_TARGET`] and is unconditional; the JSX half below
-/// is the conditional one.
+/// What Rolldown is told about transforming: the syntax level it may emit, the JSX and
+/// decorator settings of `nub.jsonc`, and no `compilerOptions.jsx: "preserve"`.
 ///
 /// Rolldown otherwise honors `preserve` by emitting raw JSX — syntax no JavaScript
 /// engine parses, so the artifact dies on first run. "Preserve" means "a later tool
@@ -5806,22 +5942,45 @@ pub(super) fn static_specifier(expr: &Expression<'_>) -> Option<String> {
 /// to the automatic runtime), so honoring it here would also drift compile from
 /// run.
 ///
-/// Applied ONLY when the entry's own effective tsconfig says `preserve`, because
-/// the only way to defeat it is to name a runtime, and naming one also freezes
-/// Rolldown's PER-FILE choice for the rest of the graph — a project on
-/// `jsx: "react"` (classic, `jsxFactory`) must keep that. `import_source` is
-/// deliberately left unset so Rolldown still fills it per file from each file's
-/// own `jsxImportSource`.
-fn jsx_override(entry_abs: &Path, explicit_tsconfig: Option<&Path>) -> BundlerTransformOptions {
-    let jsx = (effective_jsx_setting(entry_abs, explicit_tsconfig).as_deref() == Some("preserve"))
-        .then(|| {
-            Either::Right(JsxOptions {
-                runtime: Some("automatic".to_string()),
-                ..Default::default()
-            })
-        });
+/// A runtime is named ONLY for that, when the entry's own effective tsconfig says
+/// `preserve`, and where `nub.jsonc` does: naming one freezes Rolldown's PER-FILE choice
+/// for the whole graph — a project on `jsx: "react"` (classic, `jsxFactory`) must keep
+/// that. What is left unset here Rolldown fills per file from each file's own tsconfig.
+fn transform_options(entry_abs: &Path, opts: &BundleOptions) -> BundlerTransformOptions {
+    let told = &opts.project.compiler_options;
+    let tsconfig = entry_tsconfig(entry_abs, opts.tsconfig.as_deref());
+    let own = tsconfig.as_ref().map(|it| &it.compiler_options);
+    let runtime = match told.jsx.as_deref() {
+        Some("react") => Some("classic"),
+        Some(_) => Some("automatic"),
+        None => own
+            .is_some_and(|own| own.jsx.as_deref() == Some("preserve"))
+            .then_some("automatic"),
+    };
+    let jsx = JsxOptions {
+        runtime: runtime.map(str::to_string),
+        development: (told.jsx.as_deref() == Some("react-jsxdev")).then_some(true),
+        import_source: told.jsx_import_source.clone(),
+        pragma: told.jsx_factory.clone(),
+        pragma_frag: told.jsx_fragment_factory.clone(),
+        ..Default::default()
+    };
+    let any = runtime.is_some()
+        || [&jsx.import_source, &jsx.pragma, &jsx.pragma_frag]
+            .iter()
+            .any(|it| it.is_some());
+    // Rolldown reads neither from a tsconfig once one of them is given.
+    let decorator = DecoratorOptions {
+        legacy: (told.experimental_decorators).or(own.and_then(|own| own.experimental_decorators)),
+        emit_decorator_metadata: (told.emit_decorator_metadata)
+            .or(own.and_then(|own| own.emit_decorator_metadata)),
+        ..Default::default()
+    };
+    let decorated =
+        told.experimental_decorators.is_some() || told.emit_decorator_metadata.is_some();
     BundlerTransformOptions {
-        jsx,
+        jsx: any.then_some(Either::Right(jsx)),
+        decorator: decorated.then_some(decorator),
         target: Some(Either::Left(SYNTAX_TARGET.to_string())),
         ..Default::default()
     }
@@ -5850,12 +6009,15 @@ fn jsx_override(entry_abs: &Path, explicit_tsconfig: Option<&Path>) -> BundlerTr
 /// small helper on a target new enough not to need it.
 const SYNTAX_TARGET: &str = "es2022";
 
-/// `compilerOptions.jsx` for the entry, with the `extends` chain applied.
+/// The tsconfig of the entry, with the `extends` chain applied.
 ///
 /// Uses the resolver Rolldown itself resolves tsconfigs with, so a package
 /// `extends` (`@tsconfig/bun/tsconfig.json` — how the opencode tree inherits its
 /// settings) resolves identically to what the bundler will see.
-fn effective_jsx_setting(entry_abs: &Path, explicit_tsconfig: Option<&Path>) -> Option<String> {
+fn entry_tsconfig(
+    entry_abs: &Path,
+    explicit_tsconfig: Option<&Path>,
+) -> Option<Arc<oxc_resolver::TsConfig>> {
     let path = match explicit_tsconfig {
         Some(p) => absolutize(p),
         None => entry_abs
@@ -5865,14 +6027,12 @@ fn effective_jsx_setting(entry_abs: &Path, explicit_tsconfig: Option<&Path>) -> 
             .find(|p| p.is_file())?,
     };
     let resolver = oxc_resolver::Resolver::new(oxc_resolver::ResolveOptions::default());
-    let tsconfig = resolver.resolve_tsconfig(&path).ok()?;
-    tsconfig.compiler_options.jsx.clone()
+    resolver.resolve_tsconfig(&path).ok()
 }
 
-/// What modules are called in emitted output when Rolldown's own spelling would carry
-/// the building machine's layout: their path relative to the output or the project,
-/// which reached every artifact through its source map and, unminified, its
-/// `//#region` comments. Every other module keeps Rolldown's spelling.
+/// What modules are called in a source map when Rolldown's own spelling, their path
+/// relative to the output, would carry the building machine's layout. Every other module
+/// keeps Rolldown's spelling.
 ///
 /// Nub's runtime is bundled from its extraction cache (`../../.cache/nub/runtime-0.9.7-…/
 /// compile-record.mjs`, or a temporary `XDG_CACHE_HOME`) and is named `runtime/<file>`
@@ -5934,8 +6094,8 @@ impl ModuleNames {
         }
     }
 
-    /// `relative` is resolved lexically against `base`, the way both Node (for a
-    /// map's `sources`) and Rolldown (for a module's debug name) spell it.
+    /// `relative` is resolved lexically against `base`, as Node does for a map's
+    /// `sources`.
     fn name(&self, base: &Path, relative: &str) -> Option<String> {
         let mut absolute = PathBuf::new();
         for part in base.join(relative).components() {
@@ -6070,44 +6230,6 @@ fn source_map_names(names: Arc<ModuleNames>) -> SourceMapPathTransform {
     }))
 }
 
-/// Rolldown heads each module in an unminified chunk with a `//#region <id>` line
-/// comment, the id relative to the bundler's `cwd`. Comments come from a parse
-/// because a template literal can hold the same line as data. Only comment text
-/// changes, so no mapped line moves. An unparseable chunk is left for
-/// `reject_invalid_chunks`, as in [`hoist_module_wrappers`].
-fn rename_regions(code: &str, cwd: &Path, names: &ModuleNames) -> Option<String> {
-    use oxc_allocator::Allocator;
-    use oxc_parser::Parser;
-    use oxc_span::SourceType;
-
-    let allocator = Allocator::default();
-    let parsed = Parser::new(&allocator, code, SourceType::mjs()).parse();
-    if parsed.panicked {
-        return None;
-    }
-    let mut out = String::with_capacity(code.len());
-    let mut copied = 0;
-    for comment in parsed.program.comments.iter().filter(|c| c.is_line()) {
-        let span = comment.content_span();
-        let (start, end) = (span.start as usize, span.end as usize);
-        let name = code[start..end]
-            .strip_prefix("#region ")
-            .filter(|id| !id.starts_with("\\0"))
-            .and_then(|id| names.name(cwd, id));
-        if let Some(name) = name {
-            out.push_str(&code[copied..start]);
-            out.push_str("#region ");
-            out.push_str(&name);
-            copied = end;
-        }
-    }
-    if copied == 0 {
-        return None;
-    }
-    out.push_str(&code[copied..]);
-    Some(out)
-}
-
 fn sourcemap_type(mode: SourcemapMode) -> Option<SourceMapType> {
     match mode {
         SourcemapMode::Linked => Some(SourceMapType::File),
@@ -6133,60 +6255,65 @@ fn treeshake_options(opts: &BundleOptions) -> TreeshakeOptions {
     TreeshakeOptions::Boolean(true)
 }
 
-/// Minification settings, and the ONE place `--drop` is implemented.
+/// How the code of a bundle is written, for every bundle that goes into an executable:
+/// the program with its chunks, workers and started scripts, the scope a computed worker
+/// loads, and the chunks built for a package that ships unbundled.
 ///
-/// Dropping is not a pass of its own: `console.*()` removal and `debugger`
-/// removal live in oxc's compressor, which Rolldown reaches only through the
-/// minify options.
-///
-/// The consequence is the invariant [`reject_drop_without_minify`] enforces:
-/// there is no compress pass to carry the drop when minification is off, and the
-/// DCE-only path hard-overrides both flags back to false
-/// (`Minifier::build` replaces the options with `CompressOptions::dce()`).
-///
-/// A flag the user did NOT pass stays `None`, which is not the same as `false`:
-/// an unset field falls back to `CompressOptions::smallest()`, and that already
-/// has `drop_debugger` ON. Writing `Some(false)` for the flag the user left out
-/// would make `--drop console` start EMITTING `debugger` statements that plain
-/// minification removes — measured on a compiled artifact, not reasoned about.
-fn minify_options(opts: &BundleOptions) -> RawMinifyOptions {
-    if !opts.minify {
-        return RawMinifyOptions::Bool(false);
-    }
-    minified(
-        opts.keep_names,
-        RawCompressOptions {
-            drop_console: opts.drop_console.then_some(true),
-            drop_debugger: opts.drop_debugger.then_some(true),
-            ..RawCompressOptions::default()
-        },
-    )
+/// By default it stays as it is in the source, one statement to a line. Node quotes that
+/// line for an uncaught error, and Node 26 also takes the text of a failed `assert(ok)`
+/// from it. It reads on from the column of the call and splits what follows into tokens,
+/// so in one long line the message is the rest of the program or an error of that parser.
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct CodeForm {
+    pub minify: bool,
+    pub keep_names: bool,
 }
 
-/// How every bundle that goes into an executable is minified.
-///
-/// Shortening names is the only part of it that a program can notice, so it is left out
-/// unless the user asks for it. Rolldown has no setting that would spare the parameters
-/// alone. `Bool(true)` shortens them, and is otherwise the same as this.
-pub(super) fn minified(keep_names: bool, compress: RawCompressOptions) -> RawMinifyOptions {
-    RawMinifyOptions::Object(RawMinifyOptionsDetailed {
-        mangle: (!keep_names).then(RawMangleOptions::default),
-        compress: Some(compress),
-        remove_whitespace: true,
-    })
-}
-
-/// Refuse `--drop` alongside `--no-minify` rather than accepting it and silently
-/// dropping nothing. Gated here rather than in the CLI so every caller of the
-/// shared front end inherits it.
-fn reject_drop_without_minify(opts: &BundleOptions) -> Result<()> {
-    if (opts.drop_console || opts.drop_debugger) && !opts.minify {
-        bail!(
-            "cannot combine --drop with --no-minify: dropping runs inside minification, so with \
-             minification off there is no pass to perform it"
-        );
+impl CodeForm {
+    fn of(opts: &BundleOptions) -> Self {
+        Self {
+            minify: opts.minify,
+            keep_names: opts.keep_names,
+        }
     }
-    Ok(())
+
+    pub(super) fn apply(self, options: &mut BundlerOptions) {
+        // Shortening names is the only part of minifying that a program can notice, so it
+        // is left out unless the user asks for it. Rolldown has no setting that would spare
+        // the parameters alone. `Bool(true)` shortens them, and is otherwise the same.
+        options.minify = Some(if self.minify {
+            RawMinifyOptions::Object(RawMinifyOptionsDetailed {
+                mangle: (!self.keep_names).then(RawMangleOptions::default),
+                compress: Some(RawCompressOptions::default()),
+                remove_whitespace: true,
+            })
+        } else {
+            RawMinifyOptions::Bool(false)
+        });
+        // Still needed where nothing is mangled: it is what restores `fn.name` where
+        // Rolldown renames one of two functions that share a name. Rolldown threads
+        // this single flag into both the finalizer's `__name` helper and the
+        // minifier's own keep-names, so applying it a second time (e.g. via
+        // `RawMangleOptions::keep_names`) would run the name-preserving transform
+        // twice and break tree-shaking (vitejs/vite#9164). Both nested fields are
+        // unset above for exactly that reason.
+        options.keep_names = Some(self.keep_names);
+        // Rolldown would head each module with a `//#region` line that names it relative
+        // to the building machine's layout.
+        options.experimental = Some(ExperimentalOptions {
+            attach_debug_info: Some(AttachDebugInfo::None),
+            ..options.experimental.take().unwrap_or_default()
+        });
+        // The minifier removes comments itself, after it has used the `@__PURE__` ones.
+        // Of the rest only a license belongs in a file that is given to others.
+        if !self.minify {
+            options.comments = Some(CommentsOptions {
+                legal: true,
+                annotation: false,
+                jsdoc: false,
+            });
+        }
+    }
 }
 
 fn defines(opts: &BundleOptions) -> Result<FxIndexMap<String, String>> {
@@ -6716,7 +6843,7 @@ struct DynamicSite {
 /// The `transform` hook is the right seam: it sees every module in the bundle
 /// (dependencies included) with its ORIGINAL path and source, so a diagnostic
 /// can name the real file and line. Scanning the emitted bundle instead would
-/// only ever be able to point at minified output — and for the indirect-require
+/// only ever be able to point at bundled output — and for the indirect-require
 /// case it could not point at anything at all, since minification renames the
 /// shadowing `require` parameter and erases the pattern.
 #[derive(Debug, Default)]
@@ -7064,16 +7191,14 @@ enum Requires {
 }
 
 fn scan_unresolvable_with_rewrites(id: &str, source: &str) -> UnresolvableScan {
-    use oxc_allocator::Allocator;
     use oxc_ast::AstKind;
     use oxc_ast::ast::{
         BindingPattern, CallExpression, ExportAllDeclaration, ExportNamedDeclaration, Expression,
         FormalParameters, IdentifierReference, ImportDeclaration, Statement, TryStatement,
     };
     use oxc_ast_visit::{Visit, walk};
-    use oxc_parser::Parser;
     use oxc_semantic::{Scoping, SymbolId};
-    use oxc_span::{GetSpan, SourceType, Span};
+    use oxc_span::{GetSpan, Span};
 
     struct Visitor<'source> {
         source: &'source str,
@@ -7276,6 +7401,7 @@ fn scan_unresolvable_with_rewrites(id: &str, source: &str) -> UnresolvableScan {
             if let Expression::ImportExpression(imp) = expr
                 && let specifier = static_specifier(&imp.source)
                 && (specifier.is_none() || imp.options.is_some())
+                && !import_calls::names_json(imp)
             {
                 let (kind, resolves_to) = match specifier {
                     Some(literal) => (SiteKind::Attributed, vec![literal]),
@@ -7409,27 +7535,21 @@ fn scan_unresolvable_with_rewrites(id: &str, source: &str) -> UnresolvableScan {
     // every site in it — so the unresolved import this gate exists to refuse
     // would compile clean, which is the failure mode the gate is for.
     let module = clean_url(id);
-    let source_type = SourceType::from_path(module).unwrap_or_else(|_| SourceType::mjs());
-    let allocator = Allocator::default();
-    let parsed = Parser::new(&allocator, source, source_type).parse();
-    if parsed.panicked {
+    let Some(parsed) = Parsed::read(module, source) else {
         return UnresolvableScan::default();
-    }
-    let names = source
-        .contains("require")
-        .then(|| scope::names(&parsed.program));
-    let scoping = names.as_ref().map(|names| names.scoping());
+    };
+    let scoping = source.contains("require").then(|| parsed.names());
     let mut visitor = Visitor {
         source,
         declared: scoping
-            .map(|scoping| held_requires(&parsed.program, scoping))
+            .map(|scoping| held_requires(parsed.program(), scoping))
             .unwrap_or_default(),
         scoping,
         // A second full walk, so it is skipped for the modules that cannot need
         // it — the same cheap reject `cjs_path_globals_edits` opens with, and most
         // of a dependency graph names `import(` nowhere.
         consts: if source.contains("import(") {
-            literal_consts(&parsed.program)
+            literal_consts(parsed.program())
         } else {
             BTreeMap::new()
         },
@@ -7443,7 +7563,7 @@ fn scan_unresolvable_with_rewrites(id: &str, source: &str) -> UnresolvableScan {
         probes: Vec::new(),
         dynamic_import_ignores: Vec::new(),
     };
-    visitor.visit_program(&parsed.program);
+    visitor.visit_program(parsed.program());
 
     let (sites, marks) = visitor
         .found
@@ -7653,9 +7773,11 @@ pub(super) fn render_diagnostics(err: &rolldown_error::BatchedBuildDiagnostic) -
             // prints, so they are converted rather than passed through.
             match diagnostic.get_primary_location() {
                 Some((file, line, column, _)) => {
+                    let hint = absent_types::hint(d).map(|it| format!("\n\x20\x20\x20\x20{it}"));
                     format!(
-                        "\x20\x20{file}:{line}:{}\n\x20\x20\x20\x20{message}",
-                        column + 1
+                        "\x20\x20{file}:{line}:{}\n\x20\x20\x20\x20{message}{}",
+                        column + 1,
+                        hint.unwrap_or_default()
                     )
                 }
                 // No label — a config or resolve error, not a source position.
@@ -7948,7 +8070,7 @@ fn reject_unresolved(
         "\n\x20\x20An import() carrying import attributes is followed by the bundler and then\n\
          \x20\x20left in place, so it resolves against the extracted app directory when the\n\
          \x20\x20binary runs — where the file is not. Write it as a static import instead,\n\
-         \x20\x20`import data from \"./data.json\" with { type: \"json\" }`, which is bundled.\n\
+         \x20\x20`import prompt from \"./prompt.md\" with { type: \"text\" }`, which is bundled.\n\
          \x20\x20Pass --allow-dynamic-import to keep it as written, and the binary will resolve\n\
          \x20\x20it from the directory it is started in."
     } else {
@@ -8189,9 +8311,6 @@ fn warn_deferred_imports(sites: &[&DynamicSite]) {
 pub(super) fn reject_invalid_chunks<'a>(
     chunks: impl IntoIterator<Item = (&'a str, &'a [u8], SourceType)>,
 ) -> Result<()> {
-    use oxc_allocator::Allocator;
-    use oxc_parser::Parser;
-
     let mut lines = Vec::new();
     let mut unparseable = false;
     for (name, bytes, source_type) in chunks {
@@ -8199,15 +8318,14 @@ pub(super) fn reject_invalid_chunks<'a>(
             lines.push(format!("\x20\x20{name}: not valid UTF-8"));
             continue;
         };
-        let allocator = Allocator::default();
         // JSX is off in every type a caller passes, which is what Node accepts.
         // Anything this rejects, the shipped runtime rejects too.
-        let parsed = Parser::new(&allocator, code, source_type).parse();
-        let first = if let Some(first) = parsed.diagnostics.first() {
+        let parsed = Parsed::of(code, source_type);
+        let first = if let Some(first) = parsed.syntax().diagnostics.first() {
             unparseable = true;
             first.clone()
         } else {
-            let checked = oxc_semantic::SemanticBuilder::new_compiler().build(&parsed.program);
+            let checked = oxc_semantic::SemanticBuilder::new_compiler().build(parsed.program());
             let Some(first) = checked.diagnostics.errors().next() else {
                 continue;
             };
@@ -8235,8 +8353,8 @@ pub(super) fn reject_invalid_chunks<'a>(
          \x20\x20tsconfig whose compilerOptions.jsx is \"preserve\"."
     } else {
         "Your source\n\
-         \x20\x20did not cause it: the bundler wrote this. Build with --no-minify to see the\n\
-         \x20\x20original names at that position."
+         \x20\x20did not cause it: the bundler wrote this. If you build with --minify, leave it\n\
+         \x20\x20out to see the code as written at that position."
     };
     bail!(
         "the bundler emitted {} chunk{} that {} not valid JavaScript:\n{}\n\n\
@@ -8251,23 +8369,6 @@ pub(super) fn reject_invalid_chunks<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A line that only looks like a region comment is the application's data.
-    #[test]
-    fn a_region_rename_leaves_a_template_holding_the_same_line_alone() {
-        let names = ModuleNames::new(Path::new("/build/runtime"), Path::new("/build/app"));
-        let template =
-            "export const raw = String.raw`\n//#region ../runtime/compile-record.mjs\n`;\n";
-        let code = format!(
-            "//#region ../runtime/compile-record.mjs\nvar a = 1;\n//#endregion\n{template}"
-        );
-        let renamed = rename_regions(&code, Path::new("/build/app"), &names)
-            .expect("the real region comment should be renamed");
-        assert_eq!(
-            renamed,
-            format!("//#region runtime/compile-record.mjs\nvar a = 1;\n//#endregion\n{template}")
-        );
-    }
 
     /// A store's layout is the building machine's, so it gives way to the package. What
     /// a reader can find in the source tree keeps its path, and only a package with two
@@ -8536,33 +8637,7 @@ mod tests {
                 !chunk.contains("store/v1"),
                 "the chunk reaches the store by a relative path"
             );
-            let regions: Vec<&str> = chunk
-                .lines()
-                .filter_map(|line| line.trim_start().strip_prefix("//#region "))
-                .collect();
-            if !minify {
-                for prefix in [
-                    "runtime/compile-record.mjs",
-                    "runtime/node_modules/@js-temporal/polyfill/",
-                    "node_modules/jsbi/index.mjs",
-                    "node_modules/dup@1.0.0/index.mjs",
-                    "node_modules/dup@2.0.0/index.mjs",
-                    "node_modules/twin@1.0.0_aaaa1111/index.mjs",
-                    "node_modules/twin@1.0.0_bbbb2222/index.mjs",
-                    "node_modules/twin@1.0.0-aaaa1111/index.mjs",
-                    "node_modules/@scope/solo/lib/index.mjs",
-                ] {
-                    assert!(
-                        regions.iter().any(|id| id.starts_with(prefix)),
-                        "no region for {prefix}: {regions:?}"
-                    );
-                }
-            }
-            let stray: Vec<&&str> = regions
-                .iter()
-                .filter(|id| id.starts_with("..") || Path::new(id).is_absolute())
-                .collect();
-            assert!(stray.is_empty(), "{stray:?}");
+            assert!(!chunk.contains("#region"), "the chunk names its modules");
         }
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -8570,7 +8645,7 @@ mod tests {
     fn opts() -> BundleOptions {
         BundleOptions {
             module_mirror: ModuleMirror::default(),
-            minify: true,
+            minify: false,
             keep_names: true,
             sourcemap: SourcemapMode::Inline,
             sources_content: true,
@@ -8586,6 +8661,7 @@ mod tests {
             allow_dynamic_import: Vec::new(),
             flags: Default::default(),
             tsconfig: None,
+            project: Default::default(),
             loaders: Vec::new(),
             native_target: None,
             drop_console: false,
@@ -8593,6 +8669,7 @@ mod tests {
             metafile: false,
             target_node: None,
             eager_startup: false,
+            absent_types: Default::default(),
         }
     }
 
@@ -9852,73 +9929,56 @@ mod tests {
     /// Dropping is a build-time removal, so the only honest check is on the
     /// emitted chunk: the calls are gone from the bytes that ship.
     ///
-    /// The control runs at the SAME minify setting, because minification is the
-    /// mechanism `--drop` rides — a control with minify off would vary two things.
+    /// The control runs at the SAME minify setting, or it would vary two things.
     #[test]
     fn drop_removes_console_calls_from_the_emitted_chunk() {
-        let mut dropped = opts();
-        dropped.drop_console = true;
-        let code = emitted_chunk_code(
-            &bundle_module_graph_with("drop-on", "entry.ts", DROP_FIXTURE, &dropped)
-                .expect("the fixture bundles"),
-        );
-        assert!(
-            !code.contains("console.log"),
-            "--drop console must remove the calls; got:\n{code}"
-        );
-        assert!(
-            !code.contains("BARE_CALL") && !code.contains("READ_CALL"),
-            "a dropped call takes its arguments with it; got:\n{code}"
-        );
-        assert!(
-            code.contains("STILL_HERE"),
-            "only console calls are dropped; got:\n{code}"
-        );
-
-        let control = emitted_chunk_code(
-            &bundle_module_graph_with("drop-off", "entry.ts", DROP_FIXTURE, &opts())
-                .expect("the fixture bundles"),
-        );
-        assert!(
-            control.contains("console.log"),
-            "without --drop the calls must survive, or the assertions above prove \
-             nothing; got:\n{control}"
-        );
-    }
-
-    /// The regression this exists for: `--drop console` must not turn OFF the
-    /// `debugger` removal minification already performs. Rolldown reads an unset
-    /// compress flag from `CompressOptions::smallest()`, where `drop_debugger` is
-    /// already true — so writing `Some(false)` for the flag the user did not pass
-    /// would make asking for less produce MORE debug code than asking for nothing.
-    #[test]
-    fn asking_to_drop_only_console_does_not_resurrect_debugger_statements() {
-        // Positive control first: the fixture really does carry a `debugger`, and
-        // it survives when nothing removes it. Without this the assertion below
-        // would pass against a fixture that never had one.
-        let mut unminified = opts();
-        unminified.minify = false;
-        let raw = emitted_chunk_code(
-            &bundle_module_graph_with("debugger-control", "entry.ts", DROP_FIXTURE, &unminified)
-                .expect("the fixture bundles"),
-        );
-        assert!(
-            raw.contains("debugger"),
-            "the fixture must contain a debugger statement for this test to mean \
-             anything; got:\n{raw}"
-        );
-
-        for (tag, drop_debugger) in [("console-only", false), ("both", true)] {
+        for minify in [false, true] {
             let mut o = opts();
+            o.minify = minify;
+            let bundled = |o: &BundleOptions| {
+                emitted_chunk_code(
+                    &bundle_module_graph_with("drop", "entry.ts", DROP_FIXTURE, o)
+                        .expect("the fixture bundles"),
+                )
+            };
+            let control = bundled(&o);
+            assert!(
+                control.contains("console.log"),
+                "without --drop the calls must survive, or the assertions below prove \
+                 nothing; minify {minify}:\n{control}"
+            );
             o.drop_console = true;
-            o.drop_debugger = drop_debugger;
-            let code = emitted_chunk_code(
-                &bundle_module_graph_with(tag, "entry.ts", DROP_FIXTURE, &o)
-                    .expect("the fixture bundles"),
+            let code = bundled(&o);
+            assert!(
+                !code.contains("console.log"),
+                "--drop console must remove the calls; minify {minify}:\n{code}"
             );
             assert!(
-                !code.contains("debugger"),
-                "{tag}: no debugger statement may reach a minified chunk; got:\n{code}"
+                !code.contains("BARE_CALL") && !code.contains("READ_CALL"),
+                "a dropped call takes its arguments with it; minify {minify}:\n{code}"
+            );
+            assert!(
+                code.contains("STILL_HERE"),
+                "only console calls are dropped; minify {minify}:\n{code}"
+            );
+        }
+    }
+
+    /// Without `--minify`, each of the two goes only when it is named.
+    #[test]
+    fn drop_leaves_what_it_was_not_asked_for() {
+        for (console, debugger) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut o = opts();
+            o.drop_console = console;
+            o.drop_debugger = debugger;
+            let code = emitted_chunk_code(
+                &bundle_module_graph_with("drop-one", "entry.ts", DROP_FIXTURE, &o)
+                    .expect("the fixture bundles"),
+            );
+            assert_eq!(
+                (code.contains("BARE_CALL"), code.contains("debugger")),
+                (!console, !debugger),
+                "{code}"
             );
         }
     }
@@ -9944,26 +10004,104 @@ mod tests {
         );
     }
 
-    /// Dropping happens inside the minifier's compress pass, so `--no-minify`
-    /// leaves no pass to perform it. Refusing beats accepting the flag and
-    /// silently emitting every call it promised to remove.
+    /// What an uncaught error, a failed `assert` and a reader of the executable get to see
+    /// of the code: whole lines and every name. A comment is only worth its bytes when it
+    /// is a license, and may say what was never meant for the user. Rolldown's own name the
+    /// folders of the building machine.
     #[test]
-    fn drop_is_refused_when_minification_is_off() {
-        let mut o = opts();
-        o.minify = false;
-        o.drop_console = true;
-        // Matched rather than `expect_err`, which would need `BundleResult: Debug`
-        // — and giving it that means deriving Debug across every field type it
-        // holds, for a message no passing run ever prints.
-        let err = match bundle_module_graph_with("drop-no-minify", "entry.ts", DROP_FIXTURE, &o) {
-            Ok(_) => panic!("--drop with --no-minify must fail the build"),
-            Err(err) => err,
-        };
-        let message = err.to_string();
-        assert!(
-            message.contains("--drop") && message.contains("--no-minify"),
-            "the error must name both flags so the user knows what to change; got: {message}"
-        );
+    fn code_keeps_its_lines_and_no_comment_but_a_license() {
+        let files: &[(&str, &str)] = &[
+            (
+                "entry.ts",
+                "import { check } from './check.ts';\n// a note to a colleague\n\
+                 console.log(check([1, 2], 3));\n",
+            ),
+            (
+                "check.ts",
+                "/*! kept: MIT */\n/** The mode bits: setuid, setgid, sticky. */\n\
+                 export function check(orders: number[], wanted: number) {\n  \
+                 if (orders.length < wanted) throw new Error('missing');\n  \
+                 return orders; /* not yet sorted */\n}\n",
+            ),
+        ];
+        for minify in [false, true] {
+            let mut o = opts();
+            o.minify = minify;
+            let code = emitted_chunk_code(
+                &bundle_module_graph_with("lines", "entry.ts", files, &o)
+                    .expect("the fixture bundles"),
+            );
+            assert!(
+                code.contains("/*! kept: MIT */"),
+                "minify {minify}:\n{code}"
+            );
+            for line in [
+                "function check(orders, wanted) {",
+                "if (orders.length < wanted) throw new Error(\"missing\");",
+                "return orders;",
+                "console.log(check([1, 2], 3));",
+            ] {
+                assert_ne!(
+                    code.lines().any(|found| found.trim() == line),
+                    minify,
+                    "minify {minify}, {line}\n{code}"
+                );
+            }
+            for gone in ["colleague", "setuid", "sorted", "#region"] {
+                assert!(!code.contains(gone), "minify {minify}, {gone}:\n{code}");
+            }
+        }
+    }
+
+    /// Nub's own start code requires `node:path`, and the program imports it without using it.
+    /// Whichever the bundler looks up first, the chunk has no import of it, or the same program
+    /// would give another chunk in the next build.
+    #[test]
+    fn the_same_program_gives_the_same_chunks_whatever_is_looked_up_first() {
+        for (tree_shake, depth) in [(true, 1), (true, 6), (true, 60), (false, 1), (false, 60)] {
+            // The further down an import is, the later it is looked up.
+            let mut files = vec![(
+                "entry.mjs".to_string(),
+                "console.log((await import('./m1.mjs')).value);\n".to_string(),
+            )];
+            files.extend((1..depth).map(|at| {
+                let next = format!("export {{ value }} from './m{}.mjs';\n", at + 1);
+                (format!("m{at}.mjs"), next)
+            }));
+            files.push((
+                format!("m{depth}.mjs"),
+                "import { join } from 'node:path';\n\
+                 export const value = 'the lazy chunk';\n"
+                    .to_string(),
+            ));
+            let files: Vec<(&str, &str)> = files.iter().map(|(n, s)| (&**n, &**s)).collect();
+            let mut o = opts();
+            o.tree_shake = tree_shake;
+            o.sourcemap = SourcemapMode::None;
+            let build = || {
+                let built = bundle_compile_graph_with("order", "entry.mjs", &files, &o)
+                    .expect("the fixture bundles");
+                built
+                    .files
+                    .into_iter()
+                    .map(|file| (file.name, String::from_utf8(file.bytes).unwrap()))
+                    .collect::<Vec<_>>()
+            };
+            let first = build();
+            let lazy = first
+                .iter()
+                .find(|(_, code)| code.contains("the lazy chunk"))
+                .expect("the lazy chunk is built");
+            assert_eq!(
+                lazy.1.contains("node:path"),
+                !tree_shake,
+                "tree shaking {tree_shake}, {depth} deep:\n{}",
+                lazy.1
+            );
+            for _ in 0..4 {
+                assert_eq!(build(), first, "tree shaking {tree_shake}, {depth} deep");
+            }
+        }
     }
 
     /// The build report's central claim: each input's contribution is MEASURED,
@@ -10335,6 +10473,186 @@ mod tests {
         };
         assert!(
             expected.contains("1.2.3 a required"),
+            "the fixture itself, under Node: {expected}"
+        );
+        assert_eq!(actual, expected);
+    }
+
+    /// What the build tools write in a CommonJS file for `import.meta.url` and for an import
+    /// of `node:module`, and the other ways to name a place in the module's own folder.
+    #[test]
+    fn a_require_made_from_a_modules_own_place_in_any_form_is_followed() {
+        let page = "document.currentScript && document.currentScript.src || \
+                    new URL('main.js', document.baseURI).href";
+        let tsup = format!(
+            "const getUrl = () => typeof document === 'undefined' ? \
+             new URL(`file:${{__filename}}`).href : {page};\n\
+             const url = /* @__PURE__ */ getUrl();"
+        );
+        let below = format!(
+            "var url = getUrl();\n\
+             function getUrl() {{ return typeof document === 'undefined' ? \
+             new URL('file:' + __filename).href : {page}; }}"
+        );
+        let minified = "var a=()=>typeof document>\"u\"?new URL(`file:${__filename}`).href:\
+                        document.baseURI,url=a();";
+        let rollup = format!(
+            "const url = (typeof document === 'undefined' && typeof location === 'undefined' ? \
+             require('u' + 'rl').pathToFileURL(__filename).href : ({page}));"
+        );
+        let compiled = "(0, module_1.createRequire)(url)";
+        let forms: &[(&str, &str, &str)] = &[
+            ("tsup", &tsup, compiled),
+            ("below", &below, compiled),
+            ("minified", minified, compiled),
+            ("rollup", &rollup, compiled),
+            (
+                "terser",
+                "const url = \"undefined\" == typeof document && \"u\" < typeof location ? \
+                 require(\"url\").pathToFileURL(__filename).href : document.baseURI;",
+                compiled,
+            ),
+            (
+                "rolldown",
+                "const url = require('url').pathToFileURL(__filename).href;",
+                compiled,
+            ),
+            (
+                "text",
+                "const url = require('url').pathToFileURL(__filename).toString();",
+                compiled,
+            ),
+            ("folder", "", "module_1.createRequire(__dirname + '/')"),
+            (
+                "beside",
+                "const { join } = require('path');",
+                "module_1.createRequire(join(__dirname, 'package.json'))",
+            ),
+            (
+                "wrapped",
+                "const wrapped = { default: module_1 };",
+                "wrapped.default.createRequire(__filename)",
+            ),
+            (
+                "path",
+                "const url = process.getBuiltinModule('url').fileURLToPath('file://' + __filename);",
+                "module_1.createRequire(url)",
+            ),
+        ];
+        let mut files = vec![
+            (
+                "lib/data.json".to_string(),
+                r#"{ "from": "lib" }"#.to_string(),
+            ),
+            (
+                "node_modules/dep/package.json".to_string(),
+                r#"{ "main": "index.js" }"#.to_string(),
+            ),
+            (
+                "node_modules/dep/index.js".to_string(),
+                "module.exports = 'dep';".to_string(),
+            ),
+        ];
+        let mut entry = String::new();
+        for (name, before, made) in forms {
+            files.push((
+                format!("lib/{name}.cjs"),
+                format!(
+                    "const module_1 = require('module');\n{before}\nconst load = {made};\n\
+                     module.exports = [load('dep'), load('./data.json').from];"
+                ),
+            ));
+            entry.push_str(&format!(
+                "import {name} from './lib/{name}.cjs';\nconsole.log('{name}', ...{name});\n"
+            ));
+        }
+        files.push((
+            "lib/esm.mjs".to_string(),
+            "import { createRequire } from 'node:module';\n\
+             import { fileURLToPath } from 'node:url';\n\
+             const load = createRequire(fileURLToPath(import.meta.url));\n\
+             export default [load('dep'), load('./data.json').from];"
+                .to_string(),
+        ));
+        entry.push_str("import esm from './lib/esm.mjs';\nconsole.log('esm', ...esm);\n");
+        // As Rolldown writes the `require` of an ES module.
+        files.push((
+            "lib/built.mjs".to_string(),
+            "import { createRequire } from 'node:module';\n\
+             var __require = /* #__PURE__ */ (() => createRequire(import.meta.url))();\n\
+             export default [__require('dep'), __require('./data.json').from];"
+                .to_string(),
+        ));
+        entry.push_str("import built from './lib/built.mjs';\nconsole.log('built', ...built);\n");
+        files.push(("entry.mjs".to_string(), entry));
+        let files: Vec<_> = files.iter().map(|(at, body)| (&**at, &**body)).collect();
+        let Some((expected, actual)) = run_source_and_bundle("own-place", &files) else {
+            return;
+        };
+        assert_eq!(
+            expected.matches(" dep lib\n").count(),
+            forms.len() + 2,
+            "the fixture itself, under Node: {expected}"
+        );
+        assert_eq!(actual, expected);
+    }
+
+    /// The folder that a caller gives can have another version of the package.
+    #[test]
+    fn a_require_made_for_a_place_that_a_caller_can_give_is_left_alone() {
+        let forms: &[(&str, &str, &str)] = &[
+            // `(given = __filename) => …` as TypeScript compiles it for ES5.
+            (
+                "missing",
+                "given",
+                "if (given === void 0) { given = __filename; }",
+            ),
+            ("minified", "given", "given || (given = __filename);"),
+            ("nullish", "given", "given ??= __filename;"),
+            (
+                "object",
+                "all.base",
+                "const all = { base: __filename, ...{ base: given } };",
+            ),
+        ];
+        let mut files = vec![
+            (
+                "node_modules/dep/package.json".to_string(),
+                r#"{ "main": "index.js" }"#.to_string(),
+            ),
+            (
+                "node_modules/dep/index.js".to_string(),
+                "module.exports = 'own';".to_string(),
+            ),
+        ];
+        let mut entry = "import { mkdirSync, writeFileSync } from 'node:fs';\n\
+             const theirs = process.cwd() + '/theirs/';\n\
+             mkdirSync(theirs + 'node_modules/dep', { recursive: true });\n\
+             writeFileSync(theirs + 'node_modules/dep/index.js', 'module.exports = \"theirs\";');\n"
+            .to_string();
+        for (name, place, before) in forms {
+            files.push((
+                format!("lib/{name}.cjs"),
+                format!(
+                    "const module_1 = require('module');\n\
+                     module.exports = function (given) {{\n{before}\n\
+                     const load = module_1.createRequire({place});\n\
+                     return load('dep');\n}};"
+                ),
+            ));
+            entry.push_str(&format!(
+                "import {name} from './lib/{name}.cjs';\n\
+                 console.log('{name}', {name}(theirs));\n"
+            ));
+        }
+        files.push(("entry.mjs".to_string(), entry));
+        let files: Vec<_> = files.iter().map(|(at, body)| (&**at, &**body)).collect();
+        let Some((expected, actual)) = run_source_and_bundle("given-place", &files) else {
+            return;
+        };
+        assert_eq!(
+            expected.matches(" theirs\n").count(),
+            forms.len(),
             "the fixture itself, under Node: {expected}"
         );
         assert_eq!(actual, expected);
@@ -11188,6 +11506,17 @@ mod tests {
 
     /// What the bundle of `entry`, written to `out`, prints under Node.
     fn run_bundled(entry: &Path, out: &Path, o: &BundleOptions) -> String {
+        let run = start_bundled(entry, out, o);
+        assert!(
+            run.status.success(),
+            "{}: {}",
+            entry.display(),
+            String::from_utf8_lossy(&run.stderr)
+        );
+        String::from_utf8(run.stdout).unwrap()
+    }
+
+    fn start_bundled(entry: &Path, out: &Path, o: &BundleOptions) -> std::process::Output {
         std::fs::create_dir_all(out).unwrap();
         let res = bundle(entry, o).unwrap();
         for file in res
@@ -11203,21 +11532,14 @@ mod tests {
         {
             std::fs::write(out.join(name), bytes).unwrap();
         }
-        let run = std::process::Command::new("node")
+        std::process::Command::new("node")
             .arg(out.join(&res.entry))
             .env(
                 "__NUB_COMPILED_BOOTSTRAP",
                 out.join(nub_core::compile::COMPILE_BOOTSTRAP_NAME),
             )
             .output()
-            .expect("Node is required by the compile test suite");
-        assert!(
-            run.status.success(),
-            "{}: {}",
-            entry.display(),
-            String::from_utf8_lossy(&run.stderr)
-        );
-        String::from_utf8(run.stdout).unwrap()
+            .expect("Node is required by the compile test suite")
     }
 
     /// TypeScript compiles these files to CommonJS, and `nub <file>` runs that output, so
@@ -11573,6 +11895,203 @@ mod tests {
             "kept\n.ts object\n.ts compiled to CommonJS function\n\
              import object called function object\n\
              import() compiled to CommonJS function called\nimport() object called\n"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_commonjs_file_runs_where_only_its_names_are_passed_on() {
+        let dir = fixture_dir("passed-on");
+        for (name, body) in [
+            (
+                "main.mjs",
+                "import './all.mjs';\nimport { own } from './named.mjs';\n\
+                 import { deep } from './deep.mjs';\nconsole.log('main', own, deep);\n",
+            ),
+            ("all.mjs", "export * from './one.cjs'\n"),
+            (
+                "named.mjs",
+                "export * from './two.cjs';\nexport * from 'package';\n\
+                 export const own = 1;\n",
+            ),
+            (
+                "deep.mjs",
+                "export * from './all.mjs';\nexport * from './deeper.mjs';\n",
+            ),
+            (
+                "deeper.mjs",
+                "export * from './three.cjs';\nexport const deep = 2;\n",
+            ),
+            ("one.cjs", "console.log('one');\n"),
+            ("two.cjs", "console.log('two');\nexports.two = 2;\n"),
+            ("three.cjs", "console.log('three');\nexports.three = 3;\n"),
+            (
+                "node_modules/package/index.js",
+                "console.log('a package');\n",
+            ),
+        ] {
+            let path = dir.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        }
+        assert_eq!(
+            run_bundled(&dir.join("main.mjs"), &dir.join("out"), &opts()),
+            "one\ntwo\na package\nthree\nmain 1 2\n"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_import_call_finds_the_names_a_module_passes_on_from_commonjs() {
+        let dir = fixture_dir("names-passed-on");
+        for (name, body) in [
+            (
+                "main.mjs",
+                "import { load } from './load.ts';\n\
+                 const { size, own } = await import('./all.mjs');\nconsole.log(size, own);\n\
+                 const all = await import('./all.mjs');\n\
+                 console.log(all === (await import('./all.mjs')), Object.keys(all).sort().join());\n\
+                 console.log(await load(), (await import('./plain.mjs')).plain);\n",
+            ),
+            (
+                "load.ts",
+                "export const load = (): Promise<number> =>\n\
+                 \x20 import('wrapper').then(({ width }) => width);\n",
+            ),
+            (
+                "all.mjs",
+                "export * from './named.mjs';\nexport const own = 1;\n",
+            ),
+            ("named.mjs", "export * from './size.cjs';\n"),
+            ("size.cjs", "console.log('once');\nexports.size = 2;\n"),
+            ("plain.mjs", "export * from './plainer.mjs';\n"),
+            ("plainer.mjs", "export const plain = 4;\n"),
+            (
+                "node_modules/wrapper/package.json",
+                r#"{"name":"wrapper","exports":"./index.mjs","sideEffects":false}"#,
+            ),
+            ("node_modules/wrapper/index.mjs", "export * from 'core';\n"),
+            ("node_modules/core/index.js", "exports.width = 3;\n"),
+        ] {
+            let path = dir.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        }
+        assert_eq!(
+            run_bundled(&dir.join("main.mjs"), &dir.join("out"), &opts()),
+            "once\n2 1\ntrue own,size\n3 4\n"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The build writes the path of a file into both calls, and a map has the text from before.
+    /// The package is where pnpm puts it.
+    #[test]
+    fn a_source_map_has_no_path_of_the_machine_for_an_import_call() {
+        use base64::Engine as _;
+        let root = canonicalize_for_bundler(&fixture_dir("portable-import-calls"));
+        let project = root.join("project");
+        let store = "node_modules/.pnpm/sizes@1.0.0/node_modules/sizes";
+        let load = "export const load = async () => [\n\x20 await import('./all.mjs'),\n\
+                    \x20 await import('./limits.json', { with: { type: 'json' } }),\n];\n";
+        for (name, body) in [
+            (
+                "app.mjs".into(),
+                format!(
+                    "import {{ load }} from './load.mjs';\n\
+                     import {{ load as other }} from './{store}/load.mjs';\n\
+                     console.log(await load(), await other());\n"
+                ),
+            ),
+            ("load.mjs".into(), load.into()),
+            ("all.mjs".into(), "export * from './size.cjs';\n".into()),
+            ("size.cjs".into(), "exports.size = 1;\n".into()),
+            ("limits.json".into(), "{\"files\":3}".into()),
+            (
+                format!("{store}/package.json"),
+                r#"{"name":"sizes","version":"1.0.0"}"#.into(),
+            ),
+            (format!("{store}/load.mjs"), load.into()),
+            (
+                format!("{store}/all.mjs"),
+                "export * from './size.cjs';\n".into(),
+            ),
+            (format!("{store}/size.cjs"), "exports.size = 2;\n".into()),
+            (format!("{store}/limits.json"), "{\"files\":4}".into()),
+        ] as [(String, String); 10]
+        {
+            let path = project.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        }
+        let machine = root.to_string_lossy().replace('\\', "/");
+        for sourcemap in [
+            SourcemapMode::Inline,
+            SourcemapMode::Linked,
+            SourcemapMode::External,
+        ] {
+            let mut o = opts();
+            o.sourcemap = sourcemap;
+            o.metafile = true;
+            let res = bundle_for_compile(&project.join("app.mjs"), &o, &project).unwrap();
+            let inline = "sourceMappingURL=data:application/json;charset=utf-8;base64,";
+            let texts = res.files.iter().chain(&res.detached_maps).flat_map(|file| {
+                let text = String::from_utf8(file.bytes.clone()).unwrap();
+                let map = text.split_once(inline).map(|(_, map)| {
+                    let map = base64::engine::general_purpose::STANDARD.decode(map.trim());
+                    String::from_utf8(map.unwrap()).unwrap()
+                });
+                map.into_iter().chain([text])
+            });
+            let texts: Vec<String> = texts.collect();
+            let written = load.lines().nth(1).unwrap().trim();
+            assert!(
+                texts.iter().any(|text| text.contains(written)),
+                "{sourcemap:?}: a map has the text of the program: {texts:?}"
+            );
+            for text in &texts {
+                let text = text.replace("\\\\", "/");
+                assert!(!text.contains(&machine), "{sourcemap:?}: {text}");
+            }
+            let inputs = res.metafile.expect("--metafile collects a report").inputs;
+            for (name, leads_to) in [
+                ("/project/all.mjs?all-exports", "/project/all.mjs"),
+                ("/project/limits.json?json-default", "/project/limits.json"),
+            ] {
+                let (_, input) = inputs.iter().find(|(key, _)| key.ends_with(name)).unwrap();
+                let edges: Vec<&str> = input.imports.iter().map(|it| it.path.as_str()).collect();
+                assert!(
+                    edges.len() == 1 && edges[0].ends_with(leads_to),
+                    "{edges:?}"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Node takes the line from the throw that nothing caught, and for one in a callback that is
+    /// where the last `throw` stands.
+    #[test]
+    fn a_commonjs_file_that_fails_is_shown_with_the_line_that_threw() {
+        let dir = fixture_dir("failing-line");
+        std::fs::write(
+            dir.join("main.cjs"),
+            "setTimeout(() => {\n  require('./settings.cjs');\n}, 1);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("settings.cjs"),
+            "exports.name = 'x';\nif (exports.name) throw new Error('no settings');\n",
+        )
+        .unwrap();
+        let run = start_bundled(&dir.join("main.cjs"), &dir.join("out"), &opts());
+        let errors = String::from_utf8(run.stderr).unwrap();
+        let lines: Vec<&str> = errors.lines().map(str::trim).collect();
+        let at = lines.iter().position(|line| *line == "^");
+        assert_eq!(
+            at.map(|at| lines[at - 1]),
+            Some("if (exports.name) throw new Error(\"no settings\");"),
+            "{errors}"
         );
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -12330,31 +12849,34 @@ mod tests {
         let dir = fixture_dir("eager-chain");
         let entry = dir.join("entry.mjs");
         std::fs::write(&entry, "console.log('hello, nub');\n").unwrap();
-        let mut o = opts();
-        o.target_node = Some((26, 0, 0));
-        o.eager_startup = true;
-        let res = bundle(&entry, &o).expect("hello must compile");
-        let code = entry_chunk(&res);
+        for minify in [false, true] {
+            let mut o = opts();
+            o.minify = minify;
+            o.target_node = Some((26, 0, 0));
+            o.eager_startup = true;
+            let res = bundle(&entry, &o).expect("hello must compile");
+            let code = entry_chunk(&res);
 
-        assert!(
-            !code.contains(EAGER_MARKER),
-            "the runtime marker must not reach the artifact:\n{code}"
-        );
-        assert!(
-            code.contains("=(function require_polyfills(")
-                && code.contains("=(function init__nub_compile_preamble("),
-            "each forwarder must be a var bound to a parenthesized function expression:\n{}",
-            &code[..code.len().min(800)]
-        );
-        assert!(
-            code.contains("(function installSyncPolyfills("),
-            "a runtime helper must be a parenthesized named function expression:\n{code}"
-        );
-        assert!(
-            top_level_function_declarations(&code).is_empty(),
-            "no forwarder may remain a lazily compiled declaration: {:?}",
-            top_level_function_declarations(&code)
-        );
+            assert!(
+                !code.contains(EAGER_MARKER),
+                "the runtime marker must not reach the artifact:\n{code}"
+            );
+            assert!(
+                code.contains("=(function require_polyfills(")
+                    && code.contains("=(function init__nub_compile_preamble("),
+                "each forwarder must be a var bound to a parenthesized function expression:\n{}",
+                &code[..code.len().min(800)]
+            );
+            assert!(
+                code.contains("(function installSyncPolyfills("),
+                "a runtime helper must be a parenthesized named function expression:\n{code}"
+            );
+            assert!(
+                top_level_function_declarations(&code).is_empty(),
+                "no forwarder may remain a lazily compiled declaration: {:?}",
+                top_level_function_declarations(&code)
+            );
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -12635,9 +13157,9 @@ mod tests {
         assert!(hoist_runtime_declarations("/runtime/w.cjs", "const k = 1;\n").is_none());
     }
 
-    /// The finish inserts text on the minified chunk's one line, so every
-    /// column after the first insertion moves; the composed map must still
-    /// take the authored string back to its file and line.
+    /// The finish inserts text on lines that hold more code, all of the program
+    /// in a minified chunk, and every column after an insertion moves. The
+    /// composed map must still take the authored string back to its file and line.
     #[test]
     fn eager_startup_keeps_the_inline_source_map_pointing_at_authored_code() {
         let dir = fixture_dir("eager-map");
@@ -12647,50 +13169,53 @@ mod tests {
             "const greeting = 'hello, nub';\nconsole.log(greeting);\n",
         )
         .unwrap();
-        let mut o = opts();
-        o.target_node = Some((26, 0, 0));
-        o.eager_startup = true;
-        let res = bundle(&entry, &o).expect("hello must compile");
-        let code = entry_chunk(&res);
-        assert!(code.contains("=(function require_polyfills("));
+        for minify in [false, true] {
+            let mut o = opts();
+            o.minify = minify;
+            o.target_node = Some((26, 0, 0));
+            o.eager_startup = true;
+            let res = bundle(&entry, &o).expect("hello must compile");
+            let code = entry_chunk(&res);
+            assert!(code.contains("=(function require_polyfills("));
 
-        let (body, tail) = code
-            .rsplit_once("base64,")
-            .expect("the chunk carries an inline sourcemap comment");
-        let json = {
-            use base64::Engine as _;
-            String::from_utf8(
-                base64::engine::general_purpose::STANDARD
-                    .decode(tail.trim())
-                    .expect("the inline map must be valid base64"),
-            )
-            .expect("the decoded map must be UTF-8")
-        };
-        // The alias is `SourceMap<'static>`, so the JSON it borrows must be too.
-        let json: &'static str = Box::leak(json.into_boxed_str());
-        let map = rolldown_sourcemap::SourceMap::from_json_string(json)
-            .expect("the inline map must parse");
-        // The minifier inlines the constant into the call on the second authored
-        // line, so the call is the position with one right answer. The entry's
-        // wrapper is the last module in the chunk, hence the last `console.log(`.
-        let at = body
-            .rfind("console.log(")
-            .expect("the authored call is in the chunk");
-        let line = body[..at].matches('\n').count() as u32;
-        let col = (at - body[..at].rfind('\n').map_or(0, |n| n + 1)) as u32;
-        let table = map.generate_lookup_table();
-        let token = map
-            .lookup_token(&table, line, col)
-            .unwrap_or_else(|| panic!("no mapping at {line}:{col} in:\n{json}"));
-        let source = token
-            .get_source_id()
-            .and_then(|id| map.get_source(id))
-            .unwrap_or_else(|| panic!("the token must name a source:\n{json}"));
-        assert!(
-            source.ends_with("entry.mjs") && token.get_src_line() == 1,
-            "the call must map to line 2 of the entry, got {source}:{}",
-            token.get_src_line() + 1
-        );
+            let (body, tail) = code
+                .rsplit_once("base64,")
+                .expect("the chunk carries an inline sourcemap comment");
+            let json = {
+                use base64::Engine as _;
+                String::from_utf8(
+                    base64::engine::general_purpose::STANDARD
+                        .decode(tail.trim())
+                        .expect("the inline map must be valid base64"),
+                )
+                .expect("the decoded map must be UTF-8")
+            };
+            // The alias is `SourceMap<'static>`, so the JSON it borrows must be too.
+            let json: &'static str = Box::leak(json.into_boxed_str());
+            let map = rolldown_sourcemap::SourceMap::from_json_string(json)
+                .expect("the inline map must parse");
+            // The minifier inlines the constant into the call on the second authored
+            // line, so the call is the position with one right answer. The entry's
+            // wrapper is the last module in the chunk, hence the last `console.log(`.
+            let at = body
+                .rfind("console.log(")
+                .expect("the authored call is in the chunk");
+            let line = body[..at].matches('\n').count() as u32;
+            let col = (at - body[..at].rfind('\n').map_or(0, |n| n + 1)) as u32;
+            let table = map.generate_lookup_table();
+            let token = map
+                .lookup_token(&table, line, col)
+                .unwrap_or_else(|| panic!("no mapping at {line}:{col} in:\n{json}"));
+            let source = token
+                .get_source_id()
+                .and_then(|id| map.get_source(id))
+                .unwrap_or_else(|| panic!("the token must name a source:\n{json}"));
+            assert!(
+                source.ends_with("entry.mjs") && token.get_src_line() == 1,
+                "the call must map to line 2 of the entry, got {source}:{}",
+                token.get_src_line() + 1
+            );
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -13577,6 +14102,11 @@ globalThis.value = read();
                 "exports.load = () => import('peer/sub.js');",
                 "ERR_MODULE_NOT_FOUND",
             ),
+            (
+                "cjs",
+                "exports.load = require('./load.cjs');",
+                "ERR_MODULE_NOT_FOUND",
+            ),
         ] {
             let emitted = bundle_project(
                 &format!("absent-{name}"),
@@ -13587,6 +14117,10 @@ globalThis.value = read();
                     ),
                     ("node_modules/host/package.json", HOST),
                     ("node_modules/host/index.js", body),
+                    (
+                        "node_modules/host/load.cjs",
+                        "module.exports = () => import('gone');",
+                    ),
                     ("node_modules/there/package.json", r#"{ "name": "there" }"#),
                     ("node_modules/there/lib/other.js", ""),
                     (
@@ -13608,6 +14142,46 @@ globalThis.value = read();
                 "{name} must leave nothing to resolve where the program runs: {emitted}"
             );
         }
+    }
+
+    /// A package can be installed in a version that doesn't have the path yet.
+    #[test]
+    fn a_program_can_try_a_path_that_a_package_does_not_export() {
+        let dir = fixture_dir("tried-path");
+        for (name, body) in [
+            (
+                "main.cjs",
+                "const code = (error) => error.code;\nconst load = () => {\n  \
+                 try { return require('lib/new'); } catch (error) { return code(error); }\n};\n\
+                 console.log(load(), load(), require('lib').old);\n\
+                 import('./tries.mjs').then((tries) => tries.done).then(console.log);\n",
+            ),
+            (
+                "tries.mjs",
+                "const code = (error) => error.code;\nlet awaited;\n\
+                 try { awaited = await import('lib/new'); } catch (error) { awaited = code(error); }\n\
+                 export const done = [awaited, await import('lib/new').catch(code)].join();\n",
+            ),
+            (
+                "node_modules/lib/package.json",
+                r#"{ "name": "lib", "exports": { ".": "./index.js" } }"#,
+            ),
+            ("node_modules/lib/index.js", "exports.old = true;\n"),
+            ("node_modules/lib/new.js", "exports.unexported = true;\n"),
+        ] {
+            let path = dir.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        }
+        let code = "ERR_PACKAGE_PATH_NOT_EXPORTED";
+        assert_eq!(
+            run_bundled(&dir.join("main.cjs"), &dir.join("out"), &opts()),
+            format!("{code} {code} true\n{code},{code}\n")
+        );
+        std::fs::write(dir.join("main.cjs"), "require('lib/new');\n").unwrap();
+        let refusal = bundle(&dir.join("main.cjs"), &opts()).map(|_| ());
+        assert!(refusal.unwrap_err().to_string().contains("lib/new"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -14476,17 +15050,18 @@ await import(/* @vite-ignore */ alreadyMarked);
         let src = r#"
 await import("./plain.json");
 await import("./data.json", { with: { type: "json" } });
+await import("./prompt.md", { with: { type: "text" } });
 "#;
         let scan = scan_unresolvable_with_rewrites("/p/app.mjs", src);
         assert_eq!(
             scan.sites.len(),
             1,
-            "only the attributed import is unresolvable: {scan:#?}"
+            "only the import that says how a file is read is unresolvable: {scan:#?}"
         );
         assert_eq!(scan.sites[0].kind, SiteKind::Attributed, "{scan:#?}");
         assert_eq!(
             scan.sites[0].resolves_to,
-            ["./data.json"],
+            ["./prompt.md"],
             "the specifier is static, so the diagnostic can name it: {scan:#?}"
         );
 
@@ -15199,7 +15774,7 @@ const pkg = require("./package.json");
                 .to_string();
             assert!(message.contains(at), "want {at}, got: {message}");
             assert!(
-                message.contains("has already been declared") && message.contains("--no-minify"),
+                message.contains("has already been declared") && message.contains("--minify"),
                 "{message}"
             );
         }
@@ -15254,7 +15829,7 @@ const pkg = require("./package.json");
     // `preserve` is the ONLY setting overridden: naming a runtime freezes
     // Rolldown's per-file choice, so a classic-runtime project must be left to it.
     #[test]
-    fn jsx_override_applies_only_to_preserve() {
+    fn a_tsconfig_names_no_jsx_runtime_but_for_preserve() {
         let dir = std::env::temp_dir().join(format!("nub-jsx-override-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -15269,7 +15844,7 @@ const pkg = require("./package.json");
             )
             .unwrap();
             assert_eq!(
-                jsx_override(&entry, None).jsx.is_some(),
+                transform_options(&entry, &opts()).jsx.is_some(),
                 want_override,
                 "jsx: {setting:?}"
             );
@@ -15292,30 +15867,33 @@ const pkg = require("./package.json");
         code
     }
 
-    // The load-bearing guarantee: minify is ON by default and would shorten every
-    // name here, silently breaking what reads one at runtime inside a frozen
-    // binary. `--drop` goes through the same settings. Setting the rolldown flag is
-    // NOT proof it works, so this asserts against the EMITTED, minified bundle.
+    // The load-bearing guarantee: `--minify` leaves the names, because a shortened one
+    // silently breaks what reads it at runtime inside a frozen binary. Setting the
+    // rolldown flag is NOT proof it works, so this asserts against the EMITTED, minified
+    // bundle.
     #[test]
     fn keep_names_survives_minification() {
         const SRC: &str = "class Registry {}\nfunction openLedger(database) { return [database]; }\n\
                            globalThis.OUT = [Registry, openLedger];\n";
 
-        for drop_console in [false, true] {
-            for keep_names in [true, false] {
-                let mut o = opts();
-                o.drop_console = drop_console;
-                o.keep_names = keep_names;
-                let code = bundle_fixture(SRC, &o);
-                for name in ["Registry", "openLedger", "database"] {
-                    assert_eq!(
-                        code.contains(name),
-                        keep_names,
-                        "{name}, keep_names={keep_names} drop_console={drop_console}:\n{code}"
-                    );
-                }
-                assert!(!code.contains(") {\n"), "not minified:\n{code}");
+        for keep_names in [true, false] {
+            let mut o = opts();
+            o.minify = true;
+            o.keep_names = keep_names;
+            let code = bundle_fixture(SRC, &o);
+            for name in ["Registry", "openLedger", "database"] {
+                assert_eq!(
+                    code.contains(name),
+                    keep_names,
+                    "{name}, keep_names={keep_names}:\n{code}"
+                );
             }
+            assert_eq!(
+                code.contains("function openLedger(database){return[database]}"),
+                keep_names,
+                "not minified:\n{code}"
+            );
+            assert!(!code.contains(") {\n"), "not minified:\n{code}");
         }
     }
 

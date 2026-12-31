@@ -19,7 +19,7 @@
 //! CommonJS packages beside it load.
 
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -63,17 +63,80 @@ fn once<T: Copy>(answers: &Answers<T>, file: &str, ask: impl FnOnce() -> T) -> T
     answer
 }
 
+/// Which files are TypeScript that is compiled to CommonJS.
 #[derive(Debug, Default)]
-pub struct MainFile {
+pub struct Emits {
     /// `--tsconfig`.
     tsconfig: Option<PathBuf>,
+    known: Answers<Option<CommonJsEmit>>,
+}
+
+impl Emits {
+    pub(super) fn of(&self, file: &str) -> Option<CommonJsEmit> {
+        once(&self.known, file, || {
+            compiles_to_commonjs(file, self.tsconfig.as_deref())
+        })
+    }
+}
+
+/// The packages taken from their `module` file. Node never loads one, so it is written for
+/// what a bundler makes of its imports.
+///
+/// A file of such a package can be imported by its path too, and a file that is loaded
+/// before its package is known gets Node's answer. Which comes first depends on how the
+/// bundler's threads run, so the bundle is made again then, with the packages known from
+/// the start.
+#[derive(Debug, Clone, Default)]
+pub struct FromModule(Arc<Mutex<Taken>>);
+
+#[derive(Debug, Default)]
+struct Taken {
+    packages: BTreeSet<PathBuf>,
+    /// The files that were asked about and belonged to none of them.
+    others: HashSet<String>,
+}
+
+impl Taken {
+    /// Whether `file` belongs to one of them. What is installed inside a package doesn't, and
+    /// with `require("..")` that can be all that a project has installed.
+    fn holds(&self, file: &str) -> bool {
+        let installed = |inside: &Path| inside.iter().any(|name| name == "node_modules");
+        self.packages.iter().any(|package| {
+            let inside = Path::new(file).strip_prefix(package);
+            inside.is_ok_and(|inside| !installed(inside))
+        })
+    }
+}
+
+impl FromModule {
+    fn add(&self, package: PathBuf) {
+        self.0.lock().unwrap().packages.insert(package);
+    }
+
+    fn holds(&self, file: &str) -> bool {
+        let mut taken = self.0.lock().unwrap();
+        let held = taken.holds(file);
+        if !held {
+            taken.others.insert(file.to_string());
+        }
+        held
+    }
+
+    /// Whether the bundle that was just made asked about a file before its package was known.
+    pub fn came_late(&self) -> bool {
+        let mut taken = self.0.lock().unwrap();
+        let others = std::mem::take(&mut taken.others);
+        others.iter().any(|file| taken.holds(file))
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct MainFile {
     manifests: Mutex<HashMap<PathBuf, Option<Manifest>>>,
     /// Per file a `main` led to, whether a bundle can't hold it.
     unbundlable: Answers<bool>,
-    emits: Answers<Option<CommonJsEmit>>,
-    /// The packages taken from their `module` file. Node never loads one, so it is written
-    /// for what a bundler makes of its imports.
-    from_module: Mutex<BTreeSet<PathBuf>>,
+    pub emits: Arc<Emits>,
+    from_module: FromModule,
     pub loads: Arc<Mutex<Loads>>,
     typed: OnceLock<Option<tempfile::TempDir>>,
 }
@@ -86,14 +149,22 @@ struct Manifest {
 }
 
 impl MainFile {
-    pub fn new(tsconfig: Option<PathBuf>, target_node: Option<(u64, u64, u64)>) -> Self {
+    pub fn new(
+        tsconfig: Option<PathBuf>,
+        target_node: Option<(u64, u64, u64)>,
+        from_module: &FromModule,
+    ) -> Self {
         let loads = Loads {
             target_node,
             ..Loads::default()
         };
         Self {
-            tsconfig,
+            emits: Arc::new(Emits {
+                tsconfig,
+                ..Emits::default()
+            }),
             loads: Arc::new(Mutex::new(loads)),
+            from_module: from_module.clone(),
             ..Self::default()
         }
     }
@@ -137,22 +208,10 @@ impl MainFile {
         Some((canonicalize_for_bundler(&dir), module))
     }
 
-    fn is_from_module(&self, file: &str) -> bool {
-        self.from_module.lock().map_or(true, |all| {
-            all.iter().any(|dir| Path::new(file).starts_with(dir))
-        })
-    }
-
     fn is_unbundlable(&self, file: &str) -> bool {
         once(&self.unbundlable, file, || {
             std::fs::read_to_string(clean_url(file))
                 .is_ok_and(|source| requires_through_a_parameter(file, &source))
-        })
-    }
-
-    fn emit(&self, file: &str) -> Option<CommonJsEmit> {
-        once(&self.emits, file, || {
-            compiles_to_commonjs(file, self.tsconfig.as_deref())
         })
     }
 
@@ -163,10 +222,10 @@ impl MainFile {
     /// is compiled to CommonJS has `require` calls for imports, and its compiler's rule for
     /// them is the one the bundler has without a type, whatever the package says.
     fn type_for_imports(&self, found: &ResolvedId) -> Option<&'static str> {
-        if !goes_by_type(Path::new(found.id.as_str())) || self.is_from_module(&found.id) {
+        if !goes_by_type(Path::new(found.id.as_str())) || self.from_module.holds(&found.id) {
             return None;
         }
-        let commonjs = self.emit(&found.id).is_some();
+        let commonjs = self.emits.of(&found.id).is_some();
         match found.module_def_format {
             ModuleDefFormat::Unknown if !commonjs => Some("module"),
             ModuleDefFormat::CjsPackageJson if commonjs => Some("none"),
@@ -180,7 +239,7 @@ impl MainFile {
     /// The bundler reads the type from the manifest a file comes with, so the file gets
     /// another one where that isn't right. A `"module"` has the same meaning for a CommonJS
     /// file, whose only imports are the `import()` calls Node treats alike everywhere.
-    fn answer(&self, mut found: ResolvedId) -> Option<HookResolveIdOutput> {
+    fn answer(&self, ctx: &PluginContext, mut found: ResolvedId) -> Option<HookResolveIdOutput> {
         let path = Path::new(found.id.as_str());
         if found.external.is_external()
             || !path.is_absolute()
@@ -200,7 +259,7 @@ impl MainFile {
             .and_then(|named| self.typed_manifest(named));
         Some(match manifest {
             Some(manifest) => answer_from(found, &manifest),
-            None => answer_with(found),
+            None => answer_with(ctx, found),
         })
     }
 
@@ -264,7 +323,7 @@ impl Plugin for MainFile {
             };
             ctx.resolve(specifier, args.importer, Some(options)).await
         };
-        let importer = args.importer.and_then(|file| self.emit(file));
+        let importer = args.importer.and_then(|file| self.emits.of(file));
         let kind = match (args.kind, importer) {
             (ImportKind::Import, Some(_)) => ImportKind::Require,
             (ImportKind::DynamicImport, Some(importer)) if importer.requires_dynamic => {
@@ -291,11 +350,11 @@ impl Plugin for MainFile {
             });
         if let Some((dir, module)) = module {
             let node_imports = kind != ImportKind::Require
-                && !args.importer.is_some_and(|file| self.is_from_module(file));
+                && !args
+                    .importer
+                    .is_some_and(|file| self.from_module.holds(file));
             let manifest = dir.join("package.json");
-            if let Ok(mut all) = self.from_module.lock() {
-                all.insert(dir);
-            }
+            self.from_module.add(dir);
             found = resolve(&module.to_string_lossy(), kind).await?;
             if let Ok(file) = &found
                 && node_imports
@@ -320,6 +379,6 @@ impl Plugin for MainFile {
                 _ => false,
             };
         }
-        Ok(self.answer(found))
+        Ok(self.answer(ctx, found))
     }
 }

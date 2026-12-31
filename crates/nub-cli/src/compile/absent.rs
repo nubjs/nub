@@ -24,8 +24,9 @@
 //! Only an import written in a package under `node_modules` qualifies, and only when
 //! it NAMES what is absent. A computed name may be an installed package, and a guard
 //! around it would then hide that the executable does not carry it. The project's own
-//! files are the author's to fix. So is an import that the program can't start without:
-//! see [`AbsentImports::starts`].
+//! files are the author's to fix, unless the author catches the failure of a path that an
+//! installed package doesn't export. An import that the program can't start without is
+//! refused too: see [`AbsentImports::starts`].
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -91,20 +92,28 @@ pub struct Absent {
     pub specifier: String,
     pub form: Form,
     /// The importing file from its last `node_modules` on: the part that means
-    /// something on another machine, and the only part that is not a build path.
+    /// something on another machine, and the only part that is not a build path. The name of
+    /// a file of the project's own.
     pub importer: String,
-    /// The importing package.
+    /// The importing package, or the project's own file.
     pub owner: String,
     pub gap: Gap,
 }
 
 impl Absent {
     pub fn new(specifier: &str, form: Form, importer: &str, gap: Gap) -> Option<Self> {
-        let (owner, _) = owning_package(importer)?;
+        let (owner, importer) = match owning_package(importer) {
+            Some((owner, _)) => (owner, portable(importer)),
+            None => {
+                let file = Path::new(clean_url(importer)).file_name()?;
+                let file = file.to_string_lossy().into_owned();
+                (file.clone(), file)
+            }
+        };
         Some(Self {
             specifier: specifier.to_string(),
             form,
-            importer: portable(importer),
+            importer,
             owner,
             gap,
         })
@@ -168,10 +177,9 @@ impl Absent {
     ///
     /// A static import and a `require` end in CommonJS, because a missing export of an ES
     /// module is a build error and nothing here says which names the importer asks for. It
-    /// is an accessor rather than a `throw` at the top level: the bundler's CommonJS wrapper
-    /// keeps the module object it made before the body ran, so a body that throws once
-    /// hands an empty object to every later `require`. The static form puts an ES module in
-    /// front, since `export *` straight from CommonJS does not evaluate its target.
+    /// is an accessor rather than a `throw`, since the `module` in it is what tells the
+    /// bundler that this is CommonJS. The static form puts an ES module in front, since
+    /// `export *` straight from CommonJS does not evaluate its target.
     fn source(&self, id: &str) -> String {
         let error = self.error_expression();
         let accessor = format!(
@@ -262,6 +270,10 @@ pub fn optional(importer: &str, specifier: &str, guarded: bool) -> bool {
 /// path that is there and still doesn't resolve. That is a fault of the build.
 pub fn gap(importer: &str, specifier: &str) -> Option<Gap> {
     owning_package(importer)?;
+    missing(importer, specifier)
+}
+
+fn missing(importer: &str, specifier: &str) -> Option<Gap> {
     if nub_phantom_core::builtins::is_builtin(specifier) {
         return None;
     }
@@ -404,7 +416,6 @@ impl AbsentImports {
     fn candidate(&self, args: &HookResolveIdArgs<'_>) -> Option<Absent> {
         let importer = args.importer?;
         let form = Form::of(args.kind)?;
-        owning_package(importer)?;
         if nub_phantom_core::builtins::is_builtin(args.specifier)
             || self
                 .aliased
@@ -413,20 +424,24 @@ impl AbsentImports {
         {
             return None;
         }
+        let guarded = || {
+            let named = self.named.lock().ok()?;
+            let site = (form, args.specifier.to_string());
+            Some(named.get(importer)?.get(&site)?.guarded)
+        };
+        let own = owning_package(importer).is_none();
         let gap = match package_of(args.specifier) {
+            // The bundler leaves a `require` in a `try` of a package that isn't there to the
+            // program, and refuses one of a path that an installed package doesn't export.
+            Some(_) if own => {
+                guarded().filter(|guarded| *guarded)?;
+                missing(importer, args.specifier).filter(|gap| *gap == Gap::Export)?
+            }
             Some(_) => gap(importer, args.specifier)?,
             // The bundler already leaves a missing relative `require` in a `try` alone, and
             // that is how a package probes for its own compiled addon.
-            None if form == Form::Require => return None,
-            None => {
-                let named = self.named.lock().ok()?;
-                let site = (form, args.specifier.to_string());
-                named
-                    .get(importer)?
-                    .get(&site)?
-                    .guarded
-                    .then_some(Gap::File)?
-            }
+            None if own || form == Form::Require => return None,
+            None => guarded()?.then_some(Gap::File)?,
         };
         Absent::new(args.specifier, form, importer, gap)
     }
@@ -467,11 +482,12 @@ impl Plugin for AbsentImports {
                 .resolve(&record.specifier, importer.as_deref(), Some(options))
                 .await?
             {
-                return Ok(Some(answer_with(resolved)));
+                return Ok(Some(answer_with(ctx, resolved)));
             }
+            // The form comes last: the bundler takes an id that ends in `.cjs` for CommonJS.
             let id = format!(
-                "{ID_PREFIX}{:?}:{}:{}",
-                record.form, record.specifier, record.importer
+                "{ID_PREFIX}{}:{}:{:?}",
+                record.specifier, record.importer, record.form
             )
             .replace('/', "+");
             if let Ok(mut records) = self.records.lock() {

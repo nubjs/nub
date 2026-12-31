@@ -44,7 +44,10 @@ const load = () => {
         fs.writeFileSync(staged, Buffer.concat([data, checksum]), { mode: 0o600 });
         fs.renameSync(staged, file);
       } catch {
-        fs.rmSync(staged, { force: true });
+        // This runs in the user's program, which must not end because of a cache.
+        try {
+          fs.rmSync(staged, { force: true });
+        } catch {}
       }
     };
     let timer = setTimeout(() => (timer = setTimeout(save, 100).unref())).unref();

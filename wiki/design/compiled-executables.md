@@ -74,6 +74,8 @@ A file is loaded from one place. Node loads each file once, and programs rely on
 
 The question is asked of the modules that shipped, not of the manifests, because two packages can use different files of a third. A package with one file for `import` and another for `require` still has two copies when it is loaded both ways, as it does under Node.
 
+npm can install the same version of a package several times, once below each package that needs it. Where two equal copies would land in the same folder of the program, one of them ships, and [[crates/nub-cli/src/compile/native.rs#NativeAddons#materialise_unbundled|a chunk that imports the other]] loads the one that is there.
+
 An application using express, helmet, morgan, winston, axios, lodash, uuid, ws, jsonwebtoken and bcryptjs installs 122 packages and compiles to **six files, with nothing ejected** — about 330 KB more than a program that only parses a schema. Dependency count is not what a compiled artifact pays for.
 
 Nothing is relocated, flattened, or rewritten for a package that stays. That is the point. A package left in place keeps everything its author relied on:
@@ -93,7 +95,9 @@ Its code looks for other packages when it runs, by the names it holds, so whatev
 
 A bundled package needs neither, because the bundler follows its imports. The exception is one that is told which package to load: sequelize calls `require(moduleName)` with the driver of the chosen database. When its own code holds the name of an optional peer that is installed and nowhere in the binary, [[crates/nub-cli/src/compile/native.rs#NativeAddons#picked_by_name|the peer ships as files]]. The list alone doesn't count: typeorm lists `ts-node`, which a project installs for its build, and never loads it. Ordinary dependencies are not counted there: one that no code names is mostly one the package stopped using, and Express, which also has such a `require`, would lose its single-file executable over it.
 
-The program's own dependencies are looked at the same way when a bundled package, or the program itself, has such a `require`: one that is imported nowhere and [[crates/nub-cli/src/compile/native.rs#NativeAddons#named_by_the_program|named in the program's source]] ships as files. Express finds the engine of `app.set("view engine", "hbs")` like that. The name may be there for another reason, and then the binary holds a package that nothing loads. The program behaves no differently, and the build goes on without the package when it can't ship.
+The program's own dependencies are looked at the same way when a package, or the program itself, has such a `require`: one that is imported nowhere and [[crates/nub-cli/src/compile/native.rs#NativeAddons#named_by_the_program|named in the program's source]] ships as files. Express finds the engine of `app.set("view engine", "hbs")` like that. [[crates/nub-cli/src/compile/native.rs#NativeAddons#ships_a_loader|A package that ships as files]] counts as well, such as the Express of a NestJS program, and there an `import()` of a computed name does too. The name may be there for another reason, and then the binary holds a package that nothing loads. The program behaves no differently, and the build goes on without the package when it can't ship.
+
+Some modules give their own `require` away and load others through what comes back: `const lazy = require("import-lazy")(require)`, then `lazy("chalk")`. Packages made with `lazy-cache` put that in the place of `require` for a while. [[crates/nub-cli/src/compile/handed_require.rs#Handed|Such a `require`]] gets a table of the modules the source asks for by name, each with a plain `require` the bundler follows, and it is a variable where the module assigns to it. Any other name goes to the `require` of the program. A package that does this and ships as files keeps all it depends on as files too.
 
 ### Two install shapes, one of which cannot be copied verbatim
 
@@ -107,7 +111,7 @@ So a dependency is placed where its dependent can actually reach it. A flat inst
 
 Something two packages both depend on is placed once, not under each of them. That needs the walk to go breadth-first — a shallower placement is on more dependents' lookup paths, so putting it down first is what lets the deeper one be dropped — and it needs packages identified by their real directory, since a store reaches one package through several symlinks. For sharp this is 18 MB of libvips that no longer lands on disk twice. Two dependents deep in separate branches share no such path below the top, so a package the program has a single install of goes to the top `node_modules` when nesting would copy it.
 
-The distinction is easy to miss because a flat tree hides it: npm hoists transitive dependencies to the top level, which is exactly where a lookup through the symlink would search. A resolver reading the wrong path therefore works on every npm-installed fixture and ships a package with none of its dependencies from an isolated one — a binary that builds clean and fails at run time with `Cannot find module`.
+The distinction is easy to miss because a flat tree hides it: npm hoists transitive dependencies to the top level, which is exactly where a lookup through the symlink would search. A resolver reading the wrong path therefore works on every npm-installed fixture and ships a package with none of its dependencies from an isolated one — a binary that builds clean and fails at run time with `Cannot find module`. The same goes for the questions that decide how a package ships. `pac-proxy-agent` asks where a file of its dependency `quickjs-wasi` is, so that dependency has to ship as files, and the build sees that only if it looks for `quickjs-wasi` from the real directory.
 
 ## Telling the two apart
 
@@ -227,7 +231,7 @@ Every other lookup of an installed package finds nothing. That is right for a pa
 
 `nub compile node_modules/tool/bin/cli.js` makes an executable of an installed tool. The tool is bundled like any program, and has to work as one: it reads the version from its own `package.json`, or asks whether it was the file that was started.
 
-When a rule here says that its package has to ship as files, the bundle holds nothing but the start. [[crates/nub-cli/src/compile/bundle.rs#compile_start_source]] sets `process.argv[1]` to the tool's file in the payload and hands over to `Module.runMain()`, so `require.main`, `__dirname` and the manifest beside the file are what they are under Node.
+When a rule here says that its package has to ship as files, the bundle holds nothing but the start. [[crates/nub-cli/src/compile/bundle.rs#compile_start_source]] sets `process.argv[1]` to the tool's file in the payload and hands over to `Module.runMain()`, so `require.main`, `__dirname` and the manifest beside the file are what they are under Node. The start is at the top of the program's files, beside `node_modules`. A file of the package that `--include` ships is in the package's folder there.
 
 Two more things ship a package that holds the entry. They would say too little about any other:
 
@@ -240,9 +244,11 @@ An `import()` can be kept from every compiler: `new Function("name", "return imp
 
 ### A dynamic import carrying import attributes
 
-`import("./data.json", { with: { type: "json" } })` is the worst shape available, and is refused at build time. It is the one case where the bundler does half the job and the half it skips is invisible until the binary runs on another machine.
+An `import()` that says how its file is read is refused at build time, unless it says `{ with: { type: "json" } }` of a `.json` file, a package or a `#name`.
 
-The bundler FOLLOWS the import and emits the module, then leaves the original specifier in the output. The payload gains an orphan chunk nothing names, the call resolves against the extraction directory at run time, and the file is not there — after a build that reported success. The static form of the same import is bundled correctly, which is what the diagnostic points at. `--allow-dynamic-import` keeps it as written, and the binary then resolves it from the directory it is started in.
+It is the one case where the bundler does half the job and the half it skips is invisible until the binary runs on another machine. The bundler FOLLOWS the import and emits the module, then leaves the original specifier in the output. The payload gains an orphan chunk nothing names, the call resolves against the extraction directory at run time, and the file is not there — after a build that reported success. The static form of the same import is bundled correctly, which is what the diagnostic points at. `--allow-dynamic-import` keeps it as written, and the binary then resolves it from the directory it is started in.
+
+JSON is the exception because Node takes it in no other form. The call leads to a module of the build's own, whose default export is the file's value and which has no other, as in Node: [[crates/nub-cli/src/compile/import_calls.rs#ImportCalls]].
 
 ### Data formats the runtime and the compiler both read
 
@@ -484,6 +490,8 @@ Presence alone is wrong because the variable is inherited: a `child_process.fork
 
 The policy in one line: **every configuration surface is honored when the artifact is BUILT, and read by nothing when it runs.** A compiled program's behavior is a property of the binary, not of the directory someone happens to launch it from.
 
+A program takes from the project's `nub.jsonc` what `nub <file>` would run it with: `conditions`, `tsconfig`, `loader`, the JSX and decorator fields, and `nodeOptions` and `v8Flags` as options of its Node. An option on the command line comes before the field. The global `nub.jsonc` doesn't count, unlike for `nub <file>`: it holds one person's settings, and two people, or a laptop and CI, would build different programs from one project. For the same reason a compile inside a script reads the file itself and doesn't use what the `nub run` around it resolved. The build names what it leaves out: `preload`, and a Node option that reads a file or waits for a debugger, because neither would find on another machine what it finds here. `envFile`, `prefix`, and `nodeExecutable` say how a program is started where `nub` is, and stay there. Under `nodeCompat` nothing is taken, as nothing is under `nub <file>`.
+
 This is worth stating as a policy rather than leaving as an accident, because the obvious alternative is what a neighbouring tool shipped and then regretted. Bun's compiled binaries autoload `.env` and `bunfig.toml` at run time, with `tsconfig.json` and `package.json` behind opt-in flags, and its own documentation says the first two "may also be disabled by default for more deterministic behavior" in a future version. Nub takes that endpoint directly and offers no opt-ins in either direction — a flag that reintroduces run-directory dependence is the thing being avoided, so there is no flag.
 
 Verified by running an artifact in a directory carrying a hostile `.env`, `tsconfig.json`, `package.json`, `nub.jsonc`, `.npmrc` and `.node-version` at once: a `.env` that would inject a variable, a tsconfig that would change the JSX and target settings, a package.json redirecting `main`/`exports`/`imports`, and a Node pin naming a different version. The output is identical to the same binary run in an empty directory. The `nub` CLI in that same directory does read `nub.jsonc` and fails on it, which is what makes the artifact's silence evidence rather than coincidence.
@@ -515,11 +523,13 @@ The compressed bytes are cached under the hash already computed for them, and a 
 
 Lowering the compression level is the obvious alternative and is not taken. It would compress several times faster for about a tenth more artifact, and decompression is level-independent so it would cost nothing at run time — but artifact size is what this design is best at, and caching wins the build time without spending any of it.
 
-No cache helps with the program's own files, which change from build to build. They get zstd 18, or Brotli 9 when a `--smol` program runs from memory. zstd 19 takes up to a third longer and makes an executable at most 0.6% smaller. zstd 17 makes a `--smol` one with large addons or data files 2% to 14% larger. Brotli 11 makes one at most 1.5% smaller and takes 15 times as long, which for a program with a few large packages was most of the build. A file over 16 MB, such as a large native addon, is compressed in 8 MB parts side by side, as Node is.
+No cache helps with the program's own files, which change from build to build. They get zstd 18, JavaScript zstd 17, or Brotli 9 when a `--smol` program runs from memory. zstd 19 takes up to a third longer and makes an executable at most 0.6% smaller. zstd 17 makes a `--smol` one with large addons or data files 2% to 14% larger. Brotli 11 makes one at most 1.5% smaller and takes 15 times as long, which for a program with a few large packages was most of the build. A file over 16 MB, such as a large native addon, is compressed in 8 MB parts side by side, as Node is.
+
+For JavaScript, zstd 18 takes a third longer than 17 and saves less than 1%. Code over 4 MB is cut into 2 MB parts where the executable carries a Node: the 8 MB of TypeScript then take a quarter of the time, and the file grows by 0.2%. A `--smol` file would grow by 3%, so there the code stays in one piece.
 
 Preparing the Node costs over a second more: it is hashed, stripped, and started to see that it still works. The result is the same each time, so [[crates/nub-cli/src/compile/kept_node.rs#dir|a build keeps it for the next one]], under a name that covers the version, the target, the kept languages, the installed Node, the strip tool, and the version of Nub. A build checks its hash before using it, and prepares the Node again if it doesn't match.
 
-A package that has to ship as files is sometimes found only once the bundler knows which modules the program uses, and then the bundle is made again without it. [[crates/nub-cli/src/compile/native.rs#Early|That question is asked]] before the bundler minifies its output, so the first bundle is never finished. When the answer is that nothing has to leave, the packages beside the bundle are placed while the bundler minifies it.
+A package that has to ship as files is sometimes found only once the bundler knows which modules the program uses, and then the bundle is made again without it. [[crates/nub-cli/src/compile/native.rs#Early|That question is asked]] before the bundler finishes its output, and minifies it under `--minify`, so the first bundle is never finished. When the answer is that nothing has to leave, the packages beside the bundle are placed while the bundler goes on.
 
 ### The first run is the expensive one
 
@@ -529,7 +539,7 @@ On Linux the whole first run costs between one and three hundred milliseconds, d
 
 That matters wherever the cache is not reused. A developer pays it once; continuous integration, containers and short-lived serverless instances start from an empty cache every time and pay it on every run. `--smol` is the shape for those, provided a compatible Node is present or can be provisioned.
 
-So in a container the first start is the one that counts. With Node 26, a one-line program takes 115 ms there on eight CPUs and 260 on one, and an Express server 170 and 330. Later starts take 30 and 70 to 85. An image whose build ran the program once [[compile-architecture#Runtime path#Where no folder can hold Node|holds the unpacked files]], and its containers have only later starts.
+So in a container the first start is the one that counts. With Node 26, a one-line program takes 115 ms there on eight CPUs and 260 on one, and an Express server 190 and 330. Later starts take 30 and 65. An image whose build ran the program once [[compile-architecture#Runtime path#Where no folder can hold Node|holds the unpacked files]], and its containers have only later starts.
 
 Decompressing the Node takes between 60 and 200 ms of it, because [[compile-architecture#Runtime path#Unpacking Node|up to four CPUs share the work]]. No start [[compile-architecture#Runtime path#Files that never reached the disk|waits for the disk]]. The rest is the first execution of that file, which is paid by whichever code runs it first — so moving work around inside the launcher does not reduce it.
 

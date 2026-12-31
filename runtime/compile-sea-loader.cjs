@@ -87,7 +87,7 @@
   if (asked !== null && asked.chunk === undefined) {
     process.env.__NUB_COMPILED_NODE = "1";
     process.env.__NUB_COMPILED_EXEC_PATH = PROGRAM;
-    installPayloadContainer(ROOT, [], [], null, BAKED_FLAGS, []);
+    installPayloadContainer(ROOT, [], [], null, BAKED_FLAGS, null, {}, []);
     runAsNode(asked);
     return;
   }
@@ -147,7 +147,16 @@
   // below the 22.20 / 24.7 floor this container already carries for the blob's own
   // `execArgv`. In a worker it is also the only route: the bootstrap that publishes that
   // accessor has not run there yet, because this is what starts the module that runs it.
-  function installPayloadContainer(root, names, workerNames, scope, baked, imports) {
+  function installPayloadContainer(
+    root,
+    names,
+    workerNames,
+    scope,
+    baked,
+    entry,
+    ownFiles,
+    imports,
+  ) {
     const sea = process.getBuiltinModule("node:sea");
     const Module = process.getBuiltinModule("node:module");
     const files = new Set(names);
@@ -157,12 +166,16 @@
     // asked for, by any route a program has, because loading `child_process` costs a program
     // that never does 1.9 ms. `cluster` keeps the `fork` it finds, so it counts as well.
     const { getBuiltinModule } = process;
+    const getBuiltin = getBuiltinModule.bind(process);
+    const ownStarts = () => {
+      const { fileURLToPath } = getBuiltin("node:url");
+      return findOwnStarts(fileURLToPath(root), process.execPath, entry, ownFiles, getBuiltin);
+    };
     let replaced = false;
     const replaceChildren = (id) => {
       if (replaced || !/^(?:node:)?(?:child_process|cluster)$/.test(id)) return;
       replaced = true;
-      const getBuiltin = getBuiltinModule.bind(process);
-      installCompiledChildren(undefined, startOwnNode(baked), getBuiltin);
+      installCompiledChildren(undefined, startOwnNode(baked), ownStarts(), getBuiltin);
     };
     process.getBuiltinModule = function getBuiltinModule_(id) {
       replaceChildren(id);
@@ -252,6 +265,7 @@
     // The payload root as a PATH, derived rather than written down: on Windows
     // `file:///N:/$nub/` is `N:\$nub\`.
     const rootPath = process.getBuiltinModule("node:url").fileURLToPath(root);
+    const { program, startOf } = ownStarts();
     const workers = new Set(workerNames);
 
     // The same worker reaches this constructor spelled two ways. The traced form
@@ -261,20 +275,22 @@
     // URL to a path before it delegates here (`worker-polyfill.mjs`), so the same
     // worker arrives as `/N:/$nub/w.mjs`.
     //
+    // The program's own path is that of the executable, which holds its entry.
+    //
     // Anything else is passed straight through. A bare string is a filesystem path
     // resolved against the cwd rather than a specifier resolved against the
     // importing module, so a payload whose worker really is a file on disk keeps
     // reaching that file.
-    const payloadWorker = (target) => {
-      const spec =
-        target instanceof URL ? target.href : typeof target === "string" ? target : null;
-      if (spec === null) return null;
-      let name = null;
-      if (spec.startsWith(root)) name = spec.slice(root.length);
-      else if (spec.startsWith(rootPath)) {
-        name = spec.slice(rootPath.length).split("\\").join("/");
+    const findWorker = (asked) => {
+      const spec = asked instanceof URL ? asked.href : typeof asked === "string" ? asked : "";
+      const file = spec.startsWith(root) ? rootPath + spec.slice(root.length) : spec;
+      if (file !== program && !file.startsWith(rootPath)) return { name: null, target: asked };
+      const start = startOf(file) ?? file;
+      if (start === program) {
+        return { name: null, target: entry === null ? asked : rootPath + entry };
       }
-      return name !== null && workers.has(name) ? name : null;
+      const name = start.slice(rootPath.length).split("\\").join("/");
+      return { name: workers.has(name) ? name : null, target: asked };
     };
 
     // Built per construction rather than once, so a payload that never starts a
@@ -284,6 +300,7 @@
       [
         importAll,
         importsIn,
+        findOwnStarts,
         installCompiledChildren,
         installCompiledFork,
         installCompiledSelfStart,
@@ -293,9 +310,10 @@
         startOwnNode,
         withBootstrapFirst,
         withCompiledIdentity,
+        withoutQuotes,
         withoutRefusedExecArgv,
       ].join("\n") +
-      `\ninstallPayloadContainer(${[root, names, workerNames, scope, baked].map((value) => JSON.stringify(value)).join(", ")}, ${first});\n})();\n`;
+      `\ninstallPayloadContainer(${[root, names, workerNames, scope, baked, entry, ownFiles].map((value) => JSON.stringify(value)).join(", ")}, ${first});\n})();\n`;
     const bootstrapFor = (name, first) => {
       const entry = `import(${JSON.stringify(root + name)})`;
       const main =
@@ -337,17 +355,17 @@
         ).toString("base64"));
 
     class Worker extends OriginalWorker {
-      constructor(target, options) {
+      constructor(asked, options) {
         if (options?.eval === true) {
           // Nothing loads ahead of eval source, so what it starts reads the arguments itself.
           const env = options.env ?? process.env;
           super(
-            target,
+            asked,
             typeof env === "object" ? { ...options, env: { ...env, __NUB_COMPILED_NODE: "1" } } : options,
           );
           return;
         }
-        const name = payloadWorker(target);
+        const { name, target } = findWorker(asked);
         if (name === null) {
           const given = options?.execArgv;
           if (scope === null || (given !== undefined && !Array.isArray(given))) {
@@ -391,7 +409,16 @@
     threads.Worker = Worker;
   }
 
-  installPayloadContainer(ROOT, FILES, WORKERS, WORKER_SCOPE, BAKED_FLAGS, imports);
+  installPayloadContainer(
+    ROOT,
+    FILES,
+    WORKERS,
+    WORKER_SCOPE,
+    BAKED_FLAGS,
+    ENTRY,
+    ownFiles,
+    imports,
+  );
 
   // `nub compile`'s build-time self-check, the counterpart to the launcher's
   // probe mode and deliberately the LAST thing before the app would start: every

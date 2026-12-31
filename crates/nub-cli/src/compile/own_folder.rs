@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 use nub_core::compile::NameRules;
 use rayon::prelude::*;
 
+use super::absent::package_of;
 use super::assets::Flags;
 use super::bundle::{is_module_extension, line_col, slash_path, snippet};
 use super::own_links::Links;
@@ -40,8 +41,8 @@ pub struct Program<'a> {
     pub flags: &'a Flags,
     /// What the target allows in a name.
     pub names: Option<NameRules>,
-    /// Whether the program has `@oclif/core`.
-    pub oclif: bool,
+    /// The packages that ship as files.
+    pub shipped: BTreeSet<String>,
 }
 
 /// What a program finds from its own folder.
@@ -53,8 +54,20 @@ pub struct Found {
     search: Option<Search>,
     /// Those of the shipped files that the program runs.
     scripts: BTreeSet<PathBuf>,
-    /// The manifest, and the commands that `@oclif/core` reads there where to find.
-    commands: Option<[PathBuf; 2]>,
+    /// The packages that ship as files.
+    packages: BTreeSet<String>,
+    commands: Option<Commands>,
+}
+
+/// The commands that `@oclif/core` loads from their files.
+#[derive(Debug)]
+struct Commands {
+    /// Where it reads where they are.
+    manifest: PathBuf,
+    /// The folders that hold them and what they import, each with those files.
+    folders: BTreeMap<PathBuf, Vec<PathBuf>>,
+    /// The packages they import, and the plugins, that aren't there as files.
+    packages: BTreeSet<String>,
 }
 
 #[derive(Debug)]
@@ -103,7 +116,7 @@ fn look(
     own: &BTreeMap<PathBuf, String>,
     scripts: &BTreeSet<PathBuf>,
 ) -> Found {
-    let links = Links::read(own, program.tsconfig);
+    let links = Links::read(own, program.tsconfig, program.flags);
     let mut used: Vec<(&Path, Use)> = Vec::new();
     let mut taken = BTreeSet::new();
     let read = own
@@ -170,12 +183,14 @@ fn look(
         if !matches!(it.how, How::Needed | How::Spared) {
             continue;
         }
+        // One that names its own file, for `createRequire` or to start again, is no script by that.
+        let runs = it.runs && it.named.path != **module;
         match rules.judge(module, &it.named) {
             Verdict::Ship(_) if !needed.contains(&it.named.path) && is_users(&it.named.path) => {
                 found.held.insert(it.named.path.clone(), Held::Optional);
             }
             Verdict::Ship(shipment) => {
-                if it.runs {
+                if runs {
                     let files = shipment.files.iter().filter(|it| is_module_extension(it));
                     found.scripts.extend(files.cloned());
                 }
@@ -186,7 +201,7 @@ fn look(
             }
             Verdict::Ignore => {
                 let path = &it.named.path;
-                if it.runs && program.flags.include(path) && is_module_extension(path) {
+                if runs && program.flags.include(path) && is_module_extension(path) {
                     found.scripts.insert(path.clone());
                 }
                 if found.search.is_none() && it.computed && is_in(&it.named, module) {
@@ -203,16 +218,77 @@ fn look(
     }
     let shipped = found.files();
     found.held.retain(|path, _| !shipped.contains(path));
-    found.commands = program.oclif.then(|| commands(program.entry)).flatten();
+    found.packages.clone_from(&program.shipped);
+    let oclif = program.shipped.contains("@oclif/core");
+    found.commands = oclif.then(|| commands(program)).flatten();
     found
 }
 
-fn commands(entry: &Path) -> Option<[PathBuf; 2]> {
-    let (path, manifest) = super::assets::own_manifest(entry.parent()?)?;
-    let named = &manifest["oclif"]["commands"];
+fn commands(program: &Program<'_>) -> Option<Commands> {
+    let (manifest, own) = super::assets::own_manifest(program.entry.parent()?)?;
+    let package = manifest.parent()?;
+    let named = &own["oclif"]["commands"];
     let named = named.as_str().or_else(|| named["target"].as_str())?;
-    let commands = super::assets::normalize(&path.parent()?.join(named));
-    commands.exists().then_some([path, commands])
+    let commands = super::assets::normalize(&package.join(named));
+    let mut files = BTreeSet::new();
+    let mut packages = BTreeSet::new();
+    let mut queue = vec![commands.clone()];
+    while let Some(path) = queue.pop() {
+        if let Ok(entries) = std::fs::read_dir(&path) {
+            queue.extend(entries.flatten().map(|entry| entry.path()));
+        } else if is_loaded(&path) && files.insert(path.clone()) {
+            let source = std::fs::read_to_string(&path).unwrap_or_default();
+            for import in imports(&path, &source) {
+                match import.file {
+                    Some(file) => queue.push(file),
+                    None if import.guarded || !import.is_there => {}
+                    None => packages.extend(package_of(&import.name).map(str::to_string)),
+                }
+            }
+        }
+    }
+    files.remove(&manifest);
+    let plugins = own["oclif"]["plugins"].as_array().into_iter().flatten();
+    let plugins = plugins.filter_map(|plugin| plugin.as_str());
+    packages.extend(plugins.map(str::to_string).filter(|name| {
+        let mut above = package.ancestors();
+        above.any(|dir| dir.join("node_modules").join(name).is_dir())
+    }));
+    packages.retain(|package| !program.shipped.contains(package));
+    let all = files
+        .iter()
+        .fold(commands, |all, file| shared_folder(&all, file));
+    let mut folders: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
+    for file in files {
+        // Never all of the package, which holds its `node_modules`.
+        let folder = if package.starts_with(&all) {
+            let within = file.strip_prefix(package).ok();
+            let first = within.and_then(|within| within.components().next());
+            first.map_or_else(|| file.clone(), |first| package.join(first))
+        } else {
+            all.clone()
+        };
+        folders.entry(folder).or_default().push(file);
+    }
+    (!folders.is_empty()).then_some(Commands {
+        manifest,
+        folders,
+        packages,
+    })
+}
+
+/// Whether oclif takes it for a command, or a command can import it.
+fn is_loaded(path: &Path) -> bool {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let middle = name.rsplit('.').nth(1);
+    let is_code = is_module_extension(path) || name.ends_with(".json");
+    is_code && !matches!(middle, Some("d" | "test" | "spec"))
+}
+
+/// The deepest folder both paths are in. `one` itself, when `other` is in it.
+fn shared_folder(one: &Path, other: &Path) -> PathBuf {
+    let mut shared = one.ancestors().filter(|it| other.starts_with(it));
+    shared.next().unwrap_or(one).to_path_buf()
 }
 
 /// Whether what `named` stands for is looked for in a folder the module is in, and has a
@@ -258,6 +334,36 @@ fn project(entry: &Path) -> (PathBuf, PathBuf) {
     (project.to_path_buf(), package.to_path_buf())
 }
 
+impl Commands {
+    fn note(&self, flags: &Flags, shown: &dyn Fn(&Path) -> String) -> Option<String> {
+        const FLAGS: usize = 8;
+        let ships = |path: &PathBuf| flags.include(path) || flags.excludes.cover(path);
+        let manifest = Some(&self.manifest).filter(|path| !ships(path));
+        let folders = self.folders.iter();
+        let folders = folders.filter(|(_, files)| !files.iter().all(ships));
+        let mut left: Vec<String> = manifest
+            .into_iter()
+            .chain(folders.map(|(folder, _)| folder))
+            .map(|path| format!("--include={}", shown(path)))
+            .collect();
+        let packages = Vec::from_iter(self.packages.iter().cloned());
+        let mut more = String::new();
+        if packages.len() <= FLAGS {
+            left.extend(packages.iter().map(|it| format!("--unbundled={it}")));
+        } else {
+            left.push("and --unbundled for each package they use:".to_string());
+            more = format!("\n  {}", packages.join(", "));
+        }
+        (!left.is_empty()).then(|| {
+            format!(
+                "note: @oclif/core finds commands through package.json and loads them from files \
+                 that aren't in the program.\n  To add them: {}{more}",
+                left.join(" ")
+            )
+        })
+    }
+}
+
 impl Found {
     /// What ships, as the program names it.
     pub fn files(&self) -> BTreeSet<PathBuf> {
@@ -288,7 +394,7 @@ impl Found {
         files.extend(flags.included.iter().cloned());
         let partial: Vec<String> = files
             .iter()
-            .filter(|file| !flags.included.contains(*file))
+            .filter(|file| !flags.included.contains(*file) && !self.scripts.contains(*file))
             .filter(|file| missing(file, &files).iter().any(|it| !it.guarded))
             .map(|file| shown(file))
             .collect();
@@ -299,19 +405,32 @@ impl Found {
                 some_of(partial)
             ));
         }
+        let mut packages = BTreeSet::new();
         let without = self.scripts.iter().filter_map(|script| {
             let mut missing = missing(script, &files);
-            missing.retain(|it| !it.file.as_ref().is_some_and(|it| flags.excludes.cover(it)));
-            let guarded = missing.iter().all(|it| it.guarded);
+            missing.retain(|it| match (&it.file, script.parent()) {
+                (Some(file), _) => !flags.excludes.cover(file),
+                (None, Some(folder)) => package_of(&it.name).is_none_or(|package| {
+                    !self.packages.contains(package) && !flags.ship_package(folder, package)
+                }),
+                (None, None) => true,
+            });
+            let here = missing.iter().filter(|it| it.file.is_none() && it.is_there);
+            packages.extend(here.filter_map(|it| Some(package_of(&it.name)?.to_string())));
             let names: BTreeSet<_> = missing.into_iter().map(|it| it.name).collect();
-            let some = guarded && !names.is_empty();
+            let some = !names.is_empty();
             some.then(|| format!("{} ({})", shown(script), some_of(Vec::from_iter(names))))
         });
         let without: Vec<String> = without.collect();
         if !without.is_empty() {
+            let packages = packages.iter().map(|it| format!(" --unbundled {it}"));
+            let to_add = match packages.collect::<String>() {
+                flags if flags.is_empty() => flags,
+                flags => format!("\n  To add the packages:{flags}"),
+            };
             notes.push(format!(
                 "note: these scripts run as the files they are, and don't find a module they \
-                 import there: {}",
+                 import there: {}{to_add}",
                 some_of(without)
             ));
         }
@@ -320,18 +439,7 @@ impl Found {
                 notes.push(held(path, why, shown));
             }
         }
-        let loaded = self.commands.iter().flatten();
-        let left: Vec<_> = loaded
-            .filter(|path| !flags.settle(path))
-            .map(|path| format!("--include={}", shown(path)))
-            .collect();
-        if !left.is_empty() {
-            notes.push(format!(
-                "note: @oclif/core finds commands through package.json and loads them from files \
-                 that aren't in the program.\n  To add them: {}",
-                left.join(" ")
-            ));
-        }
+        notes.extend(self.commands.as_ref().and_then(|it| it.note(flags, shown)));
         if let Some(search) = self.search.as_ref().filter(|_| flags.included.is_empty()) {
             notes.push(format!(
                 "note: {}:{} finds a file from its own folder, by a name only known when it runs:\n\
@@ -500,6 +608,7 @@ mod tests {
             let flags = Flags {
                 included: layout.assets.iter().map(|it| it.source.clone()).collect(),
                 excludes: Excludes::parse(&self.root, &own(exclude)).unwrap(),
+                unbundled: Vec::new(),
             };
             (layout, flags)
         }
@@ -513,7 +622,7 @@ mod tests {
                 tsconfig: None,
                 flags,
                 names: None,
-                oclif: true,
+                shipped: BTreeSet::from(["@oclif/core".to_string(), "there".to_string()]),
             })
         }
 
@@ -556,6 +665,67 @@ mod tests {
             }
             assert_eq!(project.says("", &both, &[]), "");
         }
+    }
+
+    #[test]
+    fn what_the_commands_of_an_oclif_program_import_is_told_with_them() {
+        let project = Project::new(&[
+            (
+                "package.json",
+                r#"{"name":"app","oclif":{"commands":"./dist/commands","plugins":["plugin","no","x-*"]}}"#,
+            ),
+            (
+                "dist/commands/hello.js",
+                "require('one'); require('there'); require('fs'); require('../base');\n\
+                 try { require('maybe') } catch {}",
+            ),
+            ("dist/commands/hello.test.js", "require('mocha')"),
+            ("dist/commands/hello.d.ts", "import 'types'"),
+            ("dist/base.js", "require('@scope/two/lib'); require('gone')"),
+        ]);
+        for package in [
+            "one",
+            "there",
+            "maybe",
+            "mocha",
+            "types",
+            "@scope/two",
+            "plugin",
+        ] {
+            let manifest = format!("node_modules/{package}/package.json");
+            project.write(&manifest, "{}");
+        }
+        let told = |included: &[&str]| {
+            let said = project.says("", included, &[]);
+            let (_, told) = said.split_once("To add them: ").unwrap_or_default();
+            told.to_string()
+        };
+        assert_eq!(
+            told(&[]),
+            "--include=package.json --include=dist --unbundled=@scope/two --unbundled=one --unbundled=plugin"
+        );
+        assert_eq!(
+            told(&["package.json", "dist"]),
+            "--unbundled=@scope/two --unbundled=one --unbundled=plugin"
+        );
+        let names = ["a", "b", "c", "d", "e", "f"];
+        for package in names {
+            project.write(&format!("node_modules/{package}/package.json"), "{}");
+        }
+        let more = names.map(|name| format!("import '{name}';")).concat();
+        project.write("dist/commands/more.js", &more);
+        assert_eq!(
+            told(&[]),
+            "--include=package.json --include=dist and --unbundled for each package they use:\n  \
+             @scope/two, a, b, c, d, e, f, one, plugin"
+        );
+        // A file at the top of the package, so that its folder is all of it.
+        project.write("base.js", "");
+        project.write("dist/commands/more.js", "require('../../base')");
+        assert_eq!(
+            told(&["package.json"]),
+            "--include=base.js --include=dist --unbundled=@scope/two --unbundled=one --unbundled=plugin"
+        );
     }
 
     const KEY: &str = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7";
@@ -692,8 +862,8 @@ mod tests {
             (
                 "fork(join(__dirname, '../jobs', name + '.js'))",
                 "2 files the program names by path, 38 B:\n  jobs/*.js  2 files, 38 B\n\
-                 note: the program can read these files but not run them, because they import \
-                 modules that are not beside them: jobs/mail.js",
+                 note: these scripts run as the files they are, and don't find a module they \
+                 import there: jobs/mail.js (./missing)",
             ),
         ] {
             assert_eq!(project.says(source, &[], &[]), listed(expected), "{source}");
@@ -744,11 +914,23 @@ mod tests {
                     "{guard} {{ require('./two'); require('dep'); require('no'); require('./no') }}"
                 ),
             ),
+            (
+                "jobs/needs.js",
+                "require('dep'); require('no'); require('there')",
+            ),
             ("jobs/two.js", "require('./steps/' + name)"),
             ("jobs/steps/one.js", "0"),
             (
                 "jobs/url.mjs",
                 "import.meta.main; readFile(new URL('../text/b.txt', import.meta.url))",
+            ),
+            (
+                "jobs/asks.js",
+                "require('./two'); const at = require.resolve('./steps/one'); require(at);",
+            ),
+            (
+                "jobs/asks.mjs",
+                "import './two.js'; import.meta.resolve('../text/b.txt')",
             ),
             ("node_modules/dep/index.js", ""),
             ("text/a.txt", "a"),
@@ -757,6 +939,7 @@ mod tests {
         let source = "fork(join(__dirname, '../jobs/mail.js'))";
         let ships = |said: &str| -> Vec<String> {
             let lines = said.lines().filter_map(|line| line.strip_prefix("  "));
+            let lines = lines.filter(|line| !line.starts_with("To add"));
             let names = lines.filter_map(|line| line.split_whitespace().next());
             names.map(str::to_string).collect()
         };
@@ -773,7 +956,7 @@ mod tests {
             "{said}"
         );
         let without = "note: these scripts run as the files they are, and don't find a module \
-                       they import there: jobs/more.js (dep)";
+                       they import there: jobs/more.js (dep)\n  To add the packages: --unbundled dep";
         assert!(said.ends_with(without), "{said}");
         // Whichever way it ships.
         let said = project.says(source, &["jobs/mail.js"], &[]);
@@ -792,6 +975,51 @@ mod tests {
             let said = project.says(source, &[], &[]);
             assert!(ships(&said).contains(&"text/b.txt".to_string()), "{said}");
         }
+        for (script, asked) in [
+            ("jobs/asks.js", "jobs/steps/one.js"),
+            ("jobs/asks.mjs", "text/b.txt"),
+        ] {
+            let said = project.says(&format!("fork(join(__dirname, '../{script}'))"), &[], &[]);
+            let ships = ships(&said);
+            assert!(ships.iter().any(|it| it == script), "{said}");
+            assert!(
+                ships.iter().any(|it| asked.starts_with(it.as_str())),
+                "{said}"
+            );
+        }
+        let said = project.says(
+            "console.log(require(join(__dirname, '../jobs/two')))",
+            &[],
+            &[],
+        );
+        assert!(ships(&said).contains(&"jobs/two.js".to_string()), "{said}");
+        // Its own file, which is in the bundle.
+        for source in [
+            "spawn(process.execPath, [__filename]); require('../jobs/two')",
+            "createRequire(__filename); require('../jobs/two')",
+        ] {
+            assert_eq!(
+                project.says(source, &["src/other.cjs"], &[]),
+                "",
+                "{source}"
+            );
+        }
+        // What takes it can run it.
+        for source in [
+            "new Pool({ filename: join(__dirname, '../jobs/mail.js') })",
+            "const at = join(__dirname, '../jobs/mail.js'); spawn('node', [at])",
+        ] {
+            let said = project.says(source, &[], &[]);
+            assert!(ships(&said).contains(&"text/a.txt".to_string()), "{said}");
+        }
+        let said = project.says(
+            "new Pool(join(__dirname, '../jobs/needs.js'))",
+            &["jobs/two.js"],
+            &[],
+        );
+        let without =
+            "import there: jobs/needs.js (dep, no)\n  To add the packages: --unbundled dep";
+        assert!(said.ends_with(without), "{said}");
         // Read, and not run.
         let said = project.says("readFile(join(__dirname, '../jobs/mail.js'))", &[], &[]);
         assert_eq!(ships(&said), ["jobs/mail.js"], "{said}");
@@ -1157,7 +1385,7 @@ mod tests {
                 tsconfig: None,
                 flags: &Flags::default(),
                 names,
-                oclif: false,
+                shipped: BTreeSet::new(),
             });
             found.files().len()
         };

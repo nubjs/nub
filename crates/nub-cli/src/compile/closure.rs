@@ -45,12 +45,10 @@ use rolldown::plugin::{
     SharedLoadPluginContext,
 };
 use rolldown::{BundlerBuilder, BundlerOptions, InputItem};
-use rolldown_common::{
-    AttachDebugInfo, ExperimentalOptions, IsExternal, ModuleType, Output, OutputFormat, Platform,
-    RawCompressOptions, RawMinifyOptions, ResolveOptions,
-};
+use rolldown_common::{IsExternal, ModuleType, Output, OutputFormat, Platform, ResolveOptions};
 use rolldown_error::{BuildDiagnostic, DiagnosticOptions, EventKind};
 
+use super::main_file::FromModule;
 use super::native_layout::IslandFile;
 
 /// How an ejected package reaches a specifier — and therefore which module format
@@ -61,7 +59,7 @@ use super::native_layout::IslandFile;
 /// cjs-module-lexer cannot see through a bundled, minified chunk to the names it
 /// re-exports. `fontkit` reaches `@swc/helpers` one way and `pdfkit` reaches
 /// `fontkit` the other, so both formats are real and a package can want both.
-#[derive(Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy)]
 pub struct Uses {
     pub required: bool,
     pub imported: bool,
@@ -70,8 +68,7 @@ pub struct Uses {
 /// How the chunks are written, from the build's own flags.
 #[derive(Default, Clone)]
 pub struct Shape {
-    pub minify: bool,
-    pub keep_names: bool,
+    pub code: super::bundle::CodeForm,
     /// The oldest Node the artifact runs on.
     pub target_node: Option<(u64, u64, u64)>,
     /// The `exports` conditions the program resolves with.
@@ -143,6 +140,7 @@ pub fn boundary_specifiers(
         let text = std::fs::read_to_string(root.join(&file)).ok()?;
         if super::own_files::may_hide_an_import(&text)
             || super::own_files::asks_where(&root.join(&file), &text)
+            || super::handed_require::hands_it_on(&root.join(&file), &text)
         {
             return None;
         }
@@ -286,7 +284,13 @@ pub fn bundle(plan: &Plan, shared: &[SharedPluginable], shape: &Shape) -> Result
     for esm in [false, true] {
         let entries: Vec<&Entry> = plan.entries.iter().filter(|e| e.esm == esm).collect();
         if !entries.is_empty() {
-            let built = build(&entries, &plan.verbatim, shared, esm, shape)?;
+            let from_module = FromModule::default();
+            let make = || build(&entries, &plan.verbatim, shared, esm, shape, &from_module);
+            let mut built = make();
+            while from_module.came_late() {
+                built = make();
+            }
+            let built = built?;
             bundled.files.extend(built.files);
             bundled.modules.extend(built.modules);
             bundled.imports.extend(built.imports);
@@ -308,6 +312,7 @@ fn build(
     shared: &[SharedPluginable],
     esm: bool,
     shape: &Shape,
+    from_module: &FromModule,
 ) -> Result<Bundled> {
     let verbatim = verbatim.clone();
     let synthetic: BTreeSet<String> = plan
@@ -332,7 +337,7 @@ fn build(
         failure: Mutex::default(),
     });
     let scan = Arc::clone(&entries);
-    let options = BundlerOptions {
+    let mut options = BundlerOptions {
         input: Some(
             plan.iter()
                 .map(|entry| InputItem {
@@ -368,19 +373,6 @@ fn build(
             )
             .into(),
         ),
-        minify: Some(if shape.minify {
-            super::bundle::minified(shape.keep_names, RawCompressOptions::default())
-        } else {
-            RawMinifyOptions::Bool(false)
-        }),
-        keep_names: Some(shape.keep_names),
-        // Unminified, each module would be headed by a `//#region` comment naming it
-        // relative to this process, through the store on this machine. Nothing reads
-        // them in a chunk that ships third-party code.
-        experimental: Some(ExperimentalOptions {
-            attach_debug_info: Some(AttachDebugInfo::None),
-            ..Default::default()
-        }),
         external: Some(IsExternal::Fn(Some(Arc::new(
             move |specifier: &str, importer: Option<&str>, _resolved: bool| {
                 // Never an entry's own specifier: its chunk is written into a stub
@@ -405,7 +397,11 @@ fn build(
         }),
         ..Default::default()
     };
-    let main_file = super::main_file::MainFile::new(None, shape.target_node);
+    shape.code.apply(&mut options);
+    let main_file = super::main_file::MainFile::new(None, shape.target_node, from_module);
+    let wrapper = super::wrapper_names::WrapperNames {
+        loads: Arc::clone(&main_file.loads),
+    };
     let places = super::module_place::ModulePlace {
         loads: Arc::clone(&main_file.loads),
     };
@@ -414,9 +410,12 @@ fn build(
         .cloned()
         .chain([
             entries as SharedPluginable,
+            Arc::new(wrapper) as SharedPluginable,
             Arc::new(places) as SharedPluginable,
             Arc::new(super::names::ReservedNames) as SharedPluginable,
             Arc::new(super::required_modules::RequiredModules) as SharedPluginable,
+            Arc::new(super::star_exports::StarExports) as SharedPluginable,
+            Arc::new(super::import_calls::ImportCalls::default()) as SharedPluginable,
             Arc::new(main_file) as SharedPluginable,
         ])
         .chain(

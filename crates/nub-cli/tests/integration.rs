@@ -128,6 +128,46 @@ fn compile_test_runtime() -> CompileTestRuntime {
     }
 }
 
+/// A cache folder that has the Node of `runtime` in it, ready to go into a program. To
+/// download and compress it takes longer than the rest of a build, so the tests share one.
+/// Every file is there before a second test sees the folder, and it goes away with the last
+/// test that uses it.
+#[cfg(feature = "compile")]
+fn cache_with_a_node(runtime: &CompileTestRuntime) -> PathBuf {
+    use std::sync::{Arc, Mutex, Weak};
+    static SHARED: Mutex<Weak<tempfile::TempDir>> = Mutex::new(Weak::new());
+    thread_local! {
+        static HELD: std::cell::OnceCell<Arc<tempfile::TempDir>> = const { std::cell::OnceCell::new() };
+    }
+    HELD.with(|held| {
+        let dir = held.get_or_init(|| {
+            let mut shared = SHARED.lock().unwrap_or_else(|failed| failed.into_inner());
+            if let Some(dir) = shared.upgrade() {
+                return dir;
+            }
+            let temp = scratch::dir().parent().unwrap().to_path_buf();
+            let dir = Arc::new(tempfile::tempdir_in(temp).expect("a shared cache"));
+            let work = unique_test_cache();
+            std::fs::create_dir_all(&work).unwrap();
+            std::fs::write(work.join("app.mjs"), "").unwrap();
+            std::fs::write(work.join("data.txt"), "").unwrap();
+            let compiled = scratch::nub()
+                .args(["compile", "--target", &runtime.node_target])
+                .args(["--include", "data.txt", "--out", "app", "app.mjs"])
+                .current_dir(&work)
+                .env("XDG_CACHE_HOME", dir.path())
+                .env("__NUB_LAUNCHER_TEMPLATE", &runtime.launcher)
+                .output()
+                .expect("spawn nub compile");
+            let said = String::from_utf8_lossy(&compiled.stderr);
+            assert!(compiled.status.success(), "{said}");
+            *shared = Arc::downgrade(&dir);
+            dir
+        });
+        dir.path().to_path_buf()
+    })
+}
+
 #[cfg(feature = "compile")]
 fn compile_smol_artifact(
     runtime: &CompileTestRuntime,
@@ -177,6 +217,19 @@ fn terminate_compiled_artifact_tree(child: &mut std::process::Child) {
     }
 }
 
+/// How long a compiled program may run before a test calls it hung.
+///
+/// Only a program that never ends should meet this. On a busy Windows runner, starts stood
+/// still for up to 4 seconds, before their output or after it, and a first start that
+/// unpacks Node took 11.
+#[cfg(feature = "compile")]
+const ENDS_WITHIN: std::time::Duration = std::time::Duration::from_secs(60);
+
+#[cfg(feature = "compile")]
+fn run_compiled_artifact_command(cmd: Command) -> std::process::Output {
+    run_compiled_artifact_command_with_timeout(cmd, ENDS_WITHIN)
+}
+
 #[cfg(feature = "compile")]
 fn run_compiled_artifact_command_with_timeout(
     mut cmd: Command,
@@ -198,10 +251,22 @@ fn run_compiled_artifact_command_with_timeout(
         .stderr(stderr_file)
         .spawn()
         .expect("spawn compiled artifact");
-    let deadline = std::time::Instant::now() + timeout;
+    // When it printed last tells a slow start from a program that doesn't end.
+    let started = std::time::Instant::now();
+    let deadline = started + timeout;
+    let written = || {
+        let files = [&stdout_path, &stderr_path].into_iter();
+        files
+            .map(|file| std::fs::metadata(file).map_or(0, |it| it.len()))
+            .sum::<u64>()
+    };
+    let (mut length, mut printed) = (0, None);
     let (status, timed_out) = loop {
         if let Some(status) = child.try_wait().expect("poll compiled artifact") {
             break (status, false);
+        }
+        if written() > length {
+            (length, printed) = (written(), Some(started.elapsed()));
         }
         if std::time::Instant::now() > deadline {
             terminate_compiled_artifact_tree(&mut child);
@@ -220,7 +285,8 @@ fn run_compiled_artifact_command_with_timeout(
     let _ = std::fs::remove_dir_all(capture);
     if timed_out {
         panic!(
-            "compiled artifact did not exit within {timeout:?}; stdout: {}; stderr: {}",
+            "compiled artifact did not exit within {timeout:?}, and printed last after \
+             {printed:?}; stdout: {}; stderr: {}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
@@ -229,10 +295,10 @@ fn run_compiled_artifact_command_with_timeout(
 }
 
 #[cfg(feature = "compile")]
-fn run_compiled_artifact_with_timeout(artifact: &Path, cwd: &Path) -> std::process::Output {
+fn run_compiled_artifact(artifact: &Path, cwd: &Path) -> std::process::Output {
     let mut cmd = scratch::command(artifact);
     cmd.current_dir(cwd);
-    run_compiled_artifact_command_with_timeout(cmd, std::time::Duration::from_secs(10))
+    run_compiled_artifact_command(cmd)
 }
 
 /// Covers the TEST HARNESS, not a compiled artifact: nothing here is compiled.
@@ -249,8 +315,7 @@ fn artifact_runner_drains_large_output_without_deadlock() {
         "-e",
         "process.stdout.write('o'.repeat(1_000_000)); process.stderr.write('e'.repeat(1_000_000));",
     ]);
-    let output =
-        run_compiled_artifact_command_with_timeout(command, std::time::Duration::from_secs(10));
+    let output = run_compiled_artifact_command(command);
     assert!(output.status.success());
     assert_eq!(output.stdout.len(), 1_000_000);
     assert_eq!(output.stderr.len(), 1_000_000);
@@ -415,8 +480,7 @@ fn a_program_that_runs_from_memory_loads_its_parts_with_and_without_module_hooks
         cmd.current_dir(&work)
             .env("XDG_CACHE_HOME", work.join(caches))
             .env("NODE_OPTIONS", options);
-        let output =
-            run_compiled_artifact_command_with_timeout(cmd, std::time::Duration::from_secs(20));
+        let output = run_compiled_artifact_command(cmd);
         assert!(
             !work.join(caches).join("nub/compile-app").exists(),
             "the program runs from memory: {said}"
@@ -490,8 +554,7 @@ fn an_external_package_resolves_where_the_artifact_runs() {
         let mut cmd = scratch::command(artifact);
         cmd.current_dir(cwd)
             .env("XDG_CACHE_HOME", work.join("artifact-cache"));
-        // Long enough for the embedding shape's first run, which unpacks its Node.
-        run_compiled_artifact_command_with_timeout(cmd, std::time::Duration::from_secs(60))
+        run_compiled_artifact_command(cmd)
     };
 
     for (shape, flags) in [("smol", &["--smol"][..]), ("embed", &[][..])] {
@@ -603,8 +666,7 @@ fn a_single_executable_starts_child_processes() {
     // As a shell starts what it finds on `PATH`. This name finds nothing here.
     #[cfg(unix)]
     std::os::unix::process::CommandExt::arg0(&mut command, "children");
-    let ran =
-        run_compiled_artifact_command_with_timeout(command, std::time::Duration::from_secs(20));
+    let ran = run_compiled_artifact_command(command);
     assert_eq!(
         String::from_utf8_lossy(&ran.stdout).trim(),
         "script=script(a b) function true, 42, script(last) undefined false:0 \
@@ -625,8 +687,7 @@ fn a_single_executable_starts_child_processes() {
             .env("MARK", "1")
             .env("__NUB_COMPILED_NODE", "1")
             .env("__NUB_COMPILED_EXEC_PATH", &artifact);
-        let ran =
-            run_compiled_artifact_command_with_timeout(command, std::time::Duration::from_secs(20));
+        let ran = run_compiled_artifact_command(command);
         assert_eq!(
             String::from_utf8_lossy(&ran.stdout).trim(),
             "program(build.js)",
@@ -732,9 +793,6 @@ fn a_program_that_never_ends_by_itself_saves_its_code_cache() {
     }
 
     let runtime = compile_test_runtime();
-    if !sea_container_is_available(&runtime.node_target) {
-        return;
-    }
     let work = unique_test_cache();
     let cache = work.join("cache");
     let artifact = work.join(format!("server{}", std::env::consts::EXE_SUFFIX));
@@ -944,8 +1002,7 @@ named.on("message", (message) => {
 
     let mut command = scratch::command(&artifact);
     command.current_dir(&work);
-    let ran =
-        run_compiled_artifact_command_with_timeout(command, std::time::Duration::from_secs(20));
+    let ran = run_compiled_artifact_command(command);
     let stdout = String::from_utf8_lossy(&ran.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&ran.stderr).into_owned();
     assert!(
@@ -1033,8 +1090,7 @@ worker.onerror = (event) => {
     command
         .current_dir(&work)
         .env("XDG_CACHE_HOME", work.join("artifact-cache"));
-    let ran =
-        run_compiled_artifact_command_with_timeout(command, std::time::Duration::from_secs(30));
+    let ran = run_compiled_artifact_command(command);
     let stdout = String::from_utf8_lossy(&ran.stdout);
     assert_eq!(
         stdout.trim(),
@@ -1223,12 +1279,7 @@ fn a_single_executable_reports_an_uncaught_error_where_it_was_thrown() {
     };
 
     let summary = compile(
-        &[
-            "--sourcemap",
-            "--no-minify",
-            "--target",
-            &runtime.node_target,
-        ],
+        &["--sourcemap", "--target", &runtime.node_target],
         &artifact,
     );
     if !summary.contains("a single-executable application") {
@@ -1240,7 +1291,7 @@ fn a_single_executable_reports_an_uncaught_error_where_it_was_thrown() {
         return;
     }
 
-    let ran = run_compiled_artifact_with_timeout(&artifact, &work);
+    let ran = run_compiled_artifact(&artifact, &work);
     let stdout = String::from_utf8_lossy(&ran.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&ran.stderr).into_owned();
     assert_eq!(
@@ -1265,26 +1316,10 @@ fn a_single_executable_reports_an_uncaught_error_where_it_was_thrown() {
     // The inline map rides inside the chunk, so it is read out of the executable.
     let bytes = std::fs::read(&artifact).expect("read the artifact");
     let text = String::from_utf8_lossy(&bytes);
-    let regions: Vec<&str> = text
-        .lines()
-        .filter_map(|line| line.trim_start().strip_prefix("//#region "))
-        .collect();
-    for name in [
-        "runtime/compile-record.mjs",
-        "node_modules/dup@1.0.0/index.mjs",
-        "node_modules/dup@2.0.0/index.mjs",
-        "node_modules/@scope/solo/lib/index.mjs",
-    ] {
-        assert!(
-            regions.contains(&name),
-            "the chunk should head that module with `//#region {name}`: {regions:?}"
-        );
-    }
     assert_no_machine_path("the executable", &text);
-    let in_store = format!("{store_name}/v1/");
     assert!(
-        !regions.iter().any(|id| id.contains(&in_store)),
-        "a region reaches the store by a relative path: {regions:?}"
+        !text.contains("//#region "),
+        "the bundler names a module by its path"
     );
     let marker = b"sourceMappingURL=data:application/json;charset=utf-8;base64,";
     let start = bytes
@@ -1356,7 +1391,7 @@ fn compile_resolves_commonjs_requires_of_esm() {
         immediate_artifact.is_file(),
         "immediate mixed cycle did not write its artifact"
     );
-    let immediate_run = run_compiled_artifact_with_timeout(&immediate_artifact, &work);
+    let immediate_run = run_compiled_artifact(&immediate_artifact, &work);
 
     std::fs::write(
         &deferred_entry,
@@ -1384,7 +1419,7 @@ fn compile_resolves_commonjs_requires_of_esm() {
         deferred_artifact.is_file(),
         "deferred require did not write its artifact"
     );
-    let deferred_run = run_compiled_artifact_with_timeout(&deferred_artifact, &work);
+    let deferred_run = run_compiled_artifact(&deferred_artifact, &work);
     let _ = std::fs::remove_dir_all(&work);
 
     assert!(
@@ -1518,8 +1553,7 @@ fn an_unbundled_packages_dependencies_are_bundled_with_their_exports_intact() {
         let extracted = work.join("run-cache");
         let mut run = scratch::command(&artifact);
         run.current_dir(&work).env("XDG_CACHE_HOME", &extracted);
-        let ran =
-            run_compiled_artifact_command_with_timeout(run, std::time::Duration::from_secs(10));
+        let ran = run_compiled_artifact_command(run);
         let mut shipped = Vec::new();
         let mut dirs = vec![extracted.clone()];
         while let Some(dir) = dirs.pop() {
@@ -1622,7 +1656,7 @@ fn two_unbundled_packages_share_a_stub_of_their_dependency() {
     let mut run = scratch::command(&artifact);
     run.current_dir(&work)
         .env("XDG_CACHE_HOME", work.join("run-cache"));
-    let ran = run_compiled_artifact_command_with_timeout(run, std::time::Duration::from_secs(10));
+    let ran = run_compiled_artifact_command(run);
     let _ = std::fs::remove_dir_all(&work);
     assert!(
         ran.status.success() && String::from_utf8_lossy(&ran.stdout).trim() == "one two",
@@ -1659,8 +1693,7 @@ fn a_compiled_program_takes_an_argument_that_is_not_utf8() {
             .arg(std::ffi::OsStr::from_bytes(b"x\xff"))
             .current_dir(&work)
             .env("XDG_CACHE_HOME", work.join("run-cache"));
-        let ran =
-            run_compiled_artifact_command_with_timeout(command, std::time::Duration::from_secs(10));
+        let ran = run_compiled_artifact_command(command);
         assert!(ran.status.success(), "{ran:?}");
         String::from_utf8(ran.stdout).unwrap()
     };
@@ -1691,8 +1724,7 @@ fn a_compiled_program_knows_the_name_it_was_called_by() {
     command
         .current_dir(&work)
         .env("XDG_CACHE_HOME", work.join("run-cache"));
-    let ran =
-        run_compiled_artifact_command_with_timeout(command, std::time::Duration::from_secs(10));
+    let ran = run_compiled_artifact_command(command);
     assert_eq!(
         String::from_utf8_lossy(&ran.stdout),
         "./other ./other\n",
@@ -1721,8 +1753,7 @@ fn a_compiled_program_runs_after_strip() {
     assert!(stripped.status.success(), "{stripped:?}");
     let mut command = scratch::command(&artifact);
     command.env("XDG_CACHE_HOME", work.join("run-cache"));
-    let ran =
-        run_compiled_artifact_command_with_timeout(command, std::time::Duration::from_secs(10));
+    let ran = run_compiled_artifact_command(command);
     assert_eq!(String::from_utf8_lossy(&ran.stdout), "ran\n", "{ran:?}");
     let _ = std::fs::remove_dir_all(&work);
 }
@@ -1769,7 +1800,7 @@ fn uncompiled_and_compiled(files: &[(&str, &str)], unbundled: &[&str]) -> (Strin
     let mut run = scratch::command(&artifact);
     run.current_dir(&work)
         .env("XDG_CACHE_HOME", work.join("run-cache"));
-    let ran = run_compiled_artifact_command_with_timeout(run, std::time::Duration::from_secs(10));
+    let ran = run_compiled_artifact_command(run);
     let _ = std::fs::remove_dir_all(&work);
     let printed = |output: &std::process::Output| {
         String::from_utf8_lossy(&output.stdout).into_owned()
@@ -1846,6 +1877,170 @@ __exportStar(require("leaf"), exports);
             (
                 "node_modules/later/index.js",
                 "module.exports = () => \"called\";\nmodule.exports.named = 1;\n",
+            ),
+        ],
+        &["host"],
+    );
+    assert_eq!(compiled, node);
+}
+
+/// A script for browsers and Node declares `module` or `exports` for the case that it has
+/// none. In Node both are there, so what the file exports arrives, also from the small bundle
+/// of a dependency.
+#[cfg(feature = "compile")]
+#[test]
+fn a_commonjs_file_that_declares_its_module_exports_what_it_does_under_node() {
+    let (node, compiled) = uncompiled_and_compiled(
+        &[
+            (
+                "app.mjs",
+                "import own, { red } from \"./own.cjs\";\nimport both from \"./both.cjs\";\nimport { colors } from \"host\";\nconsole.log(own, red, both(), colors);\n",
+            ),
+            (
+                "own.cjs",
+                "if (typeof exports === \"undefined\") { var exports = {}; }\nexports.red = 1;\n",
+            ),
+            (
+                "both.cjs",
+                "var name = \"both\", module = module || { exports: {} };\nmodule.exports = () => name;\n",
+            ),
+            (
+                "node_modules/host/package.json",
+                r#"{"name":"host","version":"1.0.0","main":"index.js","dependencies":{"colors":"*"}}"#,
+            ),
+            (
+                "node_modules/host/index.js",
+                "exports.colors = require(\"colors\");\n",
+            ),
+            (
+                "node_modules/colors/package.json",
+                r#"{"name":"colors","version":"1.0.0","main":"index.js"}"#,
+            ),
+            (
+                "node_modules/colors/index.js",
+                "if (typeof module === \"undefined\") {\n  var exports = {};\n  var module = {};\n}\nexports.mode = typeof module;\n",
+            ),
+        ],
+        &["host"],
+    );
+    assert_eq!(compiled, node);
+}
+
+/// `module.require` is a second name for a file's `require`, and one that a helper can be
+/// given with the `module`. What a file loads by it is in the program, and what isn't
+/// installed doesn't stop the build. Also in the small bundle of a dependency.
+#[cfg(feature = "compile")]
+#[test]
+fn a_commonjs_file_loads_through_its_module() {
+    let (node, compiled) = uncompiled_and_compiled(
+        &[
+            (
+                "app.mjs",
+                "import own from \"./own.cjs\";\nimport { inside } from \"host\";\nconsole.log(...own, inside);\n",
+            ),
+            (
+                "own.cjs",
+                "\"use strict\";\nfunction load(mod, name) {\n  return mod.require(name);\n}\nmodule.exports = [load(module, \"path\").sep, typeof module.require === \"function\" ? module.require(\"dep\") : \"none\"];\nmodule.exports.never = () => module.require(\"not-installed\");\n",
+            ),
+            (
+                "node_modules/dep/package.json",
+                r#"{"name":"dep","version":"1.0.0","main":"index.js"}"#,
+            ),
+            ("node_modules/dep/index.js", "module.exports = \"dep\";\n"),
+            (
+                "node_modules/host/package.json",
+                r#"{"name":"host","version":"1.0.0","main":"index.js","dependencies":{"loads":"*"}}"#,
+            ),
+            (
+                "node_modules/host/index.js",
+                "exports.inside = require(\"loads\");\n",
+            ),
+            (
+                "node_modules/loads/package.json",
+                r#"{"name":"loads","version":"1.0.0","main":"index.js","dependencies":{"dep":"*"}}"#,
+            ),
+            (
+                "node_modules/loads/index.js",
+                "module.exports = module.require(\"path\").sep + module.require(\"dep\");\n",
+            ),
+        ],
+        &["host"],
+    );
+    assert_eq!(compiled, node);
+}
+
+/// The flag that gives a program `sessionStorage` makes Node 22.4 to 24 throw at any look at
+/// `localStorage`, `typeof` included. A package left out of the bundle looks before the
+/// program's own code runs.
+#[cfg(feature = "compile")]
+#[test]
+fn an_unbundled_package_can_look_for_local_storage() {
+    let (node, compiled) = uncompiled_and_compiled(
+        &[
+            (
+                "app.mjs",
+                "import { kept } from \"store\";\nconsole.log(kept);\n",
+            ),
+            (
+                "node_modules/store/package.json",
+                r#"{"name":"store","version":"1.0.0","type":"module","main":"index.js"}"#,
+            ),
+            (
+                "node_modules/store/index.js",
+                "export const kept = `localStorage: ${typeof localStorage}`;\n",
+            ),
+        ],
+        &["store"],
+    );
+    // Node 25 and newer add a warning, which a compiled program leaves out.
+    assert_eq!(compiled.lines().next(), node.lines().next());
+}
+
+/// Two dependents each have their own equal copy of `data`, which reads a file beside
+/// itself and so ships as files. One copy ships, and the bundled dependent loads it too.
+#[cfg(feature = "compile")]
+#[test]
+fn a_bundled_package_loads_the_shipped_copy_of_its_own_dependency() {
+    let manifest = r#"{"name":"data","version":"1.0.0","type":"module","main":"lib/index.js"}"#;
+    let code = r#"import { createRequire } from "node:module";
+export const { name } = createRequire(import.meta.url)("../patch.json");
+"#;
+    let (node, compiled) = uncompiled_and_compiled(
+        &[
+            (
+                "app.mjs",
+                "import { names } from \"host\";\nconsole.log(names);\n",
+            ),
+            (
+                "node_modules/host/package.json",
+                r#"{"name":"host","version":"1.0.0","type":"module","main":"index.js","dependencies":{"data":"*","middle":"*"}}"#,
+            ),
+            (
+                "node_modules/host/index.js",
+                "import { name } from \"data\";\nimport { own } from \"middle\";\nexport const names = [name, own];\n",
+            ),
+            ("node_modules/host/node_modules/data/package.json", manifest),
+            ("node_modules/host/node_modules/data/lib/index.js", code),
+            (
+                "node_modules/host/node_modules/data/patch.json",
+                r#"{"name":"patch"}"#,
+            ),
+            (
+                "node_modules/middle/package.json",
+                r#"{"name":"middle","version":"1.0.0","type":"module","main":"index.js","dependencies":{"data":"*"}}"#,
+            ),
+            (
+                "node_modules/middle/index.js",
+                "import { name } from \"data\";\nexport const own = `middle ${name}`;\n",
+            ),
+            (
+                "node_modules/middle/node_modules/data/package.json",
+                manifest,
+            ),
+            ("node_modules/middle/node_modules/data/lib/index.js", code),
+            (
+                "node_modules/middle/node_modules/data/patch.json",
+                r#"{"name":"patch"}"#,
             ),
         ],
         &["host"],
@@ -2388,8 +2583,7 @@ fn an_external_answers_from_the_launch_tree_wherever_its_importer_ships() {
         let mut run = scratch::command(&artifact);
         run.current_dir(deploy.join(cwd))
             .env("XDG_CACHE_HOME", &extracted);
-        let ran =
-            run_compiled_artifact_command_with_timeout(run, std::time::Duration::from_secs(10));
+        let ran = run_compiled_artifact_command(run);
         let (stdout, stderr) = (
             String::from_utf8_lossy(&ran.stdout),
             String::from_utf8_lossy(&ran.stderr),
@@ -2501,6 +2695,10 @@ fn a_compiled_closure_loads_the_installs_its_packages_resolve() {
     let calls_mid = "module.exports = () => require(\"mid\")();\n";
     let calls_m = "module.exports = () => require(\"m\")();\n";
     let calls_pretty = "module.exports = () => require(\"pino-pretty\")();\n";
+    let reads_a_table = "const { readFileSync } = require(\"node:fs\");\n\
+         const table = require.resolve(\"data/table.dat\");\n\
+         module.exports = () => require(\"data\")() + readFileSync(table, \"utf8\");\n";
+    let table = |at: &str| vec![(format!("{at}/table.dat"), " from the table".to_string())];
     let imports_a_and_pretty =
         "import a from \"a\";\nimport top from \"pino-pretty\";\nconsole.log(a(), top());\n";
     let main_two_imports =
@@ -3188,6 +3386,59 @@ fn a_compiled_closure_loads_the_installs_its_packages_resolve() {
             &[],
             Ok("true"),
         ),
+        // In an isolated install, only the real folder of `host` has `data` beside it.
+        (
+            "a package that asks where a file of its dependency is, isolated",
+            [
+                pkg(&store("1.0.0", "host"), "1.0.0", &["data"], reads_a_table),
+                pkg(&store("1.0.0", "data"), "1.0.0", &[], ""),
+                table(&store("1.0.0", "data")),
+            ]
+            .concat(),
+            [
+                ("node_modules/host", ".store/host@1.0.0/node_modules/host"),
+                (
+                    "node_modules/.store/host@1.0.0/node_modules/data",
+                    "../../data@1.0.0/node_modules/data",
+                ),
+            ]
+            .map(|(at, to)| (at.to_string(), to.to_string()))
+            .to_vec(),
+            "import host from \"host\";\nconsole.log(host());\n",
+            &[],
+            Ok("data 1.0.0 from the table"),
+        ),
+        (
+            "an unbundled package's dependency that asks for one, isolated",
+            [
+                pkg(
+                    &store("1.0.0", "outer"),
+                    "1.0.0",
+                    &["host"],
+                    "module.exports = () => require(\"host\")();\n",
+                ),
+                pkg(&store("1.0.0", "host"), "1.0.0", &["data"], reads_a_table),
+                pkg(&store("1.0.0", "data"), "1.0.0", &[], ""),
+                table(&store("1.0.0", "data")),
+            ]
+            .concat(),
+            [
+                ("node_modules/outer", ".store/outer@1.0.0/node_modules/outer"),
+                (
+                    "node_modules/.store/outer@1.0.0/node_modules/host",
+                    "../../host@1.0.0/node_modules/host",
+                ),
+                (
+                    "node_modules/.store/host@1.0.0/node_modules/data",
+                    "../../data@1.0.0/node_modules/data",
+                ),
+            ]
+            .map(|(at, to)| (at.to_string(), to.to_string()))
+            .to_vec(),
+            "import outer from \"outer\";\nconsole.log(outer());\n",
+            &["--unbundled", "outer"],
+            Ok("data 1.0.0 from the table"),
+        ),
         // The author said to keep it bundled, so nothing can serve both.
         (
             "a package kept bundled by --bundled",
@@ -3301,10 +3552,7 @@ fn a_compiled_closure_loads_the_installs_its_packages_resolve() {
                 let mut run = scratch::command(&artifact);
                 run.current_dir(&work)
                     .env("XDG_CACHE_HOME", work.join("run-cache"));
-                let ran = run_compiled_artifact_command_with_timeout(
-                    run,
-                    std::time::Duration::from_secs(10),
-                );
+                let ran = run_compiled_artifact_command(run);
                 assert_eq!(
                     String::from_utf8_lossy(&ran.stdout).trim(),
                     line,
@@ -3318,7 +3566,8 @@ fn a_compiled_closure_loads_the_installs_its_packages_resolve() {
 }
 
 /// Compile the project `files` and assert that the binary prints what plain Node prints
-/// for the same entry, which is `expected`. The installed packages are gone when it runs.
+/// for the same entry, or Nub for one in TypeScript, which is `expected`. The installed
+/// packages are gone when it runs.
 #[cfg(feature = "compile")]
 fn assert_compiled_prints_what_node_prints(
     case: &str,
@@ -3347,16 +3596,20 @@ fn assert_compiled_in(
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, text).unwrap();
     }
-    let node = scratch::command("node")
+    let mut plain = match entry.ends_with(".ts") {
+        true => scratch::nub(),
+        false => scratch::command("node"),
+    };
+    let plain = plain
         .arg(entry)
         .current_dir(work)
         .output()
-        .expect("spawn node");
+        .expect("spawn the entry");
     assert_eq!(
-        String::from_utf8_lossy(&node.stdout).trim(),
+        String::from_utf8_lossy(&plain.stdout).trim(),
         expected,
-        "{case}: plain Node disagrees, so the fixture is wrong: {}",
-        String::from_utf8_lossy(&node.stderr)
+        "{case}: it prints something else uncompiled, so the fixture is wrong: {}",
+        String::from_utf8_lossy(&plain.stderr)
     );
     let artifact = work.join(format!("artifact{}", std::env::consts::EXE_SUFFIX));
     let compiled = scratch::nub()
@@ -3366,7 +3619,7 @@ fn assert_compiled_in(
         .arg(&artifact)
         .arg(entry)
         .current_dir(work)
-        .env("XDG_CACHE_HOME", work.join("cache"))
+        .env("XDG_CACHE_HOME", cache_with_a_node(&runtime))
         .env("__NUB_LAUNCHER_TEMPLATE", &runtime.launcher)
         .output()
         .expect("spawn nub compile");
@@ -3379,7 +3632,7 @@ fn assert_compiled_in(
     let mut run = scratch::command(&artifact);
     run.current_dir(work)
         .env("XDG_CACHE_HOME", work.join("run-cache"));
-    let ran = run_compiled_artifact_command_with_timeout(run, std::time::Duration::from_secs(10));
+    let ran = run_compiled_artifact_command(run);
     assert_eq!(
         String::from_utf8_lossy(&ran.stdout).trim(),
         expected,
@@ -3532,6 +3785,99 @@ fn a_compiled_program_loads_the_file_main_names() {
     }
 }
 
+/// `umd` is loaded from its `module` file, and `near` imports a file of it by its path long
+/// before `far` gets to the package. `other` is only installed inside it, and keeps Node's
+/// answer.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compiled_program_loads_a_package_by_one_rule_whatever_is_imported_first() {
+    let files = [
+        (
+            "node_modules/umd/package.json",
+            r#"{"name":"umd","main":"main.js","module":"esm/main.js"}"#,
+        ),
+        (
+            "node_modules/umd/main.js",
+            "(function (factory) {\n  factory(require, exports);\n})(function (require, exports) {\n  \
+             exports.part = require('./part').part;\n});\n",
+        ),
+        (
+            "node_modules/umd/part.js",
+            "exports.part = require('dep').default;\n",
+        ),
+        (
+            "node_modules/umd/esm/main.js",
+            "export { part } from './part.js';\n",
+        ),
+        (
+            "node_modules/umd/esm/part.js",
+            "import dep from 'dep';\nexport const part = dep;\n",
+        ),
+        (
+            "node_modules/umd/node_modules/other/package.json",
+            r#"{"name":"other"}"#,
+        ),
+        (
+            "node_modules/umd/node_modules/other/index.js",
+            "import dep from 'dep';\nexport const whole = dep;\n",
+        ),
+        ("node_modules/dep/package.json", r#"{"name":"dep"}"#),
+        (
+            "node_modules/dep/index.js",
+            "exports.__esModule = true;\nexports.default = 'the default';\n",
+        ),
+        (
+            "node_modules/near/package.json",
+            r#"{"name":"near","type":"module"}"#,
+        ),
+        ("node_modules/near/index.js", "import 'umd/esm/part.js';\n"),
+        (
+            "node_modules/far/package.json",
+            r#"{"name":"far","type":"module"}"#,
+        ),
+        (
+            "node_modules/far/index.js",
+            "export { part, whole } from './1.js';\n",
+        ),
+        (
+            "node_modules/far/1.js",
+            "export { part, whole } from './2.js';\n",
+        ),
+        (
+            "node_modules/far/2.js",
+            "export { part, whole } from './3.js';\n",
+        ),
+        (
+            "node_modules/far/3.js",
+            "export { part } from 'umd';\nexport { whole } from '../umd/node_modules/other/index.js';\n",
+        ),
+        (
+            "node_modules/host/package.json",
+            r#"{"name":"host","version":"1.0.0","type":"module","dependencies":{"far":"*","near":"*"}}"#,
+        ),
+        (
+            "node_modules/host/index.js",
+            "import 'near';\nexport { part, whole } from 'far';\n",
+        ),
+        (
+            "app.mjs",
+            "import { part, whole } from 'host';\nconsole.log(part, typeof whole);\n",
+        ),
+    ];
+    for (case, flags) in [
+        ("every package bundled", &[][..]),
+        ("one package as files", &["--unbundled", "host"]),
+    ] {
+        assert_compiled_prints_what_node_prints(
+            case,
+            &files,
+            "app.mjs",
+            flags,
+            "the default object",
+        );
+    }
+}
+
 /// `dep` is in the program's own bundle, and then in that of the files `host` ships with.
 #[cfg(feature = "compile")]
 #[test]
@@ -3558,7 +3904,8 @@ fn a_compiled_program_gets_from_a_required_es_module_what_node_gives() {
             "const named = require('./named.mjs');\nconst standard = require('./standard.mjs');\n\
              module.exports = [\n  named.name, named.__esModule,\n  \
              standard.name, standard.__esModule, standard === require('./standard.mjs'),\n  \
-             require('./marked.mjs').__esModule, require('./whole.mjs'),\n];\n",
+             require('./marked.mjs').__esModule, require('./whole.mjs'),\n  \
+             Object.keys(standard).sort().join('+'),\n];\n",
         ),
         ("node_modules/dep/package.json", r#"{"name":"dep"}"#),
         (
@@ -3583,7 +3930,115 @@ fn a_compiled_program_gets_from_a_required_es_module_what_node_gives() {
             &files,
             "app.cjs",
             flags,
-            "named,undefined,named,true,true,its own,whole",
+            "named,undefined,named,true,true,its own,whole,__esModule+default+name",
+        );
+    }
+}
+
+/// `flaky` fails the first time it runs, after it has set some of its exports.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compiled_program_runs_a_file_that_failed_again() {
+    let files = [
+        (
+            "node_modules/dep/flaky.js",
+            "const runs = (globalThis.runs = (globalThis.runs || 0) + 1);\nexports.runs = runs;\n\
+             exports.beside = require('./beside.js').seen();\n\
+             if (runs === 1) throw new Error('not yet');\nexports.done = true;\n",
+        ),
+        (
+            "node_modules/dep/beside.js",
+            "let asked = 0;\n\
+             exports.seen = () => ++asked + Object.keys(require('./flaky.js')).join();\n",
+        ),
+        (
+            "node_modules/dep/index.js",
+            "const load = () => {\n  try { return require('./flaky.js'); }\n  \
+             catch (error) { return error.message; }\n};\n\
+             module.exports = [load(), JSON.stringify(load()), load() === load(), globalThis.runs];\n",
+        ),
+        ("node_modules/dep/package.json", r#"{"name":"dep"}"#),
+        (
+            "node_modules/host/package.json",
+            r#"{"name":"host","version":"1.0.0","dependencies":{"dep":"*"}}"#,
+        ),
+        (
+            "node_modules/host/index.js",
+            "module.exports = require('dep');\n",
+        ),
+        ("app.cjs", "console.log(...require('host'));\n"),
+    ];
+    for (case, flags) in [
+        ("every package bundled", &[][..]),
+        ("one package as files", &["--unbundled", "host"]),
+    ] {
+        assert_compiled_prints_what_node_prints(
+            case,
+            &files,
+            "app.cjs",
+            flags,
+            r#"not yet {"runs":2,"beside":"2runs","done":true} true 2"#,
+        );
+    }
+}
+
+/// The `import()` of JSON is in the program's own bundle, and then in that of the files `host`
+/// ships with.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compiled_program_loads_json_with_an_import_call() {
+    let files = [
+        (
+            "package.json",
+            r##"{"type":"module","imports":{"#limits":"./limits.json"}}"##,
+        ),
+        ("limits.json", r#"{"files":3}"#),
+        (
+            "node_modules/codes/package.json",
+            r#"{"name":"codes","version":"1.0.0","main":"codes.json"}"#,
+        ),
+        ("node_modules/codes/codes.json", r#"["nl","us"]"#),
+        (
+            "node_modules/dep/package.json",
+            r#"{"name":"dep","version":"2.0.0","type":"module"}"#,
+        ),
+        (
+            "node_modules/dep/index.js",
+            "export default async () => {\n  \
+             const own = await import('./package.json', { with: { type: 'json' } });\n  \
+             return own.default.version;\n};\n",
+        ),
+        (
+            "node_modules/host/package.json",
+            r#"{"name":"host","version":"1.0.0","type":"module","dependencies":{"dep":"*"}}"#,
+        ),
+        (
+            "node_modules/host/index.js",
+            "export { default as version } from 'dep';\n",
+        ),
+        (
+            "app.js",
+            "import { version } from 'host';\n\
+             import limits from './limits.json' with { type: 'json' };\n\
+             const found = await import('./limits.json', { with: { type: 'json' } });\n\
+             const { default: dep } = await import('dep/package.json', { \"with\": { \"type\": \"json\" } });\n\
+             console.log(Object.keys(found).join(), found.default.files, found.default === limits);\n\
+             console.log(dep.name, await version());\n\
+             const named = await import('#limits', { with: { type: 'json' } });\n\
+             const { default: codes } = await import('codes', { with: { type: 'json' } });\n\
+             console.log(named.default === limits, codes.length);\n",
+        ),
+    ];
+    for (case, flags) in [
+        ("every package bundled", &[][..]),
+        ("one package as files", &["--unbundled", "host"]),
+    ] {
+        assert_compiled_prints_what_node_prints(
+            case,
+            &files,
+            "app.js",
+            flags,
+            "default 3 true\ndep 2.0.0\ntrue 2",
         );
     }
 }
@@ -3648,6 +4103,80 @@ fn a_compiled_program_can_read_the_names_of_parameters() {
     }
 }
 
+/// Node shows the line that threw, and Node 26 also takes the text of a failed `assert` from
+/// it: from the column of the call it reads on until the call is complete. In code on one long
+/// line, the first is the whole program and the second reads past the end of the call.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compiled_program_shows_the_line_that_failed() {
+    let runtime = compile_test_runtime();
+    let work = unique_test_cache();
+    let source = "import assert from \"node:assert\";\n\
+        const orders = process.argv.slice(2);\n\
+        try {\n  assert(orders.length > 0 && orders[0] !== \"none\");\n} catch (error) {\n  \
+        console.log(error.message);\n}\n\
+        function load(id) {\n  if (id !== \"a1\") throw new RangeError(\"no such order\");\n  \
+        return id;\n}\n\
+        console.log(load(orders[0]), /\\u{1f600}|\\x41/u);\n";
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::write(work.join("app.mjs"), source).unwrap();
+    let artifact = work.join(format!("artifact{}", std::env::consts::EXE_SUFFIX));
+    let run = |mut command: Command, path: &std::ffi::OsStr| {
+        command
+            .env("PATH", path)
+            .env("XDG_CACHE_HOME", work.join("run-cache"))
+            .current_dir(&work);
+        let ran = run_compiled_artifact_command(command);
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).replace("\r\n", "\n");
+        (text(&ran.stdout), text(&ran.stderr))
+    };
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let mut nodes = vec![(runtime.node_target.clone(), path.clone())];
+    if let Some(dir) = std::env::var_os("TEST_NODE_BIN_26_5_0") {
+        let dirs = std::iter::once(PathBuf::from(dir)).chain(std::env::split_paths(&path));
+        nodes.push(("26.5.0".to_string(), std::env::join_paths(dirs).unwrap()));
+    }
+    for (version, path) in &nodes {
+        let mut node = scratch::command("node");
+        node.arg("app.mjs");
+        let (message, _) = run(node, path);
+        assert!(message.contains("assert(orders.length > 0"), "{message}");
+        for (flags, whole_lines) in [(&[][..], true), (&["--minify"], false)] {
+            let compiled = scratch::nub()
+                .args(["compile", "--smol", "--target", version, "--out"])
+                .arg(&artifact)
+                .args(flags)
+                .arg("app.mjs")
+                .current_dir(&work)
+                .env("PATH", path)
+                .env("XDG_CACHE_HOME", work.join("cache"))
+                .env("__NUB_LAUNCHER_TEMPLATE", &runtime.launcher)
+                .output()
+                .expect("spawn nub compile");
+            assert!(
+                compiled.status.success(),
+                "{version} {flags:?}: {}",
+                String::from_utf8_lossy(&compiled.stderr)
+            );
+            let (said, errors) = run(scratch::command(&artifact), path);
+            let shown = errors.lines().find(|line| line.contains("no such order"));
+            assert_eq!(
+                shown.map(str::trim)
+                    == Some("if (id !== \"a1\") throw new RangeError(\"no such order\");"),
+                whole_lines,
+                "{version} {flags:?}: {errors}"
+            );
+            // Before Node 26, `--enable-source-maps` takes the code out of the message of a
+            // failed `assert`, and Nub sets it.
+            let major: u32 = version.split('.').next().unwrap().parse().unwrap();
+            if major >= 26 {
+                assert_eq!(said == message, whole_lines, "{version} {flags:?}: {said}");
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&work);
+}
+
 /// `--no-keep-names` shortens every name, in the program and in a package that is bundled for
 /// one that ships as files.
 #[cfg(feature = "compile")]
@@ -3702,7 +4231,7 @@ fn a_compiled_program_has_short_names_when_asked() {
             "{flags:?}: compile failed: {}",
             String::from_utf8_lossy(&compiled.stderr)
         );
-        let ran = run_compiled_artifact_with_timeout(&artifact, &work);
+        let ran = run_compiled_artifact(&artifact, &work);
         let said = String::from_utf8_lossy(&ran.stdout);
         for (name, wanted) in [("Registry", kept), ("reader", kept * 2)] {
             let found = said.matches(name).count();
@@ -3760,7 +4289,8 @@ fn a_script_a_compiled_program_starts_by_path_gets_what_it_needs() {
             "main.js",
             "const { fork } = require('node:child_process');\nconst { join } = require('node:path');\n\
              const { Worker } = require('node:worker_threads');\n\
-             const told = (started) =>\n  new Promise((done, fail) => started.once('message', done).once('error', fail).once('exit', fail));\n\
+             const told = (started) =>\n  new Promise((done, fail) => started.once('message', done).once('error', fail)\n    \
+             .once('exit', (code) => setTimeout(fail, 5000, code).unref()));\n\
              Promise.all([\n  \
              fork(join(__dirname, 'jobs/fixed.js')), new Worker(join(__dirname, 'jobs/fixed.js')),\n  \
              fork(join(__dirname, 'jobs/reads.js')), new Worker(join(__dirname, 'jobs/reads')),\n  \
@@ -3778,6 +4308,287 @@ fn a_script_a_compiled_program_starts_by_path_gets_what_it_needs() {
             "main.js",
             flags,
             "fixed fixed reads reads loads loads asks asks loose loose",
+        );
+    }
+}
+
+/// A script that asks where a file beside it is, or that only runs in sloppy mode, starts from
+/// its own file: with `--include`, which ships it as it is on disk, and without. `load` gets
+/// such a file from a `require` with a value in it.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compiled_program_starts_a_script_that_has_to_be_a_file() {
+    let files = [
+        ("package.json", r#"{"name":"app"}"#),
+        (
+            "lib/say.js",
+            "module.exports = (text) =>\n  \
+             process.send ? process.send(text) : require('node:worker_threads').parentPort.postMessage(text);\n",
+        ),
+        ("lib/x.js", "exports.text = 'x';\n"),
+        ("lib/data.json", r#"{"text":"data"}"#),
+        (
+            "lib/module.js",
+            "const say = require('./say');\nconst at = require.resolve('./x');\nsay(require(at).text);\n",
+        ),
+        (
+            "lib/data.js",
+            "const { readFileSync } = require('node:fs');\n\
+             require('./say')(JSON.parse(readFileSync(require.resolve('./data.json'), 'utf8')).text);\n",
+        ),
+        (
+            "lib/again.js",
+            "const first = require('./x');\ndelete require.cache[require.resolve('./x')];\n\
+             require('./say')(first === require('./x') ? 'same' : 'again');\n",
+        ),
+        (
+            "lib/loose.js",
+            "for (count = 0; count < 2; count++);\nrequire('./say')(`loose${count}`);\n",
+        ),
+        (
+            "lib/url.mjs",
+            "import { readFileSync } from 'node:fs';\nimport say from './say.js';\n\
+             say(JSON.parse(readFileSync(new URL(import.meta.resolve('./data.json')), 'utf8')).text);\n",
+        ),
+        (
+            "lib/plugin.js",
+            "total = 1;\nmodule.exports = `plugin${total}`;\n",
+        ),
+        (
+            "main.js",
+            "const { fork } = require('node:child_process');\nconst { join } = require('node:path');\n\
+             const { Worker } = require('node:worker_threads');\n\
+             const told = (started) =>\n  new Promise((done, fail) => started.once('message', done).once('error', fail)\n    \
+             .once('exit', (code) => setTimeout(fail, 5000, code).unref()));\n\
+             Promise.all([\n  \
+             fork(join(__dirname, 'lib/module.js')), new Worker(join(__dirname, 'lib/module.js')),\n  \
+             fork(join(__dirname, 'lib/data.js')), new Worker(join(__dirname, 'lib/data.js')),\n  \
+             fork(join(__dirname, 'lib/again.js')), new Worker(join(__dirname, 'lib/again.js')),\n  \
+             fork(join(__dirname, 'lib/loose.js')), new Worker(join(__dirname, 'lib/loose.js')),\n  \
+             fork(join(__dirname, 'lib/url.mjs')), new Worker(join(__dirname, 'lib/url.mjs')),\n\
+             ].map(told)).then((all) => console.log(all.join(' ')), (why) => console.log('failed', why));\n",
+        ),
+        (
+            "load.js",
+            "const name = process.env.NO_SUCH_NAME || 'plugin';\nconsole.log(require(`./lib/${name}.js`));\n",
+        ),
+    ];
+    let include = ["--include", "lib"];
+    for flags in [
+        &[][..],
+        &["--smol"],
+        &include,
+        &["--smol", "--include", "lib"],
+    ] {
+        assert_compiled_in(
+            &unique_test_cache(),
+            &format!("scripts that are files {flags:?}"),
+            &files,
+            "main.js",
+            flags,
+            "x x data data again again loose2 loose2 data data",
+        );
+    }
+    assert_compiled_prints_what_node_prints("load", &files, "load.js", &include, "plugin1");
+}
+
+/// A script that a program runs as a Node of its own, or gives to `cluster`, runs as one that
+/// it forks: bundled, or from its own file with the files that it needs. One that it gives to
+/// something else, like a pool of workers, runs from its own file.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compiled_program_runs_scripts_that_it_started_in_other_ways() {
+    let files = [
+        ("package.json", r#"{"name":"app"}"#),
+        (
+            "node_modules/dep/package.json",
+            r#"{"name":"dep","version":"1.0.0","main":"index.js"}"#,
+        ),
+        ("node_modules/dep/index.js", "module.exports = 'dep';\n"),
+        ("lib/part.js", "exports.name = 'part';\n"),
+        ("lib/text.txt", "text"),
+        (
+            "lib/run.js",
+            "console.log(require('./part').name, require('dep'), process.argv.slice(2).join());\n",
+        ),
+        (
+            "lib/itself.js",
+            "const { name } = require('./part');\nconst { execFileSync } = require('node:child_process');\n\
+             if (process.argv[2]) console.log('itself', name);\n\
+             else process.stdout.write(execFileSync(process.execPath, [__filename, 'child']));\n",
+        ),
+        (
+            "lib/server.js",
+            "process.send(`${require('./part').name} ${require('dep')}`);\nprocess.disconnect();\n",
+        ),
+        (
+            "lib/pooled.js",
+            "const { readFileSync } = require('node:fs');\n\
+             const text = readFileSync(`${__dirname}/text.txt`, 'utf8');\n\
+             require('node:worker_threads').parentPort.postMessage(`${require('./part').name} ${text}`);\n",
+        ),
+        (
+            "main.js",
+            "const { execFileSync } = require('node:child_process');\nconst cluster = require('node:cluster');\n\
+             const { join } = require('node:path');\nconst { Worker } = require('node:worker_threads');\n\
+             class Pool {\n  constructor(options) { this.options = options; }\n  \
+             start() { return new Worker(this.options.filename); }\n}\n\
+             const all = [\n  \
+             execFileSync(process.execPath, ['--no-warnings', join(__dirname, 'lib/run.js'), 'a', 'b'], { encoding: 'utf8' }).trim(),\n  \
+             execFileSync(process.execPath, [join(__dirname, 'lib', 'itself')], { encoding: 'utf8' }).trim(),\n];\n\
+             cluster.setupPrimary({ exec: join(__dirname, 'lib/server.js') });\n\
+             cluster.fork().once('message', (served) => {\n  \
+             const pool = new Pool({ filename: join(__dirname, 'lib/pooled.js') });\n  \
+             pool.start().once('message', (pooled) => console.log([...all, served, pooled].join(' | ')));\n});\n",
+        ),
+    ];
+    for flags in [&[][..], &["--smol"]] {
+        assert_compiled_in(
+            &unique_test_cache(),
+            &format!("other scripts {flags:?}"),
+            &files,
+            "main.js",
+            flags,
+            "part dep a,b | itself part | part dep | part text",
+        );
+    }
+}
+
+/// A program can start its own file by any name it has for it, and so can a script that it
+/// starts. The child gets the arguments that it gets under Node.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compiled_program_starts_its_own_file_by_each_of_its_names() {
+    // Shells differ in what they do with a quoted path.
+    let starts = r#"
+const args = process.argv.slice(2);
+if (args[0] === "child") {
+  const said = JSON.stringify([args, Error.stackTraceLimit]);
+  if (process.send) process.send(said, () => process.disconnect());
+  else console.log(said);
+} else {
+  const { execPath } = process;
+  const message = (child) => new Promise((resolve) => {
+    child.on("message", resolve).on("exit", (code) => setTimeout(resolve, 500, `exit ${code}`));
+  });
+  const flag = "--stack-trace-limit=7";
+  const options = { encoding: "utf8" };
+  const output = (...given) => {
+    const { stdout, stderr } = spawnSync(...given);
+    return stdout.trim() || stderr;
+  };
+  const run = async () => {
+    const wrong = [];
+    for (const [name, file] of Object.entries(names)) {
+      const all = {
+        spawn: [10, output(execPath, [file, "child", "b c"], options)],
+        flags: [7, output(execPath, [flag, file, "child", "b c"], options)],
+        fork: [10, await message(fork(file, ["child", "b c"]))],
+        forkFlags: [7, await message(fork(file, ["child", "b c"], { execArgv: [flag] }))],
+      };
+      if (process.platform !== "win32") {
+        const line = [`"${file}"`, "child", "'b c'"];
+        all.shell = [10, output(execPath, line, { ...options, shell: true })];
+      }
+      for (const [how, [limit, said]] of Object.entries(all)) {
+        if (said !== JSON.stringify([["child", "b c"], limit])) wrong.push([name, how, said]);
+      }
+    }
+    console.log(wrong.length === 0 ? "all right" : JSON.stringify(wrong));
+  };
+  run();
+}
+"#;
+    let module = |names: &str| {
+        format!(
+            "import {{ fork, spawnSync }} from 'node:child_process';\n\
+             import {{ fileURLToPath }} from 'node:url';\n\
+             const names = {{ url: fileURLToPath(import.meta.url){names} }};\n{starts}"
+        )
+    };
+    let commonjs = format!(
+        "const {{ fork, spawnSync }} = require('node:child_process');\n\
+         const names = {{ filename: __filename, main: require.main.filename, argv: process.argv[1] }};\n\
+         {starts}"
+    );
+    let script = format!("import 'dep';\n{}", module(""));
+    let files = [
+        ("package.json", r#"{"name":"app"}"#),
+        ("data.txt", "data"),
+        (
+            "node_modules/dep/package.json",
+            r#"{"name":"dep","version":"1.0.0","main":"index.js"}"#,
+        ),
+        ("node_modules/dep/index.js", "module.exports = 'dep';\n"),
+        ("module.mjs", &module(", argv: process.argv[1]")),
+        ("commonjs.cjs", &commonjs),
+        ("lib/script.mjs", &script),
+        (
+            "starter.cjs",
+            "require('node:child_process').fork(require('node:path').join(__dirname, 'lib/script.mjs'));\n",
+        ),
+        (
+            "worker.mjs",
+            "import { Worker, isMainThread, parentPort } from 'node:worker_threads';\n\
+             if (isMainThread) new Worker(process.argv[1]).on('message', (it) => console.log(it));\n\
+             else parentPort.postMessage('all right');\n",
+        ),
+    ];
+    for entry in ["module.mjs", "commonjs.cjs", "starter.cjs", "worker.mjs"] {
+        for flags in [&[][..], &["--include", "data.txt"], &["--smol"]] {
+            assert_compiled_in(
+                &unique_test_cache(),
+                &format!("{entry} {flags:?}"),
+                &files,
+                entry,
+                flags,
+                "all right",
+            );
+        }
+    }
+}
+
+/// A word that a program gives its own executable is an argument of the program, also when the
+/// program's file has that name and is in the folder that the child starts in.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compiled_program_gets_an_argument_that_is_the_name_of_its_file() {
+    let files = [
+        ("package.json", r#"{"name":"app"}"#),
+        ("data.txt", "data"),
+        (
+            "main.js",
+            r#"const { spawnSync } = require("node:child_process");
+const { basename } = require("node:path");
+const { execPath, env, argv } = process;
+if (env.CHILD) {
+  console.log(argv.slice(2).join());
+} else {
+  const isCompiled = basename(execPath).startsWith("artifact");
+  const name = isCompiled ? basename(execPath) : "artifact";
+  const wrong = [];
+  for (const word of [name, `./${name}`]) {
+    // Shells differ in what they do with a path.
+    for (const shell of process.platform === "win32" ? [false] : [false, true]) {
+      const args = [...(isCompiled ? [] : [argv[1]]), word, "x"];
+      const options = { encoding: "utf8", shell, env: { ...env, CHILD: "1" } };
+      const { stdout, stderr } = spawnSync(execPath, args, options);
+      if (stdout.trim() !== `${word},x`) wrong.push([word, shell, stdout, stderr]);
+    }
+  }
+  console.log(wrong.length === 0 ? "all right" : JSON.stringify(wrong));
+}
+"#,
+        ),
+    ];
+    for flags in [&[][..], &["--include", "data.txt"], &["--smol"]] {
+        assert_compiled_in(
+            &unique_test_cache(),
+            &format!("its name {flags:?}"),
+            &files,
+            "main.js",
+            flags,
+            "all right",
         );
     }
 }
@@ -3854,6 +4665,371 @@ fn a_compiled_package_imports_by_a_name_it_works_out() {
         assert!(said.contains("  loader/index.js:3 import(name)"), "{said}");
         assert!(!said.contains("tidy"), "{said}");
     }
+}
+
+/// `nub <file>` runs a program under the project's `nub.jsonc`, and the binary is that
+/// program: it resolves by the same conditions and paths, compiles JSX and decorators the
+/// same way, imports the same files, and its Node has the same options.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compiled_program_has_the_settings_of_nub_jsonc() {
+    let runtime = compile_test_runtime();
+    let work = unique_test_cache();
+    for (path, text) in [
+        ("package.json", r#"{"type":"module"}"#),
+        (
+            "nub.jsonc",
+            r#"{
+  "conditions": ["custom"],
+  "tsconfig": "./tsconfig.run.json",
+  "jsx": "react",
+  "jsxFactory": "h",
+  "jsxFragmentFactory": "all",
+  "decorators": "legacy",
+  "emitDecoratorMetadata": true,
+  "loader": { ".rules": "yaml", ".json": "text" }, // not the JSON of a package
+  "nodeOptions": ["--no-deprecation"],
+  "v8Flags": ["--expose-gc"],
+}"#,
+        ),
+        (
+            "tsconfig.json",
+            r#"{"compilerOptions":{"jsx":"react-jsx"}}"#,
+        ),
+        (
+            "tsconfig.run.json",
+            r#"{"compilerOptions":{"paths":{"~/*":["./src/*"]}}}"#,
+        ),
+        (
+            "node_modules/told/package.json",
+            r#"{"name":"told","version":"1.0.0","type":"module","exports":{"custom":"./custom.js","default":"./index.js"}}"#,
+        ),
+        (
+            "node_modules/told/custom.js",
+            "import it from './it.json' with { type: 'json' };\nexport const told = it.told;\n",
+        ),
+        ("node_modules/told/it.json", r#"{"told":"custom"}"#),
+        (
+            "node_modules/told/index.js",
+            "export const told = 'default';\n",
+        ),
+        ("src/greet.ts", "export const greet: string = 'hello';\n"),
+        ("list.rules", "colors:\n  - red\n"),
+        ("list.json", "[1]"),
+        (
+            "app.tsx",
+            "import { told } from 'told';\nimport { greet } from '~/greet';\n\
+             import rules from './list.rules';\nimport list from './list.json';\n\
+             const h = (type: string, _: unknown, ...inner: string[]) => `${type}(${inner})`;\n\
+             const all = 'all';\nconst seen: string[] = [];\n\
+             Object.assign(Reflect, {\n  \
+             metadata: (key: string, type: Function) => () => void seen.push(key, type.name),\n});\n\
+             const field = (target: object, key: string) => void seen.push(typeof target, key);\n\
+             class Item {\n  @field name: string = 'item';\n}\n\
+             console.log(told, greet, rules.colors[0], <><b>x</b></>, new Item().name, ...seen);\n\
+             console.log(typeof list, typeof (globalThis as any).gc, (process as any).noDeprecation);\n",
+        ),
+    ] {
+        let path = work.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    let expected =
+        "custom hello red all(b(x)) item design:type String object name\nstring function true";
+    let nub = |args: &[&str]| {
+        let mut nub = scratch::nub();
+        nub.args(args).current_dir(&work);
+        nub.env("XDG_CACHE_HOME", work.join("cache"))
+            .env("__NUB_LAUNCHER_TEMPLATE", &runtime.launcher);
+        nub.output().expect("spawn nub")
+    };
+    let said = |output: &std::process::Output| {
+        let out = String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n");
+        (
+            out.trim().to_string(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    };
+    let (out, err) = said(&nub(&["app.tsx"]));
+    assert_eq!(out, expected, "nub app.tsx\nstderr: {err}");
+    for (name, flags) in [("embed", &[][..]), ("smol", &["--smol"])] {
+        let name = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+        let args = ["compile", "app.tsx", "--target", &runtime.node_target];
+        let compiled = nub(&[&args[..], &["--out", &name], flags].concat());
+        let (_, err) = said(&compiled);
+        assert!(compiled.status.success(), "{name}: compile failed: {err}");
+        let mut run = scratch::command(work.join(&name));
+        run.current_dir(&work)
+            .env("XDG_CACHE_HOME", work.join("run-cache"));
+        let (out, err) = said(&run_compiled_artifact_command(run));
+        assert_eq!(out, expected, "{name}\nstderr: {err}");
+    }
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// A file of a NestJS project imports the types of its decorated parameters by name, beside
+/// the classes of the same module. TypeScript compiled to CommonJS finds nothing for a type,
+/// and runs. As an ES module the same file doesn't run, and the build says what it needs.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compiled_program_runs_without_the_types_it_imports_by_name() {
+    let runtime = compile_test_runtime();
+    let work = unique_test_cache();
+    let tsconfig = r#"{"compilerOptions":{"module":"commonjs","experimentalDecorators":true,"emitDecoratorMetadata":true}}"#;
+    for (path, text) in [
+        ("package.json", r#"{"name":"app"}"#),
+        ("tsconfig.json", tsconfig),
+        ("es/package.json", r#"{"name":"es","type":"module"}"#),
+        (
+            "seen.ts",
+            "export const seen: string[] = [];\n\
+             Object.assign(Reflect, {\n  metadata: (key: string, types: any) => () => {\n    \
+             if (key === 'design:paramtypes') seen.push(types.map((it: any) => it.name).join());\n  },\n});\n\
+             export const read = (..._: any[]) => {};\n",
+        ),
+        (
+            "orders.service.ts",
+            "import { seen } from './seen.ts';\n\
+             export interface Order {\n  id: string;\n}\n\
+             export type Id = string;\n\
+             export class Orders {\n  all(): Order[] {\n    return [];\n  }\n}\n\
+             export default interface Page {}\n\
+             seen.push('service');\n",
+        ),
+        (
+            "types.ts",
+            "import { seen } from './seen.ts';\nexport interface Only {}\nexport const other = 1;\nseen.push('types');\n",
+        ),
+        (
+            "list.ts",
+            "export { Orders, Order, } from './orders.service.ts';\n",
+        ),
+        (
+            "app.ts",
+            "import { Only } from './types.ts';\n\
+             import Page, {\n  Id as OrderId,\n  Orders,\n} from './orders.service.ts';\n\
+             import { Order } from './list.ts';\n\
+             import { read, seen } from './seen.ts';\n\
+             class Controller {\n  constructor(@read private orders: Orders) {}\n  \
+             @read make(@read order: Order | null, @read id: OrderId, @read page: Page, @read only: Only) {\n    \
+             return this.orders.all().length;\n  }\n}\n\
+             console.log(seen.join(' '), new Controller(new Orders()).make(null, '', {}, {}));\n",
+        ),
+        (
+            "mistake.ts",
+            "import { Order, Orders } from './orders.service.ts';\nconsole.log(new Orders(), Order);\n",
+        ),
+        (
+            "es/app.ts",
+            "import { Order } from './orders.ts';\n\
+             const read = (..._: any[]) => {};\n\
+             class Controller {\n  @read make(@read order: Order) {}\n}\n\
+             console.log(typeof Controller);\n",
+        ),
+        (
+            "es/orders.ts",
+            "export interface Order {}\nexport class Orders {}\n",
+        ),
+        (
+            "es/fixed.ts",
+            "import type { Order } from './orders.ts';\n\
+             import * as orders from './orders.ts';\n\
+             const read = (..._: any[]) => {};\n\
+             class Controller {\n  @read make(@read a: Order, @read b: orders.Order) {}\n}\n\
+             console.log(typeof Controller);\n",
+        ),
+    ] {
+        let path = work.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    let nub = |args: &[&str]| {
+        let mut nub = scratch::nub();
+        nub.args(args).current_dir(&work);
+        nub.env("XDG_CACHE_HOME", cache_with_a_node(&runtime))
+            .env("__NUB_LAUNCHER_TEMPLATE", &runtime.launcher);
+        let output = nub.output().expect("spawn nub");
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).replace("\r\n", "\n");
+        let (out, err) = (text(&output.stdout), text(&output.stderr));
+        (output.status.success(), out.trim().to_string(), err)
+    };
+    let artifact = format!("artifact{}", std::env::consts::EXE_SUFFIX);
+    let compile = |entry: &str| {
+        let (built, _, said) = nub(&[
+            "compile",
+            entry,
+            "--smol",
+            "--target",
+            &runtime.node_target,
+            "--out",
+            &artifact,
+        ]);
+        (built, said)
+    };
+    for (entry, expected) in [
+        (
+            "app.ts",
+            "types service Object,Object,Object,Object Orders 0",
+        ),
+        ("es/fixed.ts", "function"),
+    ] {
+        let (_, out, err) = nub(&[entry]);
+        assert_eq!(out, expected, "nub {entry}\nstderr: {err}");
+        let (built, said) = compile(entry);
+        assert!(built, "{entry}: compile failed: {said}");
+        let mut run = scratch::command(work.join(&artifact));
+        run.current_dir(&work)
+            .env("XDG_CACHE_HOME", work.join("run-cache"));
+        let ran = run_compiled_artifact_command(run);
+        let out = String::from_utf8_lossy(&ran.stdout);
+        assert_eq!(out.trim(), expected, "{entry}: {ran:?}");
+    }
+    let advice = "`Order` is only used as a type here. Import it with `import type`, or through a namespace import.";
+    for (entry, advised) in [("es/app.ts", true), ("mistake.ts", false)] {
+        let (built, said) = compile(entry);
+        let refused = !built && said.contains("\"Order\" is not exported by");
+        assert!(refused, "{entry}: {said}");
+        assert_eq!(said.contains(advice), advised, "{entry}: {said}");
+    }
+    assert!(!nub(&["es/app.ts"]).0, "the fixture runs under nub");
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// Node warns of `Buffer()` where the program calls it, and not where a package does.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compiled_program_warns_of_its_own_deprecations_only() {
+    let runtime = compile_test_runtime();
+    let work = unique_test_cache();
+    let old = "node_modules/old";
+    let worker = "import { Worker } from 'node:worker_threads';\nnew Worker(new URL('./old.js', import.meta.url));\n";
+    for (path, text) in [
+        ("package.json", r#"{"name":"app"}"#),
+        (
+            &format!("{old}/package.json"),
+            r#"{"name":"old","version":"1.0.0","main":"i.js"}"#,
+        ),
+        (
+            &format!("{old}/i.js"),
+            "module.exports = () => new Buffer(1).length;\n",
+        ),
+        ("old.js", "console.log(require('old')());\n"),
+        ("worker.mjs", worker),
+        (
+            "own.js",
+            "console.log(require('old')(), new Buffer(2).length);\n",
+        ),
+    ] {
+        let path = work.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    let artifact = work.join(format!("artifact{}", std::env::consts::EXE_SUFFIX));
+    for (entry, expected, warns) in [
+        ("old.js", "1", false),
+        ("worker.mjs", "1", false),
+        ("own.js", "1 2", true),
+    ] {
+        let node = scratch::command("node")
+            .arg(entry)
+            .current_dir(&work)
+            .output()
+            .expect("spawn node");
+        let compiled = scratch::nub()
+            .args(["compile", entry, "--smol", "--target"])
+            .arg(&runtime.node_target)
+            .arg("--out")
+            .arg(&artifact)
+            .current_dir(&work)
+            .env("XDG_CACHE_HOME", cache_with_a_node(&runtime))
+            .env("__NUB_LAUNCHER_TEMPLATE", &runtime.launcher)
+            .output()
+            .expect("spawn nub compile");
+        assert!(compiled.status.success(), "{entry}: {compiled:?}");
+        let mut run = scratch::command(&artifact);
+        run.current_dir(&work)
+            .env("XDG_CACHE_HOME", work.join("run-cache"));
+        let ran = run_compiled_artifact_command(run);
+        for (of, output) in [("node", &node), ("compiled", &ran)] {
+            let out = String::from_utf8_lossy(&output.stdout);
+            let err = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(out.trim(), expected, "{of} {entry}: {err}");
+            assert_eq!(err.contains("DEP0005"), warns, "{of} {entry}: {err}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// Everyone who compiles a project gets the same program: only the project's `nub.jsonc`
+/// counts. The global file doesn't, and neither does what an outer `nub run` made of both in
+/// the folder it was started in.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compiled_program_has_the_settings_of_its_project_alone() {
+    let runtime = compile_test_runtime();
+    let work = unique_test_cache();
+    let built = format!("built{}", std::env::consts::EXE_SUFFIX);
+    let target = &runtime.node_target;
+    let compile = format!("nub compile main.mjs --smol --target {target} --out {built}");
+    let scripts = serde_json::json!({ "scripts": { "build": format!("cd app && {compile}") } });
+    let global = r#"{ "conditions": ["global"], "v8Flags": ["--expose-gc"] }"#;
+    for (path, text) in [
+        ("package.json", scripts.to_string().as_str()),
+        ("nub.jsonc", r#"{ "conditions": ["outer"] }"#),
+        ("app/nub.jsonc", r#"{ "conditions": ["project"] }"#),
+        (
+            "app/main.mjs",
+            "import told from 'told';\nconsole.log(told, typeof globalThis.gc);\n",
+        ),
+        ("config/nub/nub.jsonc", global),
+        (
+            "node_modules/told/package.json",
+            r#"{"name":"told","exports":{"global":"./global.js","outer":"./outer.js","project":"./project.js"}}"#,
+        ),
+        (
+            "node_modules/told/global.js",
+            "module.exports = 'global';\n",
+        ),
+        ("node_modules/told/outer.js", "module.exports = 'outer';\n"),
+        (
+            "node_modules/told/project.js",
+            "module.exports = 'project';\n",
+        ),
+    ] {
+        let path = work.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    let app = work.join("app");
+    let nub = scratch::nub_binary();
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let dirs = [nub.parent().unwrap().to_path_buf()].into_iter();
+    let path = std::env::join_paths(dirs.chain(std::env::split_paths(&path))).unwrap();
+    let said = |mut command: Command, folder: &Path| {
+        command.current_dir(folder);
+        command
+            .env("PATH", &path)
+            .env("XDG_CONFIG_HOME", work.join("config"))
+            .env("XDG_CACHE_HOME", work.join("cache"))
+            .env("__NUB_LAUNCHER_TEMPLATE", &runtime.launcher);
+        let ran = run_compiled_artifact_command(command);
+        let err = String::from_utf8_lossy(&ran.stderr);
+        assert!(ran.status.success(), "stderr: {err}");
+        String::from_utf8_lossy(&ran.stdout).trim().to_string()
+    };
+    let nub = |args: &str, folder: &Path| {
+        let mut nub = scratch::nub();
+        nub.args(args.split(' '));
+        said(nub, folder)
+    };
+    assert_eq!(nub("main.mjs", &app), "project function", "nub <file>");
+    for (args, folder) in [(&compile["nub ".len()..], &app), ("run build", &work)] {
+        let _ = std::fs::remove_file(app.join(&built));
+        nub(args, folder);
+        let ran = said(scratch::command(app.join(&built)), &app);
+        assert_eq!(ran, "project undefined", "nub {args}");
+    }
+    let _ = std::fs::remove_dir_all(&work);
 }
 
 /// A tool compiled from `node_modules` ships as installed when it needs files that a bundle
@@ -4003,6 +5179,38 @@ fn a_compiled_tool_from_node_modules_finds_what_it_ships() {
             );
             assert_eq!(said.contains(&format!("  {name} — ")), ships, "{said}");
         }
+    }
+}
+
+/// The program is `bin/tool.js` of a package that ships as installed. The package has a
+/// `tool.mjs` too, which is what the bundle that starts the program is called.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compiled_tool_from_node_modules_can_be_included_too() {
+    let files = [
+        (
+            "node_modules/tool/package.json",
+            r#"{"name":"tool","version":"3.2.1"}"#,
+        ),
+        (
+            "node_modules/tool/bin/tool.js",
+            "const files = require('node:fs').readdirSync(`${__dirname}/..`).sort().join();\n\
+             import('../tool.mjs').then(({ name }) => console.log(name, require('../package.json').version, files));\n",
+        ),
+        (
+            "node_modules/tool/tool.mjs",
+            "export const name = 'tool';\n",
+        ),
+    ];
+    for shape in [&["--smol"][..], &[]] {
+        assert_compiled_in(
+            &unique_test_cache(),
+            &format!("an included tool {shape:?}"),
+            &files,
+            "node_modules/tool/bin/tool.js",
+            &[shape, &["--unbundled=tool", "--include=node_modules/tool"]].concat(),
+            "tool 3.2.1 bin,package.json,tool.mjs",
+        );
     }
 }
 
@@ -4802,7 +6010,8 @@ fn a_compiled_program_holds_what_its_packages_load_without_a_dependency_on_it() 
 /// `engine`, imports it nowhere and says its name, once itself and once in a file it
 /// bundles, and once in a list it loads itself. `broken` can't ship: its addon is no addon.
 /// Its name is there for another reason, so the build may not fail over it. `typescript` is a
-/// name that only the modules Nub adds say.
+/// name that only the modules Nub adds say. What loads the engine can ship as files too:
+/// `server` when it is told to, and `importer` because it imports what it is given.
 #[cfg(feature = "compile")]
 #[test]
 fn a_compiled_program_holds_a_dependency_it_only_names() {
@@ -4818,6 +6027,14 @@ fn a_compiled_program_holds_a_dependency_it_only_names() {
         (
             "node_modules/server/index.js",
             "exports.render = (engine) => require(engine).render('page');\n",
+        ),
+        (
+            "node_modules/importer/package.json",
+            r#"{"name":"importer","version":"1.0.0","main":"index.js"}"#,
+        ),
+        (
+            "node_modules/importer/index.js",
+            "exports.load = (name) => import(name);\n",
         ),
         (
             "node_modules/engine/package.json",
@@ -4870,19 +6087,210 @@ fn a_compiled_program_holds_a_dependency_it_only_names() {
              const state = Date.now() ? 'fine' : 'broken';\n\
              console.log(typeof server.render, state);\n",
         ),
+        (
+            "imported.mjs",
+            "import importer from 'importer';\n\
+             console.log((await importer.load('engine')).render('page'));\n",
+        ),
+        (
+            "part.mjs",
+            "import part from 'part';\nconsole.log(part, ['engine'].length);\n",
+        ),
     ];
     let named = "engine — your program names it and imports it nowhere";
-    for (entry, expected, ships) in [
-        ("named.mjs", "page by part", true),
-        ("set.mjs", "page by part", true),
-        ("list.cjs", "render,render", true),
-        ("word.mjs", "function fine", false),
+    let as_files = &["--unbundled", "server"][..];
+    for (entry, flags, expected, ships) in [
+        ("named.mjs", &[][..], "page by part", true),
+        ("named.mjs", as_files, "page by part", true),
+        ("imported.mjs", &[], "page by part", true),
+        ("set.mjs", &[], "page by part", true),
+        ("list.cjs", &[], "render,render", true),
+        ("word.mjs", &[], "function fine", false),
+        ("word.mjs", as_files, "function fine", false),
+        ("part.mjs", &["--unbundled", "part"], "part 1", false),
     ] {
-        let said = assert_compiled_prints_what_node_prints(entry, &files, entry, &[], expected);
+        let said = assert_compiled_prints_what_node_prints(entry, &files, entry, flags, expected);
         assert_eq!(said.contains(named), ships, "{entry}: {said}");
         assert!(!said.contains("typescript"), "{entry}: {said}");
         assert!(!said.contains("broken"), "{entry}: {said}");
     }
+}
+
+/// TypeScript that is compiled to CommonJS has a `require` for each `import`, and asks what
+/// comes back for a name. An `import` that Node links stops at a name its scan of the package
+/// doesn't find, such as those of `loop` and any interface, and takes the whole package for
+/// its default. `loop` ships as files because `reader`, which does too, loads it as well.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compiled_program_requires_what_typescript_makes_a_require_of() {
+    let manifest = |name: &str| format!(r#"{{"name":"{name}","version":"1.0.0","main":"i.js"}}"#);
+    let [reader_json, loop_json, typed_json] = ["reader", "loop", "typed"].map(manifest);
+    let files = [
+        (
+            "package.json",
+            r#"{"name":"app","dependencies":{"es":"1","loop":"1","reader":"1","typed":"1"}}"#,
+        ),
+        (
+            "tsconfig.json",
+            r#"{"compilerOptions":{"module":"commonjs","esModuleInterop":true,"experimentalDecorators":true,"emitDecoratorMetadata":true}}"#,
+        ),
+        ("node_modules/reader/package.json", &reader_json),
+        (
+            "node_modules/reader/i.js",
+            "exports.same = (it) => it === require('loop').get;\n",
+        ),
+        ("node_modules/loop/package.json", &loop_json),
+        (
+            "node_modules/loop/i.js",
+            "console.log('loop');\nconst all = (module.exports = {});\n\
+             for (const name of ['get', 'set']) all[name] = () => name;\n",
+        ),
+        ("node_modules/typed/package.json", &typed_json),
+        (
+            "node_modules/typed/i.js",
+            "console.log('typed');\nexports.__esModule = true;\n\
+             exports.default = class Main {};\nexports.Client = class Client {};\n",
+        ),
+        (
+            "node_modules/es/package.json",
+            r#"{"name":"es","version":"1.0.0","type":"module","exports":"./i.js"}"#,
+        ),
+        (
+            "node_modules/es/i.js",
+            "console.log('es');\nexport default class Def {}\nexport const es = 1;\n",
+        ),
+        ("own.ts", "console.log('own');\nexport const own = 1;\n"),
+        (
+            "barrel.ts",
+            "export * from 'loop';\nexport { get as got } from 'loop';\nexport { default as Main } from 'typed';\n",
+        ),
+        (
+            "app.ts",
+            "import { own } from './own.ts';\nimport 'typed';\nimport { get } from 'loop';\n\
+             import Def, { es } from 'es';\nimport Main, { Client, Options } from 'typed';\n\
+             import * as all from 'loop';\nimport {\n  IncomingHttpHeaders as Headers, // no value\n  STATUS_CODES,\n  Server,\n} from 'http';\nimport { same } from 'reader';\n\
+             import { got, set, Main as Again } from './barrel.ts';\n\
+             let types: string[] = [];\n\
+             Object.assign(Reflect, {\n  metadata: (_: string, it: any) => () => { types = it.map((one: any) => one.name); },\n});\n\
+             const read = (..._: any[]) => {};\n\
+             class App {\n  constructor(@read client: Client, @read options: Options, @read headers: Headers, @read server: Server) {}\n}\n\
+             console.log(own, get(), same(get), Def.name, es, Main.name, all.set(), got(), set(), Again === Main, STATUS_CODES[200]);\n\
+             console.log(typeof App, ...types);\n\
+             import('typed').then((it) => console.log(it.default === Main));\n",
+        ),
+    ];
+    let flags = ["reader", "typed", "es"].map(|name| ["--unbundled", name]);
+    let expected = "own\ntyped\nloop\nes\n1 get true Def 1 Main set get set true OK\nfunction Client Object Object Server\ntrue";
+    assert_compiled_prints_what_node_prints("types", &files, "app.ts", &flags.concat(), expected);
+}
+
+/// A function that is given a module's `require` calls it later, with names it is told. In
+/// `utils` it also takes the place of `require`, as in every package made with
+/// `lazy-cache`. The names of `other.cjs` are no modules, and a `require` that a function
+/// declares is that function's.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compiled_program_loads_what_a_function_with_its_require_is_told_to() {
+    let files = [
+        ("package.json", r#"{"name":"app"}"#),
+        (
+            "node_modules/lazy/package.json",
+            r#"{"name":"lazy","version":"1.0.0","main":"index.js"}"#,
+        ),
+        (
+            "node_modules/lazy/index.js",
+            "module.exports = (load) => function proxy(name, alias) {\n\
+             const get = () => load(name);\n\
+             Object.defineProperty(proxy, alias || name, { get, configurable: true });\n\
+             return get;\n};\n",
+        ),
+        (
+            "node_modules/one/package.json",
+            r#"{"name":"one","version":"1.0.0","main":"index.js"}"#,
+        ),
+        ("node_modules/one/index.js", "module.exports = 'one';\n"),
+        (
+            "node_modules/two/package.json",
+            r#"{"name":"two","version":"1.0.0","main":"index.js"}"#,
+        ),
+        ("node_modules/two/index.js", "module.exports = 'two';\n"),
+        (
+            "node_modules/utils/package.json",
+            r#"{"name":"utils","version":"1.0.0","main":"index.js"}"#,
+        ),
+        (
+            "node_modules/utils/index.js",
+            "'use strict';\n\
+             var utils = require('lazy')(require);\n\
+             var fn = require;\n\
+             require = utils;\n\
+             require('one', 'first');\n\
+             require('./own', 'own');\n\
+             require('path');\n\
+             require = fn;\n\
+             utils.direct = require('two');\n\
+             try { require('gone'); } catch (error) { utils.gone = error.code; }\n\
+             utils.kept = fn('one');\n\
+             module.exports = utils;\n",
+        ),
+        ("node_modules/utils/own.js", "exports.own = 'own';\n"),
+        (
+            "node_modules/asker/package.json",
+            r#"{"name":"asker","version":"1.0.0","main":"index.js","dependencies":{"lazy":"*","one":"*"}}"#,
+        ),
+        (
+            "node_modules/asker/index.js",
+            "const lazy = require('lazy')(require);\nmodule.exports = lazy('one');\n",
+        ),
+        (
+            "asker.mjs",
+            "import one from 'asker';\nconsole.log(one());\n",
+        ),
+        (
+            "package.mjs",
+            "import utils from 'utils';\n\
+             console.log(utils.first, utils.own.own, utils.direct, utils.kept, utils.path.sep.length, utils.gone);\n",
+        ),
+        (
+            "lazy.cjs",
+            "const lazy = require('lazy')(require);\n\
+             const one = lazy('one');\n\
+             console.log(one(), require('lazy')(require)('./two.cjs')());\n",
+        ),
+        ("two.cjs", "module.exports = require('two');\n"),
+        (
+            "line.cjs",
+            "function start() { require = require('lazy')(require); return require('two', 'it'); }\n\
+             console.log(start()(), require.it, typeof require);\n",
+        ),
+        (
+            "other.cjs",
+            "const say = ((load) => (word) => word + typeof load)(require);\n\
+             const own = (require, name) => { require = (it) => it; return require(name); };\n\
+             console.log(say('no module '), own(null, 'three'));\n",
+        ),
+    ];
+    for (entry, expected) in [
+        ("package.mjs", "one own two one 1 MODULE_NOT_FOUND"),
+        ("lazy.cjs", "one two"),
+        ("line.cjs", "two two function"),
+        ("other.cjs", "no module function three"),
+    ] {
+        assert_compiled_prints_what_node_prints(entry, &files, entry, &[], expected);
+    }
+    let as_files = &["--unbundled", "one"];
+    assert_compiled_prints_what_node_prints(
+        "beside",
+        &files,
+        "package.mjs",
+        as_files,
+        "one own two one 1 MODULE_NOT_FOUND",
+    );
+    // A package that ships as files finds what it asks for in this way among them.
+    let as_files = &["--unbundled", "asker"];
+    let asked =
+        assert_compiled_prints_what_node_prints("files", &files, "asker.mjs", as_files, "one");
+    assert!(asked.contains("asker — "), "{asked}");
 }
 
 /// A pino transport is named by a string and resolved by pino at run time, so no
@@ -5203,8 +6611,7 @@ fn a_transport_named_only_as_a_string_ships_with_the_binary() {
         let mut run = scratch::command(&artifact);
         run.current_dir(&work)
             .env("XDG_CACHE_HOME", work.join("run-cache"));
-        let ran =
-            run_compiled_artifact_command_with_timeout(run, std::time::Duration::from_secs(10));
+        let ran = run_compiled_artifact_command(run);
         let _ = std::fs::remove_dir_all(&work);
         assert!(
             ran.status.success() && String::from_utf8_lossy(&ran.stdout).trim() == expected_stdout,
@@ -5408,8 +6815,7 @@ worker.onmessage = ({ data }) => {
     let run_other = || {
         let mut command = scratch::command(&other);
         command.current_dir(&work).env("XDG_CACHE_HOME", &cache);
-        let output =
-            run_compiled_artifact_command_with_timeout(command, std::time::Duration::from_secs(30));
+        let output = run_compiled_artifact_command(command);
         assert!(output.status.success(), "{output:?}");
     };
     let unpacked_apps = || -> Vec<PathBuf> {
@@ -5887,8 +7293,7 @@ if (process.env.COMPILE_SELF_CHILD === "1") {
             "NODE_OPTIONS",
             "--import=./loader-preload.mjs --no-warnings",
         );
-    let run =
-        run_compiled_artifact_command_with_timeout(command, std::time::Duration::from_secs(45));
+    let run = run_compiled_artifact_command(command);
     let stdout = String::from_utf8_lossy(&run.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&run.stderr).into_owned();
     let result_line = stdout
@@ -10786,7 +12191,7 @@ fn a_compiled_data_import_keeps_values_json_cannot_carry() {
         "data fixture did not compile: {}",
         String::from_utf8_lossy(&compile.stderr)
     );
-    let run = run_compiled_artifact_with_timeout(&artifact, &work);
+    let run = run_compiled_artifact(&artifact, &work);
     assert!(
         run.status.success(),
         "compiled data fixture failed: {}",

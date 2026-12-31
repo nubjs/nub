@@ -1194,8 +1194,14 @@ pub enum Command {
         #[usage(long, value_name = "PLATFORM")]
         platform: Vec<String>,
 
-        /// Keep the output readable.
-        #[usage(long = "no-minify")]
+        /// Shorten the program's code, for a smaller file.
+        ///
+        /// Errors then show less: all of the code is on a few long lines.
+        #[usage(long, overrides = "--no-minify")]
+        minify: bool,
+
+        /// The default. The last of this and `--minify` counts.
+        #[usage(long = "no-minify", hide, overrides = "--minify")]
         no_minify: bool,
 
         /// Languages to keep in Node, such as `en,de`. Defaults to all.
@@ -1269,7 +1275,7 @@ pub enum Command {
 
         /// Remove `console` calls or `debugger` statements, repeatable.
         ///
-        /// Arguments aren't evaluated either. Can't be used with `--no-minify`.
+        /// Arguments aren't evaluated either.
         #[usage(long, value_name = "NAME", value_enum)]
         drop: Vec<DropArg>,
 
@@ -1285,10 +1291,14 @@ pub enum Command {
         // six flags readable while the bundler knobs stay discoverable. The
         // heading is spelled per field rather than hoisted to a constant because
         // `help_heading` takes a literal — it travels in the portable spec.
-        /// Shorten names, for a smaller file.
+        /// Shorten names too, for an even smaller file. Implies `--minify`.
         ///
         /// Breaks code that reads the name of a function, class, or parameter.
-        #[usage(long = "no-keep-names", help_heading = "Advanced options")]
+        #[usage(
+            long = "no-keep-names",
+            conflicts = "--no-minify",
+            help_heading = "Advanced options"
+        )]
         no_keep_names: bool,
 
         /// Keep code that nothing uses.
@@ -1309,7 +1319,7 @@ pub enum Command {
         /// What importing a file type gives, repeatable: `.html=text`.
         ///
         /// Types: `file` (embeds the file and gives its path), `text`, `json`,
-        /// `base64`, `dataurl`, `binary`, `empty`.
+        /// `jsonc`, `json5`, `yaml`, `toml`, `base64`, `dataurl`, `binary`, `empty`.
         #[usage(long, value_name = "EXT=TYPE", help_heading = "Advanced options")]
         loader: Vec<String>,
 
@@ -1672,16 +1682,14 @@ pub enum SourcemapArg {
     None,
 }
 
-/// What `--drop` accepts. A closed set rather than a free string: the two are
-/// what the bundler's compress pass can remove, and an unrecognised name would
-/// otherwise be a build that silently drops nothing.
+/// What `--drop` accepts. A closed set rather than a free string: an unrecognised name
+/// would otherwise be a build that silently drops nothing.
 #[cfg(feature = "compile")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, usage_rs::ValueEnum)]
 pub enum DropArg {
     /// Every `console.*()` call.
     Console,
-    /// Every `debugger` statement. Minification already removes these, so this
-    /// pins the guarantee rather than changing what is emitted.
+    /// Every `debugger` statement. `--minify` removes these by itself.
     Debugger,
 }
 
@@ -3041,6 +3049,7 @@ fn dispatch_subcommand(rest: Vec<OsString>) -> Result<i32> {
             smol,
             target,
             platform,
+            minify,
             no_minify,
             icu,
             sourcemap,
@@ -3088,7 +3097,7 @@ fn dispatch_subcommand(rest: Vec<OsString>) -> Result<i32> {
             metafile: metafile.as_deref().map(PathBuf::from),
             bundle: crate::compile::BundleOptions {
                 module_mirror: Default::default(),
-                minify: !no_minify,
+                minify: !no_minify && (minify || no_keep_names),
                 keep_names: !no_keep_names,
                 // Off by default: a compiled artifact is something you SHIP, and a
                 // map is source. Inline was the old default and cost 81% of the
@@ -3099,7 +3108,7 @@ fn dispatch_subcommand(rest: Vec<OsString>) -> Result<i32> {
                 //
                 // The tradeoff, stated plainly because it is real: with no map an
                 // uncaught error in a compiled TypeScript program points into
-                // minified JS. `--sourcemap=linked` restores exact original-source
+                // bundled JS. `--sourcemap=linked` restores exact original-source
                 // traces (verified: a throwing fixture reports `throw.ts:2` with the
                 // TypeScript source line) at ~0 startup cost, so it is the setting to
                 // reach for when debugging a shipped binary matters.
@@ -3122,6 +3131,7 @@ fn dispatch_subcommand(rest: Vec<OsString>) -> Result<i32> {
                 allow_dynamic_import,
                 flags: Default::default(),
                 tsconfig: tsconfig.map(PathBuf::from),
+                project: Default::default(),
                 loaders: loader,
                 native_target: None,
                 drop_console: drop.contains(&DropArg::Console),
@@ -3131,6 +3141,7 @@ fn dispatch_subcommand(rest: Vec<OsString>) -> Result<i32> {
                 // target Node; the CLI layer does not know it yet.
                 target_node: None,
                 eager_startup: false,
+                absent_types: Default::default(),
             },
         })
         // A failed compile reports itself, in the same shape as the `warn` tier
@@ -3748,7 +3759,7 @@ fn runtime_v8_flags(runtime: &crate::project_config::RuntimeConfig) -> Result<Ve
 /// One whole Node option, as it would appear in argv: a flag, carrying no
 /// embedded whitespace (which would split it into two arguments once it reaches
 /// `NODE_OPTIONS`) and no NUL (which no `execve` can carry).
-fn is_node_option_token(value: &str) -> bool {
+pub(crate) fn is_node_option_token(value: &str) -> bool {
     value.starts_with('-') && !value.contains('\0') && !value.chars().any(char::is_whitespace)
 }
 
@@ -13252,6 +13263,28 @@ mod tests {
         assert!(
             matches!(cli.command, Some(Command::Run { ref script, .. }) if script.as_deref() == Some("dev"))
         );
+    }
+
+    #[cfg(feature = "compile")]
+    #[test]
+    fn the_last_of_the_two_minify_flags_counts() {
+        for (flags, wanted) in [
+            (&[][..], Some(false)),
+            (&["--minify"], Some(true)),
+            (&["--no-minify"], Some(false)),
+            (&["--no-minify", "--minify"], Some(true)),
+            (&["--minify", "--no-minify"], Some(false)),
+            (&["--no-minify", "--minify", "--no-keep-names"], Some(true)),
+            (&["--no-keep-names", "--no-minify"], None),
+        ] {
+            let args = [&["nub", "compile", "app.ts"], flags].concat();
+            let found = match parse(&args).map(|cli| cli.command) {
+                Ok(Some(Command::Compile { minify, .. })) => Some(minify),
+                Ok(_) => panic!("{flags:?} is a compile"),
+                Err(_) => None,
+            };
+            assert_eq!(found, wanted, "{flags:?}");
+        }
     }
 
     #[test]

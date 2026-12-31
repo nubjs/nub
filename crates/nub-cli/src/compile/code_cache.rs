@@ -2,7 +2,7 @@
 //! original source and owns cache validation; this only seeds its existing cache.
 
 use std::collections::HashMap;
-use std::io::{Seek, SeekFrom};
+use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -109,7 +109,7 @@ pub(super) fn attach(files: &mut Vec<AppFile<Vec<u8>>>, node: &Path) -> Result<b
     )?;
     // Keep the extracted pack compressed too: raw eager bytecode can be several
     // times larger than the source. Only the first cache seed decompresses it.
-    let pack = zstd::encode_all(&pack[..], 9).context("compressing the compile-cache pack")?;
+    let pack = compress_pack(&pack).context("compressing the compile-cache pack")?;
     let id = crate::cli::sha256_hex(&pack);
     let args = serde_json::to_string(&(PACK_NAME, id, index.version, index.arch, index.tag))?;
     let suffix = format!("\n;{INSTALLER}(...{args});\n");
@@ -117,6 +117,17 @@ pub(super) fn attach(files: &mut Vec<AppFile<Vec<u8>>>, node: &Path) -> Result<b
     files[bootstrap].plain_size = Some(files[bootstrap].bytes.len() as u64);
     files.push(AppFile::plain(PACK_NAME, pack));
     Ok(true)
+}
+
+/// One zstd frame, which is what the installer unpacks, made by several threads. Each takes a
+/// part of a fixed size, so the result does not depend on how many there are.
+fn compress_pack(pack: &[u8]) -> std::io::Result<Vec<u8>> {
+    let mut encoder = zstd::Encoder::new(Vec::new(), 9)?;
+    let threads = std::thread::available_parallelism().map_or(1, usize::from);
+    encoder.multithread(threads as u32)?;
+    encoder.set_parameter(zstd::zstd_safe::CParameter::JobSize(2 << 20))?;
+    encoder.write_all(pack)?;
+    encoder.finish()
 }
 
 fn is_esm(name: &str, packages: &HashMap<&str, bool>) -> bool {

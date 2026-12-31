@@ -21,7 +21,7 @@ use oxc_semantic::ScopeFlags;
 use oxc_span::{GetSpan, SourceType, Span};
 use rustc_hash::FxHashMap;
 
-use super::bundle::{loads_as_commonjs, static_specifier};
+use super::bundle::{is_module_extension, loads_as_commonjs, static_specifier};
 use super::own_links::Links;
 use super::own_path::{Known, Named, Names};
 use super::own_programs::programs;
@@ -89,6 +89,26 @@ const WRITES_TO: &[&str] = &[
     "renameSync",
 ];
 
+/// Calls that only read the file they are given. What else gets a script can run it: a pool of
+/// workers, or a class of the program's own.
+const READS: &[&str] = &[
+    "copy",
+    "copyFile",
+    "copyFileSync",
+    "cp",
+    "cpSync",
+    "createReadStream",
+    "lstat",
+    "lstatSync",
+    "open",
+    "openSync",
+    "readFile",
+    "readFileSync",
+    "sendFile",
+    "stat",
+    "statSync",
+];
+
 /// Calls that answer whether a file is there.
 const EXISTS: &[&str] = &["exists", "existsSync"];
 
@@ -116,9 +136,12 @@ pub fn uses(module: &Path, source: &str, links: &Links<'_>, as_written: bool) ->
     }
     let semantic = scope::names(&parsed.program);
     let commonjs = loads_as_commonjs(module, &parsed.program, links.tsconfig);
-    let bundled = match as_written {
-        true => Vec::new(),
-        false => programs(module, source, links.tsconfig).started,
+    let programs = programs(module, source, links.tsconfig, links.flags);
+    let started = programs.started.iter().map(|it| it.at.0);
+    // Nothing is put in place of a path in a script that runs as written.
+    let (bundled, files) = match as_written {
+        true => (BTreeSet::new(), started.chain(programs.files).collect()),
+        false => (started.collect(), programs.files.into_iter().collect()),
     };
     let mut scan = Scan {
         names: Names::read(
@@ -127,11 +150,13 @@ pub fn uses(module: &Path, source: &str, links: &Links<'_>, as_written: bool) ->
             semantic.scoping(),
             links.around(commonjs, !as_written),
         ),
-        bundled: bundled.into_iter().map(|it| it.at.0).collect(),
+        bundled,
+        files,
         folder: module.parent().filter(|_| as_written),
         databases: BTreeSet::new(),
         inside: false,
         runs: false,
+        reads: false,
         takes: Takes::Reads,
         spared: Vec::new(),
         there: Vec::new(),
@@ -163,6 +188,8 @@ struct Scan<'m, 's> {
     names: Names<'m, 's>,
     /// Where the path of a script starts that is bundled, which leaves no path to it.
     bundled: BTreeSet<usize>,
+    /// The same, of a script that starts from its own file.
+    files: BTreeSet<usize>,
     /// The module's folder, when it runs as written: the bundler didn't follow what it loads.
     folder: Option<&'m Path>,
     /// What the module calls the packages in [`SQLITE`].
@@ -170,6 +197,7 @@ struct Scan<'m, 's> {
     /// The walk is in a path that is already counted, or is the value of a variable.
     inside: bool,
     runs: bool,
+    reads: bool,
     takes: Takes,
     /// The errors that the program goes on after here: the `code` of each, once for every
     /// `try` and `.catch()` around.
@@ -200,11 +228,12 @@ impl<'a> Scan<'_, '_> {
     }
 
     fn count_as(&mut self, paths: &[Known], at: Span, how: Option<How>, exported: Option<&str>) {
-        let how = how.unwrap_or(match self.takes {
-            Takes::Nothing => return,
-            Takes::Writes => How::Written,
-            Takes::Reads => self.read(paths, NOT_THERE),
-        });
+        let how = match (how, self.takes) {
+            (Some(how), _) => how,
+            (None, Takes::Nothing) => return,
+            (None, Takes::Writes) => How::Written,
+            (None, Takes::Reads) => self.read(paths, NOT_THERE),
+        };
         for path in paths {
             let file = match self.runs {
                 true => with_ending(path),
@@ -216,13 +245,14 @@ impl<'a> Scan<'_, '_> {
             };
             let made = self.made.iter().find(|(made, _)| made == path);
             let at = made.map_or(at, |(_, at)| *at);
+            let is_script = named.pattern.is_none() && is_module_extension(&named.path);
             self.uses.push(Use {
                 named,
                 computed: path.path().is_none(),
                 how,
                 at: (at.start as usize, at.end as usize),
                 exported: exported.map(str::to_string),
-                runs: self.runs,
+                runs: self.runs || is_script && !self.reads,
             });
         }
     }
@@ -324,9 +354,6 @@ impl<'a> Scan<'_, '_> {
             return self.taking(Takes::Reads, |scan| scan.call(name, object, arguments));
         }
         for (at, argument) in arguments.iter().enumerate() {
-            if self.bundled.contains(&(argument.span().start as usize)) {
-                continue;
-            }
             let how = name.and_then(|name| match at {
                 0 if WRITES.contains(&name) => Some(How::Written),
                 1 if WRITES_TO.contains(&name) => Some(How::Written),
@@ -350,7 +377,10 @@ impl<'a> Scan<'_, '_> {
                 self.within(argument);
             } else {
                 self.runs = at == 0 && matches!(name, Some("fork" | "Worker"));
+                let reads = at == 0 && name.is_some_and(|name| READS.contains(&name));
+                let before = std::mem::replace(&mut self.reads, reads);
                 self.visit_argument(argument);
+                self.reads = before;
                 self.runs = false;
             }
         }
@@ -381,10 +411,16 @@ fn first_name<'e>(callee: &'e Expression<'_>) -> Option<&'e str> {
 impl<'a> Visit<'a> for Scan<'_, '_> {
     // From the outside in, so that a path is counted with all that is joined to it.
     fn visit_expression(&mut self, it: &Expression<'a>) {
+        if self.bundled.contains(&(it.span().start as usize)) {
+            return;
+        }
         let paths = self.paths(it);
         let inside = self.inside;
         if !paths.is_empty() && !inside {
+            let runs = self.runs;
+            self.runs |= self.files.contains(&(it.span().start as usize));
             self.count(&paths, it.span(), None);
+            self.runs = runs;
         }
         self.inside = !paths.is_empty();
         walk::walk_expression(self, it);
@@ -402,7 +438,20 @@ impl<'a> Visit<'a> for Scan<'_, '_> {
             _ => None,
         };
         self.sparing(handler, |scan| scan.visit_expression(&it.callee));
-        if matches!(&it.callee, Expression::Identifier(id) if id.name == "require")
+        let loads = match &it.callee {
+            Expression::Identifier(id) => id.name == "require",
+            // `require(at)` often follows, and a bundled module has no file beside it.
+            Expression::StaticMemberExpression(member) => {
+                let of_the_module = match &member.object {
+                    Expression::Identifier(id) => id.name == "require",
+                    Expression::MetaProperty(_) => true,
+                    _ => false,
+                };
+                self.folder.is_some() && of_the_module && member.property.name == "resolve"
+            }
+            _ => false,
+        };
+        if loads
             && let Some(module) = it.arguments.first().and_then(Argument::as_expression)
             && self.load(module)
         {

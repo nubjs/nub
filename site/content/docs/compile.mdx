@@ -102,14 +102,27 @@ error  no Node version could be inferred for this project.
   version must be intentional and reproducible.)
 ```
 
-## `--no-minify`
+## `--minify`
 
-Minification is on by default. Turn it off to keep the bundle readable for debugging.
+Shorten the program's code, for a smaller file:
 
 ```bash
-nub compile app.ts               # minified
-nub compile app.ts --no-minify   # readable bundle
+nub compile app.ts --minify
 ```
+
+By default, code keeps its lines and names, so an error shows the line that threw:
+
+```console
+file:///home/me/.cache/nub/compile-app/eb4cee8dcba26d55/main.mjs:8900
+	if (!order) throw new Error(`no such order: ${id}`);
+	                  ^
+
+Error: no such order: 2
+```
+
+Minified code is one long line, and Node prints all of it. `--no-minify` is the default, and the last of the two flags counts.
+
+Comments are left out either way, except licenses.
 
 ## `--no-keep-names`
 
@@ -120,18 +133,18 @@ class UserService {}
 console.log(UserService.name); // "UserService"
 
 const signup = (db, mailer) => {};
-console.log(signup.toString()); // "(db,mailer)=>{}"
+console.log(signup.toString()); // "(db, mailer) => {}"
 ```
 
-If nothing reads a name, shorten them for a smaller file:
+`--minify` keeps them too. If nothing reads a name, shorten them for an even smaller file:
 
 ```bash
-nub compile app.ts --no-keep-names
+nub compile app.ts --no-keep-names   # implies --minify
 ```
 
 ## `--sourcemap`
 
-A compiled binary runs bundled, minified code, so a stack trace points at a column in one long line. Compiled binaries carry no source map unless you ask for one — a map is source, and a binary is something you ship. Turn it on and the embedded Node consumes it, so traces name your original TypeScript:
+A compiled binary runs bundled code, so a stack trace names lines of the bundle. Compiled binaries carry no source map unless you ask for one — a map is source, and a binary is something you ship. Turn it on and the embedded Node consumes it, so traces name your original TypeScript:
 
 ```console
 $ ./app
@@ -386,15 +399,23 @@ import prompt from "./prompt.md";
 import prompt from "./prompt.md" with { type: "text" };
 ```
 
-A **dynamic** import carrying attributes is refused at build time, because it cannot be carried into the binary — the bundler follows it and then leaves the original specifier in place, so it would resolve against the extracted app directory when the binary runs. Move it to the static position above, or pass [`--allow-dynamic-import`](#--allow-dynamic-import) to keep it and resolve it from the directory the binary is started in:
+A **dynamic** import of a JSON file is bundled too, in the form that Node asks for:
+
+```ts
+const { default: data } = await import("./data.json", {
+  with: { type: "json" },
+});
+```
+
+One that carries any other attribute is refused at build time, because it cannot be carried into the binary — the bundler follows it and then leaves the original specifier in place, so it would resolve against the extracted app directory when the binary runs. Move it to the static position above, or pass [`--allow-dynamic-import`](#--allow-dynamic-import) to keep it and resolve it from the directory the binary is started in:
 
 ```console
 $ nub compile app.ts
 nub 0.8.3 · compiling app.ts → app
 error  1 import could not be resolved at build time:
-  app.ts:1:17
-    import("./data.json", { with: { type: "json" } })
-    resolves to "./data.json"
+  app.ts:1:22
+    import("./prompt.md", { with: { type: "text" } })
+    resolves to "./prompt.md"
 ```
 
 That means an attribute cannot override the extension. Where the two disagree the extension wins, so a generated module that asks for a whole directory of mixed files by attribute — `import file from "./dist/index.html" with { type: "file" }` alongside `.js` and `.css` — will not do what it says. Map the extension with [`--loader`](#--loader), or embed those files with [`--include`](#--include) and read them by path.
@@ -463,6 +484,27 @@ note: read-pkg-up looks for the program's package.json when it runs.
 
 `--include package.json` ships the whole file. So does your own code when it reads the file by a path from its folder.
 
+## Your `nub.jsonc`
+
+A compiled program has the settings of the project's [`nub.jsonc`](/docs/config), as it does under `nub app.ts`. The build takes `conditions`, `tsconfig`, `loader`, `nodeOptions`, `v8Flags`, and the JSX and decorator fields:
+
+```jsonc title="nub.jsonc"
+{
+  "conditions": ["custom"],
+  "loader": { ".rules": "yaml" },
+  "v8Flags": ["--expose-gc"]
+}
+```
+
+An option such as `--tsconfig` or `--loader` comes before the field. The global `nub.jsonc` doesn't count, so everyone builds the same program. The program itself never reads either file.
+
+Two things stay behind, and the build names them:
+
+- **`preload`** — import those modules at the top of your program instead.
+- **A Node option that names a file**, such as `--import` or `--env-file` — pass it with [`--node-options`](#--node-options).
+
+`envFile` has no effect either, because a compiled program reads no env file by itself.
+
 ## CommonJS dependencies keep `__dirname`
 
 The output is an ES module, but a CommonJS dependency bundled into it still has `__dirname` and `__filename`. Your own code gets the mirrored directory described above. A dependency does not: bundling dissolves its `node_modules` directory, so there is nothing to mirror, and both names resolve against the entry's directory instead.
@@ -501,11 +543,21 @@ const { Worker: Spawn } = globalThis;
 const Spawn = globalThis.Worker ?? NodeWorker; // every arm is a Worker
 ```
 
-A path from the module's own folder is followed for a `node:worker_threads` worker and for `fork`:
+A path from the module's own folder is followed for a `node:worker_threads` worker and for a child process that runs Node:
 
 ```ts
 new NodeWorker(join(import.meta.dirname, "worker.ts"));
 fork(join(import.meta.dirname, "jobs", "mail.ts"));
+spawn(process.execPath, [join(import.meta.dirname, "jobs", "report.ts")]);
+cluster.setupPrimary({ exec: join(import.meta.dirname, "server.ts") });
+```
+
+The script is bundled with what it imports. A JavaScript file runs as it is on disk when [`--include`](#--include) ships it with everything it imports, or when it calls `require.resolve("./file")` and imports no package.
+
+A script you give to something else, such as a pool of workers, ships as a file with the files it needs. For a package it imports, the build prints the [`--unbundled`](#--unbundled) flag to add:
+
+```ts
+new Piscina({ filename: join(import.meta.dirname, "resize.js") });
 ```
 
 A URL handed to a function that starts the worker is not bundled, and neither is a `data:` or `blob:` URL. Those workers still get the preamble, which the artifact loads ahead of their own entry, but their code runs as written. It is not transpiled, and a file it names has to exist at run time.
@@ -529,11 +581,10 @@ A path given as a plain string is a different case again: it neither bundles nor
 
 ```ts
 new Worker("./worker.js");                    // resolved against the cwd
-// a child process, not an import — never bundled
-fork(new URL("./child.js", import.meta.url));
+fork("./child.js");                           // the same
 ```
 
-`child_process.fork` and `spawn` are the same story for the same reason: they start a new process rather than importing a module, so the build has nothing to follow. Ship those scripts alongside the binary, or make the work a worker with an inline `new URL` and let it travel inside.
+Ship those scripts alongside the binary, or build the path from `import.meta.dirname` and let them travel inside.
 
 ## Native addons
 
@@ -756,8 +807,10 @@ The commands of an [oclif](https://oclif.io) program load this way. The build na
 $ nub compile bin/run.js
 nub 0.11.9 · compiling bin/run.js → run
 note: @oclif/core finds commands through package.json and loads them from files that aren't in the program.
-  To add them: --include=package.json --include=commands
+  To add them: --include=package.json --include=commands --unbundled=chalk
 ```
+
+The flags cover the files the commands import, the packages they import, and the plugins your `package.json` names. A long list of packages is printed by name, and each needs its own `--unbundled`.
 
 An installed package can also name one that isn't installed, such as a database driver it loads when you pick it. That import fails when the program gets to it, as it does with `node`. The build lists it:
 
@@ -844,8 +897,6 @@ Two categories exist: `console` removes every `console.*()` call, `debugger` eve
 
 A dropped call is not evaluated, so whatever you passed to it goes too — `console.log(buildReport())` takes `buildReport()` with it. Where a call's result is read, the call becomes `undefined`, which is what `console.log` returned anyway.
 
-Dropping rides the minifier, which is on by default. Asking for it alongside `--no-minify` is refused rather than quietly leaving every call in place.
-
 ### `--no-treeshake`
 
 Unreachable code is dropped by default. Turn tree-shaking off when a dependency claims to be side-effect-free and is not, so its module-level work survives:
@@ -883,7 +934,7 @@ Available loaders:
 ```
 file      embeds the file and yields an absolute path to it
 text      the file's contents, as a string
-json      the parsed value
+json      the parsed value; also jsonc, json5, yaml, and toml
 base64    the bytes, base64-encoded into the bundle
 dataurl   the bytes, as a data: URL
 binary    the bytes, as a Uint8Array
@@ -954,7 +1005,7 @@ With several platforms there is one report for each, such as `report-linux-x64.j
 
 The report is JSON in [esbuild's metafile schema](https://esbuild.github.io/api/#metafile), so it opens in the tools already written for that format — esbuild's own `analyzeMetafile`, esbuild-visualizer, bundle-buddy. It has two keys: `inputs`, every module the bundler read with its source length, module format and imports; and `outputs`, every file the bundler emitted with its size and how many bytes each input contributed to it.
 
-The per-input counts are measured before minification while an output's own `bytes` is the file after it, so with minification on the parts sum higher than the whole. Rank inputs against each other with them; do not expect them to account for the final size. They line up under `--no-minify`, unless the output carries an inline source map — that map counts toward the file and belongs to no input, and it is usually larger than the code it describes.
+The per-input counts are measured before minification while an output's own `bytes` is the file after it, so with `--minify` the parts sum higher than the whole. Rank inputs against each other with them; do not expect them to account for the final size. They line up without `--minify`, unless the output carries an inline source map — that map counts toward the file and belongs to no input, and it is usually larger than the code it describes.
 
 The report covers the bundled JavaScript and nothing else. It says nothing about the embedded Node runtime — usually the largest part of the binary, and what `--smol` leaves out — nor about files added with `--include`, nor about native addons carried unbundled.
 
@@ -1145,6 +1196,13 @@ spawn(process.execPath, ["-e", "console.log(process.version)"]);
 ```
 
 The script has to be a file on that machine, because bundling doesn't ship it. It runs on plain Node, without the features Nub adds to your program.
+
+The program's own file starts the program again:
+
+```js
+fork(import.meta.filename, ["child"]);
+spawn(process.execPath, [import.meta.filename, "child"]);
+```
 
 Every worker that is not a traced entry gets one more flag at the front of its `execArgv`, an `--import` of the generated module that loads the preamble. Apart from that flag, an explicit `execArgv` for `node:worker_threads` keeps Node's replacement semantics, and an omitted one inherits the parent's flags. Compiled static workers use a generated wrapper that installs the private bootstrap independently. The global `Worker` API instead merges explicit flags after the inherited flags and keeps one bootstrap at the front.
 

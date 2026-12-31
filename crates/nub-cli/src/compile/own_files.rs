@@ -38,18 +38,19 @@ use oxc_semantic::SymbolId;
 use oxc_span::{GetSpan, SourceType};
 use rolldown::plugin::{
     HookTransformArgs, HookTransformOutput, HookTransformOutputMap, HookTransformReturn, HookUsage,
-    Plugin, SharedTransformPluginContext,
+    Plugin, PluginContextResolveOptions, SharedTransformPluginContext,
 };
-use rolldown_common::ModuleType;
+use rolldown_common::{ImportKind, ModuleType};
 use rolldown_utils::url::clean_url;
 use string_wizard::{Hires, MagicString, SourceMapOptions};
 
 use super::absent::{installed, owning_package};
 use super::bundle::{canonicalize, line_col, slash_path, snippet, static_specifier};
 use super::closure::{is_bare, package_of};
+use super::handed_require::Handed;
 use super::known_imports::{Makers, OWN_REQUIRE, computes_a_name, hands_on_require};
 use super::own_path::{Around, Known, Names};
-use super::scope;
+use super::parsed::Parsed;
 use super::unbundlable::{Reason, builds_a_path, first_asset};
 
 /// Behind every plugin that turns such a call into something the bundler follows, so
@@ -243,7 +244,7 @@ impl Plugin for OwnFiles {
 
     async fn transform(
         &self,
-        _ctx: SharedTransformPluginContext,
+        ctx: SharedTransformPluginContext,
         args: &HookTransformArgs<'_>,
     ) -> HookTransformReturn {
         if !matches!(
@@ -254,7 +255,22 @@ impl Plugin for OwnFiles {
         }
         let package = owning_package(args.id);
         let module = Path::new(clean_url(args.id));
-        let mut answered = None;
+        let mut magic = MagicString::new(args.code);
+        if let Some(handed) = Handed::find(clean_url(args.id), args.code) {
+            let mut found = BTreeSet::new();
+            for name in &handed.asked {
+                let options = PluginContextResolveOptions {
+                    import_kind: ImportKind::Require,
+                    ..Default::default()
+                };
+                if let Ok(Ok(_)) = ctx.resolve(name, Some(args.id), Some(options)).await {
+                    found.insert(name.clone());
+                }
+            }
+            if handed.replaced || !found.is_empty() {
+                handed.write(&found, &mut magic)?;
+            }
+        }
         if may_apply(args.code)
             && let Some(root) = package
                 .as_ref()
@@ -278,39 +294,37 @@ impl Plugin for OwnFiles {
                     let package = package_of(&ask.specifier);
                     ask.answered = ask.guarded && ask.unused && looks.loads.contains(package);
                 }
-                answered = answer(args.id, args.code, &looks.asks);
+                answer(&looks.asks, &mut magic);
             }
             if let Ok(mut asks) = self.asks.lock() {
                 asks.insert(id(), looks.asks);
             }
         }
-        Ok(answered)
+        Ok(magic.has_changed().then(|| {
+            let map = magic.source_map(SourceMapOptions {
+                hires: Hires::Boundary,
+                include_content: true,
+                source: args.id.to_string().into(),
+            });
+            HookTransformOutput {
+                code: Some(magic.to_string()),
+                map: HookTransformOutputMap::from(map),
+                ..Default::default()
+            }
+        }))
     }
 }
 
-/// `source`, where a lookup that only asks whether a package is there finds one that the
-/// module goes on to load.
+/// Have a lookup that only asks whether a package is there find one that the module goes on
+/// to load.
 ///
 /// `try { require.resolve("picomatch"); … } catch {}` fails in the bundle, which has the
 /// package and no directory for it. Nothing uses the path, so any will do. One that the
 /// module doesn't load by its name may not be in the program, and stays unfound.
-fn answer(id: &str, source: &str, asks: &[Ask]) -> Option<HookTransformOutput> {
-    let mut magic = MagicString::new(source);
+fn answer(asks: &[Ask], magic: &mut MagicString<'_>) {
     for ask in asks.iter().filter(|ask| ask.answered) {
         magic.prepend_right(ask.argument, "\"node:module\"||");
     }
-    magic.has_changed().then(|| {
-        let map = magic.source_map(SourceMapOptions {
-            hires: Hires::Boundary,
-            include_content: true,
-            source: id.to_string().into(),
-        });
-        HookTransformOutput {
-            code: Some(magic.to_string()),
-            map: HookTransformOutputMap::from(map),
-            ..Default::default()
-        }
-    })
 }
 
 /// Whether `source`, a file of an installed package, asks for the path of another one.
@@ -325,6 +339,13 @@ pub fn asks_where(module: &Path, source: &str) -> bool {
                 .iter()
                 .any(|ask| package_of(&ask.specifier) != own)
         })
+}
+
+/// Whether `source` loads another module by a name that can be anything, with `require` or
+/// with `import()`.
+pub fn loads_any_name(package: &Path, module: &Path, source: &str) -> bool {
+    computes_a_name(source, &["require(", "import("])
+        && looks(package, module, source).is_some_and(|looks| looks.by_name || looks.imports)
 }
 
 /// Whether `source` holds `name` as a value, which it can hand to a `require` that takes
@@ -390,7 +411,7 @@ fn may_ask_where(code: &str) -> bool {
 }
 
 /// Whether a call or a function in `code` has `name` in its parentheses.
-fn is_among_the_given(code: &str, name: &str) -> bool {
+pub(super) fn is_among_the_given(code: &str, name: &str) -> bool {
     code.match_indices(name).any(|(at, _)| {
         code[..at].trim_end().ends_with(['(', ','])
             && code[at + name.len()..].trim_start().starts_with([',', ')'])
@@ -404,6 +425,8 @@ struct Looks {
     own_file: Option<String>,
     /// Something whose name can be anything.
     by_name: bool,
+    /// The same with `import()`.
+    imports: bool,
     /// A `package.json`, and not by a path from where the module is.
     manifest: bool,
     asks: Vec<Ask>,
@@ -431,22 +454,17 @@ pub struct Ask {
 }
 
 fn looks(package: &Path, module: &Path, source: &str) -> Option<Looks> {
-    let allocator = Allocator::default();
-    let source_type = SourceType::from_path(module).unwrap_or_else(|_| SourceType::mjs());
-    let parsed = Parser::new(&allocator, source, source_type).parse();
-    if parsed.panicked {
-        return None;
-    }
-    let semantic = scope::names(&parsed.program);
-    let mut makers = Makers::imported(&parsed.program, semantic.scoping(), module.to_str()?);
-    makers.visit_program(&parsed.program);
+    let parsed = Parsed::read(module, source)?;
+    let (program, scoping) = (parsed.program(), parsed.names());
+    let mut makers = Makers::imported(program, scoping, module.to_str()?, source);
+    makers.visit_program(program);
     let names = |calls| {
         let around = Around {
             commonjs: makers.commonjs,
             calls,
             ..Around::default()
         };
-        Names::read(&parsed.program, module, semantic.scoping(), around)
+        Names::read(program, module, scoping, around)
     };
     let mut calls = Calls {
         makers: &makers,
@@ -462,13 +480,13 @@ fn looks(package: &Path, module: &Path, source: &str) -> Option<Looks> {
         placed: 0,
         looks: Looks::default(),
     };
-    calls.visit_program(&parsed.program);
+    calls.visit_program(program);
     // The name can be a parameter: `const load = (name) => require(name)`, with
     // `load("./rules/" + rule)` elsewhere in the module.
     if calls.looks.by_name && calls.looks.own_file.is_none() {
         calls.names = names(true);
         calls.only_loads = true;
-        calls.visit_program(&parsed.program);
+        calls.visit_program(program);
     }
     Some(calls.looks)
 }
@@ -668,10 +686,13 @@ impl<'a> Visit<'a> for Calls<'_, '_, '_> {
         if self.only_loads {
             return walk::walk_expression(self, it);
         }
-        if let Expression::ImportExpression(import) = it
-            && let Some(name) = static_specifier(&import.source)
-        {
-            self.looks.loads.insert(package_of(&name).to_string());
+        if let Expression::ImportExpression(import) = it {
+            if let Some(name) = static_specifier(&import.source) {
+                self.looks.loads.insert(package_of(&name).to_string());
+            } else {
+                let mut known = self.names.of(&import.source).into_iter();
+                self.looks.imports |= !known.any(|it| it.is_placed() || it.is_relative());
+            }
         }
         let mut placed = false;
         if !matches!(it, Expression::Identifier(_)) {

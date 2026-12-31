@@ -28,6 +28,7 @@ use oxc_parser::Parser;
 use oxc_semantic::{NodeId, Semantic};
 use oxc_span::{GetSpan, SourceType, Span};
 
+use super::parsed::Parsed;
 use super::scope;
 
 /// The module half, with placeholders for the pieces that differ per chunk.
@@ -107,9 +108,8 @@ fn statically_cyclic(files: &[AppFile<Vec<u8>>], entry: &str) -> bool {
         else {
             continue;
         };
-        let allocator = Allocator::default();
-        let parsed = Parser::new(&allocator, code, SourceType::mjs()).parse();
-        for specifier in parsed.module_record.requested_modules.keys() {
+        let parsed = Parsed::of(code, SourceType::mjs());
+        for specifier in parsed.syntax().module_record.requested_modules.keys() {
             // Rolldown names every chunk beside the entry.
             let Some(sibling) = specifier.strip_prefix("./") else {
                 continue;
@@ -132,12 +132,12 @@ fn split(code: &str, script_name: &str, container: Container) -> Option<Split> {
     if code.contains(PREFIX) {
         return None;
     }
-    let allocator = Allocator::default();
-    let parsed = Parser::new(&allocator, code, SourceType::mjs()).parse();
-    if parsed.panicked {
+    let parsed = Parsed::of(code, SourceType::mjs());
+    if parsed.syntax().panicked {
         return None;
     }
-    let semantic = scope::names_and_nodes(&parsed.program);
+    let program = parsed.program();
+    let semantic = scope::names_and_nodes(program);
 
     let nodes = semantic.nodes();
     let scoping = semantic.scoping();
@@ -151,7 +151,7 @@ fn split(code: &str, script_name: &str, container: Container) -> Option<Split> {
     // The binding each import made, and the expression that reads it now.
     let mut bindings = Vec::new();
     let mut exported = Vec::new();
-    for statement in &parsed.program.body {
+    for statement in &program.body {
         match statement {
             Statement::ImportDeclaration(import) => {
                 if import.phase.is_some() {
@@ -218,7 +218,7 @@ fn split(code: &str, script_name: &str, container: Container) -> Option<Split> {
         }
     }
 
-    if let Some(hashbang) = &parsed.program.hashbang {
+    if let Some(hashbang) = &program.hashbang {
         edits.push((hashbang.span, String::new()));
     }
 
@@ -250,8 +250,7 @@ fn split(code: &str, script_name: &str, container: Container) -> Option<Split> {
     // `<!--` opens a comment in a script and is three operators in a module, so every one
     // must sit where neither reading applies.
     let operators = |span: Span| text(span).matches("<!--").count();
-    let mut inert: usize = parsed
-        .program
+    let mut inert: usize = program
         .comments
         .iter()
         .map(|comment| operators(comment.span))
@@ -291,7 +290,7 @@ fn split(code: &str, script_name: &str, container: Container) -> Option<Split> {
             _ => {}
         }
     }
-    if operators(parsed.program.span) != inert {
+    if operators(program.span) != inert {
         return None;
     }
 
@@ -325,7 +324,7 @@ fn split(code: &str, script_name: &str, container: Container) -> Option<Split> {
     let reparsed = Parser::new(&allocator, &script, SourceType::script()).parse();
     if reparsed.panicked
         || !reparsed.diagnostics.is_empty()
-        || expression_statements(&reparsed.program) != expression_statements(&parsed.program) + 1
+        || expression_statements(&reparsed.program) != expression_statements(program) + 1
     {
         return None;
     }
@@ -538,6 +537,17 @@ export const text = [greet("a"), same === greet, label].join();
             assert_eq!(first.len(), 1, "the first run stores one cache");
             assert_eq!(run(&split, cache.path()), expected);
             assert_eq!(cached(cache.path()), first, "a later run only reads it");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let folder = std::fs::read_dir(cache.path()).unwrap().next();
+                let folder = folder.unwrap().unwrap().path();
+                let set = |mode| std::fs::set_permissions(&folder, PermissionsExt::from_mode(mode));
+                set(0).unwrap();
+                let printed = run(&split, cache.path());
+                set(0o700).unwrap();
+                assert_eq!(printed, expected, "with a folder that can't be opened");
+            }
         }
     }
 

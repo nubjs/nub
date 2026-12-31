@@ -64,7 +64,7 @@ fn source_maps_safe(node_version: &NodeVersion) -> bool {
 /// argv, "not allowed in NODE_OPTIONS" via env). Inject it only at/above this
 /// floor; below it the (cosmetic) experimental warning is left unsuppressed — far
 /// better than refusing to start. Verified against real Node 18.19 / 20.11 / 22.13.
-const MIN_DISABLE_WARNING: NodeVersion = NodeVersion::new(20, 11, 0);
+pub const MIN_DISABLE_WARNING: NodeVersion = NodeVersion::new(20, 11, 0);
 
 /// Whether the target Node has Web Storage at all — DERIVED from the matrix: true
 /// iff the `webstorage` feature has ANY mitigation band covering this version

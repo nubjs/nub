@@ -28,6 +28,7 @@ use nub_core::compile::{
 };
 use nub_core::kept;
 use nub_core::node::discovery;
+use nub_core::node::flags;
 use nub_core::node::version::{NodeVersion, VersionPin};
 use nub_core::version_management::{self, NodeArch, NodeOs};
 use rayon::prelude::*;
@@ -36,14 +37,19 @@ use unicode_casefold::UnicodeCaseFold;
 use unicode_normalization::UnicodeNormalization;
 
 mod absent;
+mod absent_types;
 mod assets;
 pub mod bundle;
 mod closure;
 mod code_cache;
+mod deprecations;
+mod dropped;
 mod entry_script;
 mod external;
+mod handed_require;
 mod http_import;
 mod icu;
+mod import_calls;
 mod inject;
 mod inline;
 mod kept_node;
@@ -67,13 +73,18 @@ mod own_path;
 mod own_programs;
 mod own_shipment;
 mod own_uses;
+mod parsed;
 mod program_path;
+mod project;
 mod required_modules;
 mod scope;
 mod sea;
+mod shipped_requires;
+mod star_exports;
 mod unbundlable;
 mod uri_checks;
 mod version_info;
+mod wrapper_names;
 
 use libatomic::Libatomic;
 
@@ -154,7 +165,11 @@ pub fn run(mut opts: CompileOptions) -> Result<i32> {
     if !entry_path.is_file() {
         bail!("entry file not found: {}", opts.entry);
     }
-    let node_flags = node_flags(&opts)?;
+    let project = project::take(
+        &mut opts.bundle,
+        crate::project_config::project_runtime_config()?,
+    )?;
+    let node_flags = [project.node_flags, node_flags(&opts)?].concat();
 
     // Refused rather than ignored, matching `--icon` and `--metadata`: `--smol`
     // embeds no Node, so there is no ICU data to trim and the artifact would run on
@@ -213,16 +228,23 @@ pub fn run(mut opts: CompileOptions) -> Result<i32> {
     } else {
         eprintln!("{}", intro_line(&opts.entry, &outputs[0].0.path, color));
     }
+    if !project.left_out.is_empty() {
+        warn(
+            "nub.jsonc has settings that a compiled program doesn't take",
+            &(project.left_out.iter().map(String::as_str)).collect::<Vec<_>>(),
+        );
+    }
 
     // Resolve `--include`/`--exclude` BEFORE bundling: a typo'd include is a
     // sub-second failure, and paying for a full bundle first would hide that
     // behind the slowest step in the pipeline.
     let cwd = std::env::current_dir().context("resolving the current directory")?;
     let layout = assets::plan(entry_dir, &cwd, &opts.include, &opts.exclude)?;
-    opts.bundle.flags = assets::Flags {
+    opts.bundle.flags = std::sync::Arc::new(assets::Flags {
         included: layout.assets.iter().map(|it| it.source.clone()).collect(),
         excludes: assets::Excludes::parse(&cwd, &opts.exclude)?,
-    };
+        unbundled: opts.bundle.unbundled.clone(),
+    });
 
     // The exact target Node must be known BEFORE bundling: it decides which
     // polyfills the preamble carries, and a static import cannot be tree-shaken
@@ -427,6 +449,7 @@ fn build(
         mirror
     };
     opts.bundle.module_mirror = mirror(layout);
+    opts.bundle.absent_types = Default::default();
 
     let shape = if opts.smol { Shape::Smol } else { Shape::Embed };
     let (os, arch, musl) = dist_platform(&target);
@@ -480,11 +503,19 @@ fn build(
     };
     let beside;
     let layout = if bundled.starts_a_package {
-        beside = layout.starting_a_package();
+        beside = layout.starting_a_package()?;
         &beside
     } else {
         layout
     };
+    let mut node_flags = node_flags.to_vec();
+    if gate_version >= flags::MIN_DISABLE_WARNING {
+        // A range leaves open which Node a `--smol` program finds.
+        let is_known = !opts.smol || smol_requires_exact_target(pin);
+        let node = opts.bundle.target_node.filter(|_| is_known);
+        let shipped = layout.assets.iter().map(|it| it.source.as_path());
+        node_flags.extend(bundled.deprecations.flags(node, shipped));
+    }
     // Written as soon as the bundle exists, not at the end: everything after this
     // point can fail on the network or on the target's launcher, and a report of
     // what the bundler produced is exactly what someone diagnosing a size problem
@@ -572,6 +603,17 @@ fn build(
         let shim = external::shim(&app_files, &entry_name, &shim_plan)?;
         entry_name = shim.entry;
         app_files.extend(shim.files);
+    }
+    for file in &mut app_files {
+        if file.name == nub_core::compile::COMPILE_BOOTSTRAP_NAME {
+            file.bytes = bundle::configure_bootstrap_own_files(
+                &file.bytes,
+                &entry_name,
+                &bundled.entry,
+                &bundled.own_files,
+                |name| layout.bundle_path(name),
+            )?;
+        }
     }
     // Computed here rather than beside the manifest because the no-extract decision
     // below needs it: only the VERBATIM payload sets can carry a file Node parses
@@ -802,6 +844,25 @@ fn build(
         (exact, None, node, summary)
     };
 
+    // Before the packaged cache, which takes the modules that are left. It holds every
+    // function of a module, also those that no start calls, and Node reads all of it each
+    // time. For a large entry that takes longer than the cache of its first start saves.
+    if !inline_app
+        && opts.bundle.sourcemap == bundle::SourcemapMode::None
+        && entry_script::supported(opts.bundle.target_node)
+    {
+        let container = if use_sea {
+            entry_script::Container::SingleExecutable
+        } else {
+            entry_script::Container::Extracted
+        };
+        entry_script::apply(
+            &mut app_files,
+            &layout.bundle_path(&bundled.entry),
+            container,
+            entry_script::MIN_SOURCE_BYTES,
+        );
+    }
     let has_code_cache = if !opts.smol
         && !use_sea
         && !inline_app
@@ -823,25 +884,8 @@ fn build(
     } else {
         false
     };
-    // The packaged cache already spares a first start the compiling, which a cache that
-    // the first start writes can't.
-    if !has_code_cache
-        && !inline_app
-        && opts.bundle.sourcemap == bundle::SourcemapMode::None
-        && entry_script::supported(opts.bundle.target_node)
-    {
-        let container = if use_sea {
-            entry_script::Container::SingleExecutable
-        } else {
-            entry_script::Container::Extracted
-        };
-        entry_script::apply(
-            &mut app_files,
-            &layout.bundle_path(&bundled.entry),
-            container,
-            entry_script::MIN_SOURCE_BYTES,
-        );
-    }
+    // Compressing takes memory too.
+    parsed::Parsed::forget();
     // The directories no file creates. The key below leaves them out: each is named
     // in the text of the chunk that asked for it, so it cannot change alone.
     let app_dirs: Vec<String> = bundled
@@ -920,21 +964,8 @@ fn build(
                             .with_context(|| format!("brotli-compressing {}", file.name))?
                     }
                 } else {
-                    // The cache pack stays compressed after extraction. Another
-                    // high-level pass over it saves little and can dominate a build.
-                    let level = if has_code_cache && file.name == code_cache::PACK_NAME {
-                        1
-                    } else {
-                        APP_LEVEL
-                    };
-                    if file.bytes.len() > 2 * PART {
-                        compress_in_parts(&file.bytes, level)
-                    } else {
-                        compressor
-                            .set_compression_level(level)
-                            .and_then(|()| compressor.compress(&file.bytes))
-                    }
-                    .with_context(|| format!("zstd-compressing {}", file.name))?
+                    compress_file(compressor, &file, opts.smol)
+                        .with_context(|| format!("zstd-compressing {}", file.name))?
                 };
                 let file = nub_core::compile::AppFile {
                     name: file.name,
@@ -979,7 +1010,7 @@ fn build(
         app_dirs,
         minify: opts.bundle.minify,
         install_message: Some(install_message(opts)),
-        node_flags: node_flags.to_vec(),
+        node_flags,
         // Sealed only when Node can parse no module the bundler did not. Two
         // channels can hand runtime Node a file it never saw: the shim plan
         // (`--external` packages, surviving computed `import()`) and ANY
@@ -998,10 +1029,13 @@ fn build(
         // An inline payload runs the bootstrap as `-e` and has no preload to save.
         // A shim build keeps the preload: its generated entry and hook are the
         // first modules Node evaluates and read the record at module evaluation,
-        // before `import()` reaches the bundle whose preamble would publish it.
+        // before `import()` reaches the bundle whose preamble would publish it. So does
+        // one with packages that ship as files: an `import` loads those before the preamble,
+        // and only the bootstrap is in time to take away a `localStorage` that throws.
         standalone_preamble: !inline_app
             && !has_code_cache
             && !shim_plan.needed()
+            && bundled.native_files.is_empty()
             && bundled.bootstrap_optional
             && supports_standalone_preamble(opts.bundle.target_node),
     };
@@ -3415,7 +3449,7 @@ fn compressed_node(
         "Compressing Node ({:.0} MB) with zstd-19 …",
         bytes.len() as f64 / 1_000_000.0
     ));
-    let blob = compress_in_parts(bytes, 19).context("zstd-19 compressing Node")?;
+    let blob = compress_in_parts(bytes, 19, PART).context("zstd-19 compressing Node")?;
     let frames = frame_lengths(&blob).context("the compressed Node has no whole frames")?;
     // Through a temporary file that is on the disk before it gets the name, so that
     // neither a killed compile nor a power cut leaves a part of it to the next one.
@@ -3430,16 +3464,44 @@ fn compressed_node(
     Ok((blob, frames))
 }
 
+/// A file of the payload as the launcher reads it, one zstd frame or several.
+fn compress_file(
+    compressor: &mut zstd::bulk::Compressor<'_>,
+    file: &AppFile<Vec<u8>>,
+    smol: bool,
+) -> std::io::Result<Vec<u8>> {
+    let is_code = [".mjs", ".cjs", ".js", ".script"]
+        .iter()
+        .any(|end| file.name.ends_with(end));
+    let (level, part) = match file.name.as_str() {
+        // The cache pack stays compressed after extraction. Another high-level pass over it
+        // saves little and can dominate a build.
+        code_cache::PACK_NAME => (1, PART),
+        _ if is_code => (CODE_LEVEL, if smol { PART } else { CODE_PART }),
+        _ => (APP_LEVEL, PART),
+    };
+    if file.bytes.len() > 2 * part {
+        compress_in_parts(&file.bytes, level, part)
+    } else {
+        compressor
+            .set_compression_level(level)
+            .and_then(|()| compressor.compress(&file.bytes))
+    }
+}
+
 /// How much of Node, or of another large file, each zstd frame holds. The launcher unpacks
 /// one frame of Node per thread at a time and keeps what it holds in memory meanwhile.
 /// Smaller parts compress worse.
 const PART: usize = 8 << 20;
 
-/// `bytes` in parts of [`PART`], each a zstd frame of its own. The result does not depend on
+/// The same for JavaScript beside an embedded Node, where it adds 0.5% to the file at most.
+const CODE_PART: usize = 2 << 20;
+
+/// `bytes` in parts of `part`, each a zstd frame of its own. The result does not depend on
 /// how many threads there are, so two machines still produce the same artifact.
-fn compress_in_parts(bytes: &[u8], level: i32) -> std::io::Result<Vec<u8>> {
+fn compress_in_parts(bytes: &[u8], level: i32, part: usize) -> std::io::Result<Vec<u8>> {
     let frames: Vec<Vec<u8>> = bytes
-        .par_chunks(PART)
+        .par_chunks(part)
         .map(|part| zstd::bulk::compress(part, level))
         .collect::<std::io::Result<_>>()?;
     Ok(frames.concat())
@@ -4538,6 +4600,9 @@ fn run_ok(program: impl AsRef<std::ffi::OsStr>, args: &[&std::ffi::OsStr]) -> bo
 /// to 14% larger.
 const APP_LEVEL: i32 = 18;
 
+/// The same for JavaScript, where the last level takes a third longer for less than 1%.
+const CODE_LEVEL: i32 = 17;
+
 /// Brotli, for an inline payload's chunks. Quality 11 makes an executable at most 1.5%
 /// smaller and takes 1.5 seconds for a chunk of 1 MB, where this takes 0.1.
 fn brotli_encode(bytes: &[u8]) -> Result<Vec<u8>> {
@@ -4604,9 +4669,25 @@ mod tests {
     #[test]
     fn a_file_compressed_in_parts_is_whole_again() {
         let file: Vec<u8> = (0..2 * PART as u32 + 1).map(|at| (at >> 9) as u8).collect();
-        let packed = compress_in_parts(&file, 1).unwrap();
+        let packed = compress_in_parts(&file, 1, PART).unwrap();
         assert_eq!(frame_lengths(&packed).unwrap().len(), 3);
         assert!(zstd::bulk::decompress(&packed, file.len()).unwrap() == file);
+    }
+
+    /// In one piece, a program of several megabytes keeps one thread at work after all the
+    /// others.
+    #[test]
+    fn a_large_program_is_compressed_in_parts_where_that_adds_little() {
+        for (name, smol, frames) in [
+            ("main.mjs", false, 3),
+            ("main.mjs", true, 1),
+            ("addon.node", false, 1),
+        ] {
+            let file = AppFile::plain(name, vec![b'a'; 2 * CODE_PART + 1]);
+            let packed = compress_file(&mut Default::default(), &file, smol).unwrap();
+            let found = frame_lengths(&packed).unwrap().len();
+            assert_eq!(found, frames, "{name} with smol {smol}");
+        }
     }
 
     #[test]
@@ -5493,6 +5574,47 @@ mod tests {
         );
     }
 
+    #[test]
+    fn an_option_comes_before_the_setting_of_the_same_meaning() {
+        let config = || crate::project_config::RuntimeConfig {
+            conditions: vec!["file".into()],
+            tsconfig: Some("file.json".into()),
+            loader: [(".md".to_string(), "yaml".to_string())].into(),
+            jsx: Some("react".into()),
+            node_options: vec!["--expose-gc".into(), "--import=./setup.mjs".into()],
+            preload: vec!["./setup.ts".into()],
+            ..Default::default()
+        };
+        let mut bundle = opts(None).bundle;
+        bundle.conditions = vec!["flag".into()];
+        bundle.tsconfig = Some("flag.json".into());
+        let taken = project::take(&mut bundle, config()).unwrap();
+        assert_eq!(bundle.conditions, ["flag", "file"]);
+        assert_eq!(bundle.tsconfig.as_deref(), Some(Path::new("flag.json")));
+        assert_eq!(bundle.project.loaders, [".md=yaml"]);
+        let told = &bundle.project.compiler_options;
+        assert_eq!(told.jsx.as_deref(), Some("react"));
+        assert_eq!(taken.node_flags, ["--expose-gc"]);
+        let names = ["`preload`", "`--import=./setup.mjs`"];
+        assert!(
+            (taken.left_out.iter().zip(names)).all(|(line, name)| line.starts_with(name))
+                && taken.left_out.len() == names.len(),
+            "{:?}",
+            taken.left_out
+        );
+
+        // `nub <file>` is plain Node then.
+        let mut bundle = opts(None).bundle;
+        let node_compat = true;
+        let config = crate::project_config::RuntimeConfig {
+            node_compat,
+            ..config()
+        };
+        let taken = project::take(&mut bundle, config).unwrap();
+        assert!(bundle.conditions.is_empty() && bundle.project.loaders.is_empty());
+        assert!(taken.node_flags.is_empty() && taken.left_out.is_empty());
+    }
+
     fn opts(install_message: Option<&str>) -> CompileOptions {
         CompileOptions {
             entry: "main.ts".into(),
@@ -5528,6 +5650,7 @@ mod tests {
                 allow_dynamic_import: Vec::new(),
                 flags: Default::default(),
                 tsconfig: None,
+                project: Default::default(),
                 loaders: Vec::new(),
                 native_target: None,
                 drop_console: false,
@@ -5535,6 +5658,7 @@ mod tests {
                 metafile: false,
                 target_node: None,
                 eager_startup: false,
+                absent_types: Default::default(),
             },
         }
     }
@@ -6683,7 +6807,9 @@ mod tests {
             shipped_sources: Vec::new(),
             module_dirs: Default::default(),
             worker_roots: Vec::new(),
+            own_files: Default::default(),
             uses_worker: false,
+            deprecations: Default::default(),
             opens_its_own_path: false,
             metafile: None,
         };
@@ -6767,7 +6893,9 @@ mod tests {
             shipped_sources: Vec::new(),
             module_dirs: Default::default(),
             worker_roots: Vec::new(),
+            own_files: Default::default(),
             uses_worker: false,
+            deprecations: Default::default(),
             opens_its_own_path: false,
             metafile: None,
         };
@@ -6828,7 +6956,9 @@ mod tests {
             shipped_sources: Vec::new(),
             module_dirs: Default::default(),
             worker_roots: Vec::new(),
+            own_files: Default::default(),
             uses_worker: false,
+            deprecations: Default::default(),
             opens_its_own_path: false,
             metafile: None,
         };
@@ -6906,7 +7036,9 @@ mod tests {
             shipped_sources: Vec::new(),
             module_dirs: Default::default(),
             worker_roots: Vec::new(),
+            own_files: Default::default(),
             uses_worker: false,
+            deprecations: Default::default(),
             opens_its_own_path: false,
             metafile: None,
         };
@@ -6955,11 +7087,13 @@ mod tests {
             external_imports: Vec::new(),
             shipped_sources: Vec::new(),
             module_dirs: Default::default(),
+            own_files: Default::default(),
             worker_roots: vec![bundle::WorkerRoot {
                 entry: "worker-a.mjs".into(),
                 chunk: "worker-a-code.mjs".into(),
             }],
             uses_worker: false,
+            deprecations: Default::default(),
             opens_its_own_path: false,
             metafile: None,
         };
@@ -7013,7 +7147,9 @@ mod tests {
                 shipped_sources: Vec::new(),
                 module_dirs: Default::default(),
                 worker_roots: Vec::new(),
+                own_files: Default::default(),
                 uses_worker: false,
+                deprecations: Default::default(),
                 opens_its_own_path: false,
                 metafile: None,
             },

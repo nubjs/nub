@@ -411,6 +411,10 @@ pub fn classify(
         );
     }
 
+    // Only what follows needs the graph, and it takes time for a program of many chunks.
+    if mode == Mode::Sea {
+        return Ok(Ok(chunk_names));
+    }
     // The chunk graph, read the way the loader will read it: a chunk depends on
     // another when it names it in a relative specifier. Textual on both sides on
     // purpose — the loader has no bundler metadata, so a graph derived from anything
@@ -426,7 +430,7 @@ pub fn classify(
             .collect();
         edges.insert(file.name.as_str(), deps);
     }
-    if mode == Mode::Inline && has_cycle(&edges) {
+    if has_cycle(&edges) {
         return Ok(Err(Decline::CyclicChunks));
     }
     Ok(Ok(chunk_names))
@@ -833,7 +837,7 @@ mod tests {
         let script = String::from_utf8(script.bytes).unwrap();
         // Windows takes a quote inside an argument as `\"`.
         let length = script.len() + script.matches('"').count();
-        assert!(length < 24_000, "{length} characters");
+        assert!(length < 25_000, "{length} characters");
         assert!(script.contains("installCompiledSelfStart("), "{script}");
     }
 
@@ -905,6 +909,12 @@ mod tests {
         assert!(
             loader.contains(&format!("const ROOT = {VIRTUAL_ROOT:?};")),
             "the loader publishes the same root this bakes into every chunk"
+        );
+        let bootstrap = bundle::compile_runtime_file("compile-bootstrap.cjs")
+            .expect("the bootstrap ships in the runtime directory");
+        assert!(
+            String::from_utf8_lossy(&bootstrap).contains(&format!("{VIRTUAL_ROOT:?}")),
+            "the bootstrap knows the program's own files by the same root"
         );
     }
 

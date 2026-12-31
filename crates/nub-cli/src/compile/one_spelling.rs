@@ -75,7 +75,7 @@ impl Plugin for OneSpelling {
         let Some(real) = self.respell(Path::new(resolved.id.as_str())) else {
             return Ok(None);
         };
-        let mut output = answer_with(resolved);
+        let mut output = answer_with(ctx, resolved);
         output.id = real.to_string_lossy().into();
         // `sideEffects` patterns are matched against the module's path from its manifest.
         output.package_json_path = output.package_json_path.map(|manifest| {

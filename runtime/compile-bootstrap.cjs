@@ -40,6 +40,11 @@ importsHttp = true;
 // wrappers, which import the program's preamble and so are left alone.
 const workerScope = undefined;
 const tracedWorkers = [];
+// Filled in by `nub compile`, as payload names: the file a start of the program runs, and
+// for each name that a module can have for its own file, the file that starts it
+// (`findOwnStarts`).
+const programFile = "";
+const ownFiles = {};
 const descriptor = Object.getOwnPropertyDescriptor(process, key);
 const existing = descriptor?.value;
 let validExisting = false;
@@ -91,6 +96,9 @@ if (!validExisting) {
     !process.execArgv.some((flag) => flag.startsWith("--import")) &&
     !process.env.NODE_OPTIONS?.includes("--import");
   if (hidesFetchNames) hideFetchNames();
+  // On Node 22.4 to 24, Nub's own flag makes even `typeof localStorage` throw. The preamble
+  // takes the getter away too, but a package that ships as files loads before it.
+  if (process.env.__NUB_NEUTRALIZE_LOCALSTORAGE) delete globalThis.localStorage;
   const record = Object.freeze({
     createRequire: module_.createRequire,
     getBuiltin,
@@ -114,8 +122,17 @@ if (!validExisting) {
 
   // A Node that was started from memory has a path that nothing can start.
   if (process.execPath.startsWith("/memfd:")) process.execPath = `/proc/${process.pid}/exe`;
+  const ownStarts = () => {
+    if (requireArg !== undefined) {
+      const program = getBuiltin("node:path").join(__dirname, programFile);
+      return findOwnStarts(__dirname, program, programFile, ownFiles, getBuiltin);
+    }
+    const root = getBuiltin("node:url").fileURLToPath("file:///N:/$nub/");
+    return findOwnStarts(root, process.argv[1], programFile, ownFiles, getBuiltin);
+  };
   if (needsChildProcess) {
-    installCompiledChildren(process.execPath, startRealNode(process.execPath), getBuiltin);
+    const { execPath } = process;
+    installCompiledChildren(execPath, startRealNode(execPath), ownStarts(), getBuiltin);
   }
   // Only where the bootstrap is a file: the module it names sits beside this one.
   // A single executable installs the same thing from its own loader, and the
@@ -124,6 +141,7 @@ if (!validExisting) {
     const path = getBuiltin("node:path");
     const url = getBuiltin("node:url");
     let traced;
+    const { startOf } = ownStarts();
     installCompiledWorkerScope(
       getBuiltin("node:worker_threads"),
       () => `--import=${url.pathToFileURL(path.join(__dirname, workerScope)).href}`,
@@ -133,7 +151,9 @@ if (!validExisting) {
           target instanceof URL
             ? target.protocol === "file:" && url.fileURLToPath(target)
             : typeof target === "string" && path.resolve(target);
-        return typeof file === "string" && traced.has(file);
+        if (typeof file !== "string") return { target, isTraced: false };
+        const own = startOf(target instanceof URL ? file : target);
+        return { target: own ?? target, isTraced: traced.has(own ?? file) };
       },
     );
   }
@@ -263,13 +283,18 @@ function hideFetchNames() {
 // way that does not line up with the list, the worker starts as it would have,
 // without the preamble. `eval: true` is left alone: Node runs no `--import`
 // before eval source.
-function installCompiledWorkerScope(threads, scopeArgFor, isTraced) {
+function installCompiledWorkerScope(threads, scopeArgFor, find) {
   const OriginalWorker = threads.Worker;
   let scopeArg;
   class Worker extends OriginalWorker {
-    constructor(target, options) {
+    constructor(asked, options) {
+      if (options?.eval === true) {
+        super(asked, options);
+        return;
+      }
+      const { target, isTraced } = find(asked);
       const given = options?.execArgv;
-      if (options?.eval === true || (given !== undefined && !Array.isArray(given))) {
+      if (given !== undefined && !Array.isArray(given)) {
         super(target, options);
         return;
       }
@@ -280,7 +305,7 @@ function installCompiledWorkerScope(threads, scopeArgFor, isTraced) {
       // also inherit the scope module from an untraced parent: the second copy
       // would read the first's lazy globals and evaluate them.
       let execArgv;
-      if (!isTraced(target)) execArgv = [scopeArg, ...rest];
+      if (!isTraced) execArgv = [scopeArg, ...rest];
       else if (rest.length < inherited.length) execArgv = rest;
       else {
         super(target, options);
@@ -364,15 +389,52 @@ function withoutRefusedExecArgv(execArgv, error) {
 // A single executable has no `realNode`: it is its own (compile-sea-loader.cjs).
 // `startNode(flags, line, options)` is where the containers differ. It answers what to
 // spawn, and with which options, for a Node that runs `line`: a script and its arguments.
-function installCompiledChildren(realNode, startNode, getBuiltin) {
+// `ownStarts` is from `findOwnStarts`.
+function installCompiledChildren(realNode, startNode, ownStarts, getBuiltin) {
   const childProcess = getBuiltin("node:child_process");
-  installCompiledFork(childProcess, realNode, startNode, getBuiltin);
-  installCompiledSelfStart(childProcess, realNode, startNode, getBuiltin);
+  installCompiledFork(childProcess, realNode, startNode, ownStarts, getBuiltin);
+  installCompiledSelfStart(childProcess, realNode, startNode, ownStarts, getBuiltin);
+}
+
+// A module of the program that names its own file, to start it again, names the chunk that
+// holds it, or the place its source would have. That is no file that starts the program, or
+// a script it carries, and may be no file at all. `startOf` answers with the one that does
+// and with undefined for any other file, also one in the same folder: to take a missing
+// file for the program would start it without end. Such a name is always absolute, and
+// anything else is a word for the program, also where its file has that name.
+//
+// `files` leads from such a name to the one to start, or to null in a chunk that several
+// scripts share, where it is the one that is running.
+function findOwnStarts(root, program, programFile, files, getBuiltin) {
+  const { isAbsolute, join, relative, resolve, sep } = getBuiltin("node:path");
+  const startOf = (given) => {
+    if (!isAbsolute(given)) return undefined;
+    const file = resolve(given);
+    if (file === program) return program;
+    let real = file;
+    if (file === process.argv[1]) {
+      try {
+        // Node gives a module its real path, and leaves this one as it was given.
+        real = getBuiltin("node:fs").realpathSync(file);
+      } catch {}
+    }
+    const name = relative(root, real).split(sep).join("/");
+    if (name === programFile) return program;
+    if (!Object.hasOwn(files, name)) return undefined;
+    if (files[name] !== null) return join(root, files[name]);
+    return file === process.argv[1] ? file : (startOf(process.argv[1]) ?? process.argv[1]);
+  };
+  return { program, startOf };
+}
+
+// Node joins the words for a shell as they are, so the caller may have quoted one.
+function withoutQuotes(word, options) {
+  return options?.shell ? word.replace(/^(["'])(.*)\1$/, "$2") : word;
 }
 
 // Node's `fork` spawns its flags, the module and the arguments as one list, so any list
 // goes through it.
-function installCompiledFork(childProcess, realNode, startNode, getBuiltin) {
+function installCompiledFork(childProcess, realNode, startNode, { startOf }, getBuiltin) {
   const originalFork = childProcess.fork;
   childProcess.fork = function fork(modulePath, ...rest) {
     // fork(modulePath, args?, options?): find the options slot without rejecting or
@@ -409,9 +471,10 @@ function installCompiledFork(childProcess, realNode, startNode, getBuiltin) {
     ) {
       return originalFork.call(this, modulePath, ...rest);
     }
+    const own = startOf(script);
     const [command, line, started] = startNode(
       withBootstrapFirst(flags),
-      [script, ...((optIdx === 1 && rest[0]) || [])],
+      [own ?? script, ...((optIdx === 1 && rest[0]) || [])],
       withCompiledIdentity(options, program),
     );
     return originalFork.call(this, line[0], line.slice(1), {
@@ -435,7 +498,7 @@ function startRealNode(realNode) {
     // Right before a child starts it, that child is still this Node. A shell isn't.
     const inMemory = realNode === `/proc/${process.pid}/exe` && !options?.shell;
     const node = inMemory ? "/proc/self/exe" : realNode;
-    if (requireArg !== undefined || line[0] !== process.argv[1]) {
+    if (requireArg !== undefined || line[0] !== shellWord(process.argv[1], options)) {
       return [node, [...flags, ...line], options];
     }
     const env = { ...(options.env ?? process.env), __NUB_COMPILED_EXEC_ARGV: JSON.stringify(flags) };
@@ -475,7 +538,8 @@ function withCompiledIdentity(options, compiledExecPath) {
 // Counting the starts instead would refuse a daemon that restarts itself, on a day nobody
 // can predict (nub-core's nesting.rs weighed the same). A command line in one string, as
 // `exec` takes it, is not read.
-function installCompiledSelfStart(childProcess, realNode, startNode, getBuiltin) {
+function installCompiledSelfStart(childProcess, realNode, startNode, ownStarts, getBuiltin) {
+  const { program, startOf } = ownStarts;
   const redirect = (call) => {
     let [command, args, given] = call;
     // The program's other name, as it was typed. From another folder it finds nothing, and it
@@ -490,10 +554,10 @@ function installCompiledSelfStart(childProcess, realNode, startNode, getBuiltin)
       // Node ends this line as the system does.
       args = ["-p", process.platform === "win32" ? 'process.version + "\\r"' : "process.version"];
     }
-    const script = readNodeArguments(args, getBuiltin, isNode, given?.cwd);
+    const script = readNodeArguments(args, getBuiltin, isNode, given, startOf);
     if (script === undefined) return call;
-    // A child of a single executable has the path of its own script there.
-    const own = script !== -1 && args[script] === (realNode === undefined ? command : process.argv[1]);
+    const file = script === -1 ? undefined : startOf(withoutQuotes(args[script], given));
+    const own = file === program;
     if (own && script === 0) return [shellWord(command, given), args.slice(1), ...call.slice(2)];
     let options = given !== null && typeof given === "object" ? given : undefined;
     let flags = script === -1 ? args : args.slice(0, script);
@@ -506,9 +570,11 @@ function installCompiledSelfStart(childProcess, realNode, startNode, getBuiltin)
       flags = [...inherited.map(word), ...flags];
       options = withCompiledIdentity(options, command);
     }
-    const [file, ...rest] = startNode(flags, script === -1 ? [] : args.slice(script), options);
+    const line = script === -1 ? [] : args.slice(script);
+    if (file !== undefined) line[0] = shellWord(file, options);
+    const [started, ...rest] = startNode(flags, line, options);
     // `execFile` may have its callback where the options would be.
-    return [shellWord(file, options), ...rest, ...call.slice(typeof given === "function" ? 2 : 3)];
+    return [shellWord(started, options), ...rest, ...call.slice(typeof given === "function" ? 2 : 3)];
   };
 
   const promisified = Symbol.for("nodejs.util.promisify.custom");
@@ -535,14 +601,15 @@ function shellWord(text, options) {
   return `'${text.replaceAll("'", "'\\''")}'`;
 }
 
-// The index of the script in a Node command line that starts in `cwd`, -1 for one without a
-// script, and undefined for arguments that may be the program's own, which `isNode` rules out.
-function readNodeArguments(args, getBuiltin, isNode, cwd) {
+// The index of the script in a Node command line, -1 for one without a script, and undefined
+// for arguments that may be the program's own, which `isNode` rules out.
+function readNodeArguments(args, getBuiltin, isNode, options, startOf) {
   // Node's options with a value, which may be the next argument. `nub compile` fills them in.
   const valueOptions = [];
 
   const isNodeScript = (given) => {
     const fs = getBuiltin("node:fs");
+    const cwd = options?.cwd;
     const from = cwd instanceof URL ? getBuiltin("node:url").fileURLToPath(cwd) : (cwd ?? "");
     const file = getBuiltin("node:path").resolve(from, given);
     // Node adds the ending itself.
@@ -591,6 +658,7 @@ function readNodeArguments(args, getBuiltin, isNode, cwd) {
   const file = args[index];
   if (typeof file !== "string") return undefined;
   if (isNode || file === process.argv[1] || /\.[cm]?[jt]s$/.test(file)) return index;
+  if (startOf?.(withoutQuotes(file, options)) !== undefined) return index;
   // A bare word is the program's own, also where a file has that name, unless a script that
   // runs as Node started this process through a shell (compile-sea-loader.cjs).
   const isPath = getBuiltin("node:path").isAbsolute(file) || /^\.\.?[\\/]/.test(file);
