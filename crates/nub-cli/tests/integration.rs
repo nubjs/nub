@@ -4760,6 +4760,38 @@ fn a_compiled_tool_from_node_modules_finds_what_it_ships() {
     }
 }
 
+/// The program is `bin/tool.js` of a package that ships as installed. The package has a
+/// `tool.mjs` too, which is what the bundle that starts the program is called.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compiled_tool_from_node_modules_can_be_included_too() {
+    let files = [
+        (
+            "node_modules/tool/package.json",
+            r#"{"name":"tool","version":"3.2.1"}"#,
+        ),
+        (
+            "node_modules/tool/bin/tool.js",
+            "const files = require('node:fs').readdirSync(`${__dirname}/..`).sort().join();\n\
+             import('../tool.mjs').then(({ name }) => console.log(name, require('../package.json').version, files));\n",
+        ),
+        (
+            "node_modules/tool/tool.mjs",
+            "export const name = 'tool';\n",
+        ),
+    ];
+    for shape in [&["--smol"][..], &[]] {
+        assert_compiled_in(
+            &unique_test_cache(),
+            &format!("an included tool {shape:?}"),
+            &files,
+            "node_modules/tool/bin/tool.js",
+            &[shape, &["--unbundled=tool", "--include=node_modules/tool"]].concat(),
+            "tool 3.2.1 bin,package.json,tool.mjs",
+        );
+    }
+}
+
 /// The program is in `bin`, and the command it loads in `commands` imports the package that
 /// loads it. The package has to be where both look, whether or not `--include` ships it too.
 #[cfg(feature = "compile")]
