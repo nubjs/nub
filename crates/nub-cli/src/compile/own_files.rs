@@ -456,7 +456,7 @@ pub struct Ask {
 fn looks(package: &Path, module: &Path, source: &str) -> Option<Looks> {
     let parsed = Parsed::read(module, source)?;
     let (program, scoping) = (parsed.program(), parsed.names());
-    let mut makers = Makers::imported(program, scoping, module.to_str()?);
+    let mut makers = Makers::imported(program, scoping, module.to_str()?, source);
     makers.visit_program(program);
     let names = |calls| {
         let around = Around {
