@@ -16,13 +16,20 @@
 //! with the names the bundler didn't find written as `Object`, and for the second the build
 //! says what to change. A name that is also used as a value is refused in both, since that is
 //! a mistake.
+//!
+//! A file can also pass the name on, as `export { Order } from "./orders.service"` does. It
+//! becomes `export { type Order }`, and the module still runs. Only a reader who takes the
+//! whole namespace of that file sees a difference, and wouldn't be told of a misspelled name.
+//! So the other module has to have a type of that name.
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use oxc_ast::ast::{ImportDeclarationSpecifier, Statement, TSTypeName};
+use oxc_ast::ast::{
+    ExportDefaultDeclarationKind, ImportDeclarationSpecifier, Statement, TSTypeName,
+};
 use oxc_ast_visit::Visit;
 use oxc_semantic::{Scoping, SymbolId};
 use oxc_span::{GetSpan, Span};
@@ -42,6 +49,8 @@ struct Absent {
     file: String,
     line: usize,
     name: String,
+    /// The module without it.
+    from: String,
 }
 
 /// What one run of the bundler found, for the next.
@@ -59,7 +68,11 @@ impl AbsentTypes {
                     .then(|| absent.find(parsed, source))
                     .flatten()
             });
-            new |= use_of.is_some() && known.insert(absent);
+            let is_type = use_of.is_some_and(|it| {
+                let from = &absent.from;
+                it.passed.is_empty() || has_type(from, &absent.name, &known, &mut BTreeSet::new())
+            });
+            new |= is_type && known.insert(absent);
         }
         new
     }
@@ -74,11 +87,8 @@ impl AbsentTypes {
         here.peek()?;
         let parsed = Parsed::read(file, source)?;
         let edits = here.filter_map(|it| it.find(&parsed, source));
-        let edits = edits.flat_map(|it| match it {
-            Use::Types(_, edits) => edits,
-            Use::PassedOn(edit) => vec![edit],
-        });
-        Some(apply_source_inserts(source, edits.collect()))
+        let edits = edits.flat_map(|it| it.edits).collect();
+        Some(apply_source_inserts(source, edits))
     }
 }
 
@@ -88,19 +98,88 @@ pub(super) fn hint(refused: &BuildDiagnostic) -> Option<String> {
     let use_of = absent.read(|parsed, source| absent.find(parsed, source))?;
     let advice =
         "is only used as a type here. Import it with `import type`, or through a namespace import.";
-    let Use::Types(name, _) = use_of else {
-        return None;
-    };
+    let name = use_of.passed.is_empty().then_some(use_of.name)?;
     Some(format!("`{name}` {advice}"))
 }
 
-/// What a file does with a name that isn't there.
-enum Use {
-    /// Its types name it, and nothing else does: the name, and what takes it out of them.
-    Types(String, Vec<SourceEdit>),
-    /// `export { Order } from "./orders.service"`: what makes it a type there. Who
-    /// asks this file for the name is told that it isn't there.
-    PassedOn(SourceEdit),
+/// Where a file has a name that isn't there, and no use of it is one of its value.
+#[derive(Default)]
+struct Use {
+    /// What the file calls it.
+    name: String,
+    /// What takes it out of the types, and makes it one where the file exports it.
+    edits: Vec<SourceEdit>,
+    /// What the file exports it as. Who asks for that is told that it isn't there.
+    passed: Vec<String>,
+}
+
+/// Whether `file` exports a type as `name`, or may do so.
+fn has_type(file: &str, name: &str, known: &BTreeSet<Absent>, seen: &mut BTreeSet<String>) -> bool {
+    if !seen.insert(file.to_string()) {
+        return false;
+    }
+    let source = std::fs::read_to_string(file).unwrap_or_default();
+    let Some(parsed) = Parsed::read(file, &source) else {
+        return false;
+    };
+    let program = parsed.program();
+    if !program.source_type.is_typescript() {
+        return false;
+    }
+    let is_type = |local: &str| {
+        let names = parsed.names();
+        let symbol = names.get_root_binding(local.into());
+        symbol.is_some_and(|it| {
+            let flags = names.symbol_flags(it);
+            flags.is_type() || flags.is_ambient() || flags.is_namespace_module()
+        })
+    };
+    let here = known.iter().filter(|it| it.file == file);
+    let passed = here.filter_map(|it| it.find(&parsed, &source));
+    if passed.flat_map(|it| it.passed).any(|it| it == name) {
+        return true;
+    }
+    program.body.iter().any(|it| match it {
+        Statement::ExportNamedDeclaration(it) => {
+            let declared = it.declaration.as_ref().and_then(|it| it.id());
+            let local = it.source.is_none();
+            declared.is_some_and(|it| it.name == name && is_type(&it.name))
+                || it.specifiers.iter().any(|one| {
+                    one.exported.name() == name
+                        && (it.export_kind.is_type()
+                            || one.export_kind.is_type()
+                            || local && is_type(&one.local.name()))
+                })
+        }
+        Statement::ExportDefaultDeclaration(it) if name == "default" => match &it.declaration {
+            ExportDefaultDeclarationKind::TSInterfaceDeclaration(_) => true,
+            ExportDefaultDeclarationKind::Identifier(it) => is_type(&it.name),
+            _ => false,
+        },
+        Statement::ExportAllDeclaration(it) if it.exported.is_none() && name != "default" => {
+            let next = resolved(file, &it.source.value);
+            next.is_none_or(|next| has_type(&next, name, known, seen))
+        }
+        _ => false,
+    })
+}
+
+/// The file that `file` means by `specifier`, where that takes no setting of the project.
+fn resolved(file: &str, specifier: &str) -> Option<String> {
+    let list = |all: &[&str]| all.iter().map(|it| it.to_string()).collect::<Vec<_>>();
+    let resolver = oxc_resolver::Resolver::new(oxc_resolver::ResolveOptions {
+        extensions: list(&[".ts", ".tsx", ".mts", ".cts", ".js"]),
+        extension_alias: vec![
+            (".js".into(), list(&[".ts", ".tsx", ".js"])),
+            (".mjs".into(), list(&[".mts", ".mjs"])),
+            (".cjs".into(), list(&[".cts", ".cjs"])),
+        ],
+        ..Default::default()
+    });
+    let found = resolver
+        .resolve(Path::new(file).parent()?, specifier)
+        .ok()?;
+    found.path().to_str().map(str::to_string)
 }
 
 impl Absent {
@@ -121,6 +200,7 @@ impl Absent {
             file: clean_url(&refused.id()?).to_string(),
             line: at.1,
             name: name.to_string(),
+            from: clean_url(&refused.exporter()?).to_string(),
         })
     }
 
@@ -152,35 +232,44 @@ impl Absent {
                     }
                     ImportDeclarationSpecifier::ImportNamespaceSpecifier(_) => None,
                 })?;
-                let mut edits = type_uses(parsed, names, source, local.symbol_id())?;
-                // With no name left TypeScript drops the statement, and the module still runs.
-                let from = &source[it.source.span.start as usize..it.source.span.end as usize];
-                let at = it.span.start as usize;
-                edits.push(SourceEdit::insert(at, format!("import {from};")));
-                Some(Use::Types(local.name.to_string(), edits))
+                let mut found = uses(parsed, names, source, local.symbol_id())?;
+                found.name = local.name.to_string();
+                found
+                    .edits
+                    .push(still_runs(source, it.span, it.source.span));
+                Some(found)
             }
-            Statement::ExportNamedDeclaration(it) if it.source.is_some() => {
+            Statement::ExportNamedDeclaration(it) if !it.export_kind.is_type() => {
+                let from = it.source.as_ref()?;
                 let mut passed = it.specifiers.iter();
                 let one = passed.find(|it| is_this(&it.local.name(), it.local.span()))?;
-                let at = one.span.start as usize;
-                Some(Use::PassedOn(SourceEdit::insert(at, "type ".into())))
+                Some(Use {
+                    name: self.name.clone(),
+                    edits: vec![as_type(one.span), still_runs(source, it.span, from.span)],
+                    passed: vec![one.exported.name().to_string()],
+                })
             }
             _ => None,
         })
     }
 }
 
+/// The module that `statement` is about, for the case that no name is left in it. TypeScript
+/// drops it then, and the module still runs.
+fn still_runs(source: &str, statement: Span, from: Span) -> SourceEdit {
+    let from = &source[from.start as usize..from.end as usize];
+    SourceEdit::insert(statement.start as usize, format!("import {from};"))
+}
+
+/// `export { Order }` with a type in it.
+fn as_type(specifier: Span) -> SourceEdit {
+    SourceEdit::insert(specifier.start as usize, "type ".into())
+}
+
 /// `Object` for each type that names `symbol`, when that is all it is used for.
-fn type_uses(
-    parsed: &Parsed,
-    names: &Scoping,
-    source: &str,
-    symbol: SymbolId,
-) -> Option<Vec<SourceEdit>> {
-    if names
-        .get_resolved_references(symbol)
-        .any(|it| it.is_value())
-    {
+fn uses(parsed: &Parsed, names: &Scoping, source: &str, symbol: SymbolId) -> Option<Use> {
+    let mut references = names.get_resolved_references(symbol);
+    if references.any(|it| it.is_value()) {
         return None;
     }
     let mut types = Types {
@@ -195,7 +284,10 @@ fn type_uses(
         edit
     });
     let edits: Vec<_> = edits.collect();
-    (!edits.is_empty()).then_some(edits)
+    (!edits.is_empty()).then(|| Use {
+        edits,
+        ..Use::default()
+    })
 }
 
 struct Types<'p> {
