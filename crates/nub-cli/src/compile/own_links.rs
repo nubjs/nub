@@ -18,7 +18,7 @@ use oxc_parser::Parser;
 use oxc_span::SourceType;
 use rayon::prelude::*;
 
-use super::assets::normalize;
+use super::assets::{Flags, normalize};
 use super::bundle::loads_as_commonjs;
 use super::own_path::{Around, Known, NITRO_META, Names};
 use super::scope;
@@ -34,17 +34,23 @@ pub struct Links<'m> {
     /// Each of the program's own modules, with its source.
     pub modules: &'m BTreeMap<PathBuf, String>,
     pub tsconfig: Option<&'m Path>,
+    pub flags: &'m Flags,
     exports: BTreeMap<PathBuf, Exports>,
     nitro: Option<&'m Path>,
 }
 
 impl<'m> Links<'m> {
-    pub fn read(modules: &'m BTreeMap<PathBuf, String>, tsconfig: Option<&'m Path>) -> Self {
+    pub fn read(
+        modules: &'m BTreeMap<PathBuf, String>,
+        tsconfig: Option<&'m Path>,
+        flags: &'m Flags,
+    ) -> Self {
         let sets = format!("{NITRO_META}={{url:import.meta.url");
         let nitro = modules.iter().find(|(_, source)| source.contains(&sets));
         let mut links = Self {
             modules,
             tsconfig,
+            flags,
             exports: BTreeMap::new(),
             nitro: nitro.map(|(module, _)| module.as_path()),
         };

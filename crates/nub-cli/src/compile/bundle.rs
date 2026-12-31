@@ -169,9 +169,8 @@ pub struct BundleOptions {
     /// importer's path is known for every site and is the thing an author
     /// controls.
     pub allow_dynamic_import: Vec<String>,
-    /// What `--include` and `--exclude` settled of the files the program names itself: see
-    /// [`own_folder`].
-    pub flags: assets::Flags,
+    /// What the flags settled of the files the program names itself: see [`own_folder`].
+    pub flags: Arc<assets::Flags>,
     /// Explicit tsconfig; `None` keeps Rolldown's auto-discovery.
     pub tsconfig: Option<PathBuf>,
     /// What `nub.jsonc` says and no option can.
@@ -569,6 +568,7 @@ fn known_imports_plugin(
         allow_dynamic: opts.allow_dynamic_import.clone(),
         working_dir: working_dir(),
         external: opts.external.clone(),
+        flags: Arc::clone(&opts.flags),
         root: canonicalize_for_bundler(entry_abs.parent().unwrap_or(Path::new("."))),
         runtime_dir: compile_runtime_dir()
             .ok()
@@ -736,6 +736,7 @@ fn bundle_once(
         files: Arc::clone(&files_plugin),
         prelude: Arc::clone(&prelude),
         project_root: cwd.clone(),
+        flags: Arc::clone(&opts.flags),
         workers: Mutex::new(BTreeMap::new()),
         modules: Mutex::new(BTreeMap::new()),
         worker_refusals: Mutex::new(Vec::new()),
@@ -4589,6 +4590,7 @@ struct NewUrlAssets {
     prelude: Arc<CompilePreamble>,
     /// Logical root used to name workers independently of checkout location.
     project_root: PathBuf,
+    flags: Arc<assets::Flags>,
     /// Filenames of the worker chunks this build emitted. Read back after the
     /// bundle to keep them out of entry detection — Rolldown marks an emitted
     /// chunk `is_entry`, so without this a worker would be mistaken for the
@@ -4720,7 +4722,7 @@ impl NewUrlAssets {
             return Programs::default();
         }
         let module = Path::new(clean_url(id));
-        let mut programs = programs(module, code, self.prelude.tsconfig.as_deref());
+        let mut programs = programs(module, code, self.prelude.tsconfig.as_deref(), &self.flags);
         programs
             .started
             .retain(|it| self.prelude.role(&it.file.to_string_lossy()) != Role::Entry);

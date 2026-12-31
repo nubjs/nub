@@ -118,7 +118,7 @@ pub fn uses(module: &Path, source: &str, links: &Links<'_>, as_written: bool) ->
     let commonjs = loads_as_commonjs(module, &parsed.program, links.tsconfig);
     let bundled = match as_written {
         true => Vec::new(),
-        false => programs(module, source, links.tsconfig).started,
+        false => programs(module, source, links.tsconfig, links.flags).started,
     };
     let mut scan = Scan {
         names: Names::read(
@@ -200,11 +200,12 @@ impl<'a> Scan<'_, '_> {
     }
 
     fn count_as(&mut self, paths: &[Known], at: Span, how: Option<How>, exported: Option<&str>) {
-        let how = how.unwrap_or(match self.takes {
-            Takes::Nothing => return,
-            Takes::Writes => How::Written,
-            Takes::Reads => self.read(paths, NOT_THERE),
-        });
+        let how = match (how, self.takes) {
+            (Some(how), _) => how,
+            (None, Takes::Nothing) => return,
+            (None, Takes::Writes) => How::Written,
+            (None, Takes::Reads) => self.read(paths, NOT_THERE),
+        };
         for path in paths {
             let file = match self.runs {
                 true => with_ending(path),
@@ -402,7 +403,20 @@ impl<'a> Visit<'a> for Scan<'_, '_> {
             _ => None,
         };
         self.sparing(handler, |scan| scan.visit_expression(&it.callee));
-        if matches!(&it.callee, Expression::Identifier(id) if id.name == "require")
+        let loads = match &it.callee {
+            Expression::Identifier(id) => id.name == "require",
+            // `require(at)` often follows, and a bundled module has no file beside it.
+            Expression::StaticMemberExpression(member) => {
+                let of_the_module = match &member.object {
+                    Expression::Identifier(id) => id.name == "require",
+                    Expression::MetaProperty(_) => true,
+                    _ => false,
+                };
+                self.folder.is_some() && of_the_module && member.property.name == "resolve"
+            }
+            _ => false,
+        };
+        if loads
             && let Some(module) = it.arguments.first().and_then(Argument::as_expression)
             && self.load(module)
         {

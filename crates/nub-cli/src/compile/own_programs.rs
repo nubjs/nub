@@ -6,10 +6,16 @@
 //! ```
 //!
 //! A script that is started is bundled with what it imports, as it is when
-//! `new Worker(new URL("./resize.ts", import.meta.url))` names it. One that imports nothing
-//! runs as written, and so does one that asks whether it is the program, which only its own
-//! file answers right. [`super::own_folder`] ships those with what they need.
+//! `new Worker(new URL("./resize.ts", import.meta.url))` names it. These run as written:
+//!
+//! - one that imports nothing;
+//! - one that asks whether it is the program, or where a file beside it is, which only its own
+//!   file answers right;
+//! - one that `--include` ships together with everything it imports.
+//!
+//! [`super::own_folder`] ships those with what they need.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use nub_phantom_core::module_syntax::ModuleSyntax;
@@ -17,9 +23,11 @@ use oxc_ast::ast::{Argument, CallExpression, Expression, NewExpression};
 use oxc_ast_visit::{Visit, walk};
 use oxc_span::GetSpan;
 
+use super::absent::package_of;
+use super::assets::Flags;
 use super::bundle::{has_computed_import, is_module_extension, loads_as_commonjs, splice_point};
 use super::own_path::{Around, Names};
-use super::own_shipment::{imports, is_compiled};
+use super::own_shipment::{imports, installed, is_compiled};
 use super::own_uses::with_ending;
 use super::parsed::Parsed;
 use super::program_path::names_the_program;
@@ -44,7 +52,7 @@ pub struct Programs {
 }
 
 /// The files that `module` starts and that have to be bundled.
-pub fn programs(module: &Path, source: &str, tsconfig: Option<&Path>) -> Programs {
+pub fn programs(module: &Path, source: &str, tsconfig: Option<&Path>, flags: &Flags) -> Programs {
     let (workers, forks) = (
         source.contains("worker_threads"),
         source.contains("child_process"),
@@ -67,6 +75,7 @@ pub fn programs(module: &Path, source: &str, tsconfig: Option<&Path>) -> Program
             },
         ),
         module,
+        flags,
         workers,
         forks,
         started: Vec::new(),
@@ -82,6 +91,7 @@ pub fn programs(module: &Path, source: &str, tsconfig: Option<&Path>) -> Program
 struct Scan<'m, 's> {
     names: Names<'m, 's>,
     module: &'m Path,
+    flags: &'m Flags,
     /// The module names the package that a `Worker` or a `fork` is from.
     workers: bool,
     forks: bool,
@@ -98,7 +108,7 @@ impl Scan<'_, '_> {
             return;
         };
         if let Some(file) = with_ending(known).path().filter(|file| file != self.module)
-            && needs_a_bundle(&file)
+            && needs_a_bundle(&file, self.flags)
         {
             let at = argument.span();
             let at = (at.start as usize, at.end as usize);
@@ -133,7 +143,7 @@ impl<'a> Visit<'a> for Scan<'_, '_> {
 ///
 /// Any other keeps what a bundle takes away: its own file to read or to start again, sloppy
 /// mode, an `import()` of a name it is handed.
-fn needs_a_bundle(file: &Path) -> bool {
+fn needs_a_bundle(file: &Path, flags: &Flags) -> bool {
     let Some(source) = is_module_extension(file)
         .then(|| std::fs::read_to_string(file).ok())
         .flatten()
@@ -145,9 +155,93 @@ fn needs_a_bundle(file: &Path) -> bool {
         return false;
     }
     let imports = imports(file, &source);
-    is_compiled(file)
+    let needs = is_compiled(file)
         || imports.iter().any(|it| !it.guarded)
-        || imports.iter().any(|it| it.is_there) && !has_computed_import(file, &source)
+        || imports.iter().any(|it| it.is_there) && !has_computed_import(file, &source);
+    needs && !runs_as_a_file(file, &source, flags)
+}
+
+/// Whether `file` starts from where it is, with all it imports beside it.
+///
+/// One that `--include` ships with that does. Of those that only the program names, one does
+/// that would fail in a bundle.
+fn runs_as_a_file(file: &Path, source: &str, flags: &Flags) -> bool {
+    let is_included = flags.include(file);
+    let fails = fails_in_a_bundle(file, source) || is_included && has_computed_import(file, source);
+    is_included && is_whole(file, fails, &|file| flags.include(file), flags)
+        || fails && is_whole(file, false, &|file| !flags.excludes.cover(file), flags)
+}
+
+/// Whether the files that a `require` can load all ship by `--include`, and one of them would
+/// fail in a bundle.
+pub fn run_as_files<'f>(files: impl Iterator<Item = &'f PathBuf>, flags: &Flags) -> bool {
+    let files: Vec<&PathBuf> = files.collect();
+    let fails = |file: &Path| {
+        let source = std::fs::read_to_string(file);
+        is_module_extension(file) && source.is_ok_and(|source| fails_in_a_bundle(file, &source))
+    };
+    files.iter().all(|file| flags.include(file))
+        && files.iter().any(|file| fails(file))
+        && files
+            .iter()
+            .all(|file| is_whole(file, true, &|file| flags.include(file), flags))
+}
+
+/// Whether `script` and everything it imports is there as a file, going by what `ships`.
+///
+/// In a bundle it would find a package that it can do without, and TypeScript that Node alone
+/// doesn't run. `fails` is whether it fails there anyway.
+fn is_whole(script: &Path, fails: bool, ships: &dyn Fn(&Path) -> bool, flags: &Flags) -> bool {
+    let mut seen = BTreeSet::new();
+    let mut queue = vec![script.to_path_buf()];
+    while let Some(file) = queue.pop() {
+        if !seen.insert(file.clone()) || !is_module_extension(&file) {
+            continue;
+        }
+        let Some(folder) = file.parent().filter(|_| fails || !is_compiled(&file)) else {
+            return false;
+        };
+        let source = std::fs::read_to_string(&file).unwrap_or_default();
+        let finds = |name: &str| package_of(name).is_some_and(|it| flags.ship_package(folder, it));
+        for import in imports(&file, &source) {
+            match import.file {
+                Some(file) if ships(&file) => queue.push(file),
+                None if finds(&import.name) => {}
+                _ if import.guarded && (fails || !import.is_there) => {}
+                _ => return false,
+            }
+        }
+        let mut asked = resolved(&source).filter_map(package_of);
+        if asked.any(|it| installed(folder, it).is_some() && !flags.ship_package(folder, it)) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The names in `source` that it asks the path of.
+fn resolved(source: &str) -> impl Iterator<Item = &str> {
+    let calls = ["require.resolve(", "import.meta.resolve("].into_iter();
+    let given = calls.flat_map(|call| source.split(call).skip(1));
+    given.filter_map(|given| {
+        let mut parts = given.trim_start().split(['"', '\'', '`']);
+        parts.next()?.is_empty().then(|| parts.next())?
+    })
+}
+
+/// Whether `source` does what no bundle can: ask where a file beside it is, or give a value to
+/// a name that nothing declares, which sloppy mode allows.
+fn fails_in_a_bundle(file: &Path, source: &str) -> bool {
+    resolved(source).any(|name| name.starts_with('.'))
+        || Parsed::read(file, source).is_some_and(|parsed| {
+            let names = parsed.names();
+            let mut unbound = names.root_unresolved_references().iter();
+            loads_as_commonjs(file, parsed.program(), None)
+                && unbound.any(|(name, uses)| {
+                    !["module", "exports", "require"].contains(&name.as_str())
+                        && uses.iter().any(|it| names.get_reference(*it).is_write())
+                })
+        })
 }
 
 #[cfg(test)]
@@ -220,7 +314,7 @@ mod tests {
             ("new Worker(join(__dirname, 'missing.js'))", None),
         ] {
             let source = format!("{from}{source}");
-            let found = programs(&module, &source, None).started;
+            let found = programs(&module, &source, None, &Flags::default()).started;
             let found: Vec<_> = found
                 .iter()
                 .map(|it| {
@@ -233,6 +327,129 @@ mod tests {
             assert_eq!(found, Vec::from_iter(expected), "{source}");
         }
         let alone = "class Worker {}; new Worker(join(__dirname, 'a.js'))";
-        assert!(programs(&module, alone, None).started.is_empty());
+        assert!(
+            programs(&module, alone, None, &Flags::default())
+                .started
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_script_runs_as_a_file_when_all_it_imports_ships() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = canonicalize_for_bundler(dir.path());
+        let package = |needs: &str| format!(r#"{{"dependencies":{{{needs}}}}}"#);
+        for (name, text) in [
+            ("package.json", "{}".to_string()),
+            ("b.js", "require('./c')".to_string()),
+            ("c.js", String::new()),
+            ("t.cts", String::new()),
+            ("plain.js", "require('./b')".to_string()),
+            ("typed.js", "require('./t.cts')".to_string()),
+            (
+                "typed-asks.cts",
+                "require('./b'); require.resolve('./c')".to_string(),
+            ),
+            (
+                "asks.js",
+                "require('./b'); require.resolve( './c' )".to_string(),
+            ),
+            (
+                "template.js",
+                "require('./b'); require.resolve(`./${name}`)".to_string(),
+            ),
+            (
+                "sloppy.js",
+                "require('./b'); for (i = 0; i < 2; i++);".to_string(),
+            ),
+            (
+                "exports.js",
+                "require('./b'); exports = module.exports = {}".to_string(),
+            ),
+            (
+                "url.mjs",
+                "import './b.js'; import.meta.resolve('./c.js')".to_string(),
+            ),
+            ("dep.js", "require('dep')".to_string()),
+            (
+                "dep-asks.js",
+                "require('dep'); require.resolve('./c')".to_string(),
+            ),
+            (
+                "asks-dep.js",
+                "require('./b'); require.resolve('dep')".to_string(),
+            ),
+            (
+                "may.js",
+                "require('./b'); try { require('dep') } catch {}".to_string(),
+            ),
+            (
+                "may-asks.js",
+                "require.resolve('./c'); try { require('dep') } catch {}".to_string(),
+            ),
+            (
+                "given.js",
+                "require('./b'); import(process.argv[2])".to_string(),
+            ),
+            ("node_modules/dep/package.json", package(r#""deep":"1""#)),
+            ("node_modules/deep/package.json", package("")),
+        ] {
+            let path = name
+                .split('/')
+                .fold(root.clone(), |path, part| path.join(part));
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let (dep, deep) = (
+            "node_modules/dep/package.json",
+            "node_modules/deep/package.json",
+        );
+        let both = ["b.js", "c.js", "t.cts"];
+        let runs = |script: &str, included: &[&str], unbundled: &[&str]| {
+            let flags = Flags {
+                included: included
+                    .iter()
+                    .map(|name| {
+                        name.split('/')
+                            .fold(root.clone(), |path, part| path.join(part))
+                    })
+                    .collect(),
+                unbundled: unbundled.iter().map(ToString::to_string).collect(),
+                ..Flags::default()
+            };
+            !needs_a_bundle(&root.join(script), &flags)
+        };
+        // Without a flag, with one for the script alone, and with one for all it needs.
+        for (script, expected) in [
+            ("plain.js", [false, false, true]),
+            ("typed.js", [false, false, false]),
+            ("typed-asks.cts", [false, false, true]),
+            ("asks.js", [true, true, true]),
+            ("template.js", [true, true, true]),
+            ("sloppy.js", [true, true, true]),
+            ("exports.js", [false, false, true]),
+            ("url.mjs", [true, true, true]),
+            ("dep.js", [false, false, false]),
+            ("dep-asks.js", [false, false, false]),
+            ("asks-dep.js", [false, false, false]),
+            // A bundle has the package.
+            ("may.js", [false, false, false]),
+            // It has to be a file, and does without the package.
+            ("may-asks.js", [false, false, true]),
+            ("given.js", [false, true, true]),
+        ] {
+            let all = [&[script], &both[..]].concat();
+            let found = [&[][..], &[script], &all].map(|included| runs(script, included, &[]));
+            assert_eq!(found, expected, "{script}");
+        }
+        for script in ["dep.js", "dep-asks.js", "asks-dep.js", "may.js"] {
+            let with = |more: &[&'static str]| [&[script], &both[..], more].concat();
+            assert!(runs(script, &with(&[dep, deep]), &[]), "{script}");
+            assert!(
+                !runs(script, &with(&[dep]), &[]),
+                "{script} without what `dep` needs"
+            );
+            assert!(runs(script, &with(&[]), &["dep"]), "{script}");
+        }
     }
 }

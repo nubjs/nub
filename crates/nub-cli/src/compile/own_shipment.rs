@@ -386,14 +386,17 @@ pub fn is_compiled(file: &Path) -> bool {
     matches!(extension, Some("ts" | "mts" | "cts" | "tsx" | "jsx"))
 }
 
+/// The package `name` as a file in `folder` finds it.
+pub fn installed(folder: &Path, name: &str) -> Option<PathBuf> {
+    let above = folder.ancestors();
+    let mut packages = above.map(|dir| dir.join("node_modules").join(name));
+    packages.find(|package| package.is_dir())
+}
+
 /// What the script `file` imports by a name that is in it.
 pub fn imports(file: &Path, source: &str) -> Vec<Import> {
     let Some(dir) = file.parent() else {
         return Vec::new();
-    };
-    let is_installed = |package: &str| {
-        dir.ancestors()
-            .any(|dir| dir.join("node_modules").join(package).is_dir())
     };
     let all = extract(&file.to_string_lossy(), source).into_iter();
     all.filter_map(|it| {
@@ -406,7 +409,7 @@ pub fn imports(file: &Path, source: &str) -> Vec<Import> {
                 (file.clone(), file.is_some())
             }
             SpecKind::Bare(_) if is_builtin(&it.spec) => return None,
-            SpecKind::Bare(package) => (None, is_installed(&package)),
+            SpecKind::Bare(package) => (None, installed(dir, &package).is_some()),
             SpecKind::ImportsHash => (None, true),
             SpecKind::NonPackage => return None,
         };

@@ -124,18 +124,48 @@ impl Layout {
     }
 }
 
-/// What `--include` and `--exclude` settled.
-#[derive(Default)]
+/// What `--include`, `--exclude` and `--unbundled` settled.
+#[derive(Debug, Default)]
 pub struct Flags {
     /// The files `--include` ships, each as [`resolve_parent`] has it.
     pub included: BTreeSet<PathBuf>,
     pub excludes: Excludes,
+    /// The packages `--unbundled` ships.
+    pub unbundled: Vec<String>,
 }
 
 impl Flags {
     /// Whether `path` ships because of a flag.
     pub fn include(&self, path: &Path) -> bool {
         !self.included.is_empty() && self.included.contains(&resolve_parent(path))
+    }
+
+    /// Whether a file in `folder` finds the package `name`, with all that it depends on,
+    /// because of a flag.
+    pub fn ship_package(&self, folder: &Path, name: &str) -> bool {
+        let mut seen = BTreeSet::new();
+        let mut queue = vec![(folder.to_path_buf(), name.to_string())];
+        while let Some((folder, name)) = queue.pop() {
+            // One of these ships with its dependencies, to where every file finds it.
+            if super::bundle::flagged(&self.unbundled, &name).is_some() {
+                continue;
+            }
+            let Some(package) = super::own_shipment::installed(&folder, &name) else {
+                return false;
+            };
+            let manifest = package.join("package.json");
+            if !self.include(&manifest) {
+                return false;
+            }
+            if seen.insert(package.clone()) {
+                let manifest = std::fs::read_to_string(manifest).unwrap_or_default();
+                let manifest: serde_json::Value =
+                    serde_json::from_str(&manifest).unwrap_or_default();
+                let needed = manifest["dependencies"].as_object().into_iter().flatten();
+                queue.extend(needed.map(|(name, _)| (package.clone(), name.clone())));
+            }
+        }
+        true
     }
 
     /// Whether a flag says what happens with `path`, or with something in it.
@@ -151,7 +181,7 @@ impl Flags {
 }
 
 /// The `--exclude` tokens of one build.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct Excludes(Vec<Matcher>);
 
 impl Excludes {
@@ -267,6 +297,7 @@ fn manifest(entry_dir: &Path) -> Vec<u8> {
 
 /// One `--include`/`--exclude` token, split into the literal directory it walks
 /// and the optional glob it filters with.
+#[derive(Debug)]
 struct Matcher {
     token: String,
     /// The deepest directory the pattern is rooted at, with its ANCESTORS in the
