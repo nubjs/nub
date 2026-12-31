@@ -211,6 +211,16 @@ For a `require`, a name that starts any other way says nothing about whose file 
 
 The question is asked of the modules that reached the output. A command-line tool that a package ships and the program never imports doesn't count.
 
+### A package that is asked for by path
+
+`require.resolve("font/files/a.woff")` and `import.meta.resolve` give a path. The bundle holds the package and no folder for it, so the lookup fails. What the build does depends on who asks:
+
+- A package that asks while it loads, outside a `try`, ships as files with everything it depends on.
+- When a module of the program asks, outside a `try`, the package it asks for ships.
+- `try { require.resolve("dep"); … }` only wants to know whether the package is there. When the same module loads that package by its name, the bundle has it, and the lookup succeeds.
+
+Every other lookup of an installed package finds nothing. That is right for a package that then falls back, and for one that never gets there, so the package stays in the bundle and the build names the place, with the `--unbundled` that ships it. [[crates/nub-cli/src/compile/own_files.rs#Ask]] is what is kept of a lookup.
+
 ### A tool compiled from `node_modules`
 
 `nub compile node_modules/tool/bin/cli.js` makes an executable of an installed tool. The tool is bundled like any program, and has to work as one: it reads the version from its own `package.json`, or asks whether it was the file that was started.

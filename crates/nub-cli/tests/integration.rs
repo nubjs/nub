@@ -3836,6 +3836,113 @@ fn a_compiled_tool_from_node_modules_finds_what_it_ships() {
     }
 }
 
+/// What comes back from `require.resolve("plugin")` is where a package is, so it has to be
+/// somewhere. `preset` asks at once, in a file that webpack made of several, and ships with
+/// what it asks for. `lazy` asks in a function nobody calls, and `optional` only whether
+/// `plugin-c` is there: both stay in the bundle. The program asks for the path of a file and
+/// of a manifest.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compiled_program_finds_a_package_by_the_path_it_asks_for() {
+    let files = [
+        (
+            "app.mjs",
+            "import { readFileSync } from 'node:fs';\nimport { createRequire } from 'node:module';\n\
+             import { dirname, join } from 'node:path';\nimport load from 'preset';\n\
+             import optional from 'optional';\nimport lazy from 'lazy';\n\
+             const font = readFileSync(new URL(import.meta.resolve('font/files/a.txt')), 'utf8');\n\
+             const require = createRequire(import.meta.url);\n\
+             const table = () => dirname(require.resolve('table/package.json'));\n\
+             let spare = 'there';\ntry { spare = typeof require.resolve('spare'); } catch { spare = 'gone'; }\n\
+             spare === 'string' || console.error('no spare');\n\
+             console.log(font, readFileSync(join(table(), 'rows.txt'), 'utf8'), load(), optional, typeof lazy);\n",
+        ),
+        (
+            "node_modules/font/package.json",
+            r#"{"name":"font","version":"1.0.0"}"#,
+        ),
+        ("node_modules/font/files/a.txt", "font"),
+        (
+            "node_modules/table/package.json",
+            r#"{"name":"table","version":"1.0.0"}"#,
+        ),
+        ("node_modules/table/rows.txt", "rows"),
+        (
+            "node_modules/preset/package.json",
+            r#"{"name":"preset","version":"1.0.0","dependencies":{"plugin-a":"*","plugin-b":"*"}}"#,
+        ),
+        (
+            "node_modules/preset/index.js",
+            "(() => {\n  const more = (name) => require.resolve(`plugin-${name}`);\n\
+             \x20 const modules = {\n    './src/plugins.js': (module) => {\n\
+             \x20     module.exports = [require.resolve('plugin-a'), more('b')];\n    },\n  };\n\
+             \x20 const plugins = {};\n  modules['./src/plugins.js'](plugins);\n\
+             \x20 module.exports = () => plugins.exports.map((plugin) => require(plugin)).join();\n})();\n",
+        ),
+        (
+            "node_modules/plugin-a/package.json",
+            r#"{"name":"plugin-a","version":"1.0.0"}"#,
+        ),
+        ("node_modules/plugin-a/index.js", "module.exports = 'a';\n"),
+        (
+            "node_modules/plugin-b/package.json",
+            r#"{"name":"plugin-b","version":"1.0.0"}"#,
+        ),
+        ("node_modules/plugin-b/index.js", "module.exports = 'b';\n"),
+        (
+            "node_modules/plugin-c/package.json",
+            r#"{"name":"plugin-c","version":"1.0.0"}"#,
+        ),
+        ("node_modules/plugin-c/index.js", "module.exports = 'c';\n"),
+        (
+            "node_modules/optional/package.json",
+            r#"{"name":"optional","version":"1.0.0"}"#,
+        ),
+        (
+            "node_modules/optional/index.js",
+            "let found = 'none';\ntry {\n  require.resolve('plugin-c');\n  found = require('plugin-c');\n} catch {}\n\
+             try { require.resolve('spare'); } catch {}\nmodule.exports = found;\n",
+        ),
+        (
+            "node_modules/spare/package.json",
+            r#"{"name":"spare","version":"1.0.0"}"#,
+        ),
+        ("node_modules/spare/index.js", ""),
+        (
+            "node_modules/lazy/package.json",
+            r#"{"name":"lazy","version":"1.0.0"}"#,
+        ),
+        (
+            "node_modules/lazy/index.js",
+            "module.exports = () => require.resolve('plugin-c');\n",
+        ),
+    ];
+    for flags in [&["--smol"][..], &[]] {
+        let said = assert_compiled_in(
+            &unique_test_cache(),
+            &format!("a path asked for {flags:?}"),
+            &files,
+            "app.mjs",
+            flags,
+            "font rows a,b c function",
+        );
+        for ships in ["font", "table", "preset"] {
+            assert!(said.contains(&format!("  {ships} — ")), "{said}");
+        }
+        for stays in ["lazy", "optional", "plugin-c", "spare"] {
+            assert!(!said.contains(&format!("  {stays} — ")), "{said}");
+        }
+        for unfound in [
+            "  app.mjs:11 require.resolve('spare') (--unbundled spare)",
+            "  lazy/index.js:1 require.resolve('plugin-c') (--unbundled lazy)",
+            "  optional/index.js:6 require.resolve('spare') (--unbundled optional)",
+        ] {
+            assert!(said.contains(unfound), "{unfound} in {said}");
+        }
+        assert_eq!(said.matches("--unbundled ").count(), 3, "{said}");
+    }
+}
+
 /// `langs` looks its files up by a name it builds, so the bundler can't follow it and the
 /// package has to ship as files. `views` builds a name that says nothing about whose file it
 /// is, and stays in the bundle. `umd` names its file, to a `require` it is handed, and

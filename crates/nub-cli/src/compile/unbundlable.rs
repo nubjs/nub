@@ -196,6 +196,11 @@ pub enum Reason {
     /// Loads a file of its own by a path the bundler can't follow. Found in the modules
     /// that shipped — see [`super::own_files`].
     OwnFile { code: String, file: String },
+    /// Asks for the path of another installed package, which it finds from its own files.
+    AsksWhere { code: String, asked: String },
+    /// The project's own code asks for its path: each module that does, with the specifier
+    /// it gives.
+    AskedFor(Vec<(String, String)>),
     /// An optional peer of this bundled package, which loads it by a name it is given.
     /// Found from the finished chunks — see `NativeAddons::picked_by_name`.
     PickedByName(String),
@@ -250,6 +255,13 @@ impl Reason {
             }
             Reason::OwnFile { code, file } => {
                 format!("`{code}` looks for `{file}` in its own package when it runs")
+            }
+            Reason::AsksWhere { code, asked } => {
+                format!("`{code}` asks where `{asked}` is when it runs")
+            }
+            Reason::AskedFor(asked) => {
+                let asked = asked.first().map_or("it", |(_, specifier)| specifier);
+                format!("the program asks where `{asked}` is when it runs")
             }
             Reason::PickedByName(package) => {
                 format!("`{package}` picks it by name when it runs")
