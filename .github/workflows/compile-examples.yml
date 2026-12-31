@@ -1,0 +1,54 @@
+name: Compile examples
+on:
+  push:
+    branches: [compile-examples]
+permissions:
+  contents: read
+jobs:
+  launcher:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd  # v5.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30  # stable
+      - run: cd crates/nub-launcher && cargo build --release --locked && cp target/release/nub-launcher /tmp/nub-launcher
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
+        with:
+          name: linux-launcher
+          path: /tmp/nub-launcher
+          if-no-files-found: error
+  examples:
+    needs: launcher
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd  # v5.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30  # stable
+      - uses: ./setup-node
+        with:
+          cache: 'true'
+          provision-node: 'false'
+          shim: 'false'
+      - name: Stage the runtime's packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          nub install --frozen-lockfile --node-linker hoisted
+          mkdir -p runtime/node_modules/@js-temporal runtime/node_modules/@oxc-project runtime/node_modules/@petamoriken
+          cp -R node_modules/@js-temporal/polyfill runtime/node_modules/@js-temporal/
+          cp -R node_modules/@oxc-project/runtime runtime/node_modules/@oxc-project/
+          cp -R node_modules/@petamoriken/float16 runtime/node_modules/@petamoriken/
+          cp -R node_modules/jsbi node_modules/urlpattern-polyfill runtime/node_modules/
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4
+        with:
+          name: linux-launcher
+          path: linux-launcher
+      - name: Build and run the examples
+        shell: bash
+        env:
+          LINUX_LAUNCHER: ${{ github.workspace }}/linux-launcher/nub-launcher
+        run: bash tests/compile-examples/run.sh
