@@ -48,6 +48,7 @@ use rolldown::{BundlerBuilder, BundlerOptions, InputItem};
 use rolldown_common::{IsExternal, ModuleType, Output, OutputFormat, Platform, ResolveOptions};
 use rolldown_error::{BuildDiagnostic, DiagnosticOptions, EventKind};
 
+use super::main_file::FromModule;
 use super::native_layout::IslandFile;
 
 /// How an ejected package reaches a specifier — and therefore which module format
@@ -283,7 +284,13 @@ pub fn bundle(plan: &Plan, shared: &[SharedPluginable], shape: &Shape) -> Result
     for esm in [false, true] {
         let entries: Vec<&Entry> = plan.entries.iter().filter(|e| e.esm == esm).collect();
         if !entries.is_empty() {
-            let built = build(&entries, &plan.verbatim, shared, esm, shape)?;
+            let from_module = FromModule::default();
+            let make = || build(&entries, &plan.verbatim, shared, esm, shape, &from_module);
+            let mut built = make();
+            while from_module.came_late() {
+                built = make();
+            }
+            let built = built?;
             bundled.files.extend(built.files);
             bundled.modules.extend(built.modules);
             bundled.imports.extend(built.imports);
@@ -305,6 +312,7 @@ fn build(
     shared: &[SharedPluginable],
     esm: bool,
     shape: &Shape,
+    from_module: &FromModule,
 ) -> Result<Bundled> {
     let verbatim = verbatim.clone();
     let synthetic: BTreeSet<String> = plan
@@ -390,7 +398,7 @@ fn build(
         ..Default::default()
     };
     shape.code.apply(&mut options);
-    let main_file = super::main_file::MainFile::new(None, shape.target_node);
+    let main_file = super::main_file::MainFile::new(None, shape.target_node, from_module);
     let places = super::module_place::ModulePlace {
         loads: Arc::clone(&main_file.loads),
     };

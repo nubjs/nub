@@ -76,6 +76,7 @@ use super::deprecations::Causes;
 use super::dropped::Dropped;
 use super::import_calls::ImportCalls;
 use super::loads::{Loads, untyped};
+use super::main_file::FromModule;
 use super::module_parent::ModuleParent;
 use super::module_place::ModulePlace;
 use super::names::{ReservedNames, generated_base};
@@ -527,9 +528,18 @@ fn bundle_inner(
     {
         moved.entry(package.dir).or_insert(reason);
     }
+    let from_module = FromModule::default();
     let build = |scope, why: Option<&anyhow::Error>| {
         let known = known_imports_plugin(entry_abs, opts, scope, why);
-        let built = bundle_once(entry_abs, opts, launch_root, &moved, run, &known);
+        let built = bundle_once(
+            entry_abs,
+            opts,
+            launch_root,
+            &moved,
+            run,
+            &known,
+            &from_module,
+        );
         (built, known)
     };
     // See `known_imports`: what it follows beyond the refused forms builds as written.
@@ -575,6 +585,7 @@ fn bundle_once(
     moved: &BTreeMap<PathBuf, Reason>,
     run: Run<'_>,
     known: &Arc<known_imports::KnownImports>,
+    from_module: &FromModule,
 ) -> Result<Bundled> {
     let cwd = entry_abs
         .parent()
@@ -707,7 +718,7 @@ fn bundle_once(
         &loader_plan,
         Arc::clone(&collected),
     ));
-    let main_file = main_file::MainFile::new(opts.tsconfig.clone(), opts.target_node);
+    let main_file = main_file::MainFile::new(opts.tsconfig.clone(), opts.target_node, from_module);
     let mut prelude = CompilePreamble::new(entry_abs, opts.target_node, opts.eager_startup)?;
     prelude.tsconfig = opts.tsconfig.clone();
     prelude.loads = Arc::clone(&main_file.loads);
@@ -938,8 +949,10 @@ fn bundle_once(
             &more,
             run.shipping_files(),
             known,
+            from_module,
         )
     };
+    let late = from_module.came_late();
     let placed = match early.and_then(|plugin| plugin.take()) {
         Some(native::Found::Move(more)) => return again(more),
         Some(native::Found::Placing(placing)) => Some(
@@ -951,6 +964,12 @@ fn bundle_once(
     };
     if found_types {
         return again(BTreeMap::new());
+    }
+    let same =
+        |run: Run<'_>| bundle_once(entry_abs, opts, launch_root, moved, run, known, from_module);
+    // A file was loaded by another rule than the rest of its package: see `FromModule`.
+    if late {
+        return same(run);
     }
     // A case-mismatched extension fails inside Rolldown with a diagnostic that
     // names neither loaders nor the flag that fixes it, and a plugin cannot
@@ -1232,7 +1251,7 @@ fn bundle_once(
             ships_files: true,
             own: Some(own),
         };
-        return bundle_once(entry_abs, opts, launch_root, moved, run, known);
+        return same(run);
     }
     let module_dirs = if mirror.ships_files {
         module_dirs
