@@ -198,6 +198,9 @@ impl<'a> Visit<'a> for Scan<'_, '_> {
     }
 }
 
+/// The options that take code. What comes after that is for the code to read, also a path.
+const CODE_OPTIONS: &[&str] = &["-e", "--eval", "-p", "-pe", "--print"];
+
 /// The script in the arguments of a Node, after its options. None when one that isn't written
 /// out can be an option too.
 fn script_of<'e, 'a>(line: &'e ArrayExpression<'a>) -> Option<&'e Expression<'a>> {
@@ -207,7 +210,8 @@ fn script_of<'e, 'a>(line: &'e ArrayExpression<'a>) -> Option<&'e Expression<'a>
         let Expression::StringLiteral(option) = word else {
             return Some(word);
         };
-        if !option.value.starts_with('-') || option.value == "--" {
+        let name = option.value.split('=').next().unwrap_or_default();
+        if !name.starts_with('-') || name == "--" || CODE_OPTIONS.contains(&name) {
             return None;
         }
         if VALUE_OPTIONS.contains(&option.value.as_str()) {
@@ -416,6 +420,14 @@ mod tests {
             ),
             (
                 "cp.spawn(process.execPath, ['--require', join(__dirname, 'a.js')])",
+                None,
+            ),
+            (
+                "cp.spawn(process.execPath, ['-e', code, join(__dirname, 'a.js')])",
+                None,
+            ),
+            (
+                "cp.spawn(process.execPath, ['--print=1', join(__dirname, 'a.js')])",
                 None,
             ),
             ("cp.spawn('git', [join(__dirname, 'a.js')])", None),
