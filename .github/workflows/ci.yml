@@ -861,10 +861,10 @@ jobs:
           cp target/release/libnub_native.dylib runtime/addons/nub-native.node
       - name: Build release nub (--features embed-runtime)
         run: cargo build -p nub-cli --release --features embed-runtime
-      # The libsui signing-determinism test is `cfg(target_vendor = "apple")`, and the
-      # per-OS launcher step in the test job reaches macOS only on push:main and
-      # nightly. This is the one macOS leg every pull request runs, so a
-      # filename-dependent signature regresses here rather than on the next main run.
+      # One libsui test asks `codesign` whether the signature it writes is valid, and the
+      # per-OS launcher step in the test job reaches macOS only on push:main and nightly.
+      # This is the one macOS leg every pull request runs, so a broken signature shows up
+      # here rather than on the next main run.
       - name: libsui units (macOS, pull requests)
         shell: bash
         run: |

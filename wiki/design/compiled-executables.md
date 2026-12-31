@@ -314,7 +314,7 @@ Between releases, `compile-native.yml` covers five of the eight on every push â€
 | win32-x64 | native on CI, including a renamed host binary, an ejected addon and an ejected data file |
 | win32-arm64 | native on a Windows-on-ARM runner |
 
-Two of these cannot be reached from a macOS development host, which is why they are on CI rather than in the local loop. A Windows-on-ARM launcher needs a toolchain that host does not have, and the Intel macOS artifact is signed by shelling out to `codesign`, which only exists on macOS.
+One of these cannot be reached from a macOS development host, which is why it is on CI rather than in the local loop: a Windows-on-ARM launcher needs a toolchain that host does not have.
 
 The arm64 Windows job asserts the architecture it landed on before it does anything else. A runner labelled for one architecture and provisioned as another would otherwise report a pass for a target that was never exercised, which is the failure this whole section exists to rule out.
 
