@@ -217,6 +217,19 @@ fn terminate_compiled_artifact_tree(child: &mut std::process::Child) {
     }
 }
 
+/// How long a compiled program may run before a test calls it hung.
+///
+/// Only a program that never ends should meet this. On a busy Windows runner, starts stood
+/// still for up to 4 seconds, before their output or after it, and a first start that
+/// unpacks Node took 11.
+#[cfg(feature = "compile")]
+const ENDS_WITHIN: std::time::Duration = std::time::Duration::from_secs(60);
+
+#[cfg(feature = "compile")]
+fn run_compiled_artifact_command(cmd: Command) -> std::process::Output {
+    run_compiled_artifact_command_with_timeout(cmd, ENDS_WITHIN)
+}
+
 #[cfg(feature = "compile")]
 fn run_compiled_artifact_command_with_timeout(
     mut cmd: Command,
@@ -238,10 +251,22 @@ fn run_compiled_artifact_command_with_timeout(
         .stderr(stderr_file)
         .spawn()
         .expect("spawn compiled artifact");
-    let deadline = std::time::Instant::now() + timeout;
+    // When it printed last tells a slow start from a program that doesn't end.
+    let started = std::time::Instant::now();
+    let deadline = started + timeout;
+    let written = || {
+        let files = [&stdout_path, &stderr_path].into_iter();
+        files
+            .map(|file| std::fs::metadata(file).map_or(0, |it| it.len()))
+            .sum::<u64>()
+    };
+    let (mut length, mut printed) = (0, None);
     let (status, timed_out) = loop {
         if let Some(status) = child.try_wait().expect("poll compiled artifact") {
             break (status, false);
+        }
+        if written() > length {
+            (length, printed) = (written(), Some(started.elapsed()));
         }
         if std::time::Instant::now() > deadline {
             terminate_compiled_artifact_tree(&mut child);
@@ -260,7 +285,8 @@ fn run_compiled_artifact_command_with_timeout(
     let _ = std::fs::remove_dir_all(capture);
     if timed_out {
         panic!(
-            "compiled artifact did not exit within {timeout:?}; stdout: {}; stderr: {}",
+            "compiled artifact did not exit within {timeout:?}, and printed last after \
+             {printed:?}; stdout: {}; stderr: {}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
@@ -269,10 +295,10 @@ fn run_compiled_artifact_command_with_timeout(
 }
 
 #[cfg(feature = "compile")]
-fn run_compiled_artifact_with_timeout(artifact: &Path, cwd: &Path) -> std::process::Output {
+fn run_compiled_artifact(artifact: &Path, cwd: &Path) -> std::process::Output {
     let mut cmd = scratch::command(artifact);
     cmd.current_dir(cwd);
-    run_compiled_artifact_command_with_timeout(cmd, std::time::Duration::from_secs(10))
+    run_compiled_artifact_command(cmd)
 }
 
 /// Covers the TEST HARNESS, not a compiled artifact: nothing here is compiled.
@@ -289,8 +315,7 @@ fn artifact_runner_drains_large_output_without_deadlock() {
         "-e",
         "process.stdout.write('o'.repeat(1_000_000)); process.stderr.write('e'.repeat(1_000_000));",
     ]);
-    let output =
-        run_compiled_artifact_command_with_timeout(command, std::time::Duration::from_secs(10));
+    let output = run_compiled_artifact_command(command);
     assert!(output.status.success());
     assert_eq!(output.stdout.len(), 1_000_000);
     assert_eq!(output.stderr.len(), 1_000_000);
@@ -455,8 +480,7 @@ fn a_program_that_runs_from_memory_loads_its_parts_with_and_without_module_hooks
         cmd.current_dir(&work)
             .env("XDG_CACHE_HOME", work.join(caches))
             .env("NODE_OPTIONS", options);
-        let output =
-            run_compiled_artifact_command_with_timeout(cmd, std::time::Duration::from_secs(20));
+        let output = run_compiled_artifact_command(cmd);
         assert!(
             !work.join(caches).join("nub/compile-app").exists(),
             "the program runs from memory: {said}"
@@ -530,8 +554,7 @@ fn an_external_package_resolves_where_the_artifact_runs() {
         let mut cmd = scratch::command(artifact);
         cmd.current_dir(cwd)
             .env("XDG_CACHE_HOME", work.join("artifact-cache"));
-        // Long enough for the embedding shape's first run, which unpacks its Node.
-        run_compiled_artifact_command_with_timeout(cmd, std::time::Duration::from_secs(60))
+        run_compiled_artifact_command(cmd)
     };
 
     for (shape, flags) in [("smol", &["--smol"][..]), ("embed", &[][..])] {
@@ -643,8 +666,7 @@ fn a_single_executable_starts_child_processes() {
     // As a shell starts what it finds on `PATH`. This name finds nothing here.
     #[cfg(unix)]
     std::os::unix::process::CommandExt::arg0(&mut command, "children");
-    let ran =
-        run_compiled_artifact_command_with_timeout(command, std::time::Duration::from_secs(20));
+    let ran = run_compiled_artifact_command(command);
     assert_eq!(
         String::from_utf8_lossy(&ran.stdout).trim(),
         "script=script(a b) function true, 42, script(last) undefined false:0 \
@@ -665,8 +687,7 @@ fn a_single_executable_starts_child_processes() {
             .env("MARK", "1")
             .env("__NUB_COMPILED_NODE", "1")
             .env("__NUB_COMPILED_EXEC_PATH", &artifact);
-        let ran =
-            run_compiled_artifact_command_with_timeout(command, std::time::Duration::from_secs(20));
+        let ran = run_compiled_artifact_command(command);
         assert_eq!(
             String::from_utf8_lossy(&ran.stdout).trim(),
             "program(build.js)",
@@ -981,8 +1002,7 @@ named.on("message", (message) => {
 
     let mut command = scratch::command(&artifact);
     command.current_dir(&work);
-    let ran =
-        run_compiled_artifact_command_with_timeout(command, std::time::Duration::from_secs(20));
+    let ran = run_compiled_artifact_command(command);
     let stdout = String::from_utf8_lossy(&ran.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&ran.stderr).into_owned();
     assert!(
@@ -1070,8 +1090,7 @@ worker.onerror = (event) => {
     command
         .current_dir(&work)
         .env("XDG_CACHE_HOME", work.join("artifact-cache"));
-    let ran =
-        run_compiled_artifact_command_with_timeout(command, std::time::Duration::from_secs(30));
+    let ran = run_compiled_artifact_command(command);
     let stdout = String::from_utf8_lossy(&ran.stdout);
     assert_eq!(
         stdout.trim(),
@@ -1272,7 +1291,7 @@ fn a_single_executable_reports_an_uncaught_error_where_it_was_thrown() {
         return;
     }
 
-    let ran = run_compiled_artifact_with_timeout(&artifact, &work);
+    let ran = run_compiled_artifact(&artifact, &work);
     let stdout = String::from_utf8_lossy(&ran.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&ran.stderr).into_owned();
     assert_eq!(
@@ -1372,7 +1391,7 @@ fn compile_resolves_commonjs_requires_of_esm() {
         immediate_artifact.is_file(),
         "immediate mixed cycle did not write its artifact"
     );
-    let immediate_run = run_compiled_artifact_with_timeout(&immediate_artifact, &work);
+    let immediate_run = run_compiled_artifact(&immediate_artifact, &work);
 
     std::fs::write(
         &deferred_entry,
@@ -1400,7 +1419,7 @@ fn compile_resolves_commonjs_requires_of_esm() {
         deferred_artifact.is_file(),
         "deferred require did not write its artifact"
     );
-    let deferred_run = run_compiled_artifact_with_timeout(&deferred_artifact, &work);
+    let deferred_run = run_compiled_artifact(&deferred_artifact, &work);
     let _ = std::fs::remove_dir_all(&work);
 
     assert!(
@@ -1534,8 +1553,7 @@ fn an_unbundled_packages_dependencies_are_bundled_with_their_exports_intact() {
         let extracted = work.join("run-cache");
         let mut run = scratch::command(&artifact);
         run.current_dir(&work).env("XDG_CACHE_HOME", &extracted);
-        let ran =
-            run_compiled_artifact_command_with_timeout(run, std::time::Duration::from_secs(10));
+        let ran = run_compiled_artifact_command(run);
         let mut shipped = Vec::new();
         let mut dirs = vec![extracted.clone()];
         while let Some(dir) = dirs.pop() {
@@ -1638,7 +1656,7 @@ fn two_unbundled_packages_share_a_stub_of_their_dependency() {
     let mut run = scratch::command(&artifact);
     run.current_dir(&work)
         .env("XDG_CACHE_HOME", work.join("run-cache"));
-    let ran = run_compiled_artifact_command_with_timeout(run, std::time::Duration::from_secs(10));
+    let ran = run_compiled_artifact_command(run);
     let _ = std::fs::remove_dir_all(&work);
     assert!(
         ran.status.success() && String::from_utf8_lossy(&ran.stdout).trim() == "one two",
@@ -1675,8 +1693,7 @@ fn a_compiled_program_takes_an_argument_that_is_not_utf8() {
             .arg(std::ffi::OsStr::from_bytes(b"x\xff"))
             .current_dir(&work)
             .env("XDG_CACHE_HOME", work.join("run-cache"));
-        let ran =
-            run_compiled_artifact_command_with_timeout(command, std::time::Duration::from_secs(10));
+        let ran = run_compiled_artifact_command(command);
         assert!(ran.status.success(), "{ran:?}");
         String::from_utf8(ran.stdout).unwrap()
     };
@@ -1707,8 +1724,7 @@ fn a_compiled_program_knows_the_name_it_was_called_by() {
     command
         .current_dir(&work)
         .env("XDG_CACHE_HOME", work.join("run-cache"));
-    let ran =
-        run_compiled_artifact_command_with_timeout(command, std::time::Duration::from_secs(10));
+    let ran = run_compiled_artifact_command(command);
     assert_eq!(
         String::from_utf8_lossy(&ran.stdout),
         "./other ./other\n",
@@ -1737,8 +1753,7 @@ fn a_compiled_program_runs_after_strip() {
     assert!(stripped.status.success(), "{stripped:?}");
     let mut command = scratch::command(&artifact);
     command.env("XDG_CACHE_HOME", work.join("run-cache"));
-    let ran =
-        run_compiled_artifact_command_with_timeout(command, std::time::Duration::from_secs(10));
+    let ran = run_compiled_artifact_command(command);
     assert_eq!(String::from_utf8_lossy(&ran.stdout), "ran\n", "{ran:?}");
     let _ = std::fs::remove_dir_all(&work);
 }
@@ -1785,7 +1800,7 @@ fn uncompiled_and_compiled(files: &[(&str, &str)], unbundled: &[&str]) -> (Strin
     let mut run = scratch::command(&artifact);
     run.current_dir(&work)
         .env("XDG_CACHE_HOME", work.join("run-cache"));
-    let ran = run_compiled_artifact_command_with_timeout(run, std::time::Duration::from_secs(10));
+    let ran = run_compiled_artifact_command(run);
     let _ = std::fs::remove_dir_all(&work);
     let printed = |output: &std::process::Output| {
         String::from_utf8_lossy(&output.stdout).into_owned()
@@ -2404,8 +2419,7 @@ fn an_external_answers_from_the_launch_tree_wherever_its_importer_ships() {
         let mut run = scratch::command(&artifact);
         run.current_dir(deploy.join(cwd))
             .env("XDG_CACHE_HOME", &extracted);
-        let ran =
-            run_compiled_artifact_command_with_timeout(run, std::time::Duration::from_secs(10));
+        let ran = run_compiled_artifact_command(run);
         let (stdout, stderr) = (
             String::from_utf8_lossy(&ran.stdout),
             String::from_utf8_lossy(&ran.stderr),
@@ -3317,10 +3331,7 @@ fn a_compiled_closure_loads_the_installs_its_packages_resolve() {
                 let mut run = scratch::command(&artifact);
                 run.current_dir(&work)
                     .env("XDG_CACHE_HOME", work.join("run-cache"));
-                let ran = run_compiled_artifact_command_with_timeout(
-                    run,
-                    std::time::Duration::from_secs(10),
-                );
+                let ran = run_compiled_artifact_command(run);
                 assert_eq!(
                     String::from_utf8_lossy(&ran.stdout).trim(),
                     line,
@@ -3400,7 +3411,7 @@ fn assert_compiled_in(
     let mut run = scratch::command(&artifact);
     run.current_dir(work)
         .env("XDG_CACHE_HOME", work.join("run-cache"));
-    let ran = run_compiled_artifact_command_with_timeout(run, std::time::Duration::from_secs(10));
+    let ran = run_compiled_artifact_command(run);
     assert_eq!(
         String::from_utf8_lossy(&ran.stdout).trim(),
         expected,
@@ -3894,8 +3905,7 @@ fn a_compiled_program_shows_the_line_that_failed() {
             .env("PATH", path)
             .env("XDG_CACHE_HOME", work.join("run-cache"))
             .current_dir(&work);
-        let ran =
-            run_compiled_artifact_command_with_timeout(command, std::time::Duration::from_secs(10));
+        let ran = run_compiled_artifact_command(command);
         let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).replace("\r\n", "\n");
         (text(&ran.stdout), text(&ran.stderr))
     };
@@ -4000,7 +4010,7 @@ fn a_compiled_program_has_short_names_when_asked() {
             "{flags:?}: compile failed: {}",
             String::from_utf8_lossy(&compiled.stderr)
         );
-        let ran = run_compiled_artifact_with_timeout(&artifact, &work);
+        let ran = run_compiled_artifact(&artifact, &work);
         let said = String::from_utf8_lossy(&ran.stdout);
         for (name, wanted) in [("Registry", kept), ("reader", kept * 2)] {
             let found = said.matches(name).count();
@@ -4329,8 +4339,7 @@ fn a_compiled_program_has_the_settings_of_nub_jsonc() {
         let mut run = scratch::command(work.join(&name));
         run.current_dir(&work)
             .env("XDG_CACHE_HOME", work.join("run-cache"));
-        let limit = std::time::Duration::from_secs(20);
-        let (out, err) = said(&run_compiled_artifact_command_with_timeout(run, limit));
+        let (out, err) = said(&run_compiled_artifact_command(run));
         assert_eq!(out, expected, "{name}\nstderr: {err}");
     }
     let _ = std::fs::remove_dir_all(&work);
@@ -4449,8 +4458,7 @@ fn a_compiled_program_runs_without_the_types_it_imports_by_name() {
         let mut run = scratch::command(work.join(&artifact));
         run.current_dir(&work)
             .env("XDG_CACHE_HOME", work.join("run-cache"));
-        let limit = std::time::Duration::from_secs(20);
-        let ran = run_compiled_artifact_command_with_timeout(run, limit);
+        let ran = run_compiled_artifact_command(run);
         let out = String::from_utf8_lossy(&ran.stdout);
         assert_eq!(out.trim(), expected, "{entry}: {ran:?}");
     }
@@ -4519,8 +4527,7 @@ fn a_compiled_program_warns_of_its_own_deprecations_only() {
         let mut run = scratch::command(&artifact);
         run.current_dir(&work)
             .env("XDG_CACHE_HOME", work.join("run-cache"));
-        let limit = std::time::Duration::from_secs(20);
-        let ran = run_compiled_artifact_command_with_timeout(run, limit);
+        let ran = run_compiled_artifact_command(run);
         for (of, output) in [("node", &node), ("compiled", &ran)] {
             let out = String::from_utf8_lossy(&output.stdout);
             let err = String::from_utf8_lossy(&output.stderr);
@@ -4583,8 +4590,7 @@ fn a_compiled_program_has_the_settings_of_its_project_alone() {
             .env("XDG_CONFIG_HOME", work.join("config"))
             .env("XDG_CACHE_HOME", work.join("cache"))
             .env("__NUB_LAUNCHER_TEMPLATE", &runtime.launcher);
-        let limit = std::time::Duration::from_secs(60);
-        let ran = run_compiled_artifact_command_with_timeout(command, limit);
+        let ran = run_compiled_artifact_command(command);
         let err = String::from_utf8_lossy(&ran.stderr);
         assert!(ran.status.success(), "stderr: {err}");
         String::from_utf8_lossy(&ran.stdout).trim().to_string()
@@ -6151,8 +6157,7 @@ fn a_transport_named_only_as_a_string_ships_with_the_binary() {
         let mut run = scratch::command(&artifact);
         run.current_dir(&work)
             .env("XDG_CACHE_HOME", work.join("run-cache"));
-        let ran =
-            run_compiled_artifact_command_with_timeout(run, std::time::Duration::from_secs(10));
+        let ran = run_compiled_artifact_command(run);
         let _ = std::fs::remove_dir_all(&work);
         assert!(
             ran.status.success() && String::from_utf8_lossy(&ran.stdout).trim() == expected_stdout,
@@ -6356,8 +6361,7 @@ worker.onmessage = ({ data }) => {
     let run_other = || {
         let mut command = scratch::command(&other);
         command.current_dir(&work).env("XDG_CACHE_HOME", &cache);
-        let output =
-            run_compiled_artifact_command_with_timeout(command, std::time::Duration::from_secs(30));
+        let output = run_compiled_artifact_command(command);
         assert!(output.status.success(), "{output:?}");
     };
     let unpacked_apps = || -> Vec<PathBuf> {
@@ -6835,8 +6839,7 @@ if (process.env.COMPILE_SELF_CHILD === "1") {
             "NODE_OPTIONS",
             "--import=./loader-preload.mjs --no-warnings",
         );
-    let run =
-        run_compiled_artifact_command_with_timeout(command, std::time::Duration::from_secs(45));
+    let run = run_compiled_artifact_command(command);
     let stdout = String::from_utf8_lossy(&run.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&run.stderr).into_owned();
     let result_line = stdout
@@ -11734,7 +11737,7 @@ fn a_compiled_data_import_keeps_values_json_cannot_carry() {
         "data fixture did not compile: {}",
         String::from_utf8_lossy(&compile.stderr)
     );
-    let run = run_compiled_artifact_with_timeout(&artifact, &work);
+    let run = run_compiled_artifact(&artifact, &work);
     assert!(
         run.status.success(),
         "compiled data fixture failed: {}",
