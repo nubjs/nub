@@ -40,6 +40,8 @@ pub struct Program<'a> {
     pub flags: &'a Flags,
     /// What the target allows in a name.
     pub names: Option<NameRules>,
+    /// Whether the program has `@oclif/core`.
+    pub oclif: bool,
 }
 
 /// What a program finds from its own folder.
@@ -51,6 +53,8 @@ pub struct Found {
     search: Option<Search>,
     /// Those of the shipped files that the program runs.
     scripts: BTreeSet<PathBuf>,
+    /// The manifest, and the commands that `@oclif/core` reads there where to find.
+    commands: Option<[PathBuf; 2]>,
 }
 
 #[derive(Debug)]
@@ -199,7 +203,16 @@ fn look(
     }
     let shipped = found.files();
     found.held.retain(|path, _| !shipped.contains(path));
+    found.commands = program.oclif.then(|| commands(program.entry)).flatten();
     found
+}
+
+fn commands(entry: &Path) -> Option<[PathBuf; 2]> {
+    let (path, manifest) = super::assets::own_manifest(entry.parent()?)?;
+    let named = &manifest["oclif"]["commands"];
+    let named = named.as_str().or_else(|| named["target"].as_str())?;
+    let commands = super::assets::normalize(&path.parent()?.join(named));
+    commands.exists().then_some([path, commands])
 }
 
 /// Whether what `named` stands for is looked for in a folder the module is in, and has a
@@ -306,6 +319,18 @@ impl Found {
             if !flags.settle(path) {
                 notes.push(held(path, why, shown));
             }
+        }
+        let loaded = self.commands.iter().flatten();
+        let left: Vec<_> = loaded
+            .filter(|path| !flags.settle(path))
+            .map(|path| format!("--include={}", shown(path)))
+            .collect();
+        if !left.is_empty() {
+            notes.push(format!(
+                "note: @oclif/core finds commands through package.json and loads them from files \
+                 that aren't in the program.\n  To add them: {}",
+                left.join(" ")
+            ));
         }
         if let Some(search) = self.search.as_ref().filter(|_| flags.included.is_empty()) {
             notes.push(format!(
@@ -488,6 +513,7 @@ mod tests {
                 tsconfig: None,
                 flags,
                 names: None,
+                oclif: true,
             })
         }
 
@@ -503,6 +529,32 @@ mod tests {
             let shown = |path: &Path| slash_path(&pathdiff::diff_paths(path, &self.root).unwrap());
             let found = self.found(&[module], &flags);
             found.notes(&flags, &shown).join("\n")
+        }
+    }
+
+    #[test]
+    fn the_commands_of_an_oclif_program_are_told_with_the_flags_that_ship_them() {
+        for commands in [
+            r#""./lib/commands""#,
+            r#"{"strategy":"pattern","target":"./lib/commands"}"#,
+        ] {
+            let project = Project::new(&[("lib/commands/hello.js", "")]);
+            assert_eq!(project.says("", &[], &[]), "");
+            let manifest = format!(r#"{{"name":"app","oclif":{{"commands":{commands}}}}}"#);
+            project.write("package.json", &manifest);
+            let both = ["package.json", "lib/commands"];
+            for (included, left) in [
+                (&[][..], "--include=package.json --include=lib/commands"),
+                (&both[..1], "--include=lib/commands"),
+                (&both[1..], "--include=package.json"),
+            ] {
+                let said = project.says("", included, &[]);
+                assert!(
+                    said.ends_with(&format!("\n  To add them: {left}")),
+                    "{said}"
+                );
+            }
+            assert_eq!(project.says("", &both, &[]), "");
         }
     }
 
@@ -1105,6 +1157,7 @@ mod tests {
                 tsconfig: None,
                 flags: &Flags::default(),
                 names,
+                oclif: false,
             });
             found.files().len()
         };
