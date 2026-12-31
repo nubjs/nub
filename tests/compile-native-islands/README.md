@@ -50,4 +50,6 @@ exercise the cross-package island property.
 
 After the cold artifact run, it records the artifact hash and every relevant source native file's path, hash, byte length, and matching extracted-cache paths in `native-islands-proof.json`. Each listed source hash must occur in the artifact's extracted compile cache, so the matrix proves both companion-library presence and byte preservation. It then runs the same artifact warm against that cache and requires the same application proof.
 
+When the harness runs as root on Linux, as in the Alpine job, it also runs the artifact the way a container image does: once as root, then as `nobody` with nowhere to unpack. The second run has to give the same proof from what the first one left.
+
 The fixture records no runtime result until the caller runs it. `package.json` pins both top-level dependencies exactly; the harness intentionally starts with ordinary `nub install`, requires that it emit a lock input, and records that lock input hash in the proof file. In `prebuilt` mode it also rejects install output showing a node-gyp fallback.

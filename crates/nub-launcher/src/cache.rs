@@ -127,8 +127,11 @@ impl fmt::Display for CacheError {
                  \x20   - make one of the cache paths above writable and executable\n\
                  \x20   - mount a writable exec volume (Docker: --tmpfs /tmp:exec; \
                  Kubernetes: an emptyDir volume)\n\
-                 \x20   - pre-warm a cache path into the image at build time, so the runtime \
-                 hit is warm and writes nothing\n\
+                 \x20   - run the program once while building the image, so that nothing is \
+                 left to unpack.\n\
+                 \x20     Done as root, for a program that runs as another user, it also \
+                 takes\n\
+                 \x20     chmod -R go+rX on the cache path\n\
                  \x20   - build with --smol against a Node already installed on the box, \
                  which extracts no runtime"
             ),
@@ -512,9 +515,14 @@ fn exec_gate(path: &Path) -> Result<(), Reject> {
 ///
 /// The launcher exec's a binary out of this tree, so a directory another user can
 /// write is a code-execution handoff. [`nub_core::private_path`] holds the rule.
+///
+/// Root's own directory passes here and not in [`create`]: a program unpacked while an
+/// image is built, as root, then starts as another user, who only reads it.
 #[cfg(unix)]
 fn inspect_existing(path: &Path) -> Result<(), Reject> {
-    walk_unix_namespace(path, false)
+    nub_core::private_path::walk_to_read(path)
+        .map(drop)
+        .map_err(refused)
 }
 
 /// Windows uses its DACL rather than Unix mode bits. Every existing component is
@@ -550,14 +558,13 @@ fn has_windows_reparse_point(file_attributes: u32) -> bool {
 }
 
 #[cfg(unix)]
-fn walk_unix_namespace(path: &Path, create_missing: bool) -> Result<(), Reject> {
-    use nub_core::private_path::{Refusal, walk};
-    match walk(path, create_missing) {
-        Ok(_) => Ok(()),
-        Err(Refusal::Symlinked) => Err(Reject::Symlinked),
-        Err(Refusal::ForeignOwner) => Err(Reject::ForeignOwner),
-        Err(Refusal::Shared) => Err(Reject::Shared),
-        Err(Refusal::Io(error)) => Err(classify(error)),
+fn refused(refusal: nub_core::private_path::Refusal) -> Reject {
+    use nub_core::private_path::Refusal;
+    match refusal {
+        Refusal::Symlinked => Reject::Symlinked,
+        Refusal::ForeignOwner => Reject::ForeignOwner,
+        Refusal::Shared => Reject::Shared,
+        Refusal::Io(error) => classify(error),
     }
 }
 
@@ -616,7 +623,9 @@ fn walk_windows_namespace(path: &Path, create_missing: bool) -> Result<(), Rejec
 /// nothing about who can rename an otherwise-private final leaf.
 #[cfg(unix)]
 fn create(path: &Path) -> Result<(), Reject> {
-    walk_unix_namespace(path, true)
+    nub_core::private_path::walk(path, true)
+        .map(drop)
+        .map_err(refused)
 }
 
 #[cfg(windows)]
@@ -1107,6 +1116,32 @@ mod tests {
                 "HOME",
                 "TMPDIR"
             ]
+        );
+    }
+
+    /// Root unpacks while an image is built, and the program then runs as another user.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_of_roots_is_read_and_never_written() {
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let resolve_with = |warm: bool| {
+            let path = Some(PathBuf::from("/usr"));
+            resolve_from(
+                vec![Candidate {
+                    label: "XDG_CACHE_HOME",
+                    path,
+                }],
+                CacheUse::Executable,
+                &|_: &Path| warm.then_some(()),
+            )
+        };
+        assert!(resolve_with(true).unwrap().warm.is_some());
+        let error = resolve_with(false).err().expect("nothing to read there");
+        assert!(
+            matches!(error.attempts[0].2, Reject::ForeignOwner),
+            "{error}"
         );
     }
 
