@@ -777,8 +777,10 @@ The commands of an [oclif](https://oclif.io) program load this way. The build na
 $ nub compile bin/run.js
 nub 0.11.9 · compiling bin/run.js → run
 note: @oclif/core finds commands through package.json and loads them from files that aren't in the program.
-  To add them: --include=package.json --include=commands
+  To add them: --include=package.json --include=commands --unbundled=chalk
 ```
+
+The flags cover the files the commands import, the packages they import, and the plugins your `package.json` names. A long list of packages is printed by name, and each needs its own `--unbundled`.
 
 An installed package can also name one that isn't installed, such as a database driver it loads when you pick it. That import fails when the program gets to it, as it does with `node`. The build lists it:
 
