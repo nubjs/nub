@@ -91,6 +91,7 @@ use super::shipped_requires::ShippedRequires;
 use super::star_exports::StarExports;
 use super::unbundlable::{ImportSite, Reason};
 use super::uri_checks::UriChecks;
+use super::wrapper_names::WrapperNames;
 use super::{
     absent, assets, import_calls, known_imports, loaders, main_file, metafile, native,
     native_layout, own_files, own_folder, own_path, own_shipment, unbundlable,
@@ -843,6 +844,10 @@ fn bundle_once(
         }) as SharedPluginable);
     }
     plugins.extend([
+        // Ahead of everything that asks whose `module` it is.
+        Arc::new(WrapperNames {
+            loads: Arc::clone(&main_file.loads),
+        }) as SharedPluginable,
         // Ahead of everything that asks for `__filename`.
         Arc::new(ModulePlace {
             loads: Arc::clone(&main_file.loads),
