@@ -3553,6 +3553,99 @@ fn a_compiled_program_loads_the_file_main_names() {
     }
 }
 
+/// `umd` is loaded from its `module` file, and `near` imports a file of it by its path long
+/// before `far` gets to the package. `other` is only installed inside it, and keeps Node's
+/// answer.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compiled_program_loads_a_package_by_one_rule_whatever_is_imported_first() {
+    let files = [
+        (
+            "node_modules/umd/package.json",
+            r#"{"name":"umd","main":"main.js","module":"esm/main.js"}"#,
+        ),
+        (
+            "node_modules/umd/main.js",
+            "(function (factory) {\n  factory(require, exports);\n})(function (require, exports) {\n  \
+             exports.part = require('./part').part;\n});\n",
+        ),
+        (
+            "node_modules/umd/part.js",
+            "exports.part = require('dep').default;\n",
+        ),
+        (
+            "node_modules/umd/esm/main.js",
+            "export { part } from './part.js';\n",
+        ),
+        (
+            "node_modules/umd/esm/part.js",
+            "import dep from 'dep';\nexport const part = dep;\n",
+        ),
+        (
+            "node_modules/umd/node_modules/other/package.json",
+            r#"{"name":"other"}"#,
+        ),
+        (
+            "node_modules/umd/node_modules/other/index.js",
+            "import dep from 'dep';\nexport const whole = dep;\n",
+        ),
+        ("node_modules/dep/package.json", r#"{"name":"dep"}"#),
+        (
+            "node_modules/dep/index.js",
+            "exports.__esModule = true;\nexports.default = 'the default';\n",
+        ),
+        (
+            "node_modules/near/package.json",
+            r#"{"name":"near","type":"module"}"#,
+        ),
+        ("node_modules/near/index.js", "import 'umd/esm/part.js';\n"),
+        (
+            "node_modules/far/package.json",
+            r#"{"name":"far","type":"module"}"#,
+        ),
+        (
+            "node_modules/far/index.js",
+            "export { part, whole } from './1.js';\n",
+        ),
+        (
+            "node_modules/far/1.js",
+            "export { part, whole } from './2.js';\n",
+        ),
+        (
+            "node_modules/far/2.js",
+            "export { part, whole } from './3.js';\n",
+        ),
+        (
+            "node_modules/far/3.js",
+            "export { part } from 'umd';\nexport { whole } from '../umd/node_modules/other/index.js';\n",
+        ),
+        (
+            "node_modules/host/package.json",
+            r#"{"name":"host","version":"1.0.0","type":"module","dependencies":{"far":"*","near":"*"}}"#,
+        ),
+        (
+            "node_modules/host/index.js",
+            "import 'near';\nexport { part, whole } from 'far';\n",
+        ),
+        (
+            "app.mjs",
+            "import { part, whole } from 'host';\nconsole.log(part, typeof whole);\n",
+        ),
+    ];
+    for (case, flags) in [
+        ("every package bundled", &[][..]),
+        ("one package as files", &["--unbundled", "host"]),
+    ] {
+        assert_compiled_prints_what_node_prints(
+            case,
+            &files,
+            "app.mjs",
+            flags,
+            "the default object",
+        );
+    }
+}
+
 /// `dep` is in the program's own bundle, and then in that of the files `host` ships with.
 #[cfg(feature = "compile")]
 #[test]
