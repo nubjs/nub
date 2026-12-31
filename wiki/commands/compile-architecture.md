@@ -319,9 +319,11 @@ A script that the program starts by such a path is bundled when it isn't plain J
 - A script that `--include` ships with every file and package it imports. The flag promises the file as it is on disk. TypeScript is bundled all the same unless a bundle would fail, because Node only strips types.
 - A plain JavaScript script that would fail in a bundle, and imports only files. It asks where a file beside it is, with `require.resolve("./x")` or `import.meta.resolve("./x")`, it starts its own file again, or it gives a value to a name that nothing declares, as sloppy mode allows.
 
+None of them stays a file when Node can't load it, or a file it imports by a relative name, as it is. [[crates/nub-cli/src/compile/as_written.rs#runs]] looks for what only a build makes a module of: a YAML, TOML or text file, JSON that an `import` gives no `type`, JSX, and TypeScript that has to be compiled and not only stripped, like an `enum`. Such a script is bundled, where a file that it asks the place of isn't beside it.
+
 A script that ships as written is read like a module of the bundle. The files it names by a path, the files it imports and the scripts it starts ship with it, and theirs too. A package it imports doesn't, and the build names the `--unbundled` that ships it.
 
-Another call that gets the path of a script can run it too: a pool of workers, a class of the program's own, or `spawn("node", …)`. What it expects of the file isn't known, so the script ships as written, with what it needs. Only a call that reads a file, like `readFile`, gets the file alone.
+Another call that gets the path of a script can run it too: a pool of workers, a class of the program's own, or `spawn("node", …)`. What it expects of the file isn't known, so the script ships as written, with what it needs. The build says so when Node can't load it like that. Only a call that reads a file, like `readFile`, gets the file alone.
 
 ## When unpacked files are removed
 

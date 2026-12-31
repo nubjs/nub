@@ -59,6 +59,7 @@ use rolldown_utils::url::clean_url;
 use string_wizard::{Hires, MagicString, SourceMapOptions};
 
 use super::absent::{owning_package, package_of};
+use super::as_written;
 use super::assets::{Flags, normalize};
 use super::bundle::{
     argument_is_one_static_string, dynamic_import_allowed, is_module_extension,
@@ -996,11 +997,12 @@ pub fn is_a_test(file: &Path) -> bool {
 }
 
 /// Whether `file`, which `importer` names by its place, is code of the program that runs the
-/// same from the bundle. Data ships as a file, for the build to list it.
+/// same from the bundle, or doesn't run at all as a file. Data ships as a file, for the build
+/// to list it.
 fn is_own_code(importer: &Path, file: &Path, flags: &Flags) -> bool {
     let runs_there = || {
         let source = std::fs::read_to_string(file);
-        source.is_ok_and(|source| !fails_in_a_bundle(file, &source))
+        source.is_ok_and(|source| !fails_in_a_bundle(file, &source) || !as_written::runs(file))
     };
     is_module_extension(file)
         && file != importer
