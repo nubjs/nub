@@ -1,4 +1,5 @@
-//! The deprecations that Node keeps to itself when a package causes them.
+//! The warnings that Node keeps to itself in a program that isn't compiled: some deprecations
+//! that a package causes, and [`TYPELESS`].
 //!
 //! `url.parse()` prints a warning, but not where a file under `node_modules` calls it, since
 //! whoever runs the program can't do anything about that. In a bundle the packages have no
@@ -9,9 +10,12 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicU8, Ordering};
 
+use nub_phantom_core::module_syntax::ModuleSyntax;
 use oxc_span::SourceType;
 
 use super::absent::owning_package;
+use super::bundle::BundledFile;
+use super::parsed::Parsed;
 
 type Version = (u64, u64, u64);
 
@@ -88,6 +92,34 @@ impl Causes {
             .map(|(_, one)| format!("--disable-warning={}", one.code))
             .collect()
     }
+}
+
+/// What Node says of an ES module in a `.js` or `.ts` file when the program's `package.json` has
+/// no `"type"`, and that it should get one. A program unpacks a `package.json` without it on
+/// purpose, to a place where nobody can add it.
+const TYPELESS: &str = "MODULE_TYPELESS_PACKAGE_JSON";
+
+/// The option for a program that has such a module among the files beside its bundle: `shipped`
+/// from where they are, and `copied` by the bundler.
+pub(super) fn typeless<'a>(
+    mut shipped: impl Iterator<Item = &'a Path>,
+    copied: &[BundledFile],
+) -> Option<String> {
+    let may_warn = |file: &Path| {
+        file.extension().is_some_and(|it| it == "js" || it == "ts")
+            && owning_package(&file.to_string_lossy()).is_none()
+    };
+    let is_module = |file: &Path, code: &[u8]| {
+        Parsed::read(file, &String::from_utf8_lossy(code))
+            .is_some_and(|it| ModuleSyntax::of(it.program()).is_esm())
+    };
+    let warns = shipped
+        .any(|file| may_warn(file) && std::fs::read(file).is_ok_and(|code| is_module(file, &code)))
+        || copied.iter().any(|it| {
+            let file = Path::new(&it.name);
+            may_warn(file) && is_module(file, &it.bytes)
+        });
+    warns.then(|| format!("--disable-warning={TYPELESS}"))
 }
 
 /// Where `word` stands in `code` as a word of its own.
@@ -168,5 +200,37 @@ mod tests {
         ] {
             assert_eq!(of(own, (26, 0, 0)), codes, "{own}");
         }
+    }
+
+    #[test]
+    fn a_module_that_no_manifest_calls_one_is_not_reported() {
+        let option = |name: &str, code: &str| {
+            let (name, bytes) = (name.to_string(), code.as_bytes().to_vec());
+            typeless(std::iter::empty(), &[BundledFile { name, bytes }])
+        };
+        let quiet = Some("--disable-warning=MODULE_TYPELESS_PACKAGE_JSON".to_string());
+        for (file, code) in [
+            (
+                "/app/w.js",
+                "import { parentPort } from 'node:worker_threads'",
+            ),
+            ("/app/w.ts", "export const a: number = 1"),
+            ("w.js", "await 1"),
+        ] {
+            assert_eq!(option(file, code), quiet, "{file}: {code}");
+        }
+        for (file, code) in [
+            ("/app/w.mjs", "export {}"),
+            ("/app/w.js", "require('./a'); import('./b')"),
+            ("/app/w.ts", "import type { A } from './a.ts'"),
+            ("/app/page.html", "export {}"),
+            ("/app/node_modules/dep/index.js", "export {}"),
+        ] {
+            assert_eq!(option(file, code), None, "{file}: {code}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("w.js");
+        std::fs::write(&file, "export {}").unwrap();
+        assert_eq!(typeless([file.as_path()].into_iter(), &[]), quiet);
     }
 }
