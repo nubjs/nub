@@ -4172,7 +4172,8 @@ fn a_compiled_program_starts_a_script_that_has_to_be_a_file() {
 }
 
 /// A script that a program runs as a Node of its own, or gives to `cluster`, runs as one that
-/// it forks: bundled, or from its own file with the files that it needs.
+/// it forks: bundled, or from its own file with the files that it needs. One that it gives to
+/// something else, like a pool of workers, runs from its own file.
 #[cfg(feature = "compile")]
 #[test]
 fn a_compiled_program_runs_scripts_that_it_started_in_other_ways() {
@@ -4184,6 +4185,7 @@ fn a_compiled_program_runs_scripts_that_it_started_in_other_ways() {
         ),
         ("node_modules/dep/index.js", "module.exports = 'dep';\n"),
         ("lib/part.js", "exports.name = 'part';\n"),
+        ("lib/text.txt", "text"),
         (
             "lib/run.js",
             "console.log(require('./part').name, require('dep'), process.argv.slice(2).join());\n",
@@ -4199,14 +4201,24 @@ fn a_compiled_program_runs_scripts_that_it_started_in_other_ways() {
             "process.send(`${require('./part').name} ${require('dep')}`);\nprocess.disconnect();\n",
         ),
         (
+            "lib/pooled.js",
+            "const { readFileSync } = require('node:fs');\n\
+             const text = readFileSync(`${__dirname}/text.txt`, 'utf8');\n\
+             require('node:worker_threads').parentPort.postMessage(`${require('./part').name} ${text}`);\n",
+        ),
+        (
             "main.js",
             "const { execFileSync } = require('node:child_process');\nconst cluster = require('node:cluster');\n\
-             const { join } = require('node:path');\n\
+             const { join } = require('node:path');\nconst { Worker } = require('node:worker_threads');\n\
+             class Pool {\n  constructor(options) { this.options = options; }\n  \
+             start() { return new Worker(this.options.filename); }\n}\n\
              const all = [\n  \
              execFileSync(process.execPath, ['--no-warnings', join(__dirname, 'lib/run.js'), 'a', 'b'], { encoding: 'utf8' }).trim(),\n  \
              execFileSync(process.execPath, [join(__dirname, 'lib', 'itself')], { encoding: 'utf8' }).trim(),\n];\n\
              cluster.setupPrimary({ exec: join(__dirname, 'lib/server.js') });\n\
-             cluster.fork().once('message', (served) => console.log([...all, served].join(' | ')));\n",
+             cluster.fork().once('message', (served) => {\n  \
+             const pool = new Pool({ filename: join(__dirname, 'lib/pooled.js') });\n  \
+             pool.start().once('message', (pooled) => console.log([...all, served, pooled].join(' | ')));\n});\n",
         ),
     ];
     for flags in [&[][..], &["--smol"]] {
@@ -4216,7 +4228,7 @@ fn a_compiled_program_runs_scripts_that_it_started_in_other_ways() {
             &files,
             "main.js",
             flags,
-            "part dep a,b | itself part | part dep",
+            "part dep a,b | itself part | part dep | part text",
         );
     }
 }
