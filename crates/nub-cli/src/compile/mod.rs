@@ -58,6 +58,7 @@ mod native_layout;
 mod one_spelling;
 mod own_files;
 mod own_folder;
+mod own_path;
 mod program_path;
 mod sea;
 mod unbundlable;

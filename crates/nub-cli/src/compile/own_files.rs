@@ -20,13 +20,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use oxc_allocator::Allocator;
-use oxc_ast::ast::{
-    Argument, AssignmentExpression, AssignmentTarget, BindingPattern, CallExpression, Expression,
-    NewExpression, TryStatement, VariableDeclarator,
-};
+use oxc_ast::ast::{Argument, CallExpression, Expression, NewExpression, TryStatement};
 use oxc_ast_visit::{Visit, walk};
 use oxc_parser::Parser;
-use oxc_semantic::{SemanticBuilder, SymbolId};
+use oxc_semantic::SemanticBuilder;
 use oxc_span::SourceType;
 use rolldown::plugin::{
     HookTransformArgs, HookTransformReturn, HookUsage, Plugin, SharedTransformPluginContext,
@@ -35,9 +32,9 @@ use rolldown_common::ModuleType;
 use rolldown_utils::url::clean_url;
 
 use super::absent::owning_package;
-use super::assets::normalize;
 use super::bundle::{canonicalize, slash_path, static_specifier};
 use super::known_imports::{Makers, computes_a_name, hands_on_require};
+use super::own_path::{Known, Names, called};
 use super::unbundlable::{Reason, builds_a_path, first_asset};
 
 /// Behind every plugin that turns such a call into something the bundler follows, so
@@ -207,14 +204,10 @@ fn looks(package: &Path, module: &Path, source: &str) -> Option<Looks> {
     let semantic = SemanticBuilder::new().build(&parsed.program).semantic;
     let mut makers = Makers::imported(&parsed.program, semantic.scoping(), module.to_str()?);
     makers.visit_program(&parsed.program);
-    let mut names = Names {
-        makers: &makers,
-        module,
-        held: BTreeMap::new(),
-    };
-    names.visit_program(&parsed.program);
     let mut calls = Calls {
-        names,
+        makers: &makers,
+        names: Names::read(&parsed.program, module, semantic.scoping(), makers.commonjs),
+        module,
         package,
         trying: 0,
         looks: Looks::default(),
@@ -223,208 +216,10 @@ fn looks(package: &Path, module: &Path, source: &str) -> Option<Looks> {
     Some(calls.looks)
 }
 
-/// As much of a string as the source tells.
-#[derive(Clone)]
-struct Known {
-    /// Where the module is, when the string starts from there.
-    from: Option<PathBuf>,
-    text: String,
-    /// Whether `text` is the rest of it.
-    whole: bool,
-}
-
-impl Known {
-    fn text(text: &str) -> Self {
-        Self {
-            from: None,
-            text: text.to_string(),
-            whole: true,
-        }
-    }
-
-    fn place(from: &Path) -> Self {
-        Self {
-            from: Some(from.to_path_buf()),
-            ..Self::text("")
-        }
-    }
-
-    fn then(mut self, next: Option<Self>) -> Self {
-        match next {
-            Some(next) if self.whole && self.from.is_none() && self.text.is_empty() => next,
-            Some(next) if self.whole && next.from.is_none() => {
-                self.text.push_str(&next.text);
-                self.whole = next.whole;
-                self
-            }
-            _ => {
-                self.whole = false;
-                self
-            }
-        }
-    }
-
-    /// The folder it leads into, and the start of a name in there.
-    fn split(&self) -> Option<(PathBuf, String)> {
-        let from = self.from.as_deref()?;
-        let Some((folder, name)) = self.text.rsplit_once('/') else {
-            let name = from.file_name()?.to_str()?;
-            return Some((from.parent()?.to_path_buf(), format!("{name}{}", self.text)));
-        };
-        let folder = format!("{}{folder}", from.to_str()?);
-        Some((normalize(Path::new(&folder)), name.to_string()))
-    }
-
-    /// The whole path.
-    fn path(&self) -> Option<PathBuf> {
-        let (folder, name) = self.split()?;
-        self.whole.then(|| normalize(&folder.join(name)))
-    }
-}
-
-/// Calls that hand back the path they are given, in this form or another.
-const SAME_PATH: &[&str] = &[
-    "String",
-    "decodeURI",
-    "decodeURIComponent",
-    "fileURLToPath",
-    "normalize",
-    "pathToFileURL",
-    "realpathSync",
-];
-
-/// What a variable is first given, for those that hold a name or the start of one.
-struct Names<'m, 's> {
-    makers: &'m Makers<'s>,
-    module: &'m Path,
-    held: BTreeMap<SymbolId, Known>,
-}
-
-impl Names<'_, '_> {
-    fn of(&self, expr: &Expression<'_>, depth: u32) -> Option<Known> {
-        let depth = depth.checked_sub(1)?;
-        let of = |expr: &Expression<'_>| self.of(expr, depth);
-        let argument =
-            |arguments: &[Argument<'_>], at: usize| arguments.get(at)?.as_expression().and_then(of);
-        let dir = self.module.parent()?;
-        match expr.get_inner_expression() {
-            Expression::StringLiteral(text) => Some(Known::text(&text.value)),
-            Expression::TemplateLiteral(template) => {
-                let mut known = Known::text("");
-                for (at, quasi) in template.quasis.iter().enumerate() {
-                    known = known.then(Some(Known::text(quasi.value.cooked.as_ref()?)));
-                    if let Some(value) = template.expressions.get(at) {
-                        known = known.then(of(value));
-                    }
-                }
-                Some(known)
-            }
-            Expression::BinaryExpression(sum) if sum.operator.as_str() == "+" => {
-                Some(of(&sum.left)?.then(of(&sum.right)))
-            }
-            Expression::ConditionalExpression(either) => {
-                of(&either.consequent).or_else(|| of(&either.alternate))
-            }
-            Expression::LogicalExpression(both) if both.operator.is_and() => of(&both.right),
-            Expression::LogicalExpression(either) => of(&either.left).or_else(|| of(&either.right)),
-            Expression::Identifier(id) => match self.makers.symbol(id) {
-                Some(symbol) => self.held.get(&symbol).cloned(),
-                None if !self.makers.commonjs => None,
-                None if id.name == "__dirname" => Some(Known::place(dir)),
-                None => (id.name == "__filename").then(|| Known::place(self.module)),
-            },
-            Expression::StaticMemberExpression(member) => {
-                let own = matches!(&member.object, Expression::MetaProperty(meta) if meta.meta.name == "import");
-                match member.property.name.as_str() {
-                    "dirname" if own => Some(Known::place(dir)),
-                    "url" | "filename" if own => Some(Known::place(self.module)),
-                    "href" | "pathname" if !own => {
-                        of(&member.object).filter(|url| url.from.is_some())
-                    }
-                    _ => None,
-                }
-            }
-            Expression::NewExpression(new) if called(&new.callee) == Some("URL") => {
-                let base = argument(&new.arguments, 1)?;
-                let folder = if base.text.ends_with('/') {
-                    base.path()?
-                } else {
-                    base.path()?.parent()?.to_path_buf()
-                };
-                let name = argument(&new.arguments, 0).filter(|name| name.from.is_none());
-                Some(
-                    Known::place(&folder)
-                        .then(Some(Known::text("/")))
-                        .then(name),
-                )
-            }
-            Expression::CallExpression(call) => {
-                let first = || argument(&call.arguments, 0).filter(|known| known.from.is_some());
-                match called(&call.callee)? {
-                    "join" | "resolve" => {
-                        call.arguments
-                            .iter()
-                            .skip(1)
-                            .try_fold(first()?, |path, next| {
-                                let next = next.as_expression().and_then(of);
-                                // `resolve` starts over at an absolute path.
-                                let absolute =
-                                    next.as_ref().is_some_and(|next| next.text.starts_with('/'));
-                                (!absolute).then(|| path.then(Some(Known::text("/"))).then(next))
-                            })
-                    }
-                    "dirname" => Some(Known::place(first()?.path()?.parent()?)),
-                    "toString" => match call.callee.get_inner_expression() {
-                        Expression::StaticMemberExpression(member) => of(&member.object),
-                        _ => None,
-                    },
-                    name if SAME_PATH.contains(&name) => first(),
-                    _ => None,
-                }
-            }
-            _ => None,
-        }
-    }
-
-    fn hold(&mut self, symbol: Option<SymbolId>, value: &Expression<'_>) {
-        if let Some(symbol) = symbol
-            && let Some(known) = self.of(value, DEPTH)
-        {
-            self.held.entry(symbol).or_insert(known);
-        }
-    }
-}
-
-const DEPTH: u32 = 32;
-
-/// The last name of what is called: `join` for `join`, `path.join` and `(0, path.join)`.
-fn called<'e>(callee: &'e Expression<'_>) -> Option<&'e str> {
-    match callee.get_inner_expression() {
-        Expression::Identifier(id) => Some(id.name.as_str()),
-        Expression::StaticMemberExpression(member) => Some(member.property.name.as_str()),
-        Expression::SequenceExpression(sequence) => called(sequence.expressions.last()?),
-        _ => None,
-    }
-}
-
-impl<'a> Visit<'a> for Names<'_, '_> {
-    fn visit_variable_declarator(&mut self, it: &VariableDeclarator<'a>) {
-        if let (BindingPattern::BindingIdentifier(id), Some(init)) = (&it.id, &it.init) {
-            self.hold(id.symbol_id.get(), init);
-        }
-        walk::walk_variable_declarator(self, it);
-    }
-
-    fn visit_assignment_expression(&mut self, it: &AssignmentExpression<'a>) {
-        if let AssignmentTarget::AssignmentTargetIdentifier(id) = &it.left {
-            self.hold(self.makers.symbol(id), &it.right);
-        }
-        walk::walk_assignment_expression(self, it);
-    }
-}
-
 struct Calls<'p, 'm, 's> {
+    makers: &'m Makers<'s>,
     names: Names<'m, 's>,
+    module: &'p Path,
     package: &'p Path,
     /// How many `try` blocks the walk is in.
     trying: usize,
@@ -454,7 +249,7 @@ impl Calls<'_, '_, '_> {
             None => known.split()?,
         };
         let within = folder.strip_prefix(self.package).ok()?;
-        let around = |path: &Path| self.names.module.starts_with(path);
+        let around = |path: &Path| self.module.starts_with(path);
         let only_itself = match &whole {
             Some(path) => around(path),
             None => name.is_empty() && around(&folder),
@@ -487,11 +282,9 @@ impl Calls<'_, '_, '_> {
 
     /// `./x`, which is beside the module for whatever finds a name as `require` does.
     fn beside(&self, name: Known) -> Option<Known> {
-        let relative =
-            name.from.is_none() && (name.text.starts_with("./") || name.text.starts_with("../"));
-        relative.then(|| {
-            Known::place(self.names.module.parent().unwrap_or(self.package))
-                .then(Some(Known::text("/")))
+        name.is_relative().then(|| {
+            Known::place(self.module.parent().unwrap_or(self.package))
+                .then_text("/")
                 .then(Some(name))
         })
     }
@@ -500,17 +293,17 @@ impl Calls<'_, '_, '_> {
         let Some(argument) = arguments.first().and_then(Argument::as_expression) else {
             return;
         };
-        let makers = self.names.makers;
-        let known = self.names.of(argument, DEPTH);
+        let makers = self.makers;
+        let known = self.names.of(argument);
         let resolves = matches!(callee.get_inner_expression(),
             Expression::StaticMemberExpression(member) if member.property.name == "resolve"
                 && (makers.is_require(&member.object)
                     || matches!(&member.object, Expression::MetaProperty(meta) if meta.meta.name == "import")));
         let requires = static_specifier(argument).is_none() && makers.is_require(callee);
         if arguments.len() == 1 && (resolves || requires) {
-            let own = known.and_then(|known| match known.from {
-                Some(_) => Some(known),
-                None => self.beside(known),
+            let own = known.and_then(|known| match known.is_placed() {
+                true => Some(known),
+                false => self.beside(known),
             });
             match own {
                 Some(own) => self.look(&own, true),
@@ -522,14 +315,14 @@ impl Calls<'_, '_, '_> {
             return;
         };
         let own = match called(callee) {
-            Some("fork" | "Worker") => path == self.names.module,
+            Some("fork" | "Worker") => path == self.module,
             Some("readdir" | "readdirSync" | "opendir" | "opendirSync") => {
-                self.names.module.starts_with(&path) && path.starts_with(self.package)
+                self.module.starts_with(&path) && path.starts_with(self.package)
             }
             _ => false,
         };
         if own && let Ok(within) = path.strip_prefix(self.package) {
-            let all = if path == self.names.module { "" } else { "*" };
+            let all = if path == self.module { "" } else { "*" };
             let file = slash_path(&within.join(all));
             self.looks.own_file.get_or_insert(file);
         }
@@ -539,8 +332,8 @@ impl Calls<'_, '_, '_> {
 impl<'a> Visit<'a> for Calls<'_, '_, '_> {
     fn visit_expression(&mut self, it: &Expression<'a>) {
         if !matches!(it, Expression::Identifier(_))
-            && let Some(known) = self.names.of(it, DEPTH)
-            && known.from.is_some()
+            && let Some(known) = self.names.of(it)
+            && known.is_placed()
         {
             self.look(&known, false);
         }
