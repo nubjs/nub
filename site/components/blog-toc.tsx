@@ -9,7 +9,7 @@ function useHeadingsInView(ids: string[]): Set<string> {
   useEffect(() => {
     const headings = key.split(',').flatMap((id) => document.getElementById(id) ?? []);
     const inView = new Set<string>();
-    const observer = new IntersectionObserver((entries) => {
+    const update = (entries: IntersectionObserverEntry[]) => {
       for (const { target, isIntersecting } of entries) {
         if (isIntersecting) inView.add(target.id);
         else inView.delete(target.id);
@@ -18,7 +18,9 @@ function useHeadingsInView(ids: string[]): Set<string> {
       const distance = (heading: Element) => Math.abs(heading.getBoundingClientRect().top);
       const nearest = headings.reduce<Element | undefined>((best, heading) => (best && distance(best) <= distance(heading) ? best : heading), undefined);
       setActive(new Set(nearest ? [nearest.id] : []));
-    });
+    };
+    // In view once nearly all of the heading is.
+    const observer = new IntersectionObserver(update, { threshold: 0.9 });
     for (const heading of headings) observer.observe(heading);
     return () => observer.disconnect();
   }, [key]);
