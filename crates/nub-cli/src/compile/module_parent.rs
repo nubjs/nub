@@ -115,7 +115,7 @@ impl<R: Roles + 'static> Plugin for ModuleParent<R> {
             let required = match loads.imported.get(module.as_str()) {
                 Some(files) => files
                     .iter()
-                    .all(|file| compiles_to_commonjs(file, self.tsconfig.as_deref())),
+                    .all(|file| compiles_to_commonjs(file, self.tsconfig.as_deref()).is_some()),
                 None => loads.required.contains(module.as_str()),
             };
             let placeholder = placeholder(*number);

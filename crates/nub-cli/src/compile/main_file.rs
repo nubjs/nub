@@ -13,6 +13,10 @@
 //! when the file marks itself as compiled from an ES module, unless the importing file's
 //! package says `"type": "module"`. Node needs no `type` for a file that is written as an
 //! ES module, so [`MainFile::type_for_imports`] says which files get Node's answer.
+//!
+//! TypeScript that is compiled to CommonJS has a `require` for each `import`, so a package
+//! with a file for each of the two gives it the one for `require`: the same copy that the
+//! CommonJS packages beside it load.
 
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
@@ -28,7 +32,7 @@ use rolldown_utils::url::clean_url;
 
 use super::absent::package_of;
 use super::bundle::{
-    answer_from, answer_with, canonicalize_for_bundler, compiles_to_commonjs,
+    CommonJsEmit, answer_from, answer_with, canonicalize_for_bundler, compiles_to_commonjs,
     requires_through_a_parameter,
 };
 use super::module_parent::Loads;
@@ -40,10 +44,10 @@ pub fn fields() -> Option<Vec<String>> {
     Some(vec!["main".to_string()])
 }
 
-type Answers = Mutex<HashMap<String, bool>>;
+type Answers<T> = Mutex<HashMap<String, T>>;
 
 /// What `ask` says of `file`, which is read for it the first time only.
-fn once(answers: &Answers, file: &str, ask: impl FnOnce() -> bool) -> bool {
+fn once<T: Copy>(answers: &Answers<T>, file: &str, ask: impl FnOnce() -> T) -> T {
     if let Some(known) = answers.lock().ok().and_then(|all| all.get(file).copied()) {
         return known;
     }
@@ -60,9 +64,8 @@ pub struct MainFile {
     tsconfig: Option<PathBuf>,
     manifests: Mutex<HashMap<PathBuf, Option<Manifest>>>,
     /// Per file a `main` led to, whether a bundle can't hold it.
-    unbundlable: Answers,
-    /// Per TypeScript file, whether it is compiled to CommonJS.
-    commonjs: Answers,
+    unbundlable: Answers<bool>,
+    emits: Answers<Option<CommonJsEmit>>,
     /// The packages taken from their `module` file. Node never loads one, so it is written
     /// for what a bundler makes of its imports.
     from_module: Mutex<BTreeSet<PathBuf>>,
@@ -125,6 +128,12 @@ impl MainFile {
         })
     }
 
+    fn emit(&self, file: &str) -> Option<CommonJsEmit> {
+        once(&self.emits, file, || {
+            compiles_to_commonjs(file, self.tsconfig.as_deref())
+        })
+    }
+
     /// The `"type"` the bundler has to read for a file's imports of CommonJS to give what
     /// they give when the file isn't compiled. `None` where the package's own is right.
     ///
@@ -145,9 +154,7 @@ impl MainFile {
         {
             return None;
         }
-        let commonjs = once(&self.commonjs, &found.id, || {
-            compiles_to_commonjs(&found.id, self.tsconfig.as_deref())
-        });
+        let commonjs = self.emit(&found.id).is_some();
         match found.module_def_format {
             ModuleDefFormat::Unknown if !commonjs => Some("module"),
             ModuleDefFormat::CjsPackageJson if commonjs => Some("none"),
@@ -210,14 +217,26 @@ impl Plugin for MainFile {
         ) {
             return Ok(None);
         }
-        let resolve = async |specifier: &str| {
+        let resolve = async |specifier: &str, import_kind| {
             let options = PluginContextResolveOptions {
-                import_kind: args.kind,
+                import_kind,
                 ..Default::default()
             };
             ctx.resolve(specifier, args.importer, Some(options)).await
         };
-        let mut found = resolve(args.specifier).await?;
+        let importer = args.importer.and_then(|file| self.emit(file));
+        let kind = match (args.kind, importer) {
+            (ImportKind::Import, Some(_)) => ImportKind::Require,
+            (ImportKind::DynamicImport, Some(importer)) if importer.requires_dynamic => {
+                ImportKind::Require
+            }
+            _ => args.kind,
+        };
+        let mut found = resolve(args.specifier, kind).await?;
+        if found.is_err() && kind != args.kind {
+            // Nub answers a `require` with a package's file for `import` when it has no other.
+            found = resolve(args.specifier, args.kind).await?;
+        }
         // An alias or a tsconfig path can lead out of the package, and then this isn't the
         // one being loaded.
         let module = args
@@ -234,7 +253,7 @@ impl Plugin for MainFile {
             if let Ok(mut all) = self.from_module.lock() {
                 all.insert(dir);
             }
-            found = resolve(&module.to_string_lossy()).await?;
+            found = resolve(&module.to_string_lossy(), kind).await?;
         }
         let Ok(found) = found else {
             return Ok(None);

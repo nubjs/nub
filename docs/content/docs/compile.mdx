@@ -902,7 +902,7 @@ The report covers the bundled JavaScript and nothing else. It says nothing about
 
 ### `--conditions`
 
-Add `exports` conditions to resolution. They join the defaults (`default`, `node`) rather than replacing them:
+Add `exports` conditions to resolution. They join the ones `nub app.ts` uses, with the `customConditions` of your tsconfig among them:
 
 ```bash
 nub compile app.ts --conditions production --conditions custom

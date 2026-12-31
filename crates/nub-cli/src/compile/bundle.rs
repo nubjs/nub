@@ -557,6 +557,7 @@ fn bundle_once(
 
     let loader_plan = loaders::plan(&opts.loaders)?;
 
+    let conditions = conditions(entry_abs, opts);
     let mut options = BundlerOptions {
         input: Some(vec![InputItem {
             name: Some(stem.clone()),
@@ -641,23 +642,7 @@ fn bundle_once(
         },
         resolve: Some(ResolveOptions {
             alias: alias_entries(&opts.alias, launch_root)?,
-            // The `nub` condition leads the set, so a package resolves to the same
-            // branch here as it does on a `nub <file>` run. `exports` is resolved
-            // at BUILD time in a compiled binary, so a bundler that omitted the
-            // condition would silently ship a different file than the one the same
-            // program loads uninstalled. Additive, not substitutive — the defaults
-            // still apply (see
-            // `a_custom_condition_is_added_to_the_defaults_not_substituted_for_them`).
-            condition_names: Some(
-                std::iter::once(crate::cli::NUB_CONDITION.to_string())
-                    .chain(
-                        opts.conditions
-                            .iter()
-                            .filter(|name| name.as_str() != crate::cli::NUB_CONDITION)
-                            .cloned(),
-                    )
-                    .collect(),
-            ),
+            condition_names: Some(conditions.clone()),
             main_fields: main_file::fields(),
             ..Default::default()
         }),
@@ -758,6 +743,7 @@ fn bundle_once(
                 minify: opts.minify,
                 keep_names: opts.keep_names,
                 target_node: opts.target_node,
+                conditions,
             },
         ))
     });
@@ -4205,36 +4191,91 @@ fn emits_commonjs(path: &str, program: &Program<'_>, tsconfig: Option<&Path>) ->
 
 /// The part of [`emits_commonjs`] that the file's own text has no say in.
 fn asks_for_commonjs(path: &str, tsconfig: Option<&Path>) -> bool {
-    let file = Path::new(clean_url(path));
-    if file.extension().is_some_and(|ext| ext == "cts") {
-        return true;
+    match Path::new(clean_url(path))
+        .extension()
+        .and_then(|ext| ext.to_str())
+    {
+        Some("cts") => true,
+        Some("ts" | "tsx") => {
+            tsconfig_module(path, tsconfig).is_some_and(|m| m.eq_ignore_ascii_case("commonjs"))
+                && package_type(path) != PackageType::Module
+        }
+        _ => false,
     }
-    let (Some("ts" | "tsx"), Some(dir)) = (
-        file.extension().and_then(|ext| ext.to_str()),
-        file.parent().and_then(Path::to_str),
-    ) else {
-        return false;
-    };
+}
+
+/// The `module` of the tsconfig a file is compiled with.
+fn tsconfig_module(path: &str, tsconfig: Option<&Path>) -> Option<String> {
+    let dir = Path::new(clean_url(path)).parent()?.to_str()?;
     nub_tsconfig::load_tsconfig(dir, tsconfig.and_then(Path::to_str))
-        .compiler_options
-        .and_then(|options| options.module)
-        .is_some_and(|module| module.eq_ignore_ascii_case("commonjs"))
-        && package_type(path) != PackageType::Module
+        .compiler_options?
+        .module
+}
+
+/// A TypeScript file that is compiled to CommonJS: each of its `import` statements is a
+/// `require` when it runs.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct CommonJsEmit {
+    /// So is each `import()`.
+    pub(super) requires_dynamic: bool,
 }
 
 /// [`emits_commonjs`] for a file that isn't at hand.
-pub(super) fn compiles_to_commonjs(path: &str, tsconfig: Option<&Path>) -> bool {
+pub(super) fn compiles_to_commonjs(path: &str, tsconfig: Option<&Path>) -> Option<CommonJsEmit> {
     let path = clean_url(path);
     if !asks_for_commonjs(path, tsconfig) {
-        return false;
+        return None;
     }
-    let Ok(source) = std::fs::read_to_string(path) else {
-        return false;
-    };
+    let source = std::fs::read_to_string(path).ok()?;
     let allocator = oxc_allocator::Allocator::default();
     let source_type = SourceType::from_path(path).unwrap_or_else(|_| SourceType::ts());
     let parsed = oxc_parser::Parser::new(&allocator, &source, source_type).parse();
-    !evaluates_as_esm(&parsed.program)
+    (!evaluates_as_esm(&parsed.program)).then(|| CommonJsEmit {
+        requires_dynamic: !path.ends_with(".cts")
+            || match tsconfig_module(path, tsconfig) {
+                Some(module) => !keeps_dynamic_import(&module),
+                None => ModuleSyntax::of(&parsed.program).is_esm(),
+            },
+    })
+}
+
+/// Whether TypeScript leaves the `import()` of a `.cts` file as it is under this `module`
+/// (`keepsDynamicImport` in `transform-core.mjs`).
+fn keeps_dynamic_import(module: &str) -> bool {
+    let module = module.to_ascii_lowercase();
+    ["nodenext", "preserve"].contains(&module.as_str())
+        || module
+            .strip_prefix("node")
+            .is_some_and(|year| !year.is_empty() && year.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The `exports` conditions that `nub <file>` has for this program, without the ones that
+/// say how a file is loaded: `import` or `require`, and `node`, which the bundler adds.
+///
+/// `exports` is resolved when the program is built, so a missing one means another file than
+/// the one `nub <file>` loads.
+fn conditions(entry: &Path, opts: &BundleOptions) -> Vec<String> {
+    let tsconfig = opts.tsconfig.as_deref().and_then(Path::to_str);
+    let folder = entry.parent().and_then(Path::to_str);
+    let told = folder.map(|folder| nub_tsconfig::custom_conditions(folder, tsconfig));
+    let named = [crate::cli::NUB_CONDITION, "node-addons"]
+        .into_iter()
+        .chain(requires_es_modules(opts.target_node).then_some("module-sync"))
+        .map(str::to_owned)
+        .chain(told.into_iter().flatten())
+        .chain(opts.conditions.iter().cloned());
+    let mut seen = BTreeSet::new();
+    named.filter(|name| seen.insert(name.clone())).collect()
+}
+
+/// Whether Node can `require` an ES module without a flag. A package can have a file for
+/// that alone, under the condition `module-sync`.
+fn requires_es_modules(target_node: Option<(u64, u64, u64)>) -> bool {
+    target_node.is_none_or(|it| {
+        it >= (23, 0, 0)
+            || ((22, 12, 0)..(23, 0, 0)).contains(&it)
+            || ((20, 19, 0)..(21, 0, 0)).contains(&it)
+    })
 }
 
 /// `found` as the answer of a plugin that looked it up.
@@ -8313,37 +8354,69 @@ mod tests {
         );
     }
 
-    /// The `nub` condition reaches the bundler's resolver with no flag passed, so a
-    /// package's `nub` branch picks the file a `nub <file>` run would load.
-    ///
-    /// `exports` is resolved at BUILD time here, and a resolution that skipped the key
-    /// would fail silently: the compiled binary ships the `default` branch while the
-    /// same program run uncompiled loads the other one. The negative half is what
-    /// catches that, since a bundle that resolved nothing also fails the first
-    /// assertion.
+    /// Node 22.11 can't `require` an ES module, so it has no `module-sync`.
     #[test]
-    fn the_nub_condition_selects_its_exports_branch_with_no_flag() {
-        const PKG: &str = r#"{
-            "name": "keyed",
-            "exports": { ".": { "nub": "./nub.js", "default": "./default.js" } }
-        }"#;
-        const FILES: &[(&str, &str)] = &[
-            ("nub.js", "export const WHICH = 'nub-branch';\n"),
-            ("default.js", "export const WHICH = 'default-branch';\n"),
-        ];
-        const SRC: &str = "import { WHICH } from 'keyed';\nglobalThis.OUT = WHICH;\n";
+    fn a_package_has_the_conditions_it_has_when_the_program_is_not_compiled() {
+        let dir = fixture_dir("conditions");
+        let package = dir.join("node_modules/pkg");
+        std::fs::create_dir_all(&package).unwrap();
+        let conditions = ["nub", "node-addons", "module-sync", "told"];
+        let exports = conditions.map(|it| {
+            format!(r#""./{it}": {{ "{it}": "./{it}.mjs", "require": "./without.cjs" }}"#)
+        });
+        for (path, source) in [
+            (
+                "tsconfig.json",
+                r#"{ "compilerOptions": { "customConditions": ["told"] } }"#.to_owned(),
+            ),
+            (
+                "main.cjs",
+                conditions
+                    .map(|it| format!("console.log(require('pkg/{it}').got);\n"))
+                    .concat(),
+            ),
+            (
+                "node_modules/pkg/package.json",
+                format!(
+                    r#"{{ "name": "pkg", "exports": {{ {} }} }}"#,
+                    exports.join(", ")
+                ),
+            ),
+            (
+                "node_modules/pkg/without.cjs",
+                "exports.got = 'without';\n".to_owned(),
+            ),
+        ] {
+            std::fs::write(dir.join(path), source).unwrap();
+        }
+        for it in conditions {
+            let source = format!("export const got = '{it}';\n");
+            std::fs::write(package.join(format!("{it}.mjs")), source).unwrap();
+        }
+        for (target_node, sync) in [(None, "module-sync"), (Some((22, 11, 0)), "without")] {
+            let o = BundleOptions {
+                target_node,
+                ..opts()
+            };
+            let ran = run_bundled(&dir.join("main.cjs"), &dir.join("out"), &o);
+            assert_eq!(ran, format!("nub\nnode-addons\n{sync}\ntold\n"));
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
-        let mut plain = opts();
-        plain.minify = false;
-        let selected = bundle_with_package(SRC, "keyed", PKG, FILES, &plain);
-        assert!(
-            emits_literal(&selected, "nub-branch"),
-            "the bundler must resolve the `nub` branch with no flag passed; got:\n{selected}"
-        );
-        assert!(
-            !emits_literal(&selected, "default-branch"),
-            "and it must not also pull the default branch in; got:\n{selected}"
-        );
+    #[test]
+    fn a_node_that_can_require_an_es_module_is_known_by_its_version() {
+        for (version, can) in [
+            ((20, 18, 9), false),
+            ((20, 19, 0), true),
+            ((21, 7, 0), false),
+            ((22, 11, 0), false),
+            ((22, 12, 0), true),
+            ((23, 0, 0), true),
+            ((26, 0, 0), true),
+        ] {
+            assert_eq!(requires_es_modules(Some(version)), can, "{version:?}");
+        }
     }
 
     /// `--sourcemap-exclude-sources` exists so a shipped map does not carry the
@@ -11038,6 +11111,101 @@ mod tests {
             "kept\n.ts object\n.ts compiled to CommonJS function\n\
              import object called function\n\
              import() compiled to CommonJS function called\nimport() object called\n"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A package can have one file for `import` and another for `require`. TypeScript that is
+    /// compiled to CommonJS takes the one its `require` finds when it isn't bundled, which is
+    /// the copy a CommonJS package beside it has.
+    #[test]
+    fn typescript_compiled_to_commonjs_takes_a_packages_file_for_require() {
+        let dir = fixture_dir("edition-for-require");
+        let asks = "import { same } from 'other';\nimport * as both from 'both';\n\
+                    import('both').then((later: any) =>\n  \
+                    console.log(NAME, both.edition, same(both.token), later.edition));\n";
+        let files = [
+            ("package.json", "{}".to_string()),
+            (
+                "main.mjs",
+                "import './plain.ts';\nimport './compiled/app.ts';\nimport './file.cts';\n\
+                 import './nodenext/file.cts';\nimport './compiled/one-sided.ts';\n"
+                    .into(),
+            ),
+            ("plain.ts", asks.replace("NAME", "'.ts'")),
+            (
+                "compiled/tsconfig.json",
+                r#"{"compilerOptions":{"module":"commonjs"}}"#.into(),
+            ),
+            (
+                "compiled/app.ts",
+                asks.replace("NAME", "'module commonjs'"),
+            ),
+            ("file.cts", asks.replace("NAME", "'.cts'")),
+            (
+                "nodenext/tsconfig.json",
+                r#"{"compilerOptions":{"module":"nodenext"}}"#.into(),
+            ),
+            (
+                "nodenext/file.cts",
+                asks.replace("NAME", "'.cts under nodenext'"),
+            ),
+            (
+                "compiled/one-sided.ts",
+                "import { only } from 'for-require';\nimport { only as other } from 'for-import';\n\
+                 console.log(only, other);\n"
+                    .into(),
+            ),
+            (
+                "node_modules/both/package.json",
+                r#"{"name":"both","exports":{"import":"./i.mjs","require":"./r.cjs"}}"#.into(),
+            ),
+            (
+                "node_modules/both/i.mjs",
+                "export const edition = 'import';\nexport const token = {};\n".into(),
+            ),
+            (
+                "node_modules/both/r.cjs",
+                "exports.edition = 'require';\nexports.token = {};\n".into(),
+            ),
+            (
+                "node_modules/other/index.js",
+                "exports.same = (token) => token === require('both').token;\n".into(),
+            ),
+            (
+                "node_modules/for-require/package.json",
+                r#"{"name":"for-require","exports":{"require":"./r.cjs"}}"#.into(),
+            ),
+            (
+                "node_modules/for-require/r.cjs",
+                "exports.only = 'only for require';\n".into(),
+            ),
+            (
+                "node_modules/for-import/package.json",
+                r#"{"name":"for-import","exports":{"import":"./i.mjs"}}"#.into(),
+            ),
+            (
+                "node_modules/for-import/i.mjs",
+                "export const only = 'only for import';\n".into(),
+            ),
+        ];
+        for (name, body) in files {
+            let path = dir.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        }
+        let printed = run_bundled(&dir.join("main.mjs"), &dir.join("out"), &opts());
+        let mut lines: Vec<_> = printed.lines().collect();
+        lines.sort_unstable();
+        assert_eq!(
+            lines,
+            [
+                ".cts require true require",
+                ".cts under nodenext require true import",
+                ".ts import false import",
+                "module commonjs require true require",
+                "only for require only for import",
+            ]
         );
         let _ = std::fs::remove_dir_all(dir);
     }

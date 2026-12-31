@@ -68,12 +68,14 @@ pub struct Uses {
 }
 
 /// How the chunks are written, from the build's own flags.
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone)]
 pub struct Shape {
     pub minify: bool,
     pub keep_names: bool,
     /// The oldest Node the artifact runs on.
     pub target_node: Option<(u64, u64, u64)>,
+    /// The `exports` conditions the program resolves with.
+    pub conditions: Vec<String>,
 }
 
 /// One specifier an ejected package names across the eject boundary, in one
@@ -274,7 +276,7 @@ pub fn export_entry(at: &str, entry: &Entry) -> (String, &'static str, String) {
 /// `shared` is what the main bundle's plugins have to do here too. One gives `--external`
 /// imports their ids: a chunk can inline modules from several packages, and sits apart from all of
 /// them when it is shared, so only the import itself can say which module made it.
-pub fn bundle(plan: &Plan, shared: &[SharedPluginable], shape: Shape) -> Result<Bundled> {
+pub fn bundle(plan: &Plan, shared: &[SharedPluginable], shape: &Shape) -> Result<Bundled> {
     let mut bundled = Bundled::default();
     for esm in [false, true] {
         let entries: Vec<&Entry> = plan.entries.iter().filter(|e| e.esm == esm).collect();
@@ -300,7 +302,7 @@ fn build(
     verbatim: &BTreeSet<PathBuf>,
     shared: &[SharedPluginable],
     esm: bool,
-    shape: Shape,
+    shape: &Shape,
 ) -> Result<Bundled> {
     let verbatim = verbatim.clone();
     let synthetic: BTreeSet<String> = plan
@@ -388,6 +390,7 @@ fn build(
             },
         )))),
         resolve: Some(ResolveOptions {
+            condition_names: Some(shape.conditions.clone()),
             main_fields: super::main_file::fields(),
             ..Default::default()
         }),
@@ -1383,7 +1386,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        let bundled = bundle(&plan, &[], Shape::default()).expect("bundle the closure");
+        let bundled = bundle(&plan, &[], &Shape::default()).expect("bundle the closure");
         let chunks: String = bundled
             .files
             .iter()
@@ -1391,6 +1394,42 @@ mod tests {
             .collect();
         assert!(chunks.contains("from x"), "the chunk is missing: {chunks}");
         assert!(!chunks.contains("#region"), "{chunks}");
+    }
+
+    #[test]
+    fn a_chunk_has_the_conditions_of_the_program() {
+        let dir = tempfile::tempdir().unwrap();
+        let tree = dir.path().join("node_modules");
+        std::fs::create_dir_all(tree.join("x")).unwrap();
+        for (name, source) in [
+            (
+                "package.json",
+                r#"{ "name": "x", "exports": { "own": "./own.js", "default": "./other.js" } }"#,
+            ),
+            ("own.js", "module.exports = \"the own file\";\n"),
+            ("other.js", "module.exports = \"the other file\";\n"),
+        ] {
+            std::fs::write(tree.join("x").join(name), source).unwrap();
+        }
+        let plan = Plan {
+            entries: vec![Entry {
+                importer: tree.join("y/importer.js"),
+                specifier: "x".to_string(),
+                chunk: chunk_path("node_modules/x", 0, false),
+                esm: false,
+            }],
+            ..Default::default()
+        };
+        let shape = Shape {
+            conditions: vec!["own".to_string()],
+            ..Default::default()
+        };
+        let bundled = bundle(&plan, &[], &shape).expect("bundle the closure");
+        let holds = |text: &[u8]| {
+            let mut all = bundled.files.iter();
+            all.any(|file| file.bytes.windows(text.len()).any(|at| at == text))
+        };
+        assert!(holds(b"the own file") && !holds(b"the other file"));
     }
 
     /// These chunks hold wrapped CommonJS too, so they need [`super::super::names`] as
@@ -1428,7 +1467,7 @@ mod tests {
                 }],
                 ..Default::default()
             };
-            bundle(&plan, &[], Shape::default()).unwrap_or_else(|e| panic!("esm {esm}: {e}"));
+            bundle(&plan, &[], &Shape::default()).unwrap_or_else(|e| panic!("esm {esm}: {e}"));
         }
     }
 
@@ -1447,7 +1486,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        let Err(error) = bundle(&plan, &[], Shape::default()) else {
+        let Err(error) = bundle(&plan, &[], &Shape::default()) else {
             panic!("a dependency that does not parse was bundled");
         };
         let error = error.to_string();
