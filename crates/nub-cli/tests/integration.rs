@@ -4053,6 +4053,135 @@ fn a_compiled_program_has_the_settings_of_nub_jsonc() {
     let _ = std::fs::remove_dir_all(&work);
 }
 
+/// A file of a NestJS project imports the types of its decorated parameters by name, beside
+/// the classes of the same module. TypeScript compiled to CommonJS finds nothing for a type,
+/// and runs. As an ES module the same file doesn't run, and the build says what it needs.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compiled_program_runs_without_the_types_it_imports_by_name() {
+    let runtime = compile_test_runtime();
+    let work = unique_test_cache();
+    let tsconfig = r#"{"compilerOptions":{"module":"commonjs","experimentalDecorators":true,"emitDecoratorMetadata":true}}"#;
+    for (path, text) in [
+        ("package.json", r#"{"name":"app"}"#),
+        ("tsconfig.json", tsconfig),
+        ("es/package.json", r#"{"name":"es","type":"module"}"#),
+        (
+            "seen.ts",
+            "export const seen: string[] = [];\n\
+             Object.assign(Reflect, {\n  metadata: (key: string, types: any) => () => {\n    \
+             if (key === 'design:paramtypes') seen.push(types.map((it: any) => it.name).join());\n  },\n});\n\
+             export const read = (..._: any[]) => {};\n",
+        ),
+        (
+            "orders.service.ts",
+            "import { seen } from './seen.ts';\n\
+             export interface Order {\n  id: string;\n}\n\
+             export type Id = string;\n\
+             export class Orders {\n  all(): Order[] {\n    return [];\n  }\n}\n\
+             export default interface Page {}\n\
+             seen.push('service');\n",
+        ),
+        (
+            "types.ts",
+            "import { seen } from './seen.ts';\nexport interface Only {}\nexport const other = 1;\nseen.push('types');\n",
+        ),
+        (
+            "list.ts",
+            "export { Orders, Order, } from './orders.service.ts';\n",
+        ),
+        (
+            "app.ts",
+            "import { Only } from './types.ts';\n\
+             import Page, {\n  Id as OrderId,\n  Orders,\n} from './orders.service.ts';\n\
+             import { Order } from './list.ts';\n\
+             import { read, seen } from './seen.ts';\n\
+             class Controller {\n  constructor(@read private orders: Orders) {}\n  \
+             @read make(@read order: Order | null, @read id: OrderId, @read page: Page, @read only: Only) {\n    \
+             return this.orders.all().length;\n  }\n}\n\
+             console.log(seen.join(' '), new Controller(new Orders()).make(null, '', {}, {}));\n",
+        ),
+        (
+            "mistake.ts",
+            "import { Order, Orders } from './orders.service.ts';\nconsole.log(new Orders(), Order);\n",
+        ),
+        (
+            "es/app.ts",
+            "import { Order } from './orders.ts';\n\
+             const read = (..._: any[]) => {};\n\
+             class Controller {\n  @read make(@read order: Order) {}\n}\n\
+             console.log(typeof Controller);\n",
+        ),
+        (
+            "es/orders.ts",
+            "export interface Order {}\nexport class Orders {}\n",
+        ),
+        (
+            "es/fixed.ts",
+            "import type { Order } from './orders.ts';\n\
+             import * as orders from './orders.ts';\n\
+             const read = (..._: any[]) => {};\n\
+             class Controller {\n  @read make(@read a: Order, @read b: orders.Order) {}\n}\n\
+             console.log(typeof Controller);\n",
+        ),
+    ] {
+        let path = work.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    let nub = |args: &[&str]| {
+        let mut nub = scratch::nub();
+        nub.args(args).current_dir(&work);
+        nub.env("XDG_CACHE_HOME", cache_with_a_node(&runtime))
+            .env("__NUB_LAUNCHER_TEMPLATE", &runtime.launcher);
+        let output = nub.output().expect("spawn nub");
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).replace("\r\n", "\n");
+        let (out, err) = (text(&output.stdout), text(&output.stderr));
+        (output.status.success(), out.trim().to_string(), err)
+    };
+    let artifact = format!("artifact{}", std::env::consts::EXE_SUFFIX);
+    let compile = |entry: &str| {
+        let (built, _, said) = nub(&[
+            "compile",
+            entry,
+            "--smol",
+            "--target",
+            &runtime.node_target,
+            "--out",
+            &artifact,
+        ]);
+        (built, said)
+    };
+    for (entry, expected) in [
+        (
+            "app.ts",
+            "types service Object,Object,Object,Object Orders 0",
+        ),
+        ("es/fixed.ts", "function"),
+    ] {
+        let (_, out, err) = nub(&[entry]);
+        assert_eq!(out, expected, "nub {entry}\nstderr: {err}");
+        let (built, said) = compile(entry);
+        assert!(built, "{entry}: compile failed: {said}");
+        let mut run = scratch::command(work.join(&artifact));
+        run.current_dir(&work)
+            .env("XDG_CACHE_HOME", work.join("run-cache"));
+        let limit = std::time::Duration::from_secs(20);
+        let ran = run_compiled_artifact_command_with_timeout(run, limit);
+        let out = String::from_utf8_lossy(&ran.stdout);
+        assert_eq!(out.trim(), expected, "{entry}: {ran:?}");
+    }
+    let advice = "`Order` is only used as a type here. Import it with `import type`, or through a namespace import.";
+    for (entry, advised) in [("es/app.ts", true), ("mistake.ts", false)] {
+        let (built, said) = compile(entry);
+        let refused = !built && said.contains("\"Order\" is not exported by");
+        assert!(refused, "{entry}: {said}");
+        assert_eq!(said.contains(advice), advised, "{entry}: {said}");
+    }
+    assert!(!nub(&["es/app.ts"]).0, "the fixture runs under nub");
+    let _ = std::fs::remove_dir_all(&work);
+}
+
 /// Everyone who compiles a project gets the same program: only the project's `nub.jsonc`
 /// counts. The global file doesn't, and neither does what an outer `nub run` made of both in
 /// the folder it was started in.

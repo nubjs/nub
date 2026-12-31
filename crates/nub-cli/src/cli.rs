@@ -3141,6 +3141,7 @@ fn dispatch_subcommand(rest: Vec<OsString>) -> Result<i32> {
                 // target Node; the CLI layer does not know it yet.
                 target_node: None,
                 eager_startup: false,
+                absent_types: Default::default(),
             },
         })
         // A failed compile reports itself, in the same shape as the `warn` tier
