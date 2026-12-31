@@ -537,6 +537,17 @@ export const text = [greet("a"), same === greet, label].join();
             assert_eq!(first.len(), 1, "the first run stores one cache");
             assert_eq!(run(&split, cache.path()), expected);
             assert_eq!(cached(cache.path()), first, "a later run only reads it");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let folder = std::fs::read_dir(cache.path()).unwrap().next();
+                let folder = folder.unwrap().unwrap().path();
+                let set = |mode| std::fs::set_permissions(&folder, PermissionsExt::from_mode(mode));
+                set(0).unwrap();
+                let printed = run(&split, cache.path());
+                set(0o700).unwrap();
+                assert_eq!(printed, expected, "with a folder that can't be opened");
+            }
         }
     }
 
