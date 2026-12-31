@@ -502,7 +502,7 @@ fn build(
     };
     let beside;
     let layout = if bundled.starts_a_package {
-        beside = layout.starting_a_package();
+        beside = layout.starting_a_package()?;
         &beside
     } else {
         layout
