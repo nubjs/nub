@@ -1,4 +1,4 @@
-//! The no-extract payload shape: a compiled artifact that writes nothing.
+//! The no-extract payload shape: a compiled artifact that unpacks none of its app.
 //!
 //! An ordinary compiled binary extracts its app files to `~/.cache/nub/compile-app/…`
 //! on first run, because Node has to be handed a `--require` preload and an entry
@@ -10,8 +10,9 @@
 //! DEFAULT shape still extracts its embedded Node to the cache to exec it, so an
 //! inline payload alone does not survive a read-only `HOME` — measured, both shapes
 //! failing identically on the same fixture. It is `--smol` plus an inline payload
-//! that writes nothing at all: no Node to extract, no app to unpack, and it runs
-//! under a read-only `HOME` and `TMPDIR` where every other shape refuses to start.
+//! that needs no folder to write to: with a Node on the machine it runs under a
+//! read-only `HOME` and `TMPDIR` where every other shape refuses to start. Where it
+//! can write, it keeps what later starts can use, such as a Node it downloaded.
 //!
 //! Everything here runs AFTER bundling, on the emitted chunks. That is the design
 //! constraint, not an implementation detail: whether a payload qualifies is not
@@ -151,12 +152,11 @@ pub enum Decline {
     /// re-encoded as base64 `data:` URLs, and none of that is cached between runs
     /// the way the extracted tree's compile cache is.
     ///
-    /// So the no-write shape is `--smol` plus an inline payload, which is the pair
-    /// that runs under a read-only `HOME` — measured, an embedding artifact fails
-    /// there identically whether its app inlined or not. Paying 19% for a property
-    /// the artifact does not end up having is the wrong default, and the build
-    /// summary would have claimed "nothing is written to disk" beside a 28 MB Node
-    /// being unpacked.
+    /// So the shape that needs no folder to write to is `--smol` plus an inline
+    /// payload, which is the pair that runs under a read-only `HOME` — measured, an
+    /// embedding artifact fails there identically whether its app inlined or not.
+    /// Paying 19% for a property the artifact does not end up having is the wrong
+    /// default.
     EmbeddedNode,
     /// `--node-options` holds one that a single executable can't keep, see
     /// [`super::needs_a_started_node`].
@@ -800,7 +800,7 @@ mod tests {
     /// An embedding artifact unpacks its Node to the cache to exec it, so inlining
     /// its app removes one write out of two and the binary still needs a writable
     /// cache. Measured, it costs 19% of warm start to remove that one write, so the
-    /// shape declines and the no-write claim belongs to `--smol` alone.
+    /// shape declines and running from a read-only disk belongs to `--smol` alone.
     #[test]
     fn a_payload_that_embeds_its_own_node_declines_however_inlinable_it_is() {
         let files = vec![AppFile::plain(
