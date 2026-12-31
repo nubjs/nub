@@ -1883,6 +1883,48 @@ fn an_unbundled_flag_covers_the_subpaths_of_its_package() {
     assert_eq!(compiled, node);
 }
 
+/// What a package needs is read from all of its code. `schema` keeps some of it in a folder
+/// that mostly holds type declarations, and has a build for browsers that asks for a file
+/// `address` doesn't have.
+#[cfg(feature = "compile")]
+#[test]
+fn an_unbundled_package_gets_what_all_of_its_code_needs() {
+    let (node, compiled) = uncompiled_and_compiled(
+        &[
+            (
+                "app.mjs",
+                "import schema from \"schema\";\nconsole.log(schema);\n",
+            ),
+            (
+                "node_modules/schema/package.json",
+                r#"{"name":"schema","version":"1.0.0","main":"lib/index.js","dependencies":{"address":"*"}}"#,
+            ),
+            (
+                "node_modules/schema/lib/index.js",
+                "module.exports = require(\"./types/text\");\n",
+            ),
+            (
+                "node_modules/schema/lib/types/text.js",
+                "module.exports = require(\"address\");\n",
+            ),
+            (
+                "node_modules/schema/dist/browser.js",
+                "require(\"address/gone.js\");\n",
+            ),
+            (
+                "node_modules/address/package.json",
+                r#"{"name":"address","version":"1.0.0"}"#,
+            ),
+            (
+                "node_modules/address/index.js",
+                "module.exports = \"address\";\n",
+            ),
+        ],
+        &["schema"],
+    );
+    assert_eq!(compiled, node);
+}
+
 /// The files of one installed package. A dependency spelled `peer:<name>` goes in
 /// `peerDependencies`, and an empty body returns the package's name and version.
 #[cfg(feature = "compile")]

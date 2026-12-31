@@ -2518,6 +2518,12 @@ fn plan_closure(
         else {
             continue;
         };
+        // Nor is there anything to answer when the package has no such file. Node fails too
+        // where that code runs, which it mostly doesn't: exceljs ships a build for browsers
+        // that asks for files `readable-stream` no longer has.
+        if super::absent::gap(&from.real.join("x").to_string_lossy(), &specifier).is_some() {
+            continue;
+        }
         let Some(member) = members
             .iter()
             .find(|member| member.real == wanted && reachable_from(&from.rel, &member.rel))

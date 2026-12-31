@@ -37,7 +37,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use nub_phantom_core::builtins::{is_builtin, is_host_provided};
 use serde_json::Value;
@@ -527,17 +527,13 @@ pub fn subpath_reads_an_asset(root: &Path, subpath: &str) -> bool {
 
 /// A file `root` ships that is not code, for code that builds a path to read.
 pub fn first_asset(root: &Path) -> Option<String> {
-    let mut asset = None;
-    collect(root, root, 0, &mut 0, &mut Vec::new(), &mut asset)?;
-    asset
+    Walk::over(root, root)?.asset
 }
 
 /// The first file behind `entries` that builds a path, in a package with an asset for it
 /// to read. `fallback` is what an import gets when none of them names a file.
 fn asset_read(root: &Path, entries: &[&str], fallback: &str) -> Option<Reason> {
-    let mut code = Vec::new();
-    let mut asset = None;
-    collect(root, root, 0, &mut 0, &mut code, &mut asset)?;
+    let Walk { code, asset, .. } = Walk::over(root, root)?;
     // The cheap half decides whether the expensive half runs at all: most
     // packages ship no asset, and those pay only the directory walk.
     let asset = asset?;
@@ -571,28 +567,43 @@ fn read_code(root: &Path, file: &str) -> Option<String> {
 /// file building that path is already the finding.
 fn reached(root: &Path, entries: &[&str], fallback: &str, code: &[String]) -> Option<Vec<String>> {
     let all: BTreeSet<&str> = code.iter().map(String::as_str).collect();
-    let mut queue: Vec<&str> = entries
+    let mut first: Vec<&str> = entries
         .iter()
         .flat_map(|spec| match spec.split_once('*') {
             Some((start, _)) => files_named(&all, "", start, true),
             None => files_named(&all, "", spec, false),
         })
         .collect();
-    if queue.is_empty() {
-        queue = files_named(&all, "", fallback, false);
+    if first.is_empty() {
+        first = files_named(&all, "", fallback, false);
     }
+    let (seen, unread) = follow(root, first, &all);
+    (!seen.is_empty() && !unread).then(|| seen.into_iter().map(str::to_string).collect())
+}
+
+/// `queue`, and every file in `all` that a relative specifier in one of them leads to.
+/// Whether one of those could not be read.
+fn follow<'a>(
+    root: &Path,
+    mut queue: Vec<&'a str>,
+    all: &BTreeSet<&'a str>,
+) -> (BTreeSet<&'a str>, bool) {
     let mut seen = BTreeSet::new();
+    let mut unread = false;
     while let Some(file) = queue.pop() {
         if !seen.insert(file) {
             continue;
         }
-        let text = read_code(root, file)?;
+        let Some(text) = read_code(root, file) else {
+            unread = true;
+            continue;
+        };
         let dir = file.rsplit_once('/').map_or("", |(dir, _)| dir);
         for (spec, computed) in relative_strings(&text) {
-            queue.extend(files_named(&all, dir, spec, computed));
+            queue.extend(files_named(all, dir, spec, computed));
         }
     }
-    (!seen.is_empty()).then(|| seen.into_iter().map(str::to_string).collect())
+    (seen, unread)
 }
 
 /// Every path the manifest publishes. `exports` and `imports` nest arbitrarily
@@ -692,9 +703,27 @@ fn files_named<'a>(all: &BTreeSet<&'a str>, dir: &str, spec: &str, computed: boo
 /// is why it shares the walk rather than repeating it. `None` means the walk was
 /// truncated, so a caller reasoning about what the package does NOT contain has
 /// to treat the answer as unknown.
+///
+/// The name of a directory is only a guess, so a file in one counts as soon as the rest
+/// of the package leads to it. joi keeps half of its code in `lib/types/`.
 pub fn loadable_code(root: &Path) -> Option<Vec<String>> {
-    let mut code = Vec::new();
-    collect(root, root, 0, &mut 0, &mut code, &mut None)?;
+    let Walk {
+        mut code, mut left, ..
+    } = Walk::over(root, root)?;
+    let mut inner = Vec::new();
+    while let Some(dir) = left.pop() {
+        // One that is too big to look through holds tests or documentation.
+        if let Some(walk) = Walk::over(root, &dir) {
+            inner.extend(walk.code);
+            left.extend(walk.left);
+        }
+    }
+    if !inner.is_empty() {
+        let all = code.iter().chain(&inner).map(String::as_str).collect();
+        let (led_to, _) = follow(root, code.iter().map(String::as_str).collect(), &all);
+        let led_to = inner.iter().filter(|file| led_to.contains(file.as_str()));
+        code.extend(led_to.cloned().collect::<Vec<_>>());
+    }
     Some(code)
 }
 
@@ -813,65 +842,77 @@ pub fn code_behind(root: &Path, subpath: &str) -> Option<Vec<String>> {
                 UNREACHED_DIRS.iter().any(|d| d.eq_ignore_ascii_case(name))
             });
         if let Some(dir) = hidden {
-            collect(root, &root.join(dir), 0, &mut 0, &mut code, &mut None)?;
+            code.extend(Walk::over(root, &root.join(dir))?.code);
         }
     }
     Some(code)
 }
 
-/// Walk the package, splitting what it ships into code to scan and the first
-/// asset found. Returns `None` only when the walk was truncated, which makes a
-/// truncated scan report nothing rather than a verdict from partial evidence.
-fn collect(
-    root: &Path,
-    dir: &Path,
-    depth: usize,
-    seen: &mut usize,
-    code: &mut Vec<String>,
-    asset: &mut Option<String>,
-) -> Option<()> {
-    if depth > MAX_DEPTH {
-        return Some(());
+/// What a package ships, split into code to scan and the first asset found.
+#[derive(Default)]
+struct Walk {
+    code: Vec<String>,
+    asset: Option<String>,
+    /// The directories of [`UNREACHED_DIRS`], which it stayed out of.
+    left: Vec<PathBuf>,
+    entries: usize,
+}
+
+impl Walk {
+    /// `None` only when the walk was truncated, which makes a truncated scan report
+    /// nothing rather than a verdict from partial evidence.
+    fn over(root: &Path, dir: &Path) -> Option<Self> {
+        let mut walk = Self::default();
+        walk.enter(root, dir, 0)?;
+        Some(walk)
     }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Some(());
-    };
-    for entry in entries.flatten() {
-        *seen += 1;
-        if *seen > MAX_ENTRIES {
-            return None;
+
+    fn enter(&mut self, root: &Path, dir: &Path, depth: usize) -> Option<()> {
+        if depth > MAX_DEPTH {
+            return Some(());
         }
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        // A dot-prefixed entry is tooling (`.github`, `.bin`), never a published
-        // asset, and `node_modules` belongs to a different package.
-        if name.starts_with('.') || name == "node_modules" {
-            continue;
-        }
-        let Ok(kind) = entry.file_type() else {
-            continue;
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return Some(());
         };
-        let path = entry.path();
-        if kind.is_dir() {
-            if !UNREACHED_DIRS.iter().any(|d| d.eq_ignore_ascii_case(name)) {
-                collect(root, &path, depth + 1, seen, code, asset)?;
+        for entry in entries.flatten() {
+            self.entries += 1;
+            if self.entries > MAX_ENTRIES {
+                return None;
             }
-            continue;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            // A dot-prefixed entry is tooling (`.github`, `.bin`), never a published
+            // asset, and `node_modules` belongs to a different package.
+            if name.starts_with('.') || name == "node_modules" {
+                continue;
+            }
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            if kind.is_dir() {
+                if UNREACHED_DIRS.iter().any(|d| d.eq_ignore_ascii_case(name)) {
+                    self.left.push(path);
+                } else {
+                    self.enter(root, &path, depth + 1)?;
+                }
+                continue;
+            }
+            if !kind.is_file() || is_unreached_file(name) {
+                continue;
+            }
+            let Ok(rel) = path.strip_prefix(root) else {
+                continue;
+            };
+            let rel = rel.to_string_lossy().replace('\\', "/");
+            if is_code(name) {
+                self.code.push(rel);
+            } else if self.asset.is_none() && is_asset(name) {
+                self.asset = Some(rel);
+            }
         }
-        if !kind.is_file() || is_unreached_file(name) {
-            continue;
-        }
-        let Ok(rel) = path.strip_prefix(root) else {
-            continue;
-        };
-        let rel = rel.to_string_lossy().replace('\\', "/");
-        if is_code(name) {
-            code.push(rel);
-        } else if asset.is_none() && is_asset(name) {
-            *asset = Some(rel);
-        }
+        Some(())
     }
-    Some(())
 }
 
 /// A test or type-declaration file: shipped, but never on the path an importing
@@ -1016,7 +1057,6 @@ fn concatenated_with_separator(bytes: &[u8], end: usize) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::path::PathBuf;
 
     /// A package tree built from `(relative path, contents)` pairs.
     fn tree(label: &str, files: &[(&str, &str)]) -> PathBuf {
@@ -1396,11 +1436,33 @@ mod tests {
                 ("src/unused.js", ""),
             ],
         );
-        let mut code = Vec::new();
-        collect(&root, &root, 0, &mut 0, &mut code, &mut None).unwrap();
+        let code = Walk::over(&root, &root).unwrap().code;
         assert_eq!(
             reached(&root, &[], ".", &code).unwrap(),
             ["index.js", "lib/a.js", "src/b.cjs", "src/index.js"]
+        );
+    }
+
+    /// The name of a directory says what is mostly in it, and what the package loads from
+    /// there counts all the same.
+    #[test]
+    fn code_in_a_directory_that_a_package_loads_from_is_its_code() {
+        let root = tree(
+            "entered",
+            &[
+                ("lib/index.js", "require('./types/any')"),
+                ("lib/types/any.js", "require('../tools/' + name)"),
+                ("lib/types/any.d.ts", ""),
+                ("lib/types/unused.js", ""),
+                ("lib/tools/a/b.js", ""),
+                ("test/index.js", "require('../lib')"),
+            ],
+        );
+        let mut code = loadable_code(&root).unwrap();
+        code.sort();
+        assert_eq!(
+            code,
+            ["lib/index.js", "lib/tools/a/b.js", "lib/types/any.js"]
         );
     }
 
