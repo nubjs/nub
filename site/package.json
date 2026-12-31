@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "node darjeeling/sync.mjs . --check && tsc --noEmit && vite build && pnpm run check",
-    "check": "darjeeling-check-links build/client --site https://nubjs.com --ignore /og --ignore /stars.svg && node scripts/check-routes.mjs",
+    "check": "darjeeling-check-links build/client --ignore /og --ignore /stars.svg && node scripts/check-routes.mjs",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit"
   },

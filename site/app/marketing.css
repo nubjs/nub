@@ -224,6 +224,7 @@
   color: var(--color-dk-card-foreground);
   box-shadow: var(--shadow-md);
   font-size: 0.875rem;
+  line-height: 1.25rem;
 }
 .blog-callout p {
   font-size: 0.9375rem;
@@ -293,6 +294,10 @@
 .blog-prose figure.shiki button:hover {
   color: var(--nub-code-foreground);
 }
+/* A blank line of a transcript is an empty span inside its line; it keeps its height. */
+.blog-prose figure.shiki .line:has(> span:only-child:empty) {
+  height: 1lh;
+}
 /* A fence with `full` shows every line. */
 .blog-prose figure.shiki[data-full] > [role='region'] {
   max-height: none;
@@ -357,7 +362,6 @@
   padding: 3px;
   border-radius: 5px;
   background: var(--color-dk-muted);
-  color: var(--color-dk-foreground);
 }
 
 /* ── Tables ────────────────────────────────────────────────────────────── */

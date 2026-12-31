@@ -4,7 +4,6 @@
   "buildCommand": "pnpm run build",
   "ignoreCommand": "sh ../scripts/skip-vercel-build.sh . ../npm/nub/package.json",
   "outputDirectory": "build/client",
-  "cleanUrls": true,
   "trailingSlash": false,
   "functions": {
     "api/og.mjs": { "includeFiles": "{assets/og-fonts,public}/*.ttf" },
@@ -31,6 +30,8 @@
       "headers": { "Content-Type": "text/markdown; charset=utf-8" },
       "continue": true
     },
+    { "src": "^/((?:docs|guides)(?:/.+)?)/index(?:\\.html)?$", "status": 308, "headers": { "Location": "/$1" } },
+    { "src": "^/((?:docs|guides)/.+)\\.html$", "status": 308, "headers": { "Location": "/$1" } },
     { "src": "^/docs/running-files$", "status": 308, "headers": { "Location": "/docs/runtime" } },
     { "src": "^/docs/files$", "status": 308, "headers": { "Location": "/docs/runtime" } },
     { "src": "^/docs/running-scripts$", "status": 308, "headers": { "Location": "/docs/run" } },
