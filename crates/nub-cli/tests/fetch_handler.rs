@@ -26,20 +26,18 @@
 //! `version_tiers::cjs_preload_runs_once_after_hooks_on_both_tiers` is the guard —
 //! it runs the tier matrix, and it is what caught the regression.
 
+mod scratch;
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
 /// Generous on purpose: this box routinely runs a build fleet, and a starved host is
 /// not a defect in the feature.
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
-
-fn nub_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
-}
 
 fn fixture(name: &str) -> PathBuf {
     let manifest = std::env::var("CARGO_MANIFEST_DIR").unwrap();
@@ -79,7 +77,7 @@ fn start(name: &str, env: &[(&str, &str)]) -> Server {
 fn launch(dir: &Path, args: &[&str], env: &[(&str, &str)], name: &str) -> Server {
     // A known address every time: a free port, and no `HOST` leaking in from the
     // environment running the tests, since several of them read the reported host.
-    let mut cmd = Command::new(nub_binary());
+    let mut cmd = scratch::nub();
     cmd.args(args)
         .current_dir(dir)
         .env("PORT", "0")
@@ -153,7 +151,7 @@ fn listening_address(line: &str) -> Option<(String, u16)> {
 /// Run a fixture to completion and hand back `(stdout, stderr, exit code)`.
 fn run_to_completion(name: &str, args: &[&str], env: &[(&str, &str)]) -> (String, String, i32) {
     let f = fixture(name);
-    let mut cmd = Command::new(nub_binary());
+    let mut cmd = scratch::nub();
     cmd.args(args)
         .arg(&f)
         .current_dir(f.parent().unwrap())
@@ -331,8 +329,7 @@ fn an_unbuilt_entry_is_served_from_its_source() {
             "module.exports = { fetch(): Response { return new Response(\"from source\"); } };\n",
         ),
     ] {
-        let dir =
-            std::env::temp_dir().join(format!("nub-fetch-unbuilt-{kind}-{}", std::process::id()));
+        let dir = scratch::dir().join(format!("nub-fetch-unbuilt-{kind}"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("src")).unwrap();
         std::fs::write(dir.join("package.json"), manifest).unwrap();
@@ -355,7 +352,7 @@ fn an_unbuilt_entry_is_served_from_its_source() {
 #[cfg(unix)]
 #[test]
 fn a_symlinked_entry_is_served_once() {
-    let dir = std::env::temp_dir().join(format!("nub-fetch-symlink-{}", std::process::id()));
+    let dir = scratch::dir().join("nub-fetch-symlink");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("real")).unwrap();
     std::fs::create_dir_all(dir.join("src")).unwrap();
@@ -457,9 +454,8 @@ export async function load(url, context, next) {
     let ts = "setInterval(() => {}, 1000);\nexport default { fetch: () => new Response('ts') };\n";
     let mylang =
         "setInterval(() => {}, 1000);\nexport default { fetch: () => new Response('mylang') };\n";
-    let worker = Command::new("node")
+    let worker = scratch::command("node")
         .args(["-p", "typeof require('node:module').registerHooks"])
-        .env_remove("NODE_OPTIONS")
         .output()
         .map(|out| String::from_utf8_lossy(&out.stdout).trim() != "function")
         .unwrap();
@@ -478,7 +474,7 @@ export async function load(url, context, next) {
         runs.push(("server.mjs", "holds the loop", Some("warm.mjs"), None));
     }
     for (entry, body, preload, node_options) in runs {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in(scratch::dir()).unwrap();
         let root = dir.path();
         for (name, text) in [
             ("package.json", "{}"),
@@ -718,14 +714,14 @@ fn the_serve_signal_does_not_reach_a_child() {
 #[cfg(unix)]
 #[test]
 fn the_node_hijack_does_not_serve() {
-    let dir = std::env::temp_dir().join(format!("nub-fetch-hijack-{}", std::process::id()));
+    let dir = scratch::dir().join("nub-fetch-hijack");
     std::fs::create_dir_all(&dir).unwrap();
     let shim = dir.join("node");
     let _ = std::fs::remove_file(&shim);
-    std::os::unix::fs::symlink(nub_binary(), &shim).unwrap();
+    std::os::unix::fs::symlink(scratch::nub_binary(), &shim).unwrap();
 
     let f = fixture("server.mjs");
-    let out = Command::new(&shim)
+    let out = scratch::command(&shim)
         .arg(&f)
         .current_dir(f.parent().unwrap())
         .env("PORT", "0")
@@ -756,7 +752,7 @@ fn the_node_hijack_does_not_serve() {
 /// than from one nub spawned directly.
 #[cfg(unix)]
 fn wrapped_project(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("nub-fetch-wrapped-{tag}-{}", std::process::id()));
+    let dir = scratch::dir().join(format!("nub-fetch-wrapped-{tag}"));
     let _ = std::fs::remove_dir_all(&dir);
     let bin = dir.join("node_modules/.bin");
     std::fs::create_dir_all(&bin).unwrap();
@@ -906,7 +902,7 @@ fn a_blank_port_means_the_default() {
         const ports = ["", " ", "\t", "0", " 8080 "].map((PORT) => listenOptions({ PORT }).port);
         console.log(ports.join());
     "#;
-    let out = Command::new("node")
+    let out = scratch::command("node")
         .args(["-e", script])
         .arg(&adapter)
         .output()

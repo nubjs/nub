@@ -238,7 +238,7 @@ pub fn delete(root: &mut Value, segments: &[Segment]) -> miette::Result<()> {
     }
     match (cur, last) {
         (Value::Object(map), Segment::Key(k)) => {
-            map.remove(k);
+            map.shift_remove(k);
         }
         (Value::Array(arr), Segment::Index(idx)) if *idx < arr.len() => {
             arr.remove(*idx);

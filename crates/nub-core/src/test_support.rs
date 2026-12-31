@@ -49,3 +49,25 @@ pub fn write_executable(path: &Path, contents: &str) {
 pub fn write_executable(path: &Path, contents: &str) {
     std::fs::write(path, contents).unwrap();
 }
+
+/// Copy a program a test will execute, through a `cp`, for the reason above. A change to the
+/// copy afterwards has to go without a handle that can write, too.
+#[cfg(unix)]
+pub fn copy_executable(from: &Path, to: &Path) {
+    let copied = std::process::Command::new("/bin/sh")
+        .args(["-c", "command -p cp \"$1\" \"$2\"", "sh"])
+        .args([from, to])
+        .status()
+        .unwrap();
+    assert!(
+        copied.success(),
+        "copying {} to {}",
+        from.display(),
+        to.display()
+    );
+}
+
+#[cfg(not(unix))]
+pub fn copy_executable(from: &Path, to: &Path) {
+    std::fs::copy(from, to).unwrap();
+}

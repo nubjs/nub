@@ -15,7 +15,7 @@
 
 use miette::miette;
 
-use crate::commands::make_client;
+use crate::commands::{make_client, make_writing_client};
 use aube_registry::client::TokenInfo;
 
 #[derive(Debug, usage_rs::Args)]
@@ -29,18 +29,18 @@ pub struct TokenArgs {
 
 #[derive(Debug, usage_rs::Subcommands)]
 pub enum TokenCommand {
-    /// List the account's auth tokens.
+    /// List your tokens.
     #[usage(alias = "ls")]
     List,
-    /// Create a new auth token.
+    /// Create a token.
     Create {
-        /// Account password. If omitted, read from stdin.
+        /// Your account password. Read from standard input if omitted.
         #[usage(short = 'p', long)]
         password: Option<String>,
-        /// Create a read-only token.
+        /// Create a token that can install packages, not publish.
         #[usage(long)]
         read_only: bool,
-        /// Restrict the token to these CIDR ranges. Repeatable.
+        /// Limit the token to this IP range.
         #[usage(long, value_name = "CIDR")]
         cidr: Vec<String>,
     },
@@ -79,6 +79,7 @@ pub async fn run(args: TokenArgs) -> miette::Result<()> {
             read_only,
             cidr,
         } => {
+            let client = make_writing_client(&cwd, None)?;
             let password = match password {
                 Some(p) => p,
                 None => read_password_from_stdin()?,
@@ -98,6 +99,7 @@ pub async fn run(args: TokenArgs) -> miette::Result<()> {
             }
         }
         TokenCommand::Revoke { key } => {
+            let client = make_writing_client(&cwd, None)?;
             let tokens = match client.list_tokens().await {
                 Ok(tokens) => tokens,
                 // A registry can delete tokens and have no list of them.

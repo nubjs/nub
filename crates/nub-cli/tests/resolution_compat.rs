@@ -11,12 +11,10 @@
 //! A26): fix them, then prove parity here. Methodology + the current divergence
 //! list live in wiki/research/resolution-conformance.md.
 
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+mod scratch;
 
-fn nub_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
-}
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
 
 fn suite_dir() -> PathBuf {
     let manifest = std::env::var("CARGO_MANIFEST_DIR").unwrap();
@@ -26,7 +24,10 @@ fn suite_dir() -> PathBuf {
 /// The exact Node binary nub resolves — the passthrough baseline, so the
 /// comparison is apples-to-apples (same Node, augmented vs not).
 fn baseline_node(nub: &Path) -> Option<PathBuf> {
-    let out = Command::new(nub).args(["node", "which"]).output().ok()?;
+    let out = scratch::command(nub)
+        .args(["node", "which"])
+        .output()
+        .ok()?;
     if !out.status.success() {
         return None;
     }
@@ -90,7 +91,7 @@ fn discover(suite: &Path) -> Vec<PathBuf> {
 /// Run a test file under `bin`, return whether it exited 0. stdout/stderr are
 /// discarded — we compare exit codes (the suite's own pass/fail contract).
 fn passes(bin: &Path, test: &Path, suite: &Path) -> bool {
-    Command::new(bin)
+    scratch::command(bin)
         .arg(test)
         .current_dir(suite)
         .env("NODE_TEST_KNOWN_GLOBALS", "0")
@@ -136,7 +137,7 @@ fn resolution_parity() {
          Initialize the submodule: `git submodule update --init --checkout --depth 1 tests/node-suite`. \
          (Refusing to skip silently — a vacuous pass would hide resolver divergences.)"
     );
-    let nub = nub_binary();
+    let nub = scratch::nub_binary();
     // No baseline Node means the augmented-vs-passthrough comparison is
     // impossible — that's a broken harness/environment, not a pass. Panic so it
     // can't read as green.
@@ -226,7 +227,7 @@ fn ts_resolution_fixture() -> PathBuf {
 /// wiki/research/resolution-conformance.md.
 #[test]
 fn ts_resolution_conformance() {
-    let nub = nub_binary();
+    let nub = scratch::nub_binary();
     let fixture = ts_resolution_fixture();
     assert!(
         fixture.exists(),
@@ -234,7 +235,7 @@ fn ts_resolution_conformance() {
     );
 
     let run = |entry: &str| -> String {
-        let out = Command::new(&nub)
+        let out = scratch::command(&nub)
             .arg(entry)
             .current_dir(&fixture)
             .stdin(Stdio::null())
@@ -273,7 +274,7 @@ fn ts_resolution_conformance() {
 /// spawns), so not `#[ignore]`d.
 #[test]
 fn data_url_unknown_format_matches_node() {
-    let nub = nub_binary();
+    let nub = scratch::nub_binary();
     let node = baseline_node(&nub)
         .expect("`nub node which` must resolve a baseline Node for the data:-URL fidelity diff");
 
@@ -281,7 +282,7 @@ fn data_url_unknown_format_matches_node() {
     // lets us drive both binaries with `--eval` and no fixture file.
     let src = "await import('data:application/x-unknown,hello');";
     let run = |bin: &Path| -> (String, bool) {
-        let out = Command::new(bin)
+        let out = scratch::command(bin)
             .args(["--input-type=module", "--eval", src])
             .stdin(Stdio::null())
             .output()
@@ -356,8 +357,8 @@ fn data_url_unknown_format_matches_node() {
 fn async_module_register_loader_sync_resolve_does_not_crash() {
     use std::fs;
 
-    let nub = nub_binary();
-    let tmp = std::env::temp_dir().join(format!("nub-async-loader-{}", std::process::id()));
+    let nub = scratch::nub_binary();
+    let tmp = scratch::dir().join("nub-async-loader");
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp).unwrap();
 
@@ -375,7 +376,7 @@ fn async_module_register_loader_sync_resolve_does_not_crash() {
     )
     .unwrap();
 
-    let out = Command::new(&nub)
+    let out = scratch::command(&nub)
         .arg("main.mjs")
         .current_dir(&tmp)
         .stdin(Stdio::null())
@@ -407,8 +408,8 @@ fn async_module_register_loader_sync_resolve_does_not_crash() {
 fn next_turbopack_tailwind_build_does_not_crash() {
     use std::fs;
 
-    let nub = nub_binary();
-    let tmp = std::env::temp_dir().join(format!("nub-next-tw-{}", std::process::id()));
+    let nub = scratch::nub_binary();
+    let tmp = scratch::dir().join("nub-next-tw");
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(tmp.join("app")).unwrap();
 
@@ -450,7 +451,7 @@ fn next_turbopack_tailwind_build_does_not_crash() {
     )
     .unwrap();
 
-    let install = Command::new(&nub)
+    let install = scratch::command(&nub)
         .arg("install")
         .current_dir(&tmp)
         .stdin(Stdio::null())
@@ -462,7 +463,7 @@ fn next_turbopack_tailwind_build_does_not_crash() {
         String::from_utf8_lossy(&install.stderr)
     );
 
-    let build = Command::new(&nub)
+    let build = scratch::command(&nub)
         .args(["run", "build"])
         .current_dir(&tmp)
         .stdin(Stdio::null())

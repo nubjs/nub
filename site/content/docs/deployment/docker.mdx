@@ -15,30 +15,30 @@ COPY --chown=node:node . .
 CMD ["nub", "run", "start"]
 ```
 
-Change `package-lock.json` to the lockfile the project already uses. Copying the manifests before the source keeps the install layer cached, and a `.dockerignore` should exclude `node_modules`, `.git`, and local `.env` files.
+Change `package-lock.json` to the lockfile the project already uses. Copying the manifests before the source keeps the install layer cached. Exclude `node_modules`, `.git`, and local `.env` files with a `.dockerignore`.
 
 ## Official images
 
-Two variants, both on the current Node release line, digest-pinned and published for `linux/amd64` and `linux/arm64`:
+Two variants, each published for `linux/amd64` and `linux/arm64`. Both use the current Node release line, on base images pinned by digest:
 
 | Tag | Base | libc |
 |---|---|---|
 | `latest`, `<version>`, `slim`, `<version>-slim` | `node:26-slim` | glibc |
 | `alpine`, `<version>-alpine` | `node:26-alpine` | musl |
 
-The images run as the non-root `node` user (uid 1000). Copy the project in with `--chown=node:node`, because a bare `COPY . .` creates root-owned files that `nub install` cannot write beside.
+The images run as the non-root `node` user (uid 1000). Copy the project in with `--chown=node:node`. Without it, root owns the copied directories, and `nub install` can't write to a workspace's packages.
 
-The entrypoint passes any argument that is not a command to `nub`, so a TypeScript file runs directly:
+If the first argument isn't a command, the entrypoint passes every argument to `nub`, so a TypeScript file runs directly:
 
 ```bash
 docker run --rm -v "$PWD:/app" ghcr.io/nubjs/nub script.ts
 ```
 
-When a bind-mounted directory must take writes from `nub install`, run with `--user "$(id -u)"` so the files carry your host ownership.
+If `nub install` must write to a bind-mounted directory, run with `--user "$(id -u)" -e HOME=/tmp`, so the files carry your host ownership.
 
 ## Your own image
 
-On an existing `node` base, install Nub with npm. npm selects the platform binary, including the musl build on Alpine.
+On an existing `node` base, install Nub with npm, which picks the platform binary, including the musl build on Alpine.
 
 ```dockerfile title="Dockerfile"
 FROM node:{{NODE_MAJOR}}-slim
@@ -71,9 +71,9 @@ The [deployment guides](/docs/deployment) cover each platform's port and health-
 
 ## Multi-stage builds
 
-Install with `nub ci` in the build stage. It writes a self-contained `node_modules` that survives a `COPY --from` into the final stage. A plain `nub install` links packages from a machine-global store the final stage does not have.
+Install with `nub ci` in the build stage. It writes a self-contained `node_modules` that survives a `COPY --from` into the final stage. A plain `nub install` links packages from a machine-global store the final stage doesn't have.
 
-The `--prod` flag (or `-P`) relinks the tree from the same lockfile with only `dependencies`, once the build no longer needs the rest:
+Once the build no longer needs `devDependencies`, `nub ci --prod` (or `-P`) relinks the tree from the same lockfile without them:
 
 ```dockerfile title="Dockerfile"
 FROM ghcr.io/nubjs/nub:{{NUB_VERSION}} AS build

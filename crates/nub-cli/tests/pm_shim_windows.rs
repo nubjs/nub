@@ -6,9 +6,9 @@
 //! fidelity through it. These run on the windows-latest CI leg; they are the
 //! only place this cfg-gated code executes at all.
 //!
-//! Hermetic like the Unix suite, with one Windows twist: `dirs_next::home_dir()`
-//! reads the Known Folder API, NOT an env var, so a child's HOME/USERPROFILE
-//! override cannot redirect `~/.nub/shims` or shell profiles. Nothing here may
+//! Hermetic like the Unix suite, with one Windows twist: the shims go below
+//! `home::account_home()`, which reads the Known Folder API, NOT an env var, so a
+//! child's HOME/USERPROFILE override cannot redirect them. Nothing here may
 //! therefore invoke `nub pm shim`/`unshim` end-to-end (they would write the
 //! runner's real profile) — the shim DIR machinery is exercised against an
 //! explicit temp dir via `install_shims_into`, and the dispatch tests only
@@ -18,19 +18,16 @@
 
 #![cfg(windows)]
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
+mod scratch;
 
-fn nub_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
-}
+use std::path::{Path, PathBuf};
 
 /// Unique temp dir under the system temp root (never under the user profile —
 /// the manifest walk-up must not escape into a stray ancestor package.json).
 fn tmp(tag: &str) -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
+    let dir = scratch::dir().join(format!(
         "nub-pmshim-win-{tag}-{}-{}",
         std::process::id(),
         N.fetch_add(1, Ordering::Relaxed)
@@ -45,8 +42,8 @@ fn tmp(tag: &str) -> PathBuf {
 /// fallback `install_shims_into` itself takes.
 fn shim_link(dir: &Path, name: &str) -> PathBuf {
     let link = dir.join(format!("{name}.exe"));
-    if std::fs::hard_link(nub_binary(), &link).is_err() {
-        std::fs::copy(nub_binary(), &link).unwrap();
+    if std::fs::hard_link(scratch::nub_binary(), &link).is_err() {
+        nub_core::test_support::copy_executable(&scratch::nub_binary(), &link);
     }
     link
 }
@@ -70,15 +67,10 @@ fn fake_pm_cmd(dir: &Path, name: &str, code: i32) -> PathBuf {
 }
 
 /// Spawn `program args…` from `cwd` with `env` applied on top of the inherited
-/// environment (ambient npm_config_* stripped so a dev-box registry override or
-/// a PM-launched test runner can't skew nesting/registry assertions). Returns
-/// (stdout, stderr, code).
+/// environment. Returns (stdout, stderr, code).
 fn run(program: &Path, args: &[&str], cwd: &Path, env: &[(&str, &str)]) -> (String, String, i32) {
-    let mut cmd = Command::new(program);
+    let mut cmd = scratch::command(program);
     cmd.args(args).current_dir(cwd);
-    cmd.env_remove("npm_config_registry");
-    cmd.env_remove("npm_config_user_agent");
-    cmd.env_remove("npm_execpath");
     for (k, v) in env {
         cmd.env(k, v);
     }
@@ -101,7 +93,7 @@ fn install_shims_into_names_entries_exe_and_the_link_dispatches_by_argv0() {
     // `<name>.exe` (shim_file_name's Windows spelling), freshly created.
     // Hardlink-vs-copy is volume-dependent on the runner (C: temp vs D:
     // checkout), so `copied` is deliberately not asserted.
-    let report = install_shims_into(&shims, &nub_binary()).unwrap();
+    let report = install_shims_into(&shims, &scratch::nub_binary()).unwrap();
     assert_eq!(report.len(), SHIM_NAMES.len());
     for shim in &report {
         assert_eq!(

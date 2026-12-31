@@ -13,7 +13,8 @@
 //! This is a read-only introspection command — no project lock, no
 //! lockfile, no node_modules.
 
-use miette::{IntoDiagnostic, miette};
+use crate::diagnostic::IntoDiagnostic;
+use miette::miette;
 use std::collections::BTreeMap;
 
 pub const AFTER_LONG_HELP: &str = "\
@@ -31,13 +32,13 @@ pub struct FindHashArgs {
     /// Hash of the file in hex, as `aube cat-index` prints it.
     pub hash: String,
 
-    /// Emit machine-readable JSON instead of a plain text listing.
+    /// Print JSON.
     ///
     /// Output is an array of `{ "name", "version", "path" }` objects.
     #[usage(long)]
     pub json: bool,
     #[usage(flatten)]
-    pub network: crate::cli_args::NetworkArgs,
+    pub network: crate::cli_args::HiddenNetworkArgs,
 }
 
 /// A single match: one package's index referenced the queried hash via

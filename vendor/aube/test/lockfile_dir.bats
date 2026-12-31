@@ -1,10 +1,10 @@
 #!/usr/bin/env bats
 #
-# `--lockfile-dir` / `lockfileDir`: relocate aube-lock.yaml to a
-# different directory than the project root, with the project recorded
-# under the lockfile's `importers:` map keyed by its relative path
-# (mirrors pnpm's `--lockfile-dir`). See [pnpm/test/install/misc.ts:112]
-# for the canonical pnpm behavior this matches.
+# `lockfileDir`: keep the lockfile in a different directory than the
+# project root, with the project recorded under the lockfile's
+# `importers:` map keyed by its relative path. See
+# [pnpm/test/install/misc.ts:112] for the canonical pnpm behavior this
+# matches.
 
 bats_require_minimum_version 1.5.0
 
@@ -17,7 +17,7 @@ teardown() {
 	_common_teardown
 }
 
-@test "aube install --lockfile-dir: writes lockfile to the named dir, not the project root" {
+@test "lockfileDir: writes lockfile to the named dir, not the project root" {
 	mkdir project
 	cat >project/package.json <<'JSON'
 {
@@ -28,18 +28,18 @@ teardown() {
 JSON
 
 	cd project || return
-	run aube install --lockfile-dir .. --no-frozen-lockfile
+	npm_config_lockfile_dir=.. run aube install --no-frozen-lockfile
 	assert_success
 
 	# Lockfile lives in the parent, not the project root.
-	assert_file_exists ../aube-lock.yaml
-	assert_file_not_exists aube-lock.yaml
+	assert_file_exists ../nub.lock
+	assert_file_not_exists nub.lock
 
 	# node_modules and the linker output stay with the project.
 	assert_file_exists node_modules/is-odd/index.js
 }
 
-@test "aube install --lockfile-dir: importer key is the project's relative path" {
+@test "lockfileDir: importer key is the project's relative path" {
 	mkdir project
 	cat >project/package.json <<'JSON'
 {
@@ -50,21 +50,20 @@ JSON
 JSON
 
 	cd project || return
-	run aube install --lockfile-dir .. --no-frozen-lockfile
+	npm_config_lockfile_dir=.. run aube install --no-frozen-lockfile
 	assert_success
 
 	# Importer is keyed by `project` (the directory name), not `.`.
 	# Match leading whitespace + `project:` to avoid matching the
 	# package name embedded inside other lockfile fields.
-	run grep -E "^[[:space:]]+project:" ../aube-lock.yaml
+	run grep -E "^[[:space:]]+project:" ../nub.lock
 	assert_success
-	run grep -E "^[[:space:]]+\.:" ../aube-lock.yaml
+	run grep -E "^[[:space:]]+\.:" ../nub.lock
 	assert_failure
 }
 
-@test "aube install --lockfile-dir: creates the target directory if missing" {
-	# pnpm parity: `--lockfile-dir <missing-path>` materializes the
-	# directory rather than aborting with a `canonicalize` ENOENT.
+@test "lockfileDir: creates the target directory if missing" {
+	# pnpm parity: a missing folder is made rather than refused.
 	mkdir project
 	cat >project/package.json <<'JSON'
 {
@@ -75,19 +74,18 @@ JSON
 JSON
 
 	cd project || return
-	run aube install --lockfile-dir ../shared-locks/nested --no-frozen-lockfile
+	npm_config_lockfile_dir=../shared-locks/nested run aube install --no-frozen-lockfile
 	assert_success
 
-	assert_file_exists ../shared-locks/nested/aube-lock.yaml
-	assert_file_not_exists aube-lock.yaml
+	assert_file_exists ../shared-locks/nested/nub.lock
+	assert_file_not_exists nub.lock
 }
 
-@test "aube install --lockfile-dir: refuses to write a lockfile already used by another project" {
+@test "lockfileDir: refuses to write a lockfile already used by another project" {
 	# Multi-project shared lockfiles outside a workspace are out of
 	# scope here: silently overwriting the first project's importer
 	# entries (and orphan-stripping its packages) would be data-
-	# destructive. Loud-fail with a message that points at workspaces
-	# or per-project lockfile dirs.
+	# destructive.
 	mkdir alpha beta
 	cat >alpha/package.json <<'JSON'
 {
@@ -104,23 +102,20 @@ JSON
 }
 JSON
 
-	(cd alpha && aube install --lockfile-dir .. --no-frozen-lockfile)
-	assert_file_exists aube-lock.yaml
+	(cd alpha && npm_config_lockfile_dir=.. aube install --no-frozen-lockfile)
+	assert_file_exists nub.lock
 
 	cd beta || return
-	run aube install --lockfile-dir .. --no-frozen-lockfile
+	npm_config_lockfile_dir=.. run aube install --no-frozen-lockfile
 	assert_failure
-	assert_output --partial "records importers from other projects"
+	assert_output --partial "already records other"
 	assert_output --partial "alpha"
 }
 
-@test "aube install --lockfile-dir: refuses to clobber a parent dir that is itself a project" {
-	# `lockfile_dir` is itself someone's project root (importer `.`).
-	# Pointing a subdir there with `--lockfile-dir ..` would silently
-	# drop the parent's `.` entry on write — same data-loss class as
-	# two unrelated peers. The foreign-importer guard must reject `.`
-	# too, since by the time it runs the caller has already
-	# established that the current project's importer key is non-`.`.
+@test "lockfileDir: refuses to clobber a parent dir that is itself a project" {
+	# The directory is itself someone's project root (importer `.`).
+	# Pointing a subdir there would silently drop the parent's entry on
+	# write — same data-loss class as two unrelated peers.
 	cat >package.json <<'JSON'
 {
   "name": "lfd-parent",
@@ -138,15 +133,15 @@ JSON
 JSON
 
 	aube install --no-frozen-lockfile
-	assert_file_exists aube-lock.yaml
+	assert_file_exists nub.lock
 
 	cd child || return
-	run aube install --lockfile-dir .. --no-frozen-lockfile
+	npm_config_lockfile_dir=.. run aube install --no-frozen-lockfile
 	assert_failure
-	assert_output --partial "records importers from other projects"
+	assert_output --partial "already records other"
 }
 
-@test "aube install --lockfile-dir: warm install reads the relocated lockfile" {
+@test "lockfileDir: warm install reads the relocated lockfile" {
 	# Round-trip: write once, wipe node_modules, install again. The
 	# second install must read the relocated lockfile (not regenerate)
 	# and the `importers:` block must still use `project`, not `.`.
@@ -160,15 +155,15 @@ JSON
 JSON
 
 	cd project || return
-	run aube install --lockfile-dir .. --no-frozen-lockfile
+	npm_config_lockfile_dir=.. run aube install --no-frozen-lockfile
 	assert_success
 
 	rm -rf node_modules
 
-	run aube install --lockfile-dir .. --frozen-lockfile
+	npm_config_lockfile_dir=.. run aube install --frozen-lockfile
 	assert_success
 	assert_file_exists node_modules/is-odd/index.js
 
-	run grep -E "^[[:space:]]+project:" ../aube-lock.yaml
+	run grep -E "^[[:space:]]+project:" ../nub.lock
 	assert_success
 }

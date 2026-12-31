@@ -268,9 +268,9 @@ impl CiState {
                     // the CI log shows the aube banner. Only printed
                     // once per install — `shown` flips true here.
                     if !state.shown.swap(true, Ordering::Relaxed) {
-                        let _ = writeln!(std::io::stderr(), "{}", Self::render_header());
+                        let _ = writeln!(nub_output::stderr(), "{}", Self::render_header());
                     }
-                    let _ = writeln!(std::io::stderr(), "{line}");
+                    let _ = writeln!(nub_output::stderr(), "{line}");
                 }
             });
         // On spawn failure (e.g. EAGAIN under thread/PID exhaustion) leave the
@@ -354,7 +354,7 @@ impl CiState {
         // even if a counter race over-credited `reused`. Trim reused,
         // never downloaded — downloaded reflects real network work.
         // Mirrors the live bar's `clamped_completed` clamp and the
-        // `clamp_reused_to` rebase `set_total` applies.
+        // `rebase` that `set_total` applies.
         snap.reused = snap
             .reused
             .min(snap.resolved.saturating_sub(snap.downloaded));
@@ -368,7 +368,7 @@ impl CiState {
             if *last != final_bar {
                 *last = final_bar.clone();
                 drop(last);
-                let _ = writeln!(std::io::stderr(), "{final_bar}");
+                let _ = writeln!(nub_output::stderr(), "{final_bar}");
             }
         }
         // Final stats line: elapsed time plus the full resolve / reuse /
@@ -399,7 +399,7 @@ impl CiState {
             }
         }
         summary.push_str(&format!(" in {}", style::edim(format_duration(elapsed))));
-        let _ = writeln!(std::io::stderr(), "{summary}");
+        let _ = writeln!(nub_output::stderr(), "{summary}");
     }
 }
 

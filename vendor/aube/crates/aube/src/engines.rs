@@ -11,7 +11,10 @@
 //!
 //! Mismatches are surfaced as warnings by default; when `engine-strict`
 //! is set in `.npmrc` (or on the root package.json), they hard-fail the
-//! install.
+//! install, except in a Bun or Yarn 2+ project
+//! ([`LockfileKind::honors_engine_strict`]).
+//!
+//! [`LockfileKind::honors_engine_strict`]: aube_lockfile::LockfileKind::honors_engine_strict
 //!
 //! `engines.pnpm` is intentionally ignored. aube is a pnpm-compatible
 //! drop-in but its own version (`1.x`) does not live in pnpm's version
@@ -94,7 +97,9 @@ pub fn resolve_node_version(override_: Option<&str>) -> Option<String> {
 /// 1. the resolved runtime context's version — the Node scripts will run on;
 /// 2. otherwise the version an embedder provisioned
 ///    ([`EngineContext::runtime_node_version`]) — the same, for a host that
-///    owns provisioning itself and so leaves the resolver inert;
+///    owns provisioning itself and so leaves the resolver inert — or, while the
+///    pinned Node is still to be downloaded, what stands for it
+///    ([`EngineContext::pending_node`]);
 /// 3. otherwise the memoized `node --version` probe.
 ///
 /// Deliberately NOT the `.npmrc` `node-version` override: that knob is
@@ -104,24 +109,40 @@ pub fn resolve_node_version(override_: Option<&str>) -> Option<String> {
 /// meant to win — the `engines.node` check.
 ///
 /// [`EngineContext::runtime_node_version`]: aube_util::EngineContext::runtime_node_version
+/// [`EngineContext::pending_node`]: aube_util::EngineContext::pending_node
 pub fn build_node_version() -> Option<String> {
-    if let Some(rt) = crate::runtime::current()
-        && let Some(v) = &rt.version
-    {
-        return Some(v.clone());
+    let context = aube_util::engine_context();
+    match &context.pending_node {
+        Some(node) if resolved_node_version().is_none() => Some(node.engine.clone()),
+        _ => present_node_version(),
     }
-    if let Some(v) = &aube_util::engine_context().runtime_node_version {
-        return Some(v.clone());
-    }
-    resolve_node_version(None)
+}
+
+fn resolved_node_version() -> Option<String> {
+    crate::runtime::current()?.version.clone()
+}
+
+/// [`build_node_version`] without a pinned Node that is still to be downloaded.
+fn present_node_version() -> Option<String> {
+    resolved_node_version()
+        .or_else(|| aube_util::engine_context().runtime_node_version.clone())
+        .or_else(|| resolve_node_version(None))
+}
+
+/// The name that builds were filed under before
+/// [`engine_name`](aube_lockfile::graph_hash::engine_name) had a number. It didn't know
+/// of a pinned Node still to be downloaded, and took the one on `PATH`.
+pub fn engine_name_before() -> String {
+    use aube_lockfile::graph_hash::{engine_name_default, platform_name};
+    present_node_version().map_or_else(platform_name, |version| engine_name_default(&version).0)
 }
 
 /// The Node version for the `engines.node` check: the `node-version` override
 /// wins (validation-only knob, pnpm semantics), then a pinned Node still to be
 /// downloaded, else [`build_node_version`]. `None` is a Node nobody can name
 /// yet, and nothing is checked against it. Do NOT use this to key an
-/// ABI-sensitive cache — neither of the first two is the Node a build runs on
-/// now. That is [`build_node_version`]'s job.
+/// ABI-sensitive cache: the override is not the Node a build runs on. That is
+/// [`build_node_version`]'s job.
 pub fn effective_node_version(override_: Option<&str>) -> Option<String> {
     if override_.is_some() {
         return resolve_node_version(override_);
@@ -174,14 +195,14 @@ fn probe_node_version(program: &std::path::Path) -> Option<String> {
 /// A comma range (`>=22, <25`) counts here, because the project's Node may have
 /// been picked by it. npm rejects one, so a dependency's is still a mismatch.
 fn check_engine_field(
-    engines: &BTreeMap<String, String>,
+    engines: &aube_manifest::Engines,
     field: &str,
     current_version: &str,
 ) -> Option<String> {
     let range = engines.get(field)?;
     let met = aube_semver::commas_to_spaces(range)
         .is_some_and(|range| aube_semver::meets_engine(current_version, &range));
-    (!met).then(|| range.clone())
+    (!met).then(|| range.to_string())
 }
 
 /// Check the `node` and `aube` engine fields on a single manifest,
@@ -229,35 +250,23 @@ fn check_manifest_engines(
 /// `engines.node` mismatches. Runs in parallel via rayon — each
 /// read is small and independent.
 ///
-/// Reads `package.json` from the materialized location at
-/// `node_modules/.aube/<escaped dep_path>/node_modules/<name>/package.json`,
-/// not from `indices[dep_path]`. The fetch phase's `AlreadyLinked`
-/// fast path skips `load_index` for packages whose virtual-store
-/// entry already exists (which is every package on a warm
-/// re-install), so the `indices` map is sparse and a lookup-through
-/// pattern would silently drop every already-linked package. That's
-/// dangerous for the engine-strict use case: switching Node
-/// versions (e.g. via nvm) and running `aube install` would
-/// *appear* to succeed while missing every `engines.node` check
-/// except the root. Reading the hardlinked file avoids that trap —
-/// same bytes the CAS would point us at, with zero dependency on
-/// the sparse indices map.
+/// `indices` has the packages that this install puts in place, and
+/// those are read from the store: what the tree has of one, if
+/// anything, is about to go, and can be damaged. The fetch phase's
+/// `AlreadyLinked` fast path leaves every other package out of the
+/// map, which on a warm re-install is all of them, so those are read
+/// where they are, at
+/// `node_modules/.aube/<escaped dep_path>/node_modules/<name>/package.json`.
+/// Skipping them would drop every `engines.node` check but the root's
+/// for someone who switches Node versions and installs again.
 ///
-/// `indices` is still plumbed through because the CAS-pathed read
-/// is a viable fallback for packages whose virtual-store entry is
-/// missing or in the middle of being materialized (e.g. under
-/// `aube install --lockfile-only`, where the linker never runs).
-///
-/// Error policy: `NotFound` on the materialized read falls through
-/// to the CAS fallback; `NotFound` on the CAS fallback means we
-/// have no `package.json` to check and we skip the dep. Any other
-/// I/O error (permission denied, disk corruption, partial read) on
-/// **either** path propagates as `miette::Error` so the user sees
-/// the real problem — swallowing it would silently turn
+/// Error policy: `NotFound` means there is no `package.json` to check
+/// and we skip the dep. Any other I/O error (permission denied, disk
+/// corruption, partial read) propagates as `miette::Error` so the user
+/// sees the real problem — swallowing it would silently turn
 /// `engine-strict` into a no-op on the affected package, which is
 /// exactly the trap `run_dep_lifecycle_scripts` and
-/// `read_materialized_pkg_json` already closed elsewhere in the
-/// PR.
+/// `read_materialized_pkg_json` already closed elsewhere.
 ///
 /// Only `engines.node` is read here. `engines.aube` is not checked on
 /// transitive deps — that field is for the project's own toolchain
@@ -282,68 +291,42 @@ pub fn collect_dep_mismatches(
         .packages
         .par_iter()
         .map(|(dep_path, pkg)| -> miette::Result<Option<Mismatch>> {
-            // Primary read path: materialized `package.json`. The
-            // `virtual_store_dir_max_length` must match the value
-            // the linker was built with — see `install::run` for
-            // the single source of truth — or long `dep_path`s that
-            // trip `dep_path_to_filename`'s truncate-and-hash
-            // fallback will encode to a different filename than the
-            // linker wrote and we'll silently miss the check.
-            // `aube_dir` is the resolved `virtualStoreDir` — the
-            // install driver threads it in via
-            // `commands::resolve_virtual_store_dir` so custom
-            // overrides land on the same path the linker wrote to.
+            // A package this install puts in place is read from the store,
+            // by the index it was handed for that: what the tree has of the
+            // package, if anything, goes. Any other is read where it is.
             //
-            // `None` reads the fetched index only: the virtual store on
-            // disk is not this install's (a mode reset still pending), and a
-            // `file:` package keeps its dep_path while its contents change.
-            let materialized = aube_dir.map(|dir| {
-                dir.join(dep_path_to_filename(dep_path, virtual_store_dir_max_length))
+            // The `virtual_store_dir_max_length` must match the value the
+            // linker was built with — see `install::run` for the single
+            // source of truth — or long `dep_path`s that trip
+            // `dep_path_to_filename`'s truncate-and-hash fallback will
+            // encode to a different filename than the linker wrote and
+            // we'll silently miss the check. `aube_dir` is the resolved
+            // `virtualStoreDir`, and `None` when the virtual store on disk
+            // is not this install's (a mode reset still pending).
+            let stored = indices
+                .get(dep_path)
+                .and_then(|index| index.get("package.json"));
+            let path = match (stored, aube_dir) {
+                (Some(stored), _) => stored.store_path.clone(),
+                (None, Some(dir)) => dir
+                    .join(dep_path_to_filename(dep_path, virtual_store_dir_max_length))
                     .join("node_modules")
                     .join(&pkg.name)
-                    .join("package.json")
-            });
-            let read = match &materialized {
-                Some(path) => aube_util::package_json::read(path),
-                None => Err(std::io::ErrorKind::NotFound.into()),
+                    .join("package.json"),
+                (None, None) => return Ok(None),
             };
-            let content = match read {
-                Ok(s) => s,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    // Fallback: CAS read via the package index, which
-                    // is still populated for packages whose
-                    // virtual-store entry hadn't been created at
-                    // fetch time (e.g. `--lockfile-only`).
-                    let Some(stored) = indices
-                        .get(dep_path)
-                        .and_then(|idx| idx.get("package.json"))
-                    else {
-                        // No materialized file *and* no CAS entry —
-                        // nothing to check against, skip the dep.
-                        // This happens legitimately for `link:` deps
-                        // and for packages that ship without a
-                        // top-level `package.json`.
-                        return Ok(None);
-                    };
-                    match aube_util::package_json::read(&stored.store_path) {
-                        Ok(s) => s,
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                        Err(e) => {
-                            return Err(miette!(
-                                "failed to read CAS `package.json` for {}@{} at {}: {e}",
-                                pkg.name,
-                                pkg.version,
-                                stored.store_path.display()
-                            ));
-                        }
-                    }
-                }
+            let content = match aube_util::package_json::read(&path) {
+                Ok(content) => content,
+                // Nothing to check against. This happens legitimately for
+                // `link:` deps and for packages that ship without a
+                // top-level `package.json`.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
                 Err(e) => {
                     return Err(miette!(
-                        "failed to read materialized `package.json` for {}@{} at {}: {e}",
+                        "failed to read `package.json` for {}@{} at {}: {e}",
                         pkg.name,
                         pkg.version,
-                        materialized.as_deref().unwrap_or(Path::new("")).display()
+                        path.display()
                     ));
                 }
             };
@@ -353,6 +336,10 @@ pub fn collect_dep_mismatches(
             let parsed: serde_json::Value =
                 aube_util::package_json::parse(&content).map_err(|e| {
                     miette!(
+                        help = format!(
+                            "If the file is damaged, `{}` puts the package in place again.",
+                            aube_util::cmd("install --force")
+                        ),
                         "failed to parse `package.json` for {}@{}: {e}",
                         pkg.name,
                         pkg.version
@@ -524,7 +511,7 @@ mod tests {
     #[test]
     fn check_root_flags_node_mismatch() {
         let mut m = empty_manifest();
-        m.engines.insert("node".into(), ">=20".into());
+        m.engines.insert("node", ">=20");
         let v = check_root(&m, Some("18.0.0"));
         assert_eq!(v.len(), 1);
         assert_eq!(v[0].engine, Engine::Node);
@@ -537,7 +524,7 @@ mod tests {
         // something no real aube release will satisfy so the test
         // doesn't churn at every version bump.
         let mut m = empty_manifest();
-        m.engines.insert("aube".into(), ">=99999".into());
+        m.engines.insert("aube", ">=99999");
         let v = check_root(&m, Some("18.0.0"));
         assert_eq!(v.len(), 1);
         assert_eq!(v[0].engine, Engine::Aube);
@@ -548,7 +535,7 @@ mod tests {
     #[test]
     fn check_root_reads_a_comma_range_as_the_project_pin_does() {
         let mut m = empty_manifest();
-        m.engines.insert("node".into(), ">=22, <25".into());
+        m.engines.insert("node", ">=22, <25");
         assert!(check_root(&m, Some("24.1.0")).is_empty());
         let v = check_root(&m, Some("25.0.0"));
         assert_eq!(v.len(), 1);
@@ -563,7 +550,7 @@ mod tests {
         // every install of a project that pins a pnpm version.
         // Discussion: github.com/aubepkg/aube/discussions/626.
         let mut m = empty_manifest();
-        m.engines.insert("pnpm".into(), ">=99999".into());
+        m.engines.insert("pnpm", ">=99999");
         assert!(check_root(&m, Some("18.0.0")).is_empty());
     }
 
@@ -573,7 +560,7 @@ mod tests {
         // guard: a refactor that swaps current vs declared in
         // `check_engine_field` would flip this assertion.
         let mut m = empty_manifest();
-        m.engines.insert("aube".into(), ">=0.0.1".into());
+        m.engines.insert("aube", ">=0.0.1");
         assert!(check_root(&m, Some("18.0.0")).is_empty());
     }
 
@@ -583,9 +570,9 @@ mod tests {
         // confirms we don't short-circuit on the first hit. engines.pnpm
         // is set but ignored (see check_root_ignores_pnpm_engine).
         let mut m = empty_manifest();
-        m.engines.insert("node".into(), ">=99999".into());
-        m.engines.insert("aube".into(), ">=99999".into());
-        m.engines.insert("pnpm".into(), ">=99999".into());
+        m.engines.insert("node", ">=99999");
+        m.engines.insert("aube", ">=99999");
+        m.engines.insert("pnpm", ">=99999");
         let v = check_root(&m, Some("18.0.0"));
         assert_eq!(v.len(), 2);
         let engines: std::collections::HashSet<_> = v.iter().map(|m| m.engine).collect();
@@ -605,8 +592,8 @@ mod tests {
         // threads `Option<&str>` and skips the field entirely when
         // None; engines.aube still runs.
         let mut m = empty_manifest();
-        m.engines.insert("node".into(), ">=20".into());
-        m.engines.insert("aube".into(), ">=99999".into());
+        m.engines.insert("node", ">=20");
+        m.engines.insert("aube", ">=99999");
         let v = check_root(&m, None);
         assert_eq!(v.len(), 1, "engines.node must be skipped, got {v:?}");
         assert_eq!(v[0].engine, Engine::Aube);
@@ -617,7 +604,7 @@ mod tests {
         // The "." entry is the root manifest, already covered by
         // `check_root`. Re-checking it would duplicate every warning.
         let mut root = empty_manifest();
-        root.engines.insert("node".into(), ">=99999".into());
+        root.engines.insert("node", ">=99999");
         let manifests = vec![(".".to_string(), root)];
         assert!(check_workspace_importers(&manifests, Some("18.0.0")).is_empty());
     }
@@ -626,10 +613,10 @@ mod tests {
     fn check_workspace_importers_flags_per_project() {
         let mut a = empty_manifest();
         a.name = Some("project-a".into());
-        a.engines.insert("node".into(), ">=99999".into());
+        a.engines.insert("node", ">=99999");
         let mut b = empty_manifest();
         b.name = Some("project-b".into());
-        b.engines.insert("aube".into(), ">=99999".into());
+        b.engines.insert("aube", ">=99999");
         let manifests = vec![
             (".".to_string(), empty_manifest()),
             ("packages/a".to_string(), a),
@@ -653,7 +640,7 @@ mod tests {
         // mismatch is still locatable.
         let mut unnamed = empty_manifest();
         unnamed.name = None;
-        unnamed.engines.insert("node".into(), ">=99999".into());
+        unnamed.engines.insert("node", ">=99999");
         let manifests = vec![("packages/unnamed".to_string(), unnamed)];
         let v = check_workspace_importers(&manifests, Some("18.0.0"));
         assert_eq!(v.len(), 1);
@@ -671,13 +658,11 @@ mod tests {
         // asdf, mise) and re-running `aube install --engine-strict`
         // would silently pass.
         //
-        // The fix is to read each dep's `package.json` from its
-        // materialized `.aube/<escaped>/node_modules/<name>/` path
-        // first, and only fall back to the CAS via `indices` for
-        // packages that aren't linked on disk yet. This test sets up
-        // a materialized `package.json` with `engines.node: ">=99"`,
-        // passes an **empty** indices map, and asserts the mismatch
-        // is still found.
+        // The fix is to read a dep that `indices` lacks from its
+        // materialized `.aube/<escaped>/node_modules/<name>/` path.
+        // This test sets up a materialized `package.json` with
+        // `engines.node: ">=99"`, passes an **empty** indices map, and
+        // asserts the mismatch is still found.
         use aube_lockfile::dep_path_filename::DEFAULT_VIRTUAL_STORE_DIR_MAX_LENGTH;
         use aube_lockfile::{DepType, DirectDep, LockedPackage};
         use std::collections::BTreeMap;
@@ -734,6 +719,24 @@ mod tests {
         assert_eq!(mismatches[0].package, "pkg@1.0.0");
         assert_eq!(mismatches[0].declared, ">=99");
         assert_eq!(mismatches[0].engine, Engine::Node);
+
+        // What this install puts in place comes from the store, and what is
+        // there of it can be damaged.
+        let store = aube_store::Store::at(tmp.path().join("files"));
+        let manifest = store.import_bytes(br#"{"engines":{"node":">=98"}}"#, false);
+        let mut index = PackageIndex::default();
+        index.insert("package.json".to_string(), manifest.unwrap());
+        let indices = BTreeMap::from([(dep_path.to_string(), index)]);
+        std::fs::write(pkg_dir.join("package.json"), "").unwrap();
+        let mismatches = collect_dep_mismatches(
+            Some(&aube_dir),
+            &graph,
+            &indices,
+            "18.0.0",
+            DEFAULT_VIRTUAL_STORE_DIR_MAX_LENGTH,
+        )
+        .unwrap();
+        assert_eq!(mismatches[0].declared, ">=98");
     }
 
     // Guard against regressing the error-propagation fix. Unix-only
@@ -828,6 +831,28 @@ mod tests {
         );
     }
 
+    /// Runs `check` with what an embedder says about its Node. Every test shares it.
+    fn with_embedder_node(
+        runtime: &str,
+        pending: Option<aube_util::PendingNode>,
+        check: impl FnOnce(),
+    ) {
+        static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _turn = TURN
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = aube_util::engine_context();
+        aube_util::update_engine_context(|c| {
+            c.runtime_node_version = Some(runtime.into());
+            c.pending_node = pending;
+        });
+        check();
+        aube_util::update_engine_context(|c| {
+            c.runtime_node_version = before.runtime_node_version.clone();
+            c.pending_node = before.pending_node.clone();
+        });
+    }
+
     #[test]
     fn embedder_node_version_outranks_probe_but_not_override() {
         // An embedder that owns Node provisioning leaves aube's resolver inert,
@@ -835,19 +860,18 @@ mod tests {
         // PATH probe — and the GVS engine fingerprint keyed off it then names a
         // different node than the one lifecycle scripts build against. The
         // `.npmrc` `node-version` knob still outranks it (pnpm semantics).
-        let prev = aube_util::engine_context().runtime_node_version.clone();
-        aube_util::update_engine_context(|c| c.runtime_node_version = Some("18.19.0".into()));
-        assert_eq!(
-            effective_node_version(None).as_deref(),
-            Some("18.19.0"),
-            "the embedder's provisioned version must win over the PATH probe"
-        );
-        assert_eq!(
-            effective_node_version(Some("v20.11.0")).as_deref(),
-            Some("20.11.0"),
-            "an explicit `node-version` override must still win"
-        );
-        aube_util::update_engine_context(|c| c.runtime_node_version = prev);
+        with_embedder_node("18.19.0", None, || {
+            assert_eq!(
+                effective_node_version(None).as_deref(),
+                Some("18.19.0"),
+                "the embedder's provisioned version must win over the PATH probe"
+            );
+            assert_eq!(
+                effective_node_version(Some("v20.11.0")).as_deref(),
+                Some("20.11.0"),
+                "an explicit `node-version` override must still win"
+            );
+        });
     }
 
     #[test]
@@ -857,19 +881,33 @@ mod tests {
         // the `.npmrc` `node-version` knob, which is validation-only and never
         // switches the runtime. `effective_node_version` still honors the
         // override for the `engines.node` check.
-        let prev = aube_util::engine_context().runtime_node_version.clone();
-        aube_util::update_engine_context(|c| c.runtime_node_version = Some("22.15.0".into()));
-        assert_eq!(
-            build_node_version().as_deref(),
-            Some("22.15.0"),
-            "the build version is the provisioned Node, regardless of any override"
-        );
-        assert_eq!(
-            effective_node_version(Some("v18.19.0")).as_deref(),
-            Some("18.19.0"),
-            "the validation path still honors the override — the split is intentional"
-        );
-        aube_util::update_engine_context(|c| c.runtime_node_version = prev);
+        with_embedder_node("22.15.0", None, || {
+            assert_eq!(
+                build_node_version().as_deref(),
+                Some("22.15.0"),
+                "the build version is the provisioned Node, regardless of any override"
+            );
+            assert_eq!(
+                effective_node_version(Some("v18.19.0")).as_deref(),
+                Some("18.19.0"),
+                "the validation path still honors the override — the split is intentional"
+            );
+        });
+    }
+
+    /// The first script downloads the pinned Node and runs on it, so its build must not
+    /// be filed under the one that is on `PATH` before that.
+    #[test]
+    fn a_build_is_filed_under_the_pinned_node_before_it_is_downloaded() {
+        let pending = aube_util::PendingNode {
+            version: None,
+            engine: "24".into(),
+        };
+        with_embedder_node("26.15.1", Some(pending), || {
+            assert_eq!(build_node_version().as_deref(), Some("24"));
+            let before = engine_name_before();
+            assert!(before.ends_with("-node26"), "{before}");
+        });
     }
 
     #[test]

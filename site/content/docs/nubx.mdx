@@ -1,6 +1,6 @@
 ---
 title: Bin runner
-description: Run a CLI by name — the project's own copy when it is installed, fetched from the registry when it is not, and never fetched silently in CI.
+description: Run a CLI by name. Nub uses the project's own copy if it's installed. If not, it asks before it fetches one from the registry, and never fetches silently in CI.
 ---
 
 Run a CLI by name, whether or not the project has it installed:
@@ -11,7 +11,7 @@ nubx vitest run --coverage
 nubx cowsay "hi"           # not installed — offers to fetch it
 ```
 
-Resolution is local first. Nub walks `node_modules/.bin` from the current directory up to the workspace root and runs the match directly, with no network and no Node process in the wrapper. Only a local miss reaches the registry.
+Nub looks for a local copy first. It checks `node_modules/.bin` in the current directory and each parent, and runs the match directly, with no network and no Node process in the wrapper. Only a local miss reaches the registry.
 
 <Bench
   label="dispatch a locally-installed CLI · 50 runs"
@@ -30,7 +30,7 @@ In a Yarn Plug'n'Play project, bins resolve through `pnpapi`, as with `yarn exec
 
 ## Arguments
 
-Everything after the tool name goes to the tool. No `--` separator is needed.
+Everything after the tool name goes to the tool. No `--` separator is needed:
 
 ```bash
 nubx eslint . --fix --max-warnings 0
@@ -38,7 +38,7 @@ nubx eslint . --fix --max-warnings 0
 
 ## Registry fetches
 
-Unlike `npx`, `nubx` asks before it downloads. The first fetch of a tool prompts, runs the tool once you agree, and remembers the answer:
+The first fetch of a tool asks before it downloads, runs the tool once you agree, and remembers the answer:
 
 ```console
 $ nubx cowsay "Hello"
@@ -49,9 +49,9 @@ Install and run from the remote registry?
   ○ Never (don't ask me again)
 ```
 
-A pinned version (`nubx cowsay@1.5.0`) is remembered indefinitely. A floating one (`nubx cowsay`, which tracks `latest`) asks again after a day, so a tool that has published new code asks again before running it.
+Nub remembers a pinned version (`nubx cowsay@1.5.0`) indefinitely. For a floating one (`nubx cowsay`, which tracks `latest`), it asks again after a day, because `latest` may be new code by then.
 
-Outside a terminal there is no one to ask, so the fetch fails. That covers CI and any run where stdin is not a terminal:
+Outside a terminal, there's no one to ask, so `nubx` fails where `npx` installs with a warning. This includes CI and any run where stdin isn't a terminal:
 
 ```console
 $ nubx cowsay "hi"          # in CI
@@ -59,11 +59,11 @@ nubx: refusing to download cowsay in CI.
   A CI job should declare the tool as a dependency, or pass -y to fetch it.
 ```
 
-A fetched package goes through Nub's install resolver, so the [cooling window](/docs/install#cooling-window) applies and lifecycle scripts are skipped.
+A fetched package goes through Nub's install resolver. The [cooling window](/docs/install#cooling-window) applies, and lifecycle scripts are skipped.
 
 ### `-y`
 
-The `-y` flag (`--yes`) consents up front. It skips the first-run prompt and lets a fetch through in CI.
+The `-y` flag (or `--yes`) consents up front. It skips the first-run prompt and allows a fetch in CI:
 
 ```bash
 nubx -y cowsay "hi"
@@ -71,7 +71,7 @@ nubx -y cowsay "hi"
 
 ### `exec.implicitDlx`
 
-Answering **Never** records `exec.implicitDlx` in the global settings file, `~/.config/nub/nub.jsonc`. From then on a local miss stops instead of offering a download. Explicit fetches, through [`nub dlx`](#nub-dlx) or `nubx -y`, still run.
+Answering **Never** saves `exec.implicitDlx` in the global settings file, `~/.config/nub/nub.jsonc`. From then on, a local miss stops instead of offering a download. Explicit fetches, through [`nub dlx`](#nub-dlx) or `nubx -y`, still run.
 
 Restore the prompt:
 
@@ -93,7 +93,7 @@ The [`dlx`](/docs/config#dlx) block in the global `nub.jsonc` sets the same poli
 
 ## `--node`
 
-The `--node` flag runs the tool with runtime augmentation off; see [the runtime overview](/docs/runtime#--node) for the full contract. Resolution and the registry fetch still run.
+Run the tool with runtime augmentation off (see [the runtime overview](/docs/runtime#--node)). The local lookup and the registry fetch still happen:
 
 ```bash
 nubx --node prisma generate
@@ -101,7 +101,7 @@ nubx --node prisma generate
 
 ## `nub exec`
 
-The local half of `nubx` on its own: the same `node_modules/.bin` walk, and never the registry. When nothing matches, it prints an install hint and exits 127.
+This is the local half of `nubx`: the same `node_modules/.bin` walk, and never the registry. When nothing matches, it prints an install hint and exits 127:
 
 ```bash
 nub exec eslint . --fix
@@ -112,7 +112,7 @@ It takes the same workspace flags as `nub run`, such as [`--filter`](/docs/run#-
 
 ## `nub dlx`
 
-Fetch a package from the registry and run its bin. Typing the command is the consent, so `nub dlx` never prompts and runs in CI.
+Fetch a package from the registry and run its bin. Typing the command is the consent, so `nub dlx` never prompts, and it runs in CI:
 
 ```bash
 nub dlx create-vite my-app
@@ -122,12 +122,12 @@ nub dlx -p cowsay -c 'cowsay hi | tr a-z A-Z'  # one-liner, bin on PATH
 nub dlx --node prisma generate                 # augmentation off
 ```
 
-An unversioned name that is already installed in the project runs the local copy. A versioned spec such as `cowsay@1.5.0`, or `-p`, always fetches. The flags mirror `pnpm dlx`; see the [full docs](https://pnpm.io/cli/dlx) on pnpm.io.
+A name with no version runs the project's copy if one is installed. A versioned spec such as `cowsay@1.5.0`, or `-p`, always fetches. The flags mirror `pnpm dlx`. See the [full docs](https://pnpm.io/cli/dlx) on pnpm.io.
 
-A fetch shares the persistent cache with `nubx` and gets the same safeguards as an install:
+Fetches share a persistent cache with `nubx`, and get the same safeguards as an install:
 
 - **Lifecycle scripts are skipped.** Approve one with `--allow-build=<pkg>`, the same allowlist [`nub install`](/docs/install) uses.
-- **The cooling window applies.** A resolved version must be older than `minimumReleaseAge` (default 24 hours). When the latest release is inside the window, Nub runs the newest release that clears it and says so. See [the cooling window](/docs/install#cooling-window).
+- **The cooling window applies.** A resolved version must be older than `minimumReleaseAge` (24 hours by default). If the latest release is inside the window, Nub runs the newest release that clears it and says so. See [the cooling window](/docs/install#cooling-window).
 
 ## Related
 

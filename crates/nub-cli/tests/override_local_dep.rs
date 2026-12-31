@@ -3,21 +3,18 @@
 //! copy belongs to one of them, so the parent has to leave the store with its child.
 //! Offline by construction: the registry is in-process.
 
+mod scratch;
+
 use base64::Engine as _;
 use sha2::{Digest, Sha512};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread;
 use std::time::Duration;
-
-fn nub_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
-}
 
 // Inline `npm pack` output, so the fixture needs no test-only tar dependency.
 const PARENT_TGZ: &str = "H4sIAAAAAAAC/+2VTWrDMBCFve4pBq1aKO7If4GUXiUg7KFRa8uKZBdD8N07jt1AoMvUJEXfZtCbkZAW78mq8lO904s2FQ3xh4/+AEQssgx+009kKURpXqCURYE8hxI3ScI1WoHed8rxVa7wSAbO9U5o2qqvKabBtq7z8AaODr129CjKva4r8fT6EAX+L3bx/1I5AVqzsv/l1Lv0v8yzPPh/DY4gjGpIbEFY5ch04hnEFzmvWzOJMsYYJ61R+iT8fBSTVpElXppSk+cenzWHBo/t5o0wwhgCJBAIBG6Qb7XJrscADAAA";
@@ -147,7 +144,7 @@ fn serve_one(mut stream: TcpStream, responses: &Responses) -> std::io::Result<()
 
 fn tmpdir() -> PathBuf {
     static SEQ: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
+    let dir = scratch::dir().join(format!(
         "nub-override-local-{}-{}",
         std::process::id(),
         SEQ.fetch_add(1, Ordering::Relaxed)
@@ -161,18 +158,13 @@ fn install(project: &Path, home: &Path) {
 }
 
 fn install_with(project: &Path, home: &Path, flags: &[&str]) {
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .arg("install")
         .args(flags)
         .current_dir(project)
+        .envs(scratch::home_env(home))
         // `CI` is what turns the shared store off.
         .env("CI", "false")
-        .env_remove("NODE_COMPAT")
-        .env("HOME", home)
-        .env("USERPROFILE", home)
-        .env("XDG_CONFIG_HOME", home.join("config"))
-        .env("XDG_DATA_HOME", home.join("data"))
-        .env("XDG_CACHE_HOME", home.join("cache"))
         .env("NUB_SELF_SHIM", "0")
         .output()
         .expect("spawn nub install");
@@ -184,7 +176,7 @@ fn install_with(project: &Path, home: &Path, flags: &[&str]) {
 }
 
 fn require_parent(project: &Path) -> String {
-    let out = Command::new("node")
+    let out = scratch::command("node")
         .args(["-p", "require('parent')"])
         .current_dir(project)
         .output()
@@ -388,7 +380,7 @@ fn a_production_install_loads_a_tarball_replaced_at_its_url() {
         "module.exports = `new parent of ${require('child')}`;",
     )
     .unwrap();
-    let packed = Command::new("tar")
+    let packed = scratch::command("tar")
         .args(["-czf", "package.tgz", "package"])
         .current_dir(root.join("replacement"))
         .status();

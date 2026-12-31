@@ -29,7 +29,7 @@ Update dependencies
 - **`-P --prod`** — Update only production dependencies.
 
   **Aliases:** `--production`
-- **`-w --workspace`** — Update dependencies in the current workspace package.
+- **`-w --workspace-root`** — Update the workspace root package.
 - **`--depth <DEPTH>`** — How far below the project to update.
 
   `0` updates direct dependencies alone, `1` theirs as well, and so on. The default, `Infinity`, updates the whole tree.
@@ -47,6 +47,9 @@ Update dependencies
 - **`--pnpmfile <PATH>`** — Override the local pnpmfile location.
 
   Mirrors pnpm's `--pnpmfile <path>`. Relative paths resolve against the project root; absolute paths are used as-is. Wins over the `pnpmfile` setting.
+- **`--workspace`** — Take the packages from the workspace.
+
+  Links each one to the project of that name and saves it as `workspace:*`, or with the operator that its range has. A name that no project of the workspace has is an error. If you name none, it takes all dependencies that are projects of the workspace, and leaves the others alone. In a project that uses pnpm 11 or older, it needs a name.
 - **`-h --help`** — Print help
 
 ## Lockfile

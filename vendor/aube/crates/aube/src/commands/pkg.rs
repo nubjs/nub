@@ -23,20 +23,17 @@ use super::property_path;
 
 #[derive(Debug, usage_rs::Args)]
 pub struct PkgArgs {
-    /// Subcommand: `get`, `set`, `delete`, or `fix`.
+    /// Operation to run: `get`, `set`, `delete`, or `fix`.
     pub subcommand: String,
 
-    /// Arguments for the subcommand: keys for `get`/`delete`, `key=value`
-    /// pairs for `set`, none for `fix`.
+    /// Fields to read or delete, or `key=value` pairs to set.
     pub args: Vec<String>,
 
-    /// For `set`, parse each value as JSON. For `get` of a single key,
-    /// return its JSON-encoded form instead of the raw string.
+    /// Parse `set` values as JSON, and print `get` values as JSON.
     #[usage(long)]
     pub json: bool,
 
-    /// Operate on the package.json in this directory (default: the
-    /// nearest project root, or the cwd).
+    /// Run as if started in this directory.
     #[usage(short = 'C', long, value_name = "DIR")]
     pub dir: Option<std::path::PathBuf>,
 }
@@ -167,10 +164,10 @@ fn pkg_fix(manifest_path: &std::path::Path) -> miette::Result<()> {
     super::update_manifest_json_object(manifest_path, |obj| {
         // name/version must be strings.
         if obj.get("name").is_some_and(|v| !v.is_string()) {
-            obj.remove("name");
+            obj.shift_remove("name");
         }
         if obj.get("version").is_some_and(|v| !v.is_string()) {
-            obj.remove("version");
+            obj.shift_remove("version");
         }
         // Dep sections and scripts must be plain objects.
         for field in [
@@ -181,7 +178,7 @@ fn pkg_fix(manifest_path: &std::path::Path) -> miette::Result<()> {
             "scripts",
         ] {
             if obj.get(field).is_some_and(|v| !v.is_object()) {
-                obj.remove(field);
+                obj.shift_remove(field);
             }
         }
         // bin must be a string or an object.
@@ -189,7 +186,7 @@ fn pkg_fix(manifest_path: &std::path::Path) -> miette::Result<()> {
             .get("bin")
             .is_some_and(|v| !v.is_string() && !v.is_object())
         {
-            obj.remove("bin");
+            obj.shift_remove("bin");
         }
         Ok(())
     })
@@ -245,17 +242,19 @@ mod tests {
     }
 
     #[test]
-    fn delete_removes_nested_keys() {
+    fn delete_leaves_the_other_keys_in_their_order() {
         let tmp = tempfile::tempdir().unwrap();
         let path = write_manifest(
             tmp.path(),
-            "{\n  \"scripts\": {\n    \"test\": \"vitest\",\n    \"build\": \"tsc\"\n  }\n}\n",
+            r#"{"type":"module","scripts":{"test":"vitest","build":"tsc","lint":"oxlint"},"name":"x","main":"x.js"}"#,
         );
-        pkg_delete(&path, &["scripts.test".to_string()]).unwrap();
+        pkg_delete(&path, &["scripts.test".into(), "type".into()]).unwrap();
         let written: Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert!(written["scripts"].get("test").is_none());
-        assert_eq!(written["scripts"]["build"], "tsc");
+        assert_eq!(
+            written.to_string(),
+            r#"{"scripts":{"build":"tsc","lint":"oxlint"},"name":"x","main":"x.js"}"#
+        );
     }
 
     #[test]

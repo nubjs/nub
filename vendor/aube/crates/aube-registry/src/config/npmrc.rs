@@ -1,4 +1,4 @@
-use super::load::home_dir;
+use super::load::npmrc_home;
 use super::util::resolve_config_path;
 use std::path::Path;
 
@@ -48,7 +48,7 @@ fn parse_npmrc_inner(
                 return (key, value);
             };
             let authority = matches!(field, "cafile" | "caFile");
-            let home = home_dir().filter(|_| expand_env || authority);
+            let home = npmrc_home().filter(|_| expand_env || authority);
             let value = resolve_config_path(dir, value, home.as_deref());
             (key, value)
         })

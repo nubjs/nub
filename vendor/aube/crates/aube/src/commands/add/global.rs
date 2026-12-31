@@ -1,5 +1,6 @@
 use super::{AddArgs, run};
-use miette::{Context, IntoDiagnostic};
+use crate::diagnostic::IntoDiagnostic;
+use miette::Context;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
@@ -44,7 +45,7 @@ pub(super) struct GlobalAddOptions {
 pub(super) async fn run_global(
     packages: &[String],
     options: GlobalAddOptions,
-    lockfile: crate::cli_args::LockfileArgs,
+    lockfile: crate::cli_args::HiddenLockfileArgs,
     network: crate::cli_args::NetworkArgs,
     virtual_store: crate::cli_args::VirtualStoreArgs,
 ) -> miette::Result<()> {
@@ -148,7 +149,7 @@ async fn run_global_inner(
     options: GlobalAddOptions,
     layout: &crate::commands::global::GlobalLayout,
     install_dir: &std::path::Path,
-    lockfile: crate::cli_args::LockfileArgs,
+    lockfile: crate::cli_args::HiddenLockfileArgs,
     network: crate::cli_args::NetworkArgs,
     virtual_store: crate::cli_args::VirtualStoreArgs,
     replaced_bins: &mut Vec<aube_linker::SavedBinShim>,
@@ -212,6 +213,8 @@ async fn run_global_inner(
         save_dev: false,
         save_exact: true,
         no_save_exact: false,
+        save_prefix: None,
+        tilde: false,
         global: false,
         save_optional: false,
         save_prod: false,
@@ -235,6 +238,7 @@ async fn run_global_inner(
         // lockfile-only global add makes no sense, so the synthetic
         // inner add never sets it.
         lockfile_only: false,
+        prod: false,
         // Already absolutised against the caller's cwd (see
         // `GlobalAddOptions`); the throwaway dir has no default pnpmfile
         // of its own, so only an explicitly named one can apply here.
@@ -242,6 +246,7 @@ async fn run_global_inner(
         global_pnpmfile,
         ignore_pnpmfile,
         workspace: false,
+        workspace_root: false,
         save_catalog: false,
         save_catalog_name: None,
         // Forward `--allow-build=<pkg>` flags from the outer invocation:

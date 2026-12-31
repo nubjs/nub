@@ -6,22 +6,24 @@ use super::git_prepare::{
 };
 #[cfg(test)]
 use super::index_remap::remap_indices_to_contextualized;
-use super::index_remap::strip_peer_context_suffix;
 use super::lifecycle::run_import_on_blocking;
 use super::settings::{
     default_lockfile_network_concurrency, resolve_network_concurrency,
     resolve_strict_store_integrity, resolve_strict_store_pkg_content_check,
     resolve_verify_store_integrity,
 };
+use super::unfetched::{FetchFailure, UnfetchedArchives};
 use crate::commands::{
     LifecycleScripts, pack, packument_cache_dir, resolve_virtual_store_dir,
     resolve_virtual_store_dir_max_length,
 };
+use crate::diagnostic::IntoDiagnostic;
 use crate::progress::InstallProgress;
 use aube_lockfile::dep_path_filename::dep_path_to_filename;
 use aube_lockfile::registry_in_key;
 use aube_registry::RegistryPackage;
-use miette::{Context, IntoDiagnostic, miette};
+use aube_resolver::Unfetched;
+use miette::{Context, miette};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap};
 
@@ -30,12 +32,13 @@ use std::collections::{BTreeMap, HashMap};
 /// where the remedy is environmental and "check auth" would mislead an agent.
 pub(crate) fn fetch_failure(e: &aube_registry::Error, message: String) -> miette::Report {
     let report = coded(e, message);
-    match e {
-        aube_registry::Error::NetworkDenied(_) => report
-            .with_help(aube_util::agent_sandbox::network_denied_help())
-            .into(),
-        _ => report.into(),
-    }
+    let report = match e {
+        aube_registry::Error::NetworkDenied(_) => {
+            report.with_help(aube_util::agent_sandbox::network_denied_help())
+        }
+        _ => report,
+    };
+    FetchFailure::report(report, e.into())
 }
 
 /// `message` with the code of `error`, which decides the exit status.
@@ -61,7 +64,8 @@ fn lost_commit_help(name: &str) -> String {
 /// is, as in npm and pnpm:
 ///
 /// 1. What an earlier call left in the cache, the resolver's or another install's.
-/// 2. For a GitHub package of a `bun.lock`, the archive that has its hash `bun_integrity`.
+/// 2. For a GitHub package of a `bun.lock`, or of a lockfile made from one, the archive
+///    that has its hash `bun_integrity`.
 /// 3. The archive that GitHub, GitLab or Bitbucket serves of a public repository. It takes
 ///    no `git` binary and no SSH key, and only the whole commit.
 /// 4. A clone, over HTTPS and then SSH where the repository is on one of those hosts, so
@@ -82,7 +86,9 @@ async fn git_checkout(
     let remotes = aube_lockfile::git_remote_urls(&git.url);
     let url = remotes[0].clone();
 
-    if let Some(cached) = aube_store::cached_checkout(&url, &resolved, git.integrity.as_deref()) {
+    // The first digits and Bun's hash name no entry. A note leads from the digits to it.
+    let pinned = git.integrity.as_deref().filter(|_| bun_integrity.is_none());
+    if let Some(cached) = aube_store::cached_checkout(&url, &resolved, pinned) {
         return Ok(cached);
     }
     if let Some(integrity) = bun_integrity
@@ -189,7 +195,7 @@ pub(super) async fn whole_commits(
         let Some(aube_lockfile::LocalSource::Git(git)) = &pkg.local_source else {
             continue;
         };
-        if git.resolved.len() >= 40
+        if !git.is_cut_short()
             || decide_package_build(policy, pkg) == aube_scripts::AllowDecision::Allow
         {
             continue;
@@ -223,6 +229,45 @@ pub(super) async fn whole_commits(
         commits.extend(whole.map(|commit| (key.clone(), commit)));
     }
     Ok(commits)
+}
+
+/// Give each git package of a lockfile that is being converted its whole commit, as every
+/// lockfile but Bun's has it: pnpm refuses the seven digits that `bun.lock` keeps of a
+/// GitHub commit. The install takes the same checkout then. A package that can't be fetched
+/// now stays as it is, which Nub installs too.
+pub(super) async fn complete_converted_commits(
+    graph: &mut aube_lockfile::LockfileGraph,
+    client: &aube_registry::client::RegistryClient,
+    git_shallow_hosts: &[String],
+) {
+    for pkg in graph.packages.values_mut() {
+        let bun_integrity = pkg.bun_archive_integrity().map(str::to_string);
+        let Some(aube_lockfile::LocalSource::Git(git)) = &mut pkg.local_source else {
+            continue;
+        };
+        if !git.is_cut_short() {
+            continue;
+        }
+        let bun_integrity = bun_integrity.as_deref();
+        match git_checkout(client, git, bun_integrity, git_shallow_hosts, &pkg.name, "").await {
+            Ok(checkout) => {
+                git.resolved = checkout.commit;
+                // It is of the archive that Bun has for the digits.
+                pkg.integrity = None;
+            }
+            Err(e) => tracing::debug!("{} keeps the digits of its commit: {e}", pkg.name),
+        }
+    }
+}
+
+/// Have the Git packages of `graph` fetched again. A checkout has no hashes that its files could
+/// be compared with.
+pub(super) fn forget_checkouts(graph: &aube_lockfile::LockfileGraph) {
+    let sources = graph.packages.values().map(|pkg| pkg.local_source.as_ref());
+    for git in sources.filter_map(|source| source?.git_prepared_source()) {
+        let url = &aube_lockfile::git_remote_urls(&git.url)[0];
+        aube_store::forget_checkout(url, &git.resolved, git.integrity.as_deref());
+    }
 }
 
 /// Whether the package in `checkout` has scripts that an install asks an approval for.
@@ -260,6 +305,35 @@ async fn import_package_directory(
     .map_err(|e| format!("import task panicked: {e}"))?
 }
 
+/// The copies of a package that comes from an address or a folder. It is imported every time
+/// and mostly without an index, so nothing says that the store had lost it. Its copies are
+/// replaced when the import ends, if any package's files were found damaged by then.
+struct CopiesOfSource<'a> {
+    store: &'a aube_store::Store,
+    key: String,
+}
+
+impl<'a> CopiesOfSource<'a> {
+    fn new(store: &'a aube_store::Store, source: &aube_lockfile::LocalSource, name: &str) -> Self {
+        Self {
+            store,
+            key: source.dep_path(name),
+        }
+    }
+
+    fn replace(&self) {
+        self.store.replace_copies(&self.key);
+    }
+}
+
+impl Drop for CopiesOfSource<'_> {
+    fn drop(&mut self) {
+        if self.store.was_damaged() {
+            self.replace();
+        }
+    }
+}
+
 /// Materialize a local-source package into the store.
 ///
 /// `Directory` walks the target and hash-imports every file; `Tarball`
@@ -290,11 +364,16 @@ pub(super) async fn import_local_source(
     // out-of-band caller).
     let chain = crate::dep_chain::format_chain_for(pkg_name, pkg_version);
     use aube_lockfile::LocalSource;
+    let copies = CopiesOfSource::new(store, local, pkg_name);
     match local {
         LocalSource::Link(_) => Ok(None),
         LocalSource::Directory(rel) | LocalSource::Portal(rel) => {
             let abs = project_root.join(rel);
             if !abs.is_dir() {
+                // The project's own scripts can still build it, and fill the copy then.
+                if super::project_published_from(&abs).is_some() {
+                    return Ok(Some(Default::default()));
+                }
                 return Err(miette!(
                     "local dependency {}: {} is not a directory{chain}",
                     local.specifier(),
@@ -524,6 +603,10 @@ pub(super) async fn import_local_source(
                         Some(own) if pkg_version == t.url => own,
                         _ => pkg_version,
                     };
+                    // One that nothing is kept of is fetched every time, which says nothing.
+                    if integrity.is_some() {
+                        copies.replace();
+                    }
                     let saved = match integrity.as_deref() {
                         Some(i) if git.is_some() => {
                             store.save_checkout_index(pkg_name, version, i, &index, &bytes)
@@ -860,6 +943,7 @@ pub(in crate::commands) async fn fetch_packages(
         None,
         git_shallow_hosts,
         deploy_all_files,
+        &mut UnfetchedArchives::default(),
     )
     .await?;
     Ok((indices, cached, fetched))
@@ -923,6 +1007,7 @@ pub(super) async fn fetch_packages_with_root<F>(
     inherited_build_policy: Option<std::sync::Arc<aube_scripts::BuildPolicy>>,
     git_shallow_hosts: Vec<String>,
     deploy_all_files: bool,
+    unfetched: &mut UnfetchedArchives,
 ) -> miette::Result<(
     BTreeMap<String, aube_store::PackageIndex>,
     usize,
@@ -1018,6 +1103,7 @@ where
                 return false;
             }
             match already_linked_shortcut {
+                _ if store.is_suspect(pkg.registry_name()) => true,
                 // `force_index_dep_paths` is the project-local closure the
                 // linker materializes as real directories rather than
                 // shared-store symlinks, so its freshness test is a
@@ -1195,6 +1281,7 @@ where
                     pkg.registry_name().to_string(),
                     pkg.version.clone(),
                     pkg.tarball_url.clone(),
+                    pkg.yarn_archive_url.is_some(),
                     pkg.integrity.clone(),
                 ));
             }
@@ -1218,10 +1305,9 @@ where
     // `AUBE_DISABLE_CRITICAL_PATH=1` reverts to the previous order
     // for byte-identity comparison runs.
     if aube_util::env::embedder_env("DISABLE_CRITICAL_PATH").is_none() {
-        to_fetch
-            .sort_by_key(|(_, _, registry_name, _, _, _)| !is_likely_native_build(registry_name));
+        to_fetch.sort_by_key(|(_, _, registry_name, ..)| !is_likely_native_build(registry_name));
     }
-    let fetch_count = to_fetch.len();
+    let mut fetch_count = to_fetch.len();
 
     let mut lockfile_persist_handle: Option<(
         std::sync::Arc<aube_util::adaptive::PersistentState>,
@@ -1277,9 +1363,17 @@ where
         let mut handles: tokio::task::JoinSet<
             miette::Result<(String, aube_store::PackageIndex, Option<String>)>,
         > = tokio::task::JoinSet::new();
+        let mut fetching: HashMap<tokio::task::Id, String> = HashMap::new();
 
-        for (dep_path, display_name, registry_name, version, tarball_url_override, integrity) in
-            to_fetch
+        for (
+            dep_path,
+            display_name,
+            registry_name,
+            version,
+            tarball_url_override,
+            unusual_address,
+            integrity,
+        ) in to_fetch
         {
             let sem = semaphore.clone();
             let store = store.clone();
@@ -1287,8 +1381,9 @@ where
             let packument_cache_dir = packument_cache_dir.clone();
             let row = progress.map(|p| p.start_fetch(&display_name, &version));
             let bytes_progress = progress.cloned();
+            let key = dep_path.clone();
 
-            handles.spawn(crate::dep_chain::scope_current(async move {
+            let task = handles.spawn(crate::dep_chain::scope_current(async move {
                 let _row = row;
                 let task_start = std::time::Instant::now();
                 let permit = sem.acquire().await;
@@ -1302,6 +1397,10 @@ where
                     .package(&registry_name, registry_in_key(&display_name, &dep_path))?;
                 let url = match &tarball_url_override {
                     Some(url) => client.locked_tarball_url(url).into_owned(),
+                    None if unusual_address => {
+                        registry_tarball_url(&client, &package, &version, &packument_cache_dir)
+                            .await?
+                    }
                     None => client.tarball_url(&package, &version),
                 };
                 if let Some(lockfile_url) = tarball_url_override.as_deref() {
@@ -1522,10 +1621,19 @@ where
 
                 Ok::<_, miette::Report>((dep_path, index, computed_integrity))
             }));
+            fetching.insert(task.id(), key);
         }
 
-        while let Some(joined) = handles.join_next().await {
-            let (dep_path, index, computed_integrity) = joined.into_diagnostic()??;
+        while let Some(joined) = handles.join_next_with_id().await {
+            let (task, result) = joined.into_diagnostic()?;
+            let (dep_path, index, computed_integrity) = match result {
+                Ok(fetched) => fetched,
+                Err(error) => {
+                    unfetched.go_without(&packages[&fetching[&task]].archive_key(), error)?;
+                    fetch_count -= 1;
+                    continue;
+                }
+            };
             if let Some(tx) = materialize_tx.as_ref() {
                 // Time channel send so back-pressure events show up in
                 // the trace. The materialize channel is bounded; if the
@@ -1535,9 +1643,7 @@ where
                 let send_t0 = aube_util::diag::enabled().then(std::time::Instant::now);
                 tx.send((dep_path.clone(), index.clone()))
                     .await
-                    .map_err(|_| {
-                        miette!("materializer task exited before fetch_packages finished")
-                    })?;
+                    .map_err(|_| super::materialize::MaterializerExited)?;
                 if let Some(t0) = send_t0 {
                     let elapsed = t0.elapsed();
                     if elapsed.as_millis() >= 1 {
@@ -1551,8 +1657,7 @@ where
                 }
             }
             if let Some(integrity) = computed_integrity {
-                computed_integrities
-                    .insert(strip_peer_context_suffix(&dep_path).to_owned(), integrity);
+                computed_integrities.insert(packages[&dep_path].archive_key(), integrity);
             }
             indices.insert(dep_path, index);
         }
@@ -1583,8 +1688,8 @@ where
         let bindings: BTreeMap<String, String> = packages
             .iter()
             .filter(|(_, pkg)| pkg.integrity.is_none() && pkg.local_source.is_none())
-            .filter_map(|(dep_path, pkg)| {
-                let sri = computed_integrities.get(strip_peer_context_suffix(dep_path))?;
+            .filter_map(|(_, pkg)| {
+                let sri = computed_integrities.get(&pkg.archive_key())?;
                 let url = crate::state::no_integrity_binding_key(
                     &url_client,
                     &crate::commands::locked_package(&url_client, pkg).ok()?,
@@ -1607,12 +1712,46 @@ where
     for pkg in packages.values().filter(|pkg| pkg.integrity.is_none()) {
         if let Some(known) = warm_read_key(pkg, &no_integrity_index) {
             computed_integrities
-                .entry(strip_peer_context_suffix(&pkg.dep_path).to_owned())
+                .entry(pkg.archive_key())
                 .or_insert_with(|| known.to_owned());
         }
     }
 
     Ok((indices, cached_count, fetch_count, computed_integrities))
+}
+
+/// What the registry says about `package`, for the address of its locked `version`. Where the
+/// request fails, nothing is known about that address, so the error is the request's own.
+async fn locked_metadata(
+    client: &aube_registry::client::RegistryClient,
+    package: &RegistryPackage,
+    version: &str,
+    packument_cache_dir: &std::path::Path,
+) -> miette::Result<aube_registry::Packument> {
+    let packument = client.fetch_packument_cached(package, packument_cache_dir);
+    packument.await.map_err(|e| {
+        let name = package.name();
+        let chain = crate::dep_chain::format_chain_for(name, version);
+        fetch_failure(&e, format!("failed to fetch {name}@{version}: {e}{chain}"))
+    })
+}
+
+/// Where the registry says that the archive of `package` at `version` is.
+async fn registry_tarball_url(
+    client: &aube_registry::client::RegistryClient,
+    package: &RegistryPackage,
+    version: &str,
+    packument_cache_dir: &std::path::Path,
+) -> miette::Result<String> {
+    let packument = locked_metadata(client, package, version, packument_cache_dir).await?;
+    let dist = packument
+        .versions
+        .get(version)
+        .and_then(|it| it.dist.as_ref());
+    Ok(dist.map_or_else(
+        || client.tarball_url(package, version),
+        |dist| client.locked_tarball_url(&dist.tarball).into_owned(),
+    ))
 }
 
 async fn verify_lockfile_tarball_url(
@@ -1623,25 +1762,18 @@ async fn verify_lockfile_tarball_url(
     packument_cache_dir: &std::path::Path,
 ) -> miette::Result<()> {
     let registry_name = package.name();
-    let packument = client
-        .fetch_packument_cached(package, packument_cache_dir)
-        .await
-        .map_err(|e| {
-            miette!(
-                code = aube_codes::errors::ERR_AUBE_TARBALL_URL_MISMATCH,
-                "{}@{}: failed to fetch registry metadata to verify lockfile tarball URL: {}",
-                registry_name,
-                version,
-                e
-            )
-        })?;
+    let packument = locked_metadata(client, package, version, packument_cache_dir).await?;
     let Some(meta) = packument.versions.get(version) else {
-        return Err(miette!(
-            code = aube_codes::errors::ERR_AUBE_TARBALL_URL_MISMATCH,
-            "{}@{}: registry metadata did not include this version while lockfile pinned {}",
-            registry_name,
-            version,
+        let message = format!(
+            "{registry_name}@{version}: registry metadata did not include this version while \
+             lockfile pinned {}",
             aube_util::url::redact_url(lockfile_url)
+        );
+        let code = aube_codes::errors::ERR_AUBE_TARBALL_URL_MISMATCH;
+        let why = format!("the registry has no version {version} of it any more");
+        return Err(FetchFailure::report(
+            miette::MietteDiagnostic::new(message).with_code(code),
+            Unfetched::unpublished(why),
         ));
     };
     let Some(expected_url) = meta.dist.as_ref().map(|dist| dist.tarball.as_str()) else {
@@ -1809,41 +1941,6 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn strip_peer_context_suffix_recovers_canonical_base() {
-        use super::strip_peer_context_suffix;
-        // Plain parenthesized peer suffix.
-        assert_eq!(
-            strip_peer_context_suffix("a@git+abc1234567890123(react@18.0.0)"),
-            "a@git+abc1234567890123"
-        );
-        // Multiple / nested peer segments.
-        assert_eq!(
-            strip_peer_context_suffix("a@git+abc1234567890123(b@1.0.0)(c@2.0.0)"),
-            "a@git+abc1234567890123"
-        );
-        // Hashed suffix `(<short-hash>)` emitted past the length cap.
-        assert_eq!(
-            strip_peer_context_suffix("a@git+abc1234567890123(0123456789abcdef0123456789abcdef)"),
-            "a@git+abc1234567890123"
-        );
-        // Scoped name keeps its leading `@scope/` intact.
-        assert_eq!(
-            strip_peer_context_suffix("@scope/a@git+abc1234567890123(b@1)"),
-            "@scope/a@git+abc1234567890123"
-        );
-        // No suffix → unchanged.
-        assert_eq!(strip_peer_context_suffix("a@1.0.0"), "a@1.0.0");
-        // A bare `_<hex>` tail belongs to the source coordinate, not a
-        // peer marker — only parenthesized suffixes are stripped, so it
-        // is preserved (the old bare-marker stripper would have wrongly
-        // truncated it).
-        assert_eq!(
-            strip_peer_context_suffix("a@git+abc1234567890123_0123456789"),
-            "a@git+abc1234567890123_0123456789"
-        );
-    }
-
     // A URL tarball the lockfile pins with an integrity links from the
     // store: no client is handed in, so any download would fail
     // (nubjs/nub#1192).
@@ -1899,7 +1996,8 @@ mod tests {
     }
 
     // pnpm installs a `file:` directory as `pack` would publish it: the `files` field and
-    // `.npmignore` decide, and `deployAllFiles` brings every file back.
+    // `.npmignore` decide, and `deployAllFiles` brings every file back. None of them brings
+    // what an install is writing there.
     #[tokio::test]
     async fn a_file_directory_installs_the_files_pack_would_publish() {
         let dir = tempfile::tempdir().unwrap();
@@ -1921,7 +2019,8 @@ mod tests {
         ] {
             let path = dir.path().join(rel);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, body).unwrap();
+            std::fs::write(&path, body).unwrap();
+            std::fs::write(aube_util::fs_atomic::sibling_tempdir(&path), body).unwrap();
         }
         let store = std::sync::Arc::new(aube_store::Store::at(dir.path().join("store")));
         store.prepare_for_write().unwrap();

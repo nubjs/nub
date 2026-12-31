@@ -42,9 +42,10 @@ permissions: {}
 # nightly is the one run guaranteed to refresh every trunk-scoped cache key.
 # The label suffix keeps a label this workflow ignores out of the group. A `labeled` run
 # whose jobs all skip still cancels the run in progress, so tagging a pull request `bug`
-# would otherwise kill its CI.
+# would otherwise kill its CI. `ci` has a group of its own, or asking for it would cancel
+# a `ci-full` run and its macOS legs, which the new run leaves out.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}${{ github.event.label.name != 'ci' && github.event.label.name != 'ci-full' && github.event.label.name || '' }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}${{ github.event.label.name != 'ci-full' && github.event.label.name || '' }}
   cancel-in-progress: true
 
 env:
@@ -54,9 +55,9 @@ jobs:
   # Emit the os × node matrices for the `test` and `pnp` jobs, varying by event:
   #   pull_request → Linux legs (full Node-version tier matrix) + ONE windows-latest
   #                  representative (the only place cfg(windows) PM-shim / PnP-path
-  #                  code compiles + runs). macOS is dropped from PRs entirely — it
+  #                  code compiles + runs). macOS is left out for the `ci` label — it
   #                  is the macOS-5-concurrent bottleneck.
-  #   push:main / schedule (nightly) / any other event → the FULL matrix: ubuntu +
+  #   `ci-full` / push:main / schedule (nightly) / any other event → the FULL matrix: ubuntu +
   #                  windows-latest + macos-15 on the current Node line, plus the
   #                  Linux-only tier representatives. This is where cross-OS (incl.
   #                  macOS) coverage is proven.
@@ -113,13 +114,17 @@ jobs:
               - 'tests/**'
               - 'runtime/**'
               - '.github/workflows/**'
-              # Two site assets are Rust test inputs, so a change confined to
-              # site/** would otherwise skip the tests that check them on a PR
+              # Four docs files are Rust test inputs, so a change confined to
+              # site/** or docs/** would otherwise skip the tests that check them on a PR
               # and redden main instead: project_config.rs compares the
               # published nub.jsonc schema against the parser's key set, and
               # agent/mod.rs embeds skill.md and checks its required pointers.
               - 'site/public/schema/**'
               - 'site/public/skill.md'
+              # cli_reference.rs compares the CLI reference with the parser, and
+              # leaves out a command whose own page is unpublished.
+              - 'docs/content/docs/cli.mdx'
+              - 'docs/content/docs/compile.mdx'
             site:
               - 'site/**'
               - 'docs/**'
@@ -169,13 +174,16 @@ jobs:
           echo "run_rust=$run_rust run_site=$run_site run_types=$run_types run_governor=$run_governor (event=${{ github.event_name }})"
       - id: plan
         shell: bash
+        env:
+          LABEL: ${{ github.event.label.name }}
         run: |
           set -euo pipefail
           # The Linux Node-version tier legs are common to PR and trunk (compat
           # divergences are runtime-version-specific, not OS-specific). The
-          # current-line cross-OS legs differ: PR keeps ubuntu + ONE windows;
-          # trunk/nightly adds macos-15.
-          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+          # current-line cross-OS legs differ: `ci` keeps ubuntu + ONE windows;
+          # `ci-full` and trunk/nightly add macos-15, so that a green `ci-full` says
+          # what trunk's tests will say after the merge.
+          if [[ "${{ github.event_name }}" == "pull_request" && "$LABEL" != "ci-full" ]]; then
             test_os='[{"os":"ubuntu-latest","node":"24"},{"os":"windows-latest","node":"24"}]'
             pnp_os='[{"os":"ubuntu-latest","node":"24"},{"os":"windows-latest","node":"24"}]'
           else
@@ -190,7 +198,10 @@ jobs:
           # They are a second full compile; serial, they pushed the Windows and
           # Ubuntu legs toward the 60-minute cap.
           test_compile=$(jq -c 'map(. + {part: "compile"})' <<<"$test_os")
-          test=$(jq -cn --argjson a "$test_os" --argjson c "$test_compile" --argjson b "$test_tiers" '{include: ($a + $c + $b)}')
+          # Windows takes three times as long as the others over `lockfile_linking`, which is
+          # most of the time its tests need, so there that program runs in a leg of its own.
+          test_lockfiles=$(jq -c 'map(select(.os == "windows-latest") + {part: "lockfiles"})' <<<"$test_os")
+          test=$(jq -cn --argjson a "$test_os" --argjson c "$test_compile" --argjson l "$test_lockfiles" --argjson b "$test_tiers" '{include: ($a + $c + $l + $b)}')
           pnp=$(jq -cn --argjson a "$pnp_os" --argjson b "$pnp_tiers" '{include: ($a + $b)}')
           echo "test=$test" >> "$GITHUB_OUTPUT"
           echo "pnp=$pnp" >> "$GITHUB_OUTPUT"
@@ -476,23 +487,7 @@ jobs:
       # the staged runtime/ into the binary; the binary extracts it on first run. The
       # feature (not the profile) is what triggers the include_bytes! blob arm + the
       # find_preload extraction path, so this exercises the same code a release build does.
-      # Static MSVC CRT, matching what release.yml ships — this leg is where a link
-      # failure surfaces on a PR instead of during a release. Rust links the CRT
-      # dynamically by default, which puts VCRUNTIME140.dll and VCRUNTIME140_1.dll in
-      # nub.exe's import table; on a clean Windows Server 2022 the process then dies at
-      # 0xC0000135 with EMPTY stderr, because the loader fails it before any code runs.
-      #
-      # Set per-STEP rather than per-job deliberately: the addon built above is a cdylib
-      # loaded into the user's node.exe and MUST keep the dynamic CRT, or it gets a
-      # private heap and any allocation crossing that boundary becomes corruption.
-      # `+crt-static` is STICKY — a later `-crt-static` does not undo it, in either
-      # order and with no warning — so the flag must never reach a build that has to
-      # stay dynamic. That is also why this is an env var here and not a root
-      # `.cargo/config.toml`: cargo CONCATENATES rustflags down the directory tree, so a
-      # root config would reach crates/nub-native with no way to opt back out.
       - name: Build release nub.exe (--features embed-runtime,compile)
-        env:
-          RUSTFLAGS: -C target-feature=+crt-static
         run: cargo build -p nub-cli --release --features embed-runtime,compile
       # `nub compile` injects this real release launcher into the artifact. Build
       # it in its own workspace, as release.yml does; it is intentionally not a
@@ -500,34 +495,20 @@ jobs:
       - name: Build release nub-launcher template
         shell: bash
         run: (cd crates/nub-launcher && cargo build --locked --release)
-      # The alias stub the release zip ships as bin/nubx.exe and bin/nubr.exe. Its
-      # own workspace with its own static-CRT config, like the launcher.
+      # The alias stub the release zip ships as bin/nubx.exe and bin/nubr.exe, a
+      # workspace of its own like the launcher.
       - name: Build release nub-alias stub
         shell: bash
         run: (cd crates/nub-alias && cargo build --locked --release)
-      # GATE: neither shipped Windows binary may depend on the VC++ redistributable.
-      #
-      # This runner already HAS the redistributable, so every functional test above
-      # passes whether or not the static CRT survived — deleting
-      # crates/nub-launcher/.cargo/config.toml or the RUSTFLAGS above would go
-      # unnoticed here and fail only on a user's clean machine, silently, at
-      # 0xC0000135 with nothing on stderr. Nothing else in CI can see that, so the
-      # linkage contract is asserted directly against the artifact.
-      #
-      # It walks the PE import directory rather than searching the file for the string
-      # `VCRUNTIME140.dll`, which is the shortcut that looks equivalent and is not: a DLL
-      # name is ordinary ASCII, so any copy anywhere matches. Measured on Microsoft's own
-      # node.exe, a whole-file search reports five VC++ DLLs it does not import. The
-      # script also refuses a file whose import table it could not read, so the gate
-      # cannot pass by finding nothing.
-      - name: Verify no VC++ redistributable dependency
+      # The check release.yml makes on the packages it is about to publish. This runner has
+      # the Visual C++ redistributable, so no test here notices a file that needs it.
+      # `runtime` is what nub.exe carries inside, the addon included.
+      - name: Check that no file needs the Visual C++ redistributable
         shell: bash
         run: |
-          set -euo pipefail
-          for f in target/release/nub.exe crates/nub-launcher/target/release/nub-launcher.exe crates/nub-alias/target/release/nub-alias.exe; do
-            test -f "$f" || { echo "::error::$f not found — this gate must not be skipped silently"; exit 1; }
-            node scripts/pe-imports.mjs --check "$f" > /dev/null
-          done
+          node scripts/pe-imports.mts target/release/nub.exe runtime \
+            crates/nub-launcher/target/release/nub-launcher.exe \
+            crates/nub-alias/target/release/nub-alias.exe
       # The alias stub as the release zip lays it out: bin/nubx.exe and bin/nubr.exe
       # beside nub.exe, each running nub with its own file stem as the verb. The
       # two outputs are distinct from plain `nub`'s — `nubx --help` is the exec
@@ -541,7 +522,7 @@ jobs:
           cp target/release/nub.exe "$d/nub.exe"
           cp crates/nub-alias/target/release/nub-alias.exe "$d/nubx.exe"
           cp crates/nub-alias/target/release/nub-alias.exe "$d/nubr.exe"
-          "$d/nubx.exe" --help | grep -q 'node_modules/.bin' \
+          "$d/nubx.exe" --help | grep -q 'Usage: nubx ' \
             || { echo "::error::nubx.exe did not dispatch to the nubx grammar"; exit 1; }
           want="$(node -p 'require("./npm/nub/package.json").version')"
           got="$("$d/nubr.exe" --version)"
@@ -871,20 +852,6 @@ jobs:
           cp -R node_modules/@oxc-project/runtime runtime/node_modules/@oxc-project/
           cp -R node_modules/@petamoriken/float16 runtime/node_modules/@petamoriken/
           cp -R node_modules/jsbi node_modules/urlpattern-polyfill runtime/node_modules/
-      # Without the typosquat corpus, aube-resolver/build.rs ships an EMPTY primer and
-      # says so only in a cargo warning — the binary then falls back to network
-      # packument fetches at exit 0, which would silently turn any install benchmark
-      # run against this artifact into a measurement of the network. AUBE_REQUIRE_PRIMER
-      # on the build below turns that warning into a hard failure; this step supplies
-      # what it then demands. Same pair as mac-build.yml, and the reason is the same.
-      - name: Generate typosquat popularity corpus
-        run: |
-          set -euo pipefail
-          cd vendor/aube
-          node scripts/generate-primer.mjs \
-            --top 1 \
-            --out "$RUNNER_TEMP/primer-discard.json" \
-            --popular-names-out crates/aube-resolver/data/popular-top100000-v1.json
       - name: Build + stage release nub-native addon
         shell: bash
         run: |
@@ -893,13 +860,11 @@ jobs:
           mkdir -p runtime/addons
           cp target/release/libnub_native.dylib runtime/addons/nub-native.node
       - name: Build release nub (--features embed-runtime)
-        env:
-          AUBE_REQUIRE_PRIMER: "1"
         run: cargo build -p nub-cli --release --features embed-runtime
-      # The libsui signing-determinism test is `cfg(target_vendor = "apple")`, and the
-      # per-OS launcher step in the test job reaches macOS only on push:main and
-      # nightly. This is the one macOS leg every pull request runs, so a
-      # filename-dependent signature regresses here rather than on the next main run.
+      # One libsui test asks `codesign` whether the signature it writes is valid, and the
+      # per-OS launcher step in the test job reaches macOS only on push:main and nightly.
+      # This is the one macOS leg every pull request runs, so a broken signature shows up
+      # here rather than on the next main run.
       - name: libsui units (macOS, pull requests)
         shell: bash
         run: |
@@ -1094,9 +1059,9 @@ jobs:
     # Without this the job inherits GitHub's 6-hour default, so a wedged leg
     # burns runner capacity for hours before anyone sees red. A windows leg on
     # `9a8b879b` (#712) sat 56 minutes and died to "the hosted runner lost
-    # communication" — its log never even uploaded. The slowest leg that has
-    # actually PASSED is 36 minutes (windows), so 60 leaves room for a slow
-    # runner while still cutting a hang off well inside the hour.
+    # communication" — its log never even uploaded. The slowest leg so
+    # far took 55 minutes (windows, before `lockfiles` was split off it), so 60
+    # still cuts a hang off, and a leg that gets near it wants splitting.
     timeout-minutes: 60
     # Until the SOCKET_SECURITY_KEY repo secret lands this is empty and sfw
     # runs its keyless free tier — the firewall is active either way and
@@ -1116,13 +1081,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.matrix-plan.outputs.test) }}
-      # The matrix is computed by the matrix-plan job. On pull_request: ubuntu
-      # (full Node-version tier matrix) + ONE windows-latest representative;
-      # macOS is dropped from PRs (the macOS-5 concurrency bottleneck). On
-      # push:main / nightly schedule: the FULL matrix adds macos-15.
+      # The matrix is computed by the matrix-plan job. On pull_request with `ci`:
+      # ubuntu (full Node-version tier matrix) + ONE windows-latest representative,
+      # without macOS (the macOS-5 concurrency bottleneck). With `ci-full`, on
+      # push:main and nightly: the FULL matrix adds macos-15.
       #
       # macos-15 is Apple Silicon (arm64) — the primary dev platform and the
-      # darwin-arm64 release target (A24). It runs on trunk/nightly only.
+      # darwin-arm64 release target (A24).
       # darwin-x64 is built in release.yml but not yet exercised here; add
       # macos-15-intel if x64 coverage is wanted later.
       #
@@ -1143,12 +1108,10 @@ jobs:
       # profile — kept out deliberately). That genuinely-Windows-only code is
       # why one Windows leg is KEPT on PR rather than moved to trunk-only.
       #
-      # This leg also compiles + runs the cfg(windows) arm of the
-      # `nub upgrade` npm channel: the npm_upgrade_invocation_is_os_correct
-      # unit test pins the Windows argv (`cmd /C npm install -g …`), which is
-      # what fixes npm-channel upgrade on a plain Windows box (no `sh` there).
-      # A real end-to-end `npm install -g` is left CI-dark on purpose — it
-      # mutates global state and needs a published release.
+      # This leg also starts a stand-in npm through the `nub upgrade` npm
+      # channel (tests/upgrade_windows.rs). A real end-to-end `npm install -g`
+      # is left CI-dark on purpose — it mutates global state and needs a
+      # published release.
       #
       # Node matrix spans the support range so the integration suite (which
       # nub runs against whatever `node` is first on PATH) exercises every
@@ -1187,7 +1150,8 @@ jobs:
         if: runner.os != 'macOS'
         with:
           shared-key: ci-test-${{ runner.os }}${{ matrix.part == 'compile' && '-compile' || '' }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          # The `lockfiles` part builds a fraction of what its key is for.
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.part != 'lockfiles' }}
           # Only the compile part builds the launcher. Listing it elsewhere would put
           # its lockfile in the default legs' cache key. An empty last line is trimmed.
           workspaces: |
@@ -1307,58 +1271,69 @@ jobs:
       - name: Keep test temp dirs on disk (Linux)
         if: runner.os == 'Linux'
         run: echo "TMPDIR=$RUNNER_TEMP" >> "$GITHUB_ENV"
-      # Start the offline Verdaccio test registry (pre-seeded storage committed
-      # under tests/registry/storage/) for the suites that install from it.
+      # The offline Verdaccio test registry (pre-seeded storage committed under
+      # tests/registry/storage/) for the suites that install from it, on every OS.
+      # `lockfile_linking` brings a registry of its own.
       - name: Start offline Verdaccio test registry
-        if: matrix.part != 'compile' && runner.os == 'Linux' && matrix.node == '24'
+        if: "!matrix.part && matrix.node == '24'"
         shell: bash
         run: |
-          set -euo pipefail
-          cd tests/registry
-          npm ci
-          npm test
-          node_modules/.bin/verdaccio --config config.yaml --listen "127.0.0.1:4874" > /tmp/nub-verdaccio.log 2>&1 &
-          cd "$GITHUB_WORKSPACE"
-          for _ in $(seq 1 50); do
-            if curl --silent --fail http://localhost:4874/is-positive >/dev/null 2>&1; then break; fi
-            sleep 0.2
-          done
-          curl --silent --fail http://localhost:4874/is-positive >/dev/null
+          (cd tests/registry && npm ci && npm test)
+          source tests/registry/start.bash
+          echo "NUB_TEST_REGISTRY=$NUB_TEST_REGISTRY" >> "$GITHUB_ENV"
       # Without a registry the suites that install from one fail, because a skipped
-      # test reports a pass. `none` says this leg has none, and skips them.
+      # test reports a pass. `none` skips them, on the legs that start no registry.
       # --no-fail-fast: a failing test binary must not hide the ones after it.
       - run: cargo test --no-fail-fast
-        if: matrix.part != 'compile'
+        if: matrix.part != 'compile' && runner.os != 'Windows'
         env:
-          NUB_TEST_REGISTRY: ${{ runner.os == 'Linux' && matrix.node == '24' && 'http://localhost:4874' || 'none' }}
+          NUB_TEST_REGISTRY: ${{ matrix.node != '24' && 'none' || env.NUB_TEST_REGISTRY }}
+      # The same tests in two legs. Cargo can't leave a program out, so one leg names all
+      # the others. Both select the whole workspace, which keeps the features the same.
+      - name: Tests without the slowest program, or that one alone
+        if: matrix.part != 'compile' && runner.os == 'Windows'
+        shell: bash
+        env:
+          PART: ${{ matrix.part }}
+          SLOWEST: lockfile_linking
+        run: |
+          set -euo pipefail
+          if [[ "$PART" == lockfiles ]]; then
+            cargo test --no-fail-fast --workspace --test "$SLOWEST"
+            exit
+          fi
+          others=$(cargo metadata --no-deps --format-version 1 |
+            jq -r '.packages[].targets[] | select(.kind == ["test"]) | "--test " + .name' |
+            tr -d '\r' | grep -vx -e "--test $SLOWEST")
+          # Unquoted on purpose: one argument for each word.
+          cargo test --no-fail-fast --workspace --lib --bins $others
       - name: Constrained-memory GC acceptance
         if: matrix.part != 'compile' && matrix.os == 'ubuntu-latest' && matrix.node == '24'
         run: python3 tests/gc-tuning/verify.py --nub target/debug/nub
       # `compile` is not a default feature, so the bare `cargo test` above never
       # builds `src/compile/**` — including the bundler's emitted-chunk validity
       # gate, whose whole job is to stop `nub compile` reporting success on output
-      # that cannot load. Its unit assertions are OS-independent, so keep the
-      # Rolldown-heavy unit invocation to one leg.
+      # that cannot load.
+      #
+      # Every system runs all of it, and so does the step below. The compiler works
+      # on paths, and Windows spells one file in several ways: `\\?\C:\app` from
+      # `canonicalize`, `C:\app` in a module id, and a short name or `c:\app` in the
+      # links of an install. A program that could not start and a package that was in
+      # it twice came of that, each with a test that ran on Linux only.
       - name: Compile-pipeline unit tests
-        if: matrix.part == 'compile' && matrix.os == 'ubuntu-latest' && matrix.node == '24'
+        if: matrix.part == 'compile' && matrix.node == '24'
         # QUOTED, and it has to stay quoted: a plain YAML scalar ending in `:`
         # parses as a mapping key, so the unquoted form made this whole workflow
         # unparseable. GitHub then produced runs named `.github/workflows/ci.yml`
         # with ZERO jobs — which read as "CI ran and failed" in `gh run list`
         # while nothing had actually executed.
-        run: "cargo test -p nub-cli --features compile --bin nub compile::"
-      # The compiled process topology is OS-sensitive: in particular, Node SEA's
-      # cluster argv shape differs on Windows. So is what keeps a running program's
-      # unpacked files from another program's cleanup. Build the actual launcher and run
-      # both tests on every current-Node OS leg.
-      #
-      # Linux additionally runs the WHOLE integration target rather than a list of
-      # named tests. Naming them left ~220 compile tests carried by two: a silent
+        shell: bash
+        run: "cargo test -p nub-cli --features compile --bin nub -- compile:: cli_reference::"
+      # The WHOLE integration target rather than a list of named tests, against the
+      # actual launcher. Naming them left ~220 compile tests carried by two: a silent
       # `require(esm)`-from-CJS defect (a deferred require resolved to `undefined`)
-      # sat in that gap, and the one test that would have caught it was masked
-      # anyway, because `set -e` aborts this step at the first failure and topology
-      # runs first. One Linux leg is the cost; running the whole target is the point.
-      - name: Compile artifact process topology
+      # sat in that gap. Running all of it takes about two minutes on every system.
+      - name: Compile integration tests
         if: matrix.part == 'compile' && matrix.node == '24'
         shell: bash
         run: |
@@ -1373,16 +1348,12 @@ jobs:
           if [[ "$RUNNER_OS" == "Windows" ]]; then launcher="$launcher.exe"; fi
           test -f "$launcher"
           export __NUB_LAUNCHER_TEMPLATE="$launcher"
-          cargo test -p nub-cli --features compile --test integration -- --exact \
-            compile_artifact_process_bootstrap_topology a_compiled_program_keeps_its_files_while_it_runs
+          cargo test -p nub-cli --features compile --test integration
           compiler="$GITHUB_WORKSPACE/target/debug/nub"
           if [[ "$RUNNER_OS" == "Windows" ]]; then compiler="$compiler.exe"; fi
           node tests/compile-code-cache/probe.mjs \
             --nub "$compiler" --target "$(node -p process.versions.node)" \
             --out "$RUNNER_TEMP/nub-compile-code-cache"
-          if [[ "$RUNNER_OS" == "Linux" ]]; then
-            cargo test -p nub-cli --features compile --test integration
-          fi
       # nub-launcher's cache-directory probe chain is the most platform-specific
       # code in the repo — owner and DACL checks, exec bits, junction rejection —
       # and until now it ran on ubuntu only, from the clippy job. That is precisely
@@ -1496,9 +1467,9 @@ jobs:
       # Matrix computed by the matrix-plan job. Cross-OS coverage on the current
       # Node line matters here because PnP's zipfs fs patch, path handling, and
       # `findPnpApi` differ by OS (Windows backslashes especially), which the host
-      # (macOS) + Docker (Linux) legs can't fully cover. On pull_request: ubuntu +
+      # (macOS) + Docker (Linux) legs can't fully cover. With `ci`: ubuntu +
       # ONE windows-latest representative (the Windows-path divergence is the real
-      # cross-OS risk); macos-15 runs on push:main / nightly schedule only.
+      # cross-OS risk); macos-15 runs with `ci-full`, on push:main and nightly.
       # Plus two Linux tier representatives on PR and trunk alike: 22.15 = fast-tier
       # floor (sync registerHooks), 18.19 = compat-tier floor (async loader worker).
       # Tiers are runtime-version specific, not OS-specific, so they run on Linux

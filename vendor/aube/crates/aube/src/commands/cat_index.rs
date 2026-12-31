@@ -22,12 +22,12 @@
 //! npm-published bytes — the command lists every cached integrity and
 //! asks the user to disambiguate.
 
-use miette::{IntoDiagnostic, miette};
+use crate::diagnostic::IntoDiagnostic;
+use miette::miette;
 
 #[derive(Debug, usage_rs::Args)]
 pub struct CatIndexArgs {
-    /// Package to inspect, in `name@version` form (e.g. `lodash@4.17.21`,
-    /// `@babel/core@7.26.0`).
+    /// Package and exact version, such as `react@19.2.0`.
     ///
     /// An exact version is required — ranges and dist-tags aren't
     /// resolved here.

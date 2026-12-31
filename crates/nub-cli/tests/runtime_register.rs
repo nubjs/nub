@@ -11,9 +11,11 @@
 //!
 //! Each leg runs on the Node on `PATH` and on every pinned Node CI provides.
 
+mod scratch;
+
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 
 fn write(root: &Path, name: &str, body: &str) {
     std::fs::write(root.join(name), body).unwrap();
@@ -27,13 +29,10 @@ fn run(
     args: &[&str],
     node_options: Option<&str>,
 ) -> Output {
-    let mut command = Command::new(program);
+    let mut command = scratch::command(program);
     command
         .args(args)
         .current_dir(root)
-        .env("XDG_CACHE_HOME", root.join(".cache"))
-        .env_remove("NODE_COMPAT")
-        .env_remove("NODE_OPTIONS")
         .env_remove("__NUB_RUNTIME_CONFIG");
     if let Some(dir) = node_dir {
         let mut path = vec![dir.to_path_buf()];
@@ -101,7 +100,7 @@ fn assert_matches_node(node: &Output, nub: &Output, what: &str) {
 /// `register.cjs` registers a hook that serves `virtual:x`, so a run that prints its
 /// value went through the hook. `c.cjs` reports whether its `require` has a real cache.
 fn fixture() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(scratch::dir()).unwrap();
     let root = dir.path();
     write(root, "package.json", "{}");
     write(
@@ -212,7 +211,7 @@ require("node:module").register("data:text/javascript," + encodeURIComponent(hoo
 fn a_runtime_register_runs_the_program_as_under_node() {
     let dir = fixture();
     let root = dir.path();
-    let nub = PathBuf::from(env!("CARGO_BIN_EXE_nub"));
+    let nub = scratch::nub_binary();
     let cases: [(&str, Option<&str>); 6] = [
         ("main.cjs", Some("--require=./register.cjs")),
         ("late.cjs", Some("--require=./delay.cjs")),
@@ -256,9 +255,8 @@ fn a_runtime_register_runs_the_program_as_under_node() {
 
 /// The `node` a leg runs, and its version as `[major, minor]`.
 fn node_version(node: &Path) -> [u32; 2] {
-    let out = Command::new(node)
+    let out = scratch::command(node)
         .args(["-p", "process.versions.node"])
-        .env_remove("NODE_OPTIONS")
         .output()
         .unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
@@ -280,7 +278,7 @@ fn node_version(node: &Path) -> [u32; 2] {
 /// resolves its imports, as Node's chaining promises.
 #[test]
 fn a_hook_module_registered_from_a_preload_gets_nubs_hooks() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(scratch::dir()).unwrap();
     let root = dir.path();
     write(
         root,
@@ -406,7 +404,7 @@ export async function resolve(specifier: string, context: object, next: Function
         "chain.mjs",
         "import { register } from 'node:module';\nregister('./alias.mjs', import.meta.url);\nregister('./hooks.mts', import.meta.url);\nawait import('virtual:x');\n",
     );
-    let nub = PathBuf::from(env!("CARGO_BIN_EXE_nub"));
+    let nub = scratch::nub_binary();
     for (name, node_dir) in nodes() {
         let node = node_dir
             .as_ref()

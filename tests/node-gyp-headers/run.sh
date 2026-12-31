@@ -6,7 +6,9 @@
 # (crates/nub-core/src/node/headers.rs). This proves the whole path in one
 # falsifiable run: the fixture builds with node-gyp's download host pointed at a
 # port nothing listens on, so a build that reaches the network FAILS instead of
-# passing quietly.
+# passing quietly. Three builds: a dependency's with the node-gyp that nub brings,
+# the project's own script with a node-gyp of its own, and a dependency's in the
+# build jail, which has no network and a temporary home.
 #
 # It also guards an assumption nub does not own: the cache layout node-gyp
 # accepts (`<devdir>/<version>/include` plus an `installVersion` marker). A
@@ -49,56 +51,71 @@ sandbox_user_env "$SANDBOX"
   fail "could not provision Node $NODE_VERSION: $(tail -3 "$SANDBOX/provision.log")"
 pass "provisioned Node $NODE_VERSION"
 
-# A local dependency with a binding.gyp: a real node-gyp compile, no registry.
-APP="$SANDBOX/app"
-mkdir -p "$APP/dep"
-printf '{ "name": "dep", "version": "1.0.0-%s", "scripts": { "install": "node-gyp rebuild --verbose > \\"$PROBE_LOG\\" 2>&1" } }\n' "$$" > "$APP/dep/package.json"
-printf '{"targets":[{"target_name":"probe","sources":["probe.cc"]}]}' > "$APP/dep/binding.gyp"
-cat > "$APP/dep/probe.cc" <<'CC'
+cat > "$SANDBOX/probe.cc" <<'CC'
 #include <node_api.h>
 static napi_value Init(napi_env env, napi_value exports) { return exports; }
 NAPI_MODULE(NODE_GYP_MODULE_NAME, Init)
 CC
-cat > "$APP/package.json" <<'JSON'
-{
-  "name": "node-gyp-headers-fixture",
-  "version": "1.0.0",
-  "private": true,
-  "dependencies": { "dep": "file:./dep" },
-  "allowScripts": { "dep@file:./dep": true }
+
+# addon <dir>: the files that node-gyp needs for a real compile, with no registry.
+addon() {
+  mkdir -p "$1"
+  cp "$SANDBOX/probe.cc" "$1/probe.cc"
+  printf '{"targets":[{"target_name":"probe","sources":["probe.cc"]}]}' > "$1/binding.gyp"
 }
-JSON
-echo "$NODE_VERSION" > "$APP/.nvmrc"
 
-cd "$APP"
-PROBE_LOG="$SANDBOX/node-gyp.log" \
-  npm_config_devdir="$DEVDIR" \
-  npm_config_disturl="$DEAD_HOST" \
-  "$NUB" install >"$SANDBOX/install.log" 2>&1 ||
-  fail "install failed with the header download unreachable: $(tail -5 "$SANDBOX/install.log")
-node-gyp said: $(grep -m2 'http GET\|ECONNREFUSED\|gyp ERR' "$SANDBOX/node-gyp.log" 2>/dev/null)"
+# Every build logs to a file beside its binding.gyp: the jail passes no variable of ours.
+BUILD='node-gyp rebuild --verbose > node-gyp.log 2>&1'
 
-[ -f "$APP/node_modules/dep/build/Release/probe.node" ] || fail "no addon was built"
-pass "the addon compiled without reaching nodejs.org"
+# dependency <app>: a local package that compiles when it's installed.
+dependency() {
+  addon "$1/dep"
+  printf '{ "name": "dep", "version": "1.0.0-%s", "scripts": { "install": "%s" } }\n' "$$" "$BUILD" > "$1/dep/package.json"
+  echo "$NODE_VERSION" > "$1/.nvmrc"
+}
 
+# built_offline <what> <package dir> <log of the command>
+built_offline() {
+  local log="$2/node-gyp.log"
+  [ -f "$2/build/Release/probe.node" ] || fail "$1: no addon was built: $(tail -5 "$3")
+node-gyp said: $(grep -m2 'http GET\|ECONNREFUSED\|gyp ERR' "$log" 2>/dev/null)"
+  if grep -q 'http GET' "$log"; then
+    fail "$1: node-gyp still tried to download: $(grep -m1 'http GET' "$log")"
+  fi
+  grep -q 'version is good' "$log" ||
+    fail "$1: node-gyp did not accept the entry: $(grep -m2 'install\|node dir' "$log" | tr '\n' ' ')"
+  # The counterpart: nothing exports npm_config_nodedir, which would override a
+  # target that a caller — or a tool it spawns — selected for another runtime.
+  if grep -q -- '--nodedir dev files' "$log"; then
+    fail "$1: a nodedir reached node-gyp: $(grep -m1 -- '--nodedir dev files' "$log")"
+  fi
+  pass "$1: compiled from Nub's headers"
+}
+
+export npm_config_disturl="$DEAD_HOST"
+
+APP="$SANDBOX/app"
+dependency "$APP"
+printf '{ "name": "app", "version": "1.0.0", "private": true, "dependencies": { "dep": "file:./dep" }, "allowScripts": { "dep@file:./dep": true } }\n' > "$APP/package.json"
+(cd "$APP" && npm_config_devdir="$DEVDIR" "$NUB" install) >"$SANDBOX/install.log" 2>&1 || true
+built_offline "a dependency" "$APP/node_modules/dep" "$SANDBOX/install.log"
 [ -f "$DEVDIR/$NODE_VERSION/installVersion" ] ||
   fail "no cache entry at $DEVDIR/$NODE_VERSION"
 [ -f "$DEVDIR/$NODE_VERSION/include/node/node_version.h" ] ||
   fail "the cache entry carries no headers"
-pass "cache entry seeded (installVersion=$(cat "$DEVDIR/$NODE_VERSION/installVersion"))"
 
-if grep -q 'http GET' "$SANDBOX/node-gyp.log"; then
-  fail "node-gyp still tried to download: $(grep -m1 'http GET' "$SANDBOX/node-gyp.log")"
-fi
-grep -q 'version is good' "$SANDBOX/node-gyp.log" ||
-  fail "node-gyp did not accept the seeded entry: $(grep -m2 'install\|node dir' "$SANDBOX/node-gyp.log" | tr '\n' ' ')"
-pass "node-gyp read the seeded entry instead of downloading"
+OWN="$SANDBOX/own"
+addon "$OWN"
+echo "$NODE_VERSION" > "$OWN/.nvmrc"
+printf '{ "name": "own", "version": "1.0.0", "private": true, "devDependencies": { "node-gyp": "12.1.0" }, "scripts": { "build:addon": "%s" } }\n' "$BUILD" > "$OWN/package.json"
+(cd "$OWN" && "$NUB" install --ignore-scripts && "$NUB" run build:addon) >"$SANDBOX/own.log" 2>&1 || true
+built_offline "the project's own node-gyp" "$OWN" "$SANDBOX/own.log"
 
-# The counterpart: nothing exports npm_config_nodedir, which would override a
-# target that a caller — or a tool it spawns — selected for another runtime.
-if grep -q -- '--nodedir dev files' "$SANDBOX/node-gyp.log"; then
-  fail "a nodedir reached node-gyp: $(grep -m1 -- '--nodedir dev files' "$SANDBOX/node-gyp.log")"
-fi
-pass "no nodedir was exported"
+JAIL="$SANDBOX/jail"
+dependency "$JAIL"
+printf '{ "name": "jail", "version": "1.0.0", "private": true, "packageManager": "pnpm@10.20.0", "dependencies": { "dep": "file:./dep" } }\n' > "$JAIL/package.json"
+printf 'packages: []\ndangerouslyAllowAllBuilds: true\njailBuilds: true\n' > "$JAIL/pnpm-workspace.yaml"
+(cd "$JAIL" && "$NUB" install) >"$SANDBOX/jail.log" 2>&1 || true
+built_offline "a jailed dependency" "$JAIL/node_modules/dep" "$SANDBOX/jail.log"
 
 echo "node-gyp header cache: all checks passed"

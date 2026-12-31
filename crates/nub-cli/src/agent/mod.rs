@@ -24,6 +24,8 @@
 
 use anyhow::{Result, bail};
 
+use crate::command_groups::AGENT;
+
 /// The EVERGREEN agent skill, authored once at `site/public/skill.md` (so the same
 /// file also serves at https://nubjs.com/skill.md) and embedded here so `nub agent
 /// skill` prints it offline with no network fetch. It's a thin, STABLE orientation
@@ -54,19 +56,24 @@ pub fn run(args: &[String]) -> Result<i32> {
     // an unexpected argument, and `nub agent skill --help` stops dumping the skill.
     let verb = args.first().map(String::as_str);
     if verb.is_none() || crate::cli::group_help_requested(args) {
-        print_usage();
+        println!("{}", AGENT.help(args));
         return Ok(0);
     }
-    match verb.expect("verb present after the help/bare guard") {
+    let typed = verb.expect("verb present after the help/bare guard");
+    let Some(verb) = AGENT.verb(typed) else {
+        bail!(
+            "nub agent takes a subcommand ({}). Unknown verb '{typed}'. \
+             See `nub agent --help`.",
+            AGENT.verbs()
+        );
+    };
+    match verb {
         "docs" => run_docs(&args[1..]),
         "skill" => {
             print!("{SKILL_MD}");
             Ok(0)
         }
-        other => bail!(
-            "nub agent takes a subcommand (docs, skill). Unknown verb '{other}'. \
-             See `nub agent --help`."
-        ),
+        declared => unreachable!("`nub agent {declared}` is declared without a handler"),
     }
 }
 
@@ -176,19 +183,6 @@ fn print_toc() {
     for (slug, title, _) in DOCS {
         println!("  {slug} — {title}");
     }
-}
-
-fn print_usage() {
-    println!(
-        "nub agent — make AI coding agents reach for nub\n\n\
-         Usage: nub agent <command>\n\n\
-         Commands:\n\
-         \x20 docs     show docs usage and a table of contents\n\
-         \x20          (offline fallback for https://nubjs.com/docs)\n\
-         \x20          --page <path>  print one page's full markdown (e.g. /docs/runtime/jsx)\n\
-         \x20          --list, --toc  print just the page TOC\n\
-         \x20 skill    print nub's evergreen agent skill to stdout (install it yourself)"
-    );
 }
 
 #[cfg(test)]

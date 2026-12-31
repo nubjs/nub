@@ -50,14 +50,16 @@
 
 mod berry;
 mod classic;
+mod unlocked;
 
-use crate::{Error, LockfileGraph};
+use crate::{Error, LockfileGraph, UnlockedResolution};
+use aube_workspace::WorkspaceDiscoveryOptions;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub(crate) use berry::render_berry;
-pub use berry::write_berry;
+pub use berry::{Unpatched, extended_project, split_resolution, unpatched, write_berry};
 pub(crate) use classic::render_classic;
 pub use classic::write_classic;
 
@@ -76,11 +78,12 @@ pub(crate) fn parse_str(
     content: &str,
     manifest: &aube_manifest::PackageJson,
 ) -> Result<LockfileGraph, Error> {
-    if is_berry(content) {
-        berry::parse_berry_str(path, content, manifest)
-    } else {
-        classic::parse_classic_str(path, content, manifest)
-    }
+    let mut graph = match is_berry(content) {
+        true => berry::parse_berry_str(path, content, manifest)?,
+        false => classic::parse_classic_str(path, content, manifest)?,
+    };
+    graph.tell_aliases_apart();
+    Ok(graph)
 }
 
 /// True when `content` looks like a yarn berry (v2+) lockfile.
@@ -129,17 +132,22 @@ pub fn is_berry_path(path: &Path) -> bool {
         .any(|(i, w)| w == needle && (i == 0 || buf[i - 1] == b'\n'))
 }
 
+/// What finds a workspace's members in a directory by their patterns.
+type Matching =
+    fn(&Path, &[String], WorkspaceDiscoveryOptions) -> Result<Vec<PathBuf>, aube_workspace::Error>;
+
 /// The importer keys of the workspace's members on disk. `patterns` are yarn's, of
-/// `package.json`; without them another package manager's list counts, since `import`
-/// reads a lockfile the project has left behind. Neither format records which projects
-/// depend on what: classic holds no member at all, and Berry merges a member's
-/// `dependencies` and `devDependencies`.
+/// `package.json`, and `matching` is what that yarn finds by them; without them another
+/// package manager's list counts, since `import` reads a lockfile the project has left
+/// behind. Neither format records which projects depend on what: classic holds no member
+/// at all, and Berry merges a member's `dependencies` and `devDependencies`.
 pub(super) fn discover_workspace_members(
     project_dir: &Path,
     patterns: Option<Vec<String>>,
+    matching: Matching,
 ) -> Vec<String> {
     let found = match patterns {
-        Some(yarn) => aube_workspace::packages_matching(project_dir, &yarn, Default::default()),
+        Some(yarn) => matching(project_dir, &yarn, Default::default()),
         None => aube_workspace::find_workspace_packages(project_dir),
     };
     let found = found.unwrap_or_default();
@@ -198,6 +206,38 @@ pub(super) fn stands_in_for_a_version(source: Option<&crate::LocalSource>, versi
 /// It carries no version of its own: the tree links to the folder.
 pub(super) fn workspace_link_package(name: &str, dir: &Path) -> crate::LockedPackage {
     crate::LockedPackage::without_version(name, crate::LocalSource::Link(dir.to_path_buf()))
+}
+
+/// The projects of a workspace by the key of the link to each, with their `name@version` and
+/// folder. A reader has a project under that key until [`settle_links`]: a package of the
+/// registry can have its `name@version`, and Yarn keeps the two apart.
+pub(super) type Projects = BTreeMap<String, (String, PathBuf)>;
+
+/// Gives a project's dependency on another one the form that a resolve leaves: `name@version`,
+/// without a package. It stays a link where a package has that key, or it would be that
+/// package. So does one under a name of its own, by which nothing else finds the folder, and
+/// one that has a package already.
+pub(super) fn settle_links(
+    importers: &mut BTreeMap<String, Vec<crate::DirectDep>>,
+    packages: &mut BTreeMap<String, crate::LockedPackage>,
+    projects: &Projects,
+) {
+    for dep in importers.values_mut().flatten() {
+        let Some((own, dir)) = projects.get(&dep.dep_path) else {
+            continue;
+        };
+        let link = workspace_link_package(&dep.name, dir);
+        let version = own.strip_prefix(dep.name.as_str());
+        if version.is_some_and(|it| it.starts_with('@'))
+            && !packages.contains_key(own)
+            && !packages.contains_key(&link.dep_path)
+        {
+            dep.dep_path.clone_from(own);
+        } else {
+            dep.dep_path.clone_from(&link.dep_path);
+            packages.entry(link.dep_path.clone()).or_insert(link);
+        }
+    }
 }
 
 /// A project's own required peers that none of its sections declares, linked
@@ -296,6 +336,48 @@ fn is_path(range: &str) -> bool {
         .iter()
         .any(|protocol| range.starts_with(protocol))
         || aube_util::pkg::is_path_spec(range)
+}
+
+/// What Yarn does with an entry of the project's `resolutions`, by its key and value alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolutionReading {
+    Followed,
+    /// It warns, and installs as if the entry weren't there.
+    Ignored,
+    /// It fails to install.
+    Refused,
+}
+
+pub fn read_resolution(key: &str, target: &str, is_berry: bool) -> ResolutionReading {
+    match is_berry {
+        true if berry::is_resolution_key(key) => ResolutionReading::Followed,
+        true => ResolutionReading::Ignored,
+        false => classic::read_resolution(key, target),
+    }
+}
+
+/// The record in `all` that says to resolve `name` from `range`, for the entry of
+/// `resolutions` with this key. It is added if there is none.
+fn unlocked_resolution<'a>(
+    all: &'a mut Vec<UnlockedResolution>,
+    entry: Option<&str>,
+    name: &str,
+    range: &str,
+) -> &'a mut UnlockedResolution {
+    let is_it = |it: &UnlockedResolution| {
+        it.entry.as_deref() == entry && it.name == name && it.range == range
+    };
+    let index = all.iter().position(is_it).unwrap_or_else(|| {
+        all.push(UnlockedResolution {
+            entry: entry.map(str::to_string),
+            name: name.to_string(),
+            range: range.to_string(),
+            projects: Default::default(),
+            packages: Default::default(),
+        });
+        all.len() - 1
+    });
+    &mut all[index]
 }
 
 /// Every package the importers' declared dependencies reach, through any

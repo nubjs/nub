@@ -3,17 +3,14 @@
 //! flags, Node's permission model can start with Nub's runtime readable, and a flag
 //! that keeps Nub's addon or hook thread out says so.
 
-use std::path::PathBuf;
-use std::process::Command;
+mod scratch;
 
-fn nub_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
-}
+use std::path::PathBuf;
 
 fn tmp_dir(tag: &str) -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
+    let dir = scratch::dir().join(format!(
         "nub-node-option-scope-{tag}-{}-{}",
         std::process::id(),
         N.fetch_add(1, Ordering::Relaxed)
@@ -24,11 +21,9 @@ fn tmp_dir(tag: &str) -> PathBuf {
 }
 
 fn run_nub(dir: &std::path::Path, args: &[&str]) -> (String, String, i32) {
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .args(args)
         .current_dir(dir)
-        .env_remove("NODE_COMPAT")
-        .env_remove("NODE_OPTIONS")
         .output()
         .expect("failed to spawn nub");
     (
@@ -103,10 +98,9 @@ fn only_a_permission_switch_node_acts_on_gets_nubs_refusal() {
 
     // Node reads the switch from NODE_OPTIONS as well.
     if has_stable_permission(version) {
-        let out = Command::new(nub_binary())
+        let out = scratch::nub()
             .arg("probe.js")
             .current_dir(&dir)
-            .env_remove("NODE_COMPAT")
             .env("NODE_OPTIONS", "--permission")
             .output()
             .expect("failed to spawn nub");
@@ -131,11 +125,8 @@ fn a_permission_switch_turned_off_again_is_not_refused() {
         return;
     }
     let run = |node_options: Option<&str>, args: &[&str]| {
-        let mut cmd = Command::new(nub_binary());
-        cmd.args(args)
-            .current_dir(&dir)
-            .env_remove("NODE_COMPAT")
-            .env_remove("NODE_OPTIONS");
+        let mut cmd = scratch::nub();
+        cmd.args(args).current_dir(&dir);
         if let Some(value) = node_options {
             cmd.env("NODE_OPTIONS", value);
         }
@@ -184,14 +175,7 @@ fn the_permission_model_starts_with_nubs_runtime_readable() {
     )
     .unwrap();
     let grant = format!("--allow-fs-read={}", dir.display());
-    // Node 22 reads the entry through its real path, and macOS keeps the temp
-    // directory behind a symlink, so the grant names that spelling as well. Only
-    // where it differs: Node 20 and 22 abort on the same grant given twice.
-    let real_grant = format!("--allow-fs-read={}", dir.canonicalize().unwrap().display());
     let mut args = vec!["--permission", "--allow-addons", grant.as_str()];
-    if cfg!(unix) && real_grant != grant {
-        args.push(real_grant.as_str());
-    }
     // Before 22.15 Nub's hooks run on a loader worker thread, which the
     // permission model gates on its own flag. That grant is the user's to make.
     if version < (22, 15) {
@@ -224,11 +208,7 @@ fn a_refused_hook_thread_names_allow_worker() {
     .unwrap();
     std::fs::write(dir.join("side.mjs"), "globalThis.side = true;\n").unwrap();
     let grant = format!("--allow-fs-read={}", dir.display());
-    let real_grant = format!("--allow-fs-read={}", dir.canonicalize().unwrap().display());
     let mut args = vec!["--permission", "--allow-addons", grant.as_str()];
-    if cfg!(unix) && real_grant != grant {
-        args.push(real_grant.as_str());
-    }
     args.extend(["--import", "./side.mjs", "app.js", "x"]);
 
     let (stdout, stderr, code) = run_nub(&dir, &args);
@@ -311,18 +291,14 @@ fn nub_does_not_repeat_a_read_grant_the_user_made() {
         return;
     }
     // The directory Nub grants: the one above the binary's own.
-    let install = nub_binary();
+    let install = scratch::nub_binary();
     let install = install.parent().and_then(|bin| bin.parent()).unwrap();
     let grant = format!("--allow-fs-read={}", dir.display());
-    let real_grant = format!("--allow-fs-read={}", dir.canonicalize().unwrap().display());
     for nubs_own in [
         format!("--allow-fs-read={}", install.display()),
         format!("--allow-fs-read={}/*", install.display()),
     ] {
         let mut args = vec!["--permission", "--allow-addons", grant.as_str()];
-        if cfg!(unix) && real_grant != grant {
-            args.push(real_grant.as_str());
-        }
         args.push(nubs_own.as_str());
         if version < (22, 15) {
             args.push("--allow-worker");

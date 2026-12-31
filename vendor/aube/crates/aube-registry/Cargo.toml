@@ -23,6 +23,7 @@ blake3 = { workspace = true }
 reqwest = { workspace = true }
 base64 = { workspace = true }
 bytes = "1"
+futures-util = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
@@ -45,7 +46,7 @@ zip = { workspace = true }
 # graph too — through feature unification it switches every reqwest client
 # in the final binary to Hickory.
 default = ["rustls"]
-rustls = ["reqwest/rustls", "aube-util/rustls"]
+rustls = ["reqwest/rustls"]
 
 [dev-dependencies]
 tempfile = "3"

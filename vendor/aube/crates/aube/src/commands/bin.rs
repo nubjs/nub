@@ -30,12 +30,11 @@ Examples:
 
 #[derive(Debug, usage_rs::Args)]
 pub struct BinArgs {
-    /// Print the global bin directory instead of the project's
+    /// Print the global bin directory.
     #[usage(short, long, conflicts = "--workspace-root")]
     pub global: bool,
 
-    /// Print the workspace-root bin directory instead of the current
-    /// package's.
+    /// Print the workspace root's directory.
     ///
     /// Mirrors `pnpm bin -w`: from a sub-package, resolves the enclosing
     /// workspace root and prints its `node_modules/.bin`. No-op when no

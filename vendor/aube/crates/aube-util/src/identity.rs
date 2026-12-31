@@ -114,10 +114,10 @@ pub struct Embedder {
     /// [`branded_env_alias_enabled`](crate::env::branded_env_alias_enabled).
     pub env_prefix: Option<&'static str>,
     /// Env-var prefix for the tool's small set of *first-class config* knobs —
-    /// the cache dir, the fetch concurrency, the primer TTL — read through
+    /// the cache dir and the fetch concurrency — read through
     /// [`config_env`](crate::env::config_env), e.g. `Some("AUBE")` →
-    /// `AUBE_CACHE_DIR` / `AUBE_CONCURRENCY` / `AUBE_PRIMER_TTL`, `Some("NUB")`
-    /// → `NUB_CACHE_DIR` / `NUB_CONCURRENCY` / `NUB_PRIMER_TTL`. Distinct from
+    /// `AUBE_CACHE_DIR` / `AUBE_CONCURRENCY`, `Some("NUB")` →
+    /// `NUB_CACHE_DIR` / `NUB_CONCURRENCY`. Distinct from
     /// [`env_prefix`](Self::env_prefix): these few knobs ARE legitimate config
     /// the host wants under its own brand, whereas the debug toggles vanish
     /// under an embedder that hides them. `None` reads no first-class config env.
@@ -280,31 +280,6 @@ pub struct Embedder {
     /// `use_global_virtual_store && hoist` fallback) is byte-for-byte unchanged.
     /// Embedder-fixed: the host's layout posture, not a per-project knob.
     pub gvs_over_default_hoist: bool,
-    /// How long after the bundled primer's build date (`generated_at`) the
-    /// offline metadata primer is consulted at all. `None` = unlimited (the
-    /// primer never expires); `Some(d)` = consult the primer only while
-    /// `now − generated_at < d`, and once the binary ages past `d` skip the
-    /// primer entirely and resolve all-network.
-    ///
-    /// This *replaces* the old `primer_evergreen` boolean. The per-pick regime
-    /// logic — a FROZEN pick (settled, immutable history) is served from the
-    /// offline primer, a live-frontier pick keeps the freshness refetch — is now
-    /// the always-on correctness layer beneath this TTL, not a thing the TTL
-    /// switches on and off. Cooling (`minimumReleaseAge` / `trustPolicy`) is
-    /// still enforced inside `pick_version` against the primer's own `time` map
-    /// regardless of TTL, so the TTL is a staleness bound on the *bundled data*,
-    /// never a security lever. The default `None` (unlimited) is correct because
-    /// frozen resolution data is immutable: an aged binary's frozen picks are
-    /// still right, so there is no reason for the primer to self-disable —
-    /// "evergreen" is just an ∞ TTL, not a separate flag.
-    ///
-    /// Both standalone aube ([`AUBE`]) and nub default to `None` (unlimited).
-    /// The `{config_env_prefix}_PRIMER_TTL` env var (`AUBE_PRIMER_TTL` /
-    /// `NUB_PRIMER_TTL`) overrides it: `0`/`unlimited`/`inf`/`infinite`/`never`
-    /// → unlimited; a duration like `30d` / `720h` / `45m` → finite. Embedder-
-    /// fixed: it's the host's call, not the user's, and it doesn't vary per
-    /// project.
-    pub primer_ttl: Option<std::time::Duration>,
     /// Optional hook returning an effective CPU-count budget that caps the tool's
     /// CPU-bound thread pools (the linker rayon pool, the tokio worker seed) below
     /// the host's logical core count. `None` (aube's default) → no embedder cap,
@@ -458,7 +433,6 @@ pub const AUBE: Embedder = Embedder {
     // Standalone aube keeps the stock GVS↔hoist coupling: a default hoist=true
     // vetoes the shared store, so its install layout is byte-for-byte unchanged.
     gvs_over_default_hoist: false,
-    primer_ttl: None,
     cpu_budget: None,
     run_child: None,
     // Append-only by default on a TTY; the animated renderer stays an
@@ -669,7 +643,6 @@ mod tests {
         assert!(id.read_branded_settings_env);
         assert!(!id.gvs_over_default_hoist);
         assert_eq!(id.config_env_prefix, Some("AUBE"));
-        assert_eq!(id.primer_ttl, None);
         assert!(!id.tty_progress);
         assert!(!id.rich_update_picker);
         assert_eq!(id.trust_policy_ignore_after_default, None);

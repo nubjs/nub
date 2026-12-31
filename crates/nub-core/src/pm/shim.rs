@@ -25,6 +25,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 
 use super::Pm;
+use crate::workspace::shell_escape::command_to_copy;
 
 // ---------------------------------------------------------------------------
 // Shim names and the decision core
@@ -658,7 +659,7 @@ pub fn safe_redirect(pinned: Pm, args: &[String]) -> Option<String> {
         // No honest same-verb suggestion exists — don't fabricate one.
         format!("use {pinned}")
     } else {
-        format!("{pinned} {}", args.join(" "))
+        command_to_copy(&pinned.to_string(), args)
     })
 }
 
@@ -681,7 +682,7 @@ pub const SHIM_NAMES: [&str; 6] = PM_SHIM_NAMES;
 /// `$XDG_DATA_HOME/nub/shims`, else `%LOCALAPPDATA%\nub\shims` on Windows, else
 /// `~/.local/share/nub/shims` — see [`resolve_shim_dir`] for the one rule.
 pub fn shim_dir() -> Result<PathBuf> {
-    let home = dirs_next::home_dir()
+    let home = crate::home::account_home()
         .context("cannot locate the home directory for the package-manager shims")?;
     Ok(resolve_shim_dir(
         &home,
@@ -730,7 +731,7 @@ pub fn shim_dirs_for_removal(
 
 /// [`shim_dirs_for_removal`] for the PM shims, with the environment read.
 pub fn pm_shim_dirs_for_removal() -> Result<Vec<PathBuf>> {
-    let home = dirs_next::home_dir()
+    let home = crate::home::account_home()
         .context("cannot locate the home directory for the package-manager shims")?;
     Ok(shim_dirs_for_removal(
         &home,
@@ -819,7 +820,7 @@ pub enum ShimAction {
     /// The name did not exist — a fresh link was created.
     Created,
     /// An existing entry pointed at OTHER bytes (a pre-upgrade nub, a stray
-    /// file) and was replaced — the post-`nub upgrade` re-link story.
+    /// file) and was replaced.
     Relinked,
     /// Already a hardlink of these bytes (same device + inode) — left in place.
     Current,
@@ -850,17 +851,10 @@ const LOCK_STALE: std::time::Duration = std::time::Duration::from_secs(30);
 /// parent (created first) so it also covers the shim dir's own
 /// `create_dir_all` / `remove_dir_all`.
 ///
-/// What it closes: `nub pm shim`'s remove-then-link is NOT atomic per entry
-/// ([`install_shims_into`]'s documented ENOENT window). A re-link (e.g. the
-/// `nub upgrade` post-swap re-link) racing a parallel `pnpm -r` shim storm —
-/// many children exec'ing the same shim names while one process rewrites them —
-/// could otherwise catch an entry mid-swap. Serializing every install/remove on
-/// this lock means at most one process is rewriting the dir at a time, so a
-/// concurrent re-link can't interleave with another's remove-then-link. It does
-/// NOT make a single entry's swap atomic against a *reader* exec'ing that exact
-/// name — that window (microseconds, documented on [`install_shims_into`])
-/// stands; the lock only serializes WRITERS against each other.
-struct ShimLock {
+/// It serializes writers only. Many shims can start at the same time after an update
+/// ([`super::shim_origin`]), and one of them does the work for all. Starting a shim needs
+/// no lock, as [`put_link`] replaces it in one step.
+pub(super) struct ShimLock {
     path: PathBuf,
 }
 
@@ -870,7 +864,7 @@ impl ShimLock {
     /// UNLOCKED rather than blocking a legitimate install — the lock is a
     /// race-narrowing convenience, not a correctness gate. `None` = proceeding
     /// without a held lock; `Some(guard)` = held, released on drop.
-    fn acquire(dir: &Path) -> Option<Self> {
+    pub(super) fn acquire(dir: &Path) -> Option<Self> {
         let parent = dir.parent()?;
         // The parent must exist to hold the lockfile; this also pre-creates it
         // for the install path's own create_dir_all.
@@ -923,9 +917,8 @@ impl Drop for ShimLock {
 }
 
 /// Populate [`shim_dir`] with hardlinks to `nub_binary` under every
-/// [`SHIM_NAMES`] entry. Idempotent — re-running re-links, which is also how
-/// shims are refreshed after `nub upgrade` (the upgrade writes a new inode, so
-/// the old links keep the old bytes until re-linked).
+/// [`SHIM_NAMES`] entry. Idempotent — re-running re-links. After an update the links
+/// follow by themselves ([`super::shim_origin`]).
 pub fn install_shims(nub_binary: &Path) -> Result<Vec<InstalledShim>> {
     install_shims_into(&shim_dir()?, nub_binary)
 }
@@ -951,16 +944,6 @@ pub fn migrate_legacy_shim_dir(home: &Path, leaf: &str) -> Result<Option<PathBuf
 }
 
 /// [`install_shims`] with an explicit target dir (the testable body).
-///
-/// Replacement is remove-then-link, NOT atomic: between the two syscalls a
-/// concurrent exec of that shim name fails ENOENT. The window is microseconds,
-/// re-linking is a rare explicit action, and a rename-based swap would need a
-/// staging link with its own failure modes — documented risk over doubled
-/// complexity. The same-inode check skips the window entirely when the entry
-/// is already current. The Windows naming/dispatch of this body runs on the
-/// windows-latest CI leg (nub-cli's `pm_shim_windows.rs`); what that leg does
-/// NOT cover: replacing a RUNNING shim `.exe` fails (the OS locks executing
-/// images) — still unverified, no test swaps a live image.
 pub fn install_shims_into(dir: &Path, nub_binary: &Path) -> Result<Vec<InstalledShim>> {
     install_named_shims(dir, &SHIM_NAMES, nub_binary)
 }
@@ -979,13 +962,24 @@ pub(crate) fn install_named_shims(
     // Serialize concurrent writers (a re-link racing a `pnpm -r` shim storm) on
     // a best-effort advisory lock — see [`ShimLock`]. Held until this returns.
     let _lock = ShimLock::acquire(dir);
+    link_shims(dir, names, nub_binary)
+}
+
+/// The body of [`install_named_shims`], for a caller that holds the lock.
+pub(super) fn link_shims(
+    dir: &Path,
+    names: &[&'static str],
+    nub_binary: &Path,
+) -> Result<Vec<InstalledShim>> {
     std::fs::create_dir_all(dir).with_context(|| format!("creating shim dir {}", dir.display()))?;
+    #[cfg(windows)]
+    remove_moved_aside(dir);
+    // Looked at first, so that an update in the meantime counts as one.
+    let origin = super::shim_origin::Origin::of(nub_binary);
     let mut report = Vec::with_capacity(names.len());
     for name in names.iter().copied() {
         let target = dir.join(shim_file_name(name));
-        // Already a hardlink of these exact bytes (same device + inode) — leave
-        // it in place and skip the remove-then-link window entirely. This is the
-        // common idempotent re-run / `nub upgrade` no-op-entry case.
+        // Already a hardlink of these exact bytes (same device + inode).
         if same_file(nub_binary, &target) {
             report.push(InstalledShim {
                 name,
@@ -996,28 +990,8 @@ pub(crate) fn install_named_shims(
             continue;
         }
         let existed = target.symlink_metadata().is_ok();
-        if existed {
-            std::fs::remove_file(&target)
-                .with_context(|| format!("removing stale shim {}", target.display()))?;
-        }
-        // Hardlink first (zero disk, signature travels); copy across
-        // filesystems. `fs::copy` carries the source's permission bits on
-        // Unix, so a copied shim stays executable.
-        let copied = match std::fs::hard_link(nub_binary, &target) {
-            Ok(()) => false,
-            Err(_) => {
-                std::fs::copy(nub_binary, &target)
-                    .map(|_| ())
-                    .with_context(|| {
-                        format!(
-                            "linking {} -> {} (tried hard_link, then copy)",
-                            target.display(),
-                            nub_binary.display()
-                        )
-                    })?;
-                true
-            }
-        };
+        let copied = put_link(nub_binary, &target)
+            .with_context(|| format!("linking {} -> {}", target.display(), nub_binary.display()))?;
         report.push(InstalledShim {
             name,
             path: target,
@@ -1029,7 +1003,77 @@ pub(crate) fn install_named_shims(
             copied,
         });
     }
+    if let Some(origin) = origin {
+        origin.record(dir);
+    }
     Ok(report)
+}
+
+/// Put a hard link to `nub_binary` at `target`, or a copy where that can't be, and return
+/// whether it is one. Made beside `target` and renamed: a shim can be started at any time,
+/// and must be there.
+fn put_link(nub_binary: &Path, target: &Path) -> std::io::Result<bool> {
+    let beside = |what: &str| {
+        let name = target.file_name().unwrap_or_default().to_string_lossy();
+        target.with_file_name(format!(".{name}.{}.{what}", std::process::id()))
+    };
+    let staged = beside("tmp");
+    let _ = std::fs::remove_file(&staged);
+    // Without install scripts, the binary of a fresh npm install can't be run until
+    // npm/nub/bin/launch.js has seen to that.
+    let runs = make_executable(nub_binary);
+    let copied = !runs || std::fs::hard_link(nub_binary, &staged).is_err();
+    let put = || {
+        if copied {
+            std::fs::copy(nub_binary, &staged)?;
+            make_executable(&staged);
+        }
+        // Windows doesn't let go of a program that runs, but it can be moved.
+        #[cfg(windows)]
+        if std::fs::rename(&staged, target).is_err() {
+            let old = beside(MOVED_ASIDE);
+            std::fs::rename(target, &old)?;
+            if let Err(e) = std::fs::rename(&staged, target) {
+                let _ = std::fs::rename(&old, target);
+                return Err(e);
+            }
+            let _ = std::fs::remove_file(&old);
+            return Ok(());
+        }
+        #[cfg(not(windows))]
+        std::fs::rename(&staged, target)?;
+        Ok(())
+    };
+    let put = put();
+    if put.is_err() {
+        let _ = std::fs::remove_file(&staged);
+    }
+    put.map(|()| copied)
+}
+
+/// The ending of a shim that was running when [`put_link`] replaced it.
+#[cfg(windows)]
+const MOVED_ASIDE: &str = "old";
+
+/// Delete what [`put_link`] had to leave, except for those that still run.
+#[cfg(windows)]
+fn remove_moved_aside(dir: &Path) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.extension().is_some_and(|ending| ending == MOVED_ASIDE) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Whether `program` can be run, after trying to see to that.
+fn make_executable(program: &Path) -> bool {
+    #[cfg(unix)]
+    if !is_executable(program) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(program, std::fs::Permissions::from_mode(0o755));
+    }
+    is_executable(program)
 }
 
 /// Delete the shim dirs. Removing the dir that holds the RUNNING nub hardlink is
@@ -1080,7 +1124,7 @@ pub(crate) fn remove_shims_from(dir: &Path) -> Result<bool> {
 
 /// `pnpm` on Unix, `pnpm.exe` on Windows (same shape as the node shim's A-WIN2
 /// hardlink in `node::spawn::setup_path_shim`).
-fn shim_file_name(name: &str) -> String {
+pub(super) fn shim_file_name(name: &str) -> String {
     if cfg!(windows) {
         format!("{name}.exe")
     } else {
@@ -1091,7 +1135,7 @@ fn shim_file_name(name: &str) -> String {
 /// Same underlying file? Unix compares device + inode (so an already-linked
 /// shim is recognized whatever path it's reached by); Windows falls back to
 /// canonical-path equality (good enough for the self-link guard).
-fn same_file(a: &Path, b: &Path) -> bool {
+pub(super) fn same_file(a: &Path, b: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -1292,18 +1336,13 @@ pub fn add_global_bin_path_block(dir: &Path) -> Result<ProfileOutcome> {
     add_path_block_current_shell(&spec.inner, dir)
 }
 
-/// The home whose shell profiles are edited: `$HOME` (`%USERPROFILE%` on
-/// Windows), and nothing else. A process without it (a test runner that
-/// scrubbed its environment, a service) is not standing in anyone's shell, so it
-/// edits no profile. `dirs_next::home_dir` would fall back to the account
-/// database instead, and that is how a test suite run with a scrubbed
-/// environment once appended PATH lines to the real `~/.bashrc` of whoever ran
-/// it.
+/// The home whose shell profiles are edited, which never falls back to the
+/// account: a process with neither variable (a test runner that scrubbed its
+/// environment, a service) is not standing in anyone's shell, so it edits no
+/// profile. A fallback is how a test suite run with a scrubbed environment once
+/// appended PATH lines to the real `~/.bashrc` of whoever ran it.
 pub(crate) fn profile_home() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME").filter(|h| !h.is_empty());
-    #[cfg(windows)]
-    let home = home.or_else(|| std::env::var_os("USERPROFILE").filter(|h| !h.is_empty()));
-    home.map(PathBuf::from)
+    crate::home::shell_home()
 }
 
 /// Outcome of [`add_path_block`], for the CLI's "what changed" report.
@@ -1936,7 +1975,7 @@ pub fn nub_passthrough_target() -> Option<PathBuf> {
     // copy stops deferring it runs its own stale bytes — the precise failure
     // this passthrough exists to prevent, aimed at the people most likely to be
     // upgrading right now.
-    let home = dirs_next::home_dir();
+    let home = crate::home::account_home();
     let is_a_shim_dir = [
         shim_dir().ok(),
         home.as_ref().map(|h| legacy_shim_dir(h, SHIMS_LEAF)),
@@ -1973,7 +2012,7 @@ fn nub_install_bin_dir() -> Option<PathBuf> {
     let root = std::env::var_os("NUB_INSTALL_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(|| dirs_next::home_dir().map(|h| h.join(".nub")))?;
+        .or_else(|| crate::home::account_home().map(|h| h.join(".nub")))?;
     Some(root.join("bin"))
 }
 
@@ -2069,7 +2108,7 @@ pub fn sibling_bin(primary_bin: &Path, entry: &str) -> Result<PathBuf> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -2176,7 +2215,7 @@ mod tests {
         }
     }
 
-    fn tmpdir(tag: &str) -> PathBuf {
+    pub(in crate::pm) fn tmpdir(tag: &str) -> PathBuf {
         static N: AtomicU64 = AtomicU64::new(0);
         static STARTED_NANOS: std::sync::OnceLock<u128> = std::sync::OnceLock::new();
         let nanos = STARTED_NANOS.get_or_init(|| {
@@ -2651,6 +2690,12 @@ mod tests {
         assert_eq!(
             safe_redirect(Pm::Npm, &v(&["ci"])).as_deref(),
             Some("npm ci")
+        );
+        // A shell would read the `>` of a range as a redirect.
+        let quote = if cfg!(windows) { '"' } else { '\'' };
+        assert_eq!(
+            safe_redirect(Pm::Pnpm, &v(&["add", "ms@>=2"])),
+            Some(format!("pnpm add {quote}ms@>=2{quote}"))
         );
         // No verb to redirect → None, the caller drops its "run instead" line:
         // a bare `npm` names nothing to swap, and a flags-only `npm --version`

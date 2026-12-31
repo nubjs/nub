@@ -2,6 +2,8 @@
 //! the same, so the lockfile has to be compared with the package's own manifest.
 //! Offline by construction: every dependency is a local one.
 
+mod scratch;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,7 +15,7 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         static SEQ: AtomicU64 = AtomicU64::new(0);
-        let root = std::env::temp_dir().join(format!(
+        let root = scratch::dir().join(format!(
             "nub-local-drift-{}-{}",
             std::process::id(),
             SEQ.fetch_add(1, Ordering::Relaxed)
@@ -32,19 +34,20 @@ impl Fixture {
         std::fs::read_to_string(self.root.join(path)).unwrap()
     }
 
+    /// The entry of `app/package-lock.json` under `path`.
+    fn lock_entry(&self, path: &str) -> serde_json::Value {
+        let lock: serde_json::Value =
+            serde_json::from_str(&self.read("app/package-lock.json")).unwrap();
+        lock["packages"][path].clone()
+    }
+
     fn command(&self, dir: &str, args: &[&str]) -> Command {
-        let home: &Path = &self.root.join("home");
-        let mut command = Command::new(env!("CARGO_BIN_EXE_nub"));
+        let mut command = scratch::nub();
         command
             .args(args)
             .current_dir(self.root.join(dir))
+            .envs(scratch::home_env(&self.root.join("home")))
             .env("CI", "false")
-            .env_remove("NODE_COMPAT")
-            .env("HOME", home)
-            .env("USERPROFILE", home)
-            .env("XDG_CONFIG_HOME", home.join("config"))
-            .env("XDG_DATA_HOME", home.join("data"))
-            .env("XDG_CACHE_HOME", home.join("cache"))
             .env("NUB_SELF_SHIM", "0");
         command
     }
@@ -444,7 +447,7 @@ snapshots:
 // the Node running this, so nothing is downloaded.
 #[test]
 fn a_runtime_pnpm_recorded_stays_until_its_project_changes_it() {
-    let mut node = Command::new("node");
+    let mut node = scratch::command("node");
     let node = node.args(["-p", "process.versions.node"]).output().unwrap();
     let node = String::from_utf8(node.stdout).unwrap();
     let with_node = |text: &str| text.replace("NODE", node.trim());
@@ -892,6 +895,49 @@ fn a_filtered_frozen_install_checks_only_its_members_archives() {
     fixture.succeeds("app", &["install", "--frozen-lockfile", "--filter", "b"]);
     fixture.succeeds("app", &["install", "--filter", "b"]);
     fixture.succeeds("app", &["install", "--frozen-lockfile", "--filter", "a"]);
+}
+
+/// An archive for another platform is installed where something requires it. What an
+/// install leaves out requires nothing: a project that only has the archive as an
+/// optional dependency goes without it, and a frozen install passes it rebuilt.
+#[test]
+fn an_archive_for_another_platform_that_only_the_left_out_part_requires_is_left_alone() {
+    let other = if cfg!(windows) { "linux" } else { "win32" };
+    let fixture = Fixture::new();
+    fixture.write(
+        "app/package.json",
+        r#"{"name":"app","version":"1.0.0","private":true,"workspaces":["packages/*"]}"#,
+    );
+    for (project, section) in [("a", "optionalDependencies"), ("b", "devDependencies")] {
+        fixture.write(
+            &format!("app/packages/{project}/package.json"),
+            &format!(
+                r#"{{"name":"{project}","version":"1.0.0","{section}":{{"dep":"file:../../dep.tgz"}}}}"#
+            ),
+        );
+    }
+    fixture.write(
+        "dep/package.json",
+        &format!(r#"{{"name":"dep","version":"1.0.0","os":["{other}"]}}"#),
+    );
+    let archive = fixture.root.join("app/dep.tgz");
+    std::fs::write(&archive, fixture.pack("module.exports = 'QZ'\n")).unwrap();
+    fixture.succeeds("app", &["install"]);
+    let linked = |project: &str| {
+        let dep = format!("app/packages/{project}/node_modules/dep/index.js");
+        fixture.root.join(dep).is_file()
+    };
+    assert!(linked("a") && linked("b"), "`b` requires the archive");
+
+    fixture.rebuild("app/dep.tgz", &fixture.pack("module.exports = 'ZQ'\n"));
+    fixture.frozen_refuses();
+    for selection in [&["--filter", "a"][..], &["--prod"]] {
+        fixture.succeeds(
+            "app",
+            &[&["install", "--frozen-lockfile"], selection].concat(),
+        );
+        assert!(!linked("a"), "{selection:?} linked the archive");
+    }
 }
 
 /// Every install of a Yarn 1 project is a frozen one, since Nub doesn't write
@@ -1412,4 +1458,329 @@ fn a_bun_project_installs_with_a_patch_that_matches_no_package() {
     );
     std::fs::remove_dir_all(fixture.root.join("app/node_modules")).unwrap();
     fixture.succeeds("app", &["install", "--frozen-lockfile"]);
+}
+
+fn npm_fixture(name: &str) -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../vendor/aube/crates/aube-lockfile/tests/fixtures")
+        .join(name);
+    std::fs::read_to_string(&path)
+        .unwrap_or_else(|err| panic!("{}: {err}", path.display()))
+        .replace("\r\n", "\n")
+}
+
+/// npm never reads a `dependencies` entry that `optionalDependencies` also
+/// names, so its lockfile (npm 11.19.0) records the root's link to member `a`
+/// from the other two sections. An install writes a change to either. A frozen
+/// one accepts what the member still meets, as `npm ci` does.
+#[test]
+fn npm_s_lockfile_records_the_declarations_npm_reads() {
+    let npm_lock = npm_fixture("npm-native-member-optional-dedupe.json");
+    let fx = Fixture::new();
+    let root = |dependency: &str, dev: Option<&str>, optional: &str| {
+        let dev = dev.map_or(String::new(), |spec| {
+            format!(r#","devDependencies":{{"a":"{spec}"}}"#)
+        });
+        format!(
+            r#"{{"name":"root","version":"1.0.0","workspaces":["packages/*"],"dependencies":{{"a":"{dependency}"}},"optionalDependencies":{{"a":"{optional}"}}{dev}}}"#
+        )
+    };
+    fx.write("app/packages/a/package.json", &local_package("a", ""));
+    fx.write(
+        "app/other/package.json",
+        r#"{"name":"a","version":"2.0.0"}"#,
+    );
+    fx.write(
+        "app/package.json",
+        &root("file:./other", Some("*"), "file:./packages/a"),
+    );
+    fx.write("app/package-lock.json", &npm_lock);
+
+    fx.succeeds("app", &["install", "--frozen-lockfile"]);
+    assert!(
+        fx.read("app/node_modules/a/package.json")
+            .contains(r#""version":"1.0.0""#),
+        "the root links the member"
+    );
+    fx.succeeds("app", &["install"]);
+    assert_eq!(fx.read("app/package-lock.json"), npm_lock);
+    // The entry npm drops says nothing.
+    fx.write(
+        "app/package.json",
+        &root("file:./packages/a", Some("*"), "file:./packages/a"),
+    );
+    fx.succeeds("app", &["install", "--frozen-lockfile"]);
+
+    for (dev, optional) in [
+        (Some("1.0.0"), "file:./packages/a"),
+        (None, "file:./packages/a"),
+        (Some("*"), "*"),
+    ] {
+        fx.write("app/package.json", &root("file:./other", dev, optional));
+        fx.succeeds("app", &["install", "--frozen-lockfile"]);
+        fx.succeeds("app", &["install"]);
+        let entry = &fx.lock_entry("");
+        assert_eq!(entry["devDependencies"]["a"].as_str(), dev);
+        assert_eq!(entry["optionalDependencies"]["a"], optional);
+        fx.succeeds("app", &["install", "--frozen-lockfile"]);
+    }
+}
+
+/// npm installs member `a`'s dev link to member `b` under another name with
+/// `a`'s dev dependencies, so `npm ci --omit=dev` leaves it out of the root it
+/// hoists it to. A production install leaves it out from npm's lockfile
+/// (npm 11.19.0), from a first resolve, and from Nub's own lockfile. A full
+/// install links it where `npm ci` does under the hoisted linker, at the
+/// root, and with its declarer under the isolated one.
+#[test]
+fn a_member_s_dev_link_to_another_member_is_left_out_of_a_production_install() {
+    for (linker, full_install_at) in [
+        ("isolated", "packages/a/node_modules/alias"),
+        ("hoisted", "node_modules/alias"),
+    ] {
+        let fx = Fixture::new();
+        fx.write(
+            "app/.npmrc",
+            &format!("default-lockfile-format=npm\nnode-linker={linker}\n"),
+        );
+        fx.write(
+            "app/package.json",
+            r#"{"name":"root","version":"1.0.0","workspaces":["packages/*"]}"#,
+        );
+        fx.write(
+            "app/packages/a/package.json",
+            r#"{"name":"a","version":"1.0.0","devDependencies":{"alias":"file:../b"}}"#,
+        );
+        fx.write("app/packages/b/package.json", &local_package("b", ""));
+        let linked = |path: &str| fx.root.join("app").join(path).join("package.json").exists();
+        let clean = || {
+            for dir in [
+                "node_modules",
+                "packages/a/node_modules",
+                "packages/b/node_modules",
+            ] {
+                let _ = std::fs::remove_dir_all(fx.root.join("app").join(dir));
+            }
+        };
+        let check = |install: &str, full: bool| {
+            for (path, expected) in [
+                ("node_modules/a", true),
+                ("node_modules/b", true),
+                (
+                    "node_modules/alias",
+                    full && full_install_at == "node_modules/alias",
+                ),
+                (
+                    "packages/a/node_modules/alias",
+                    full && full_install_at == "packages/a/node_modules/alias",
+                ),
+            ] {
+                assert_eq!(linked(path), expected, "{linker}, {install}: {path}");
+            }
+        };
+        let from_lockfile = |lockfile: &str| {
+            fx.succeeds("app", &["install", "--frozen-lockfile", "--prod"]);
+            check(&format!("{lockfile}, --prod"), false);
+            fx.succeeds("app", &["install", "--frozen-lockfile"]);
+            check(lockfile, true);
+            fx.succeeds("app", &["install", "--frozen-lockfile", "--prod"]);
+            check(&format!("{lockfile}, --prod after a full install"), false);
+        };
+
+        fx.write(
+            "app/package-lock.json",
+            &npm_fixture("npm-native-member-alias-of-member.json"),
+        );
+        from_lockfile("npm's lockfile");
+        for (args, full) in [
+            (&["install", "--prod"][..], false),
+            (&["install"][..], true),
+        ] {
+            clean();
+            std::fs::remove_file(fx.root.join("app/package-lock.json")).unwrap();
+            fx.succeeds("app", args);
+            check(&format!("a first resolve, {args:?}"), full);
+            clean();
+            from_lockfile("Nub's lockfile");
+        }
+    }
+}
+
+/// npm's tree serves member `a`'s dependency on member `b`, named by range,
+/// from the root's link to `b` (npm 11.19.0), so the hoisted linker links
+/// nothing under `a`, on a first resolve as from the lockfile it writes.
+#[test]
+fn a_member_s_dependency_on_a_sibling_is_served_from_the_root_under_hoisted() {
+    let fx = Fixture::new();
+    fx.write(
+        "app/.npmrc",
+        "default-lockfile-format=npm\nnode-linker=hoisted\n",
+    );
+    fx.write(
+        "app/package.json",
+        r#"{"name":"root","version":"1.0.0","workspaces":["packages/*"]}"#,
+    );
+    fx.write(
+        "app/packages/a/package.json",
+        &local_package("a", r#""b":"^1.0.0""#),
+    );
+    fx.write("app/packages/b/package.json", &local_package("b", ""));
+    let app = fx.root.join("app");
+    for install in [&["install"][..], &["install", "--frozen-lockfile"]] {
+        for dir in ["node_modules", "packages/a/node_modules"] {
+            let _ = std::fs::remove_dir_all(app.join(dir));
+        }
+        fx.succeeds("app", install);
+        assert!(
+            app.join("node_modules/b/package.json").exists(),
+            "{install:?}: the root links b"
+        );
+        assert!(
+            std::fs::symlink_metadata(app.join("packages/a/node_modules/b")).is_err(),
+            "{install:?}: nothing links b under a"
+        );
+    }
+}
+
+/// npm's lockfile (npm 11.19.0) records a member's name declared in two
+/// sections under both. One an older Nub wrote has only the installed
+/// declaration, which `npm ci` accepts: a frozen install takes it as well, and
+/// a plain one makes it npm's.
+#[test]
+fn a_lockfile_without_a_member_s_replaced_declaration_is_accepted_and_completed() {
+    let fx = Fixture::new();
+    fx.write(
+        "app/package.json",
+        r#"{"name":"root","version":"1.0.0","workspaces":["packages/*"]}"#,
+    );
+    fx.write(
+        "app/packages/a/package.json",
+        r#"{"name":"a","version":"1.0.0","dependencies":{"tool":"file:../c"},"devDependencies":{"tool":"file:../b"}}"#,
+    );
+    fx.write("app/packages/b/package.json", &local_package("b", ""));
+    fx.write("app/packages/c/package.json", &local_package("c", ""));
+    let npm = npm_fixture("npm-native-member-two-sections.json");
+    let declaration = "      \"dependencies\": {\n        \"tool\": \"file:../c\"\n      },\n";
+    assert_eq!(npm.matches(declaration).count(), 1);
+    for lockfile in [npm.clone(), npm.replace(declaration, "")] {
+        fx.write("app/package-lock.json", &lockfile);
+        fx.succeeds("app", &["install", "--frozen-lockfile"]);
+        assert_eq!(fx.read("app/package-lock.json"), lockfile);
+        fx.succeeds("app", &["install"]);
+        assert_eq!(fx.read("app/package-lock.json"), npm);
+    }
+}
+
+/// Nub's own lockfile for the same project records the member's two
+/// declarations as npm's does. An edit to the replaced one installs nothing
+/// new, so a frozen install accepts it, and a plain install records it.
+#[test]
+fn an_install_records_an_edit_to_a_member_s_replaced_declaration() {
+    let fx = Fixture::new();
+    fx.write("app/.npmrc", "default-lockfile-format=npm\n");
+    fx.write(
+        "app/package.json",
+        r#"{"name":"root","version":"1.0.0","workspaces":["packages/*"]}"#,
+    );
+    let a = |dependency: &str| {
+        format!(
+            r#"{{"name":"a","version":"1.0.0","dependencies":{{"tool":"{dependency}"}},"devDependencies":{{"tool":"file:../b"}}}}"#
+        )
+    };
+    fx.write("app/packages/a/package.json", &a("file:../c"));
+    fx.write("app/packages/b/package.json", &local_package("b", ""));
+    fx.write("app/packages/c/package.json", &local_package("c", ""));
+    fx.succeeds("app", &["install"]);
+    fx.succeeds("app", &["install", "--frozen-lockfile"]);
+    let entry = |dependency: &str| {
+        serde_json::json!({
+            "version": "1.0.0",
+            "dependencies": {"tool": dependency},
+            "devDependencies": {"tool": "file:../b"},
+        })
+    };
+    assert_eq!(fx.lock_entry("packages/a"), entry("file:../c"));
+    fx.write("app/packages/a/package.json", &a("file:../b"));
+    fx.succeeds("app", &["install", "--frozen-lockfile"]);
+    assert_eq!(fx.lock_entry("packages/a"), entry("file:../c"));
+    fx.succeeds("app", &["install"]);
+    assert_eq!(fx.lock_entry("packages/a"), entry("file:../b"));
+}
+
+/// npm installs nothing a linked `file:` directory bundles: the directory
+/// ships it. Its lockfile (npm 11.19.0) records the declaration alone, Nub
+/// writes the same and leaves the directory's copy where it is, and a frozen
+/// install accepts either until the name stops being bundled.
+#[test]
+fn a_linked_directory_s_bundled_dependency_is_left_to_it() {
+    let fx = Fixture::new();
+    fx.write("app/.npmrc", "default-lockfile-format=npm\n");
+    fx.write(
+        "app/package.json",
+        &local_package("app", r#""dep":"file:./dep""#),
+    );
+    let dep = |bundled: &str| {
+        format!(r#"{{"name":"dep","version":"1.0.0","dependencies":{{"alpha":"1.0.0"}}{bundled}}}"#)
+    };
+    fx.write(
+        "app/dep/package.json",
+        &dep(r#","bundleDependencies":["alpha"]"#),
+    );
+    fx.write(
+        "app/dep/node_modules/alpha/package.json",
+        &local_package("alpha", ""),
+    );
+    let shipped = fx.root.join("app/dep/node_modules/alpha/package.json");
+    let npm = npm_fixture("npm-native-filedir-bundle.json");
+    fx.succeeds("app", &["install"]);
+    assert_eq!(fx.read("app/package-lock.json"), npm);
+    assert!(shipped.is_file(), "the directory keeps the copy it ships");
+    fx.write("app/package-lock.json", &npm);
+    fx.succeeds("app", &["install", "--frozen-lockfile"]);
+    assert!(shipped.is_file(), "a frozen install keeps it too");
+    fx.write(
+        "app/package.json",
+        r#"{"name":"app","version":"1.0.0","devDependencies":{"dep":"file:./dep"}}"#,
+    );
+    fx.succeeds("app", &["install", "--frozen-lockfile"]);
+    fx.write("app/dep/package.json", &dep(""));
+    fx.frozen_refuses();
+}
+
+/// The resolver hands each package to the fetcher, and the fetcher to the linker, which
+/// starts only once everything is resolved. More packages than fit in between must not
+/// keep the three waiting for each other.
+#[test]
+fn an_install_ends_with_more_packages_than_wait_for_the_linker() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "dep/package.json",
+        r#"{ "name": "dep", "version": "1.0.0" }"#,
+    );
+    let dependencies = (0..3200).map(|n| format!(r#""dep{n}": "file:./dep""#));
+    let dependencies = dependencies.collect::<Vec<_>>().join(",");
+    let manifest = format!(r#"{{ "name": "app", "dependencies": {{ {dependencies} }} }}"#);
+    fixture.write("package.json", &manifest);
+    // How many fit depends on this, and by default on the machine's cores.
+    let mut install = fixture.command("", &["install"]);
+    let mut install = install.env("NUB_CONCURRENCY", "16").spawn().unwrap();
+    let started = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = install.try_wait().unwrap() {
+            break status;
+        }
+        if started.elapsed() > std::time::Duration::from_secs(300) {
+            install.kill().unwrap();
+            install.wait().unwrap();
+            panic!("nub install stands still");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    assert!(status.success());
+    assert!(
+        fixture
+            .root
+            .join("node_modules/dep3199/package.json")
+            .exists()
+    );
 }

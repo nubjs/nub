@@ -1,6 +1,4 @@
-use super::{
-    RegistryClient, build_http_client, build_http_tarball_client, load_node_extra_ca_certs,
-};
+use super::{RegistryClient, build_http_client, build_http_tarball_client};
 use crate::config::{FetchPolicy, NpmConfig};
 use crate::{NetworkMode, RegistryPackage};
 use aube_util::NamedRegistries;
@@ -38,12 +36,8 @@ impl RegistryClient {
     /// which resolves the policy from the full settings precedence
     /// chain before calling in.
     pub fn from_config_with_policy(config: NpmConfig, fetch_policy: FetchPolicy) -> Self {
-        // Read + parse `NODE_EXTRA_CA_CERTS` once here, then share the
-        // certs across the default, tarball, and every per-registry /
-        // scoped client — building each one re-parses nothing.
-        let extra_ca_certs = load_node_extra_ca_certs();
-        let http = build_http_client(&config, None, &fetch_policy, &extra_ca_certs);
-        let http_tarball = build_http_tarball_client(&config, None, &fetch_policy, &extra_ca_certs);
+        let http = build_http_client(&config, None, &fetch_policy);
+        let http_tarball = build_http_tarball_client(&config, None, &fetch_policy);
         let mut http_by_uri = BTreeMap::new();
         for (uri, registry) in &config.auth_by_uri {
             if !registry.has_tls_material() {
@@ -51,7 +45,7 @@ impl RegistryClient {
             }
             http_by_uri.insert(
                 uri.clone(),
-                build_http_client(&config, Some(registry), &fetch_policy, &extra_ca_certs),
+                build_http_client(&config, Some(registry), &fetch_policy),
             );
         }
         let mut http_by_uri_scope = BTreeMap::new();
@@ -65,7 +59,7 @@ impl RegistryClient {
                     .or_insert_with(BTreeMap::new)
                     .insert(
                         scope.clone(),
-                        build_http_client(&config, Some(registry), &fetch_policy, &extra_ca_certs),
+                        build_http_client(&config, Some(registry), &fetch_policy),
                     );
             }
         }
@@ -81,6 +75,7 @@ impl RegistryClient {
             config,
             network_mode: NetworkMode::Online,
             distrusted: Mutex::default(),
+            busy_registries: Mutex::default(),
             fetch_policy,
             named_registries: NamedRegistries::default(),
             asked_registries: Default::default(),
@@ -123,6 +118,20 @@ impl RegistryClient {
     /// `--prefer-offline`.
     pub fn with_network_mode(mut self, mode: NetworkMode) -> Self {
         self.network_mode = mode;
+        self
+    }
+
+    /// Ask again `retries` times at the most, and soon, for an answer that the caller can do
+    /// without.
+    pub fn with_quick_retries(mut self, retries: u32) -> Self {
+        let policy = &mut self.fetch_policy;
+        policy.retries = policy.retries.min(retries);
+        for timeout in [
+            &mut policy.retry_min_timeout_ms,
+            &mut policy.retry_max_timeout_ms,
+        ] {
+            *timeout = (*timeout).min(1000);
+        }
         self
     }
 

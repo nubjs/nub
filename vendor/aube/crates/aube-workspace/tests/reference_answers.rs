@@ -335,6 +335,7 @@ fn run_order(root: &Path, args: &[&str]) -> Vec<String> {
             root: root.to_path_buf(),
             ..Overrides::default()
         },
+        bun_root: None,
     };
     let options = SelectOptions {
         prefix: root,

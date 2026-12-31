@@ -436,6 +436,45 @@ fn cgroup_v1_pids_candidates(cgroup: &str, mountinfo: &str) -> Vec<std::path::Pa
     out
 }
 
+/// How much memory the control group of this process allows it, or `None` without a limit.
+#[cfg(target_os = "linux")]
+pub fn memory_limit() -> Option<u64> {
+    let read = |path: &std::path::Path| std::fs::read_to_string(path).ok();
+    memory_limit_from(&read("/proc/self/cgroup".as_ref())?, read)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn memory_limit() -> Option<u64> {
+    None
+}
+
+/// The lowest limit of the groups in `/proc/self/cgroup` and of those they are in, each of
+/// which counts. In a container with cgroup v1 the path is the one on the host. That is not
+/// there, but the root is, and has the limit of the container.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn memory_limit_from(
+    cgroup: &str,
+    read: impl Fn(&std::path::Path) -> Option<String>,
+) -> Option<u64> {
+    let of_group = |line: &str| {
+        let mut parts = line.splitn(3, ':').skip(1);
+        let (root, file) = match parts.next()? {
+            "" => ("/sys/fs/cgroup", "memory.max"),
+            list if list.split(',').any(|name| name == "memory") => {
+                ("/sys/fs/cgroup/memory", "memory.limit_in_bytes")
+            }
+            _ => return None,
+        };
+        std::path::Path::new(root)
+            .join(parts.next()?.trim_start_matches('/'))
+            .ancestors()
+            .take_while(|dir| dir.starts_with(root))
+            .filter_map(|dir| read(&dir.join(file))?.trim().parse::<u64>().ok())
+            .min()
+    };
+    cgroup.lines().filter_map(of_group).min()
+}
+
 /// Parse a `pids.max` value: a decimal count, or the literal `max` (= no limit
 /// → `None`).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -582,6 +621,28 @@ mod tests {
         assert_eq!(parse_pids_max("1024"), Some(1024));
         assert_eq!(parse_pids_max("  256\n"), Some(256));
         assert_eq!(parse_pids_max("garbage"), None);
+    }
+
+    #[test]
+    fn a_memory_limit_counts_for_the_groups_below_it() {
+        let limit = |cgroup: &str, files: &[(&str, &str)]| {
+            memory_limit_from(cgroup, |path| {
+                let found = files.iter().find(|(name, _)| path == pb(name));
+                found.map(|(_, content)| content.to_string())
+            })
+        };
+        let v2 = [
+            ("/sys/fs/cgroup/pod/memory.max", "134217728\n"),
+            ("/sys/fs/cgroup/pod/app/memory.max", "max\n"),
+        ];
+        assert_eq!(limit("0::/pod/app\n", &v2), Some(128 << 20));
+        assert_eq!(limit("0::/other\n", &v2), None);
+        let v1 = [("/sys/fs/cgroup/memory/memory.limit_in_bytes", "134217728\n")];
+        assert_eq!(
+            limit("9:pids:/docker/a\n4:cpu,memory:/docker/a\n", &v1),
+            Some(128 << 20)
+        );
+        assert_eq!(limit("9:pids:/docker/a\n", &v1), None);
     }
 
     // Real `/proc/self/mountinfo` shapes. The `pids` controller is identified by

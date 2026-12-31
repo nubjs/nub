@@ -5,8 +5,9 @@
 //! tests/ts-commonjs/record.mjs records the corpus from the cases in cases.mjs, so this
 //! test needs no TypeScript.
 
+mod scratch;
+
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 struct Run {
     label: String,
@@ -30,7 +31,7 @@ fn check(run: &Run) -> Option<String> {
             .node_dir
             .as_ref()
             .map_or(PathBuf::from("node"), |dir| dir.join("node"));
-        let mut command = Command::new(node);
+        let mut command = scratch::command(node);
         let runtime = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
         command.arg(format!(
             "--import={}/loader-register.mjs",
@@ -38,7 +39,7 @@ fn check(run: &Run) -> Option<String> {
         ));
         command
     } else {
-        Command::new(env!("CARGO_BIN_EXE_nub"))
+        scratch::nub()
     };
     if let Some(dir) = &run.node_dir {
         let path = std::env::var_os("PATH").unwrap_or_default();
@@ -49,9 +50,6 @@ fn check(run: &Run) -> Option<String> {
     let out = command
         .arg("main.ts")
         .current_dir(&run.root)
-        .env("XDG_CACHE_HOME", run.root.join(".cache"))
-        .env_remove("NODE_COMPAT")
-        .env_remove("NODE_OPTIONS")
         .env_remove("__NUB_RUNTIME_CONFIG")
         .env_remove("__NUB_TSCONFIG_REPORTED")
         .output()
@@ -88,7 +86,7 @@ fn commonjs_output_observes_what_tsc_emit_observes() {
     // The Node on PATH where the emit applies there, plus 22.15, the first Node it
     // applies on, when CI provides it.
     let mut nodes = Vec::new();
-    let path_node = Command::new("node")
+    let path_node = scratch::command("node")
         .args([
             "-p",
             "typeof require('node:module').registerHooks === 'function' && process.features.require_module === true",
@@ -115,7 +113,7 @@ fn commonjs_output_observes_what_tsc_emit_observes() {
         runners.push(("standalone", true));
     }
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(scratch::dir()).unwrap();
     let mut runs = Vec::new();
     for (i, case) in cases.iter().enumerate() {
         for (mode, interop) in [("esModuleInterop", true), ("noEsModuleInterop", false)] {

@@ -1,11 +1,19 @@
+use super::LifecycleScripts;
+use super::inject::ProjectCopies;
+use super::install::{
+    ManagedBinLinks, PreservedBinLinks, ProjectHooks, ProjectStages, WorkspaceInstallPlan,
+};
+use aube_lockfile::LockfileGraph;
+use aube_manifest::PackageJson;
+use aube_util::RebuildHooks;
 use miette::{Context, miette};
 use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 
 /// `aube rebuild [<pkg>...]` — without args, re-run install / postinstall
 /// work for dependency packages allowed by the active `allowBuilds` /
-/// `onlyBuiltDependencies` policy. The projects' own lifecycle hooks do not
-/// run: pnpm 12's `rebuild` builds dependencies only.
+/// `onlyBuiltDependencies` policy, and then the projects' own scripts where
+/// the project's package manager does ([`RebuildHooks`]).
 ///
 /// With one or more package names, run lifecycle scripts only for the
 /// named deps. Match is by graph `name`, which is the in-tree alias when
@@ -23,11 +31,35 @@ use std::path::Path;
 /// the global virtual store whose build policy changed ([`relink_to_build`]).
 #[derive(Debug, usage_rs::Args)]
 pub struct RebuildArgs {
-    /// Optional package names. When supplied, only matching deps'
-    /// scripts run. Match is by graph `name`, not by `dep_path`. The
-    /// active `allowBuilds` policy still decides which of them may run.
+    /// Packages to rebuild. Defaults to every approved one.
+    ///
+    /// Names match the package, whatever its version. A package whose build
+    /// scripts aren't approved is skipped.
     #[usage(arg, name = "PACKAGE")]
     pub packages: Vec<String>,
+    /// Build only what hasn't been built yet, and run your project's own scripts that `--ignore-scripts` left out.
+    ///
+    /// If you name packages, those are built in any case, and your project's scripts don't run.
+    #[usage(long)]
+    pub pending: bool,
+}
+
+/// Which of the packages that a rebuild covers it builds.
+#[derive(Clone, Copy)]
+pub(super) enum Rebuild<'a> {
+    All,
+    Pending,
+    Named(&'a [String]),
+}
+
+impl RebuildArgs {
+    fn wanted(&self) -> Rebuild<'_> {
+        match &*self.packages {
+            [] if self.pending => Rebuild::Pending,
+            [] => Rebuild::All,
+            names => Rebuild::Named(names),
+        }
+    }
 }
 
 pub async fn run(
@@ -39,13 +71,13 @@ pub async fn run(
     }
     let project_dir = crate::dirs::project_or_workspace_root()?;
     let root = super::lockfile_project_dir(&project_dir);
-    if root == project_dir {
-        return rebuild_project(&root, &args.packages, None).await;
+    // To pnpm 12 and npm the projects of a shared lockfile are one, wherever it runs.
+    if root == project_dir || own_scripts_rule() != RebuildHooks::Covered {
+        return rebuild_project(&root, args.wanted(), None).await;
     }
-    // A project of a shared lockfile was installed from the root: rebuild its own
-    // dependencies there.
+    // One was installed from the root: rebuild its own dependencies there.
     let importer = super::workspace_importer_path(&root, &project_dir)?;
-    rebuild_project(&root, &args.packages, Some(&[importer])).await
+    rebuild_project(&root, args.wanted(), Some(&[importer])).await
 }
 
 /// Rebuild the project at `project_dir`. `importers` narrows the
@@ -53,23 +85,108 @@ pub async fn run(
 /// `pnpm rebuild` does; `None` takes every dependency in the lockfile.
 pub(super) async fn rebuild_project(
     project_dir: &Path,
-    packages: &[String],
+    wanted: Rebuild<'_>,
     importers: Option<&[String]>,
 ) -> miette::Result<()> {
-    rebuild_with(project_dir, packages, importers, &BTreeSet::new()).await
+    rebuild_with(project_dir, wanted, importers, &BTreeSet::new()).await
+}
+
+fn own_scripts_rule() -> RebuildHooks {
+    aube_util::engine_context().rebuild_hooks
+}
+
+/// The projects whose own scripts a rebuild runs, and the stages they go through.
+struct OwnScripts {
+    stages: ProjectStages,
+    projects: Vec<(String, PackageJson)>,
+}
+
+impl OwnScripts {
+    /// `None` when it only builds packages. `importers` is as in [`rebuild_project`].
+    fn find(
+        cwd: &Path,
+        project_dir: &Path,
+        wanted: Rebuild<'_>,
+        importers: Option<&[String]>,
+        plan: &WorkspaceInstallPlan,
+    ) -> miette::Result<Option<Self>> {
+        let rule = own_scripts_rule();
+        let stages = match (wanted, rule) {
+            (Rebuild::Named(_), _) | (Rebuild::All, RebuildHooks::LeftOut) => return Ok(None),
+            (_, RebuildHooks::Covered) => ProjectStages::PnpmRebuild,
+            // What an install left out is the install's.
+            (Rebuild::Pending, _) => ProjectStages::Install,
+            (Rebuild::All, RebuildHooks::Npm { .. }) => ProjectStages::NpmRebuild,
+        };
+        let mut projects = super::install::in_script_order(cwd, &plan.manifests)?;
+        if let Some(importers) = importers {
+            projects.retain(|(importer, _)| importers.contains(importer));
+        } else if rule == RebuildHooks::Covered
+            || super::install::per_project_lockfile_root(project_dir).is_some()
+        {
+            let own = super::workspace_importer_path(cwd, project_dir)?;
+            projects.retain(|(importer, _)| *importer == own);
+        }
+        match stages {
+            ProjectStages::Install => {
+                let left_out = crate::state::read_skipped_hooks(cwd);
+                projects.retain(|(importer, _)| left_out.contains(importer));
+            }
+            ProjectStages::NpmRebuild if rule == (RebuildHooks::Npm { with_root: false }) => {
+                projects.retain(|(importer, _)| importer != ".");
+            }
+            _ => {}
+        }
+        Ok(Some(Self { stages, projects }))
+    }
+
+    /// Run them in the linked tree of `copies`.
+    async fn run(
+        self,
+        copies: ProjectCopies<'_>,
+        has_workspace: bool,
+        modules_dir_name: &str,
+        settings_ctx: &aube_settings::ResolveCtx<'_>,
+        relink_bins: impl Fn() -> miette::Result<()>,
+    ) -> miette::Result<()> {
+        // pnpm's `rebuild` doesn't read the setting up to 11.
+        let scripts = match own_scripts_rule() {
+            RebuildHooks::Covered => LifecycleScripts::REQUESTED,
+            RebuildHooks::LeftOut | RebuildHooks::Npm { .. } => {
+                LifecycleScripts::resolve(settings_ctx)
+            }
+        };
+        let cwd = copies.root_dir;
+        let mut hooks = ProjectHooks {
+            scripts,
+            stages: self.stages,
+            include_dev: !crate::state::read_dep_selection(cwd).prod_only(),
+            root_preinstall_ran_early: false,
+            has_workspace,
+            modules_dir_name,
+            copies,
+        };
+        if scripts.ignored() || hooks.with_hooks(&self.projects).next().is_none() {
+            return Ok(());
+        }
+        // A script that runs `rebuild` or `install` itself finds the project held, and does
+        // not start the scripts over.
+        let lock = super::take_install_project_lock(cwd)?;
+        hooks.scripts = scripts.inside_project_script(lock.is_nested());
+        hooks.run(&self.projects, relink_bins).await
+    }
 }
 
 /// [`rebuild_project`], and what is at the dep paths `moved` as well.
 async fn rebuild_with(
     project_dir: &Path,
-    packages: &[String],
+    wanted: Rebuild<'_>,
     importers: Option<&[String]>,
     moved: &BTreeSet<String>,
 ) -> miette::Result<()> {
-    let selected = if packages.is_empty() {
-        None
-    } else {
-        Some(packages.iter().cloned().collect::<HashSet<String>>())
+    let selected = match wanted {
+        Rebuild::Named(names) => Some(names.iter().cloned().collect::<HashSet<String>>()),
+        Rebuild::All | Rebuild::Pending => None,
     };
 
     // A root holding only `pnpm-workspace.yaml` is valid, as install accepts.
@@ -114,6 +231,10 @@ async fn rebuild_with(
 
     let modules_dir_name = aube_settings::resolved::modules_dir(&settings_ctx);
     let aube_dir = super::resolve_virtual_store_dir(&settings_ctx, &cwd);
+    let max_length = super::resolve_virtual_store_dir_max_length(&settings_ctx);
+    let every = aube_workspace::selector::EffectiveFilter::default();
+    let plan = super::install::discover_workspace_plan(&cwd, &manifest, &settings_ctx, &every)?;
+    let own_scripts = OwnScripts::find(&cwd, project_dir, wanted, importers, &plan)?;
     if let Some(graph) = graph {
         if let Some(selected) = selected.as_ref() {
             let known: HashSet<&str> = graph.packages.values().map(|p| p.name.as_str()).collect();
@@ -170,42 +291,43 @@ async fn rebuild_with(
             eprintln!("warn: {warning}");
         }
 
-        // The generated accessor already reads `nodeLinker` from
-        // `raw_workspace`, which is the same map `workspace.node_linker`
-        // is parsed out of — no need for a separate fallback on the
-        // typed struct field.
-        let node_linker_setting = aube_settings::resolved::node_linker(&settings_ctx);
+        if aube_settings::resolved::node_linker(&settings_ctx)
+            == aube_settings::resolved::NodeLinker::Pnp
+        {
+            return Err(miette!(
+                "node-linker=pnp is not supported by aube; use `isolated` (default) or `hoisted`"
+            ));
+        }
         let hoisting_limits = crate::commands::settings_hoisting_limits_to_linker(
             aube_settings::resolved::hoisting_limits(&settings_ctx),
         );
-        let hoisted_placements = match node_linker_setting {
-            aube_settings::resolved::NodeLinker::Pnp => {
-                return Err(miette!(
-                    "node-linker=pnp is not supported by aube; use `isolated` (default) or `hoisted`"
-                ));
-            }
-            aube_settings::resolved::NodeLinker::Hoisted => Some(
-                match crate::state::read_hoisted_placements(&cwd, &modules_dir_name) {
-                    Some(placements) => placements,
-                    None => aube_linker::HoistedPlacements::from_graph(
-                        &cwd,
-                        &graph,
-                        &modules_dir_name,
-                        hoisting_limits,
-                    )?,
-                },
-            ),
-            aube_settings::resolved::NodeLinker::Isolated => None,
+        let placements = crate::state::read_hoisted_placements(&cwd, &modules_dir_name);
+        let hoisted = super::tree_is_hoisted(&cwd, placements.as_ref());
+        let hoisted_placements = match placements {
+            _ if !hoisted => None,
+            Some(placements) => Some(placements),
+            None => Some(aube_linker::HoistedPlacements::from_graph(
+                &cwd,
+                &graph,
+                &modules_dir_name,
+                hoisting_limits,
+            )?),
         };
 
-        let max_length = super::resolve_virtual_store_dir_max_length(&settings_ctx);
         let dir_of = |dep_path: &str, pkg: &aube_lockfile::LockedPackage| {
             let placements = hoisted_placements.as_ref();
             super::install::materialized_pkg_dir(
                 &aube_dir, dep_path, &pkg.name, max_length, placements,
             )
         };
-        let default_trust_floor = if aube_settings::resolved::default_trust(&settings_ctx) {
+        if matches!(wanted, Rebuild::Pending) {
+            targets.retain(|dep_path| {
+                let pkg = &graph.packages[dep_path];
+                !super::install::build_ended(&dir_of(dep_path, pkg), &pkg.name)
+            });
+        }
+        let default_trust_enabled = aube_settings::resolved::default_trust(&settings_ctx);
+        let default_trust_floor = if default_trust_enabled {
             let last_install = crate::state::read_build_keys(&cwd).unwrap_or_default();
             super::install::DefaultTrustFloor::rebuilding(last_install.trusted)
         } else {
@@ -224,7 +346,7 @@ async fn rebuild_with(
                 let dir = dir_of(dep_path, pkg);
                 if is_allowed(pkg)
                     && dir.exists()
-                    && super::install::build_ended(&dir, &pkg.name)? == built
+                    && super::install::build_ended(&dir, &pkg.name) == built
                 {
                     found.insert(dep_path.clone());
                 }
@@ -232,6 +354,54 @@ async fn rebuild_with(
             Ok(found)
         };
         let built_before = builds(&graph, true)?;
+
+        // The programs are linked for every installed project: a package that is built
+        // here can be another one's as well, or share a `.bin` with its packages.
+        let mut linked = if cwd == project_dir {
+            graph.clone()
+        } else {
+            super::install::parse_installed_graph(&cwd, &manifest, true)
+                .unwrap_or_else(|_| graph.clone())
+        };
+        linked.importers = crate::state::read_dep_selection(&cwd)
+            .select(&linked)
+            .importers;
+        linked.importers.retain(|importer, _| {
+            let dir = super::install::importer_project_dir(&cwd, importer);
+            dir.join(&modules_dir_name).is_dir()
+        });
+        let ws_dirs = plan.project_dirs(&cwd);
+        let link_bins = |preserved: Option<&PreservedBinLinks>| {
+            super::install::link_all_bins(super::install::LinkAllBinsInput {
+                project_dir: &cwd,
+                settings_ctx: &settings_ctx,
+                modules_dir_name: &modules_dir_name,
+                aube_dir: &aube_dir,
+                graph: &linked,
+                virtual_store_dir_max_length: max_length,
+                placements: hoisted_placements.as_ref(),
+                ws_dirs: &ws_dirs,
+                manifests: &plan.manifests,
+                manifest: &manifest,
+                node_linker: if hoisted {
+                    aube_linker::NodeLinker::Hoisted
+                } else {
+                    aube_linker::NodeLinker::Isolated
+                },
+                has_workspace: plan.has_workspace,
+                virtual_store_only: false,
+                ignore_scripts: false,
+                has_any_allow_rule: policy.has_any_allow_rule(),
+                floor_may_allow_any: default_trust_floor.may_allow_any(),
+                preserved,
+            })
+        };
+        let link_bins_again = |managed: &ManagedBinLinks| {
+            let preserved = super::install::bin_links_changed_by_scripts(managed)?;
+            let relinked = link_bins(Some(&preserved))?;
+            super::install::remove_undeclared_bin_links(managed, &relinked)
+        };
+        let mut managed_bin_links = ManagedBinLinks::default();
 
         if policy.has_any_allow_rule() || default_trust_floor.may_allow_any() {
             let child_concurrency =
@@ -249,16 +419,7 @@ async fn rebuild_with(
                     None
                 };
             let node_version = crate::engines::build_node_version();
-            // Re-emit per-dep `.bin/` shims so a rebuild on a tree
-            // that pre-dates the transitive-bin fix still lands them
-            // on PATH for the lifecycle scripts. `link_dep_bins`
-            // is idempotent, so re-running on an already-wired tree
-            // is a no-op.
-            let isolated = !matches!(
-                node_linker_setting,
-                aube_settings::resolved::NodeLinker::Hoisted
-            );
-            let shared_store = isolated
+            let shared_store = !hoisted
                 && super::install::detect_existing_global_virtual_store(
                     &cwd,
                     &aube_dir,
@@ -280,7 +441,7 @@ async fn rebuild_with(
                     })
                 };
                 if misplaced(&targets).is_some() {
-                    let scripts = super::LifecycleScripts::resolve(&settings_ctx);
+                    let scripts = LifecycleScripts::resolve(&settings_ctx);
                     relink_to_build(&cwd, &manifest, &modules_dir_name, scripts).await?;
                     // The install before this one can have linked a git package under
                     // another key than its lockfile gives it, and the build runs where
@@ -299,7 +460,7 @@ async fn rebuild_with(
                         moved.retain(|dep_path| {
                             was_built.contains(relinked.packages[dep_path].name.as_str())
                         });
-                        return Box::pin(rebuild_with(project_dir, packages, importers, &moved))
+                        return Box::pin(rebuild_with(project_dir, wanted, importers, &moved))
                             .await;
                     }
                     if let Some(pkg) = misplaced(&targets) {
@@ -317,34 +478,37 @@ async fn rebuild_with(
                     targets.extend(&builds(&graph, false)? & &built_before);
                 }
             }
-            let prefer_symlinked_executables =
-                aube_settings::resolved::prefer_symlinked_executables(&settings_ctx)
-                    .or(isolated.then_some(false));
-            let hidden_modules_dir = aube_dir.join("node_modules");
-            let shim_opts = aube_linker::BinShimOptions {
-                extend_node_path: aube_settings::resolved::extend_node_path(&settings_ctx),
-                prefer_symlinked_executables,
-                hidden_modules_dir: isolated.then_some(hidden_modules_dir.as_path()),
+            let runs_any = targets.iter().any(|dep_path| {
+                let pkg = &graph.packages[dep_path];
+                is_allowed(pkg) && dir_of(dep_path, pkg).exists()
+            });
+            // As in an install, once before the builds, whose scripts call the programs
+            // of their packages' dependencies, and again after them: a build can replace
+            // a program.
+            if runs_any {
+                managed_bin_links = link_bins(None)?;
+            }
+            let (_, patch_hashes) = crate::patches::load_patches_for_linker(&cwd, &graph)?;
+            let hashing = super::install::GraphHashing {
+                project_dir: &cwd,
+                build_policy: &policy,
+                default_trust_enabled,
+                node_version: node_version.as_deref(),
+                patch_hashes: &patch_hashes,
             };
-            let mut pkg_json_cache = super::install::PkgJsonCache::new();
-            let mut managed_bin_links = super::install::ManagedBinLinks::capturing();
-            super::install::link_dep_bins(super::install::LinkDepBinsInput {
-                aube_dir: &aube_dir,
-                graph: &graph,
-                virtual_store_dir_max_length: max_length,
-                placements: hoisted_placements.as_ref(),
-                shim_opts,
-                cache: &mut pkg_json_cache,
-                managed: &mut managed_bin_links,
-                preserved: None,
-            })?;
+            // Each build goes where the next install looks for it. An install links more
+            // than the lockfile says, so what it recorded counts.
+            let mut graph_hashes = hashing.hash(&graph, &Default::default()).node_hash;
+            let recorded = crate::state::read_build_keys(&cwd).unwrap_or_default();
+            graph_hashes.extend(recorded.hashes_on(node_version.as_deref()));
             super::install::run_dep_lifecycle_scripts(
-                super::LifecycleScripts::REQUESTED,
+                LifecycleScripts::REQUESTED,
                 &cwd,
                 &modules_dir_name,
                 &aube_dir,
                 &graph,
                 &policy,
+                &graph_hashes,
                 &default_trust_floor,
                 max_length,
                 canonicalize_package_dir,
@@ -379,24 +543,28 @@ async fn rebuild_with(
                 None,
             )
             .await?;
-            let preserved = super::install::remove_managed_bin_links(&managed_bin_links)?;
-            let mut refreshed_pkg_json_cache = super::install::PkgJsonCache::new();
-            let mut refreshed_bin_links = super::install::ManagedBinLinks::default();
-            super::install::link_dep_bins(super::install::LinkDepBinsInput {
+            if runs_any {
+                link_bins_again(&managed_bin_links)?;
+            }
+        }
+        if let Some(own_scripts) = own_scripts {
+            let copies = ProjectCopies {
+                root_dir: &cwd,
+                graph: &linked,
                 aube_dir: &aube_dir,
-                graph: &graph,
                 virtual_store_dir_max_length: max_length,
                 placements: hoisted_placements.as_ref(),
-                shim_opts,
-                cache: &mut refreshed_pkg_json_cache,
-                managed: &mut refreshed_bin_links,
-                preserved: Some(&preserved),
-            })?;
-            super::install::remove_unclaimed_preserved_bin_links(
-                &managed_bin_links,
-                &preserved,
-                &refreshed_bin_links,
-            )?;
+            };
+            let relink_bins = || link_bins_again(&managed_bin_links);
+            own_scripts
+                .run(
+                    copies,
+                    plan.has_workspace,
+                    &modules_dir_name,
+                    &settings_ctx,
+                    relink_bins,
+                )
+                .await?;
         }
         return super::install::report_unreviewed_rebuilds(
             &cwd,
@@ -412,7 +580,25 @@ async fn rebuild_with(
         );
     }
 
-    Ok(())
+    let Some(own_scripts) = own_scripts else {
+        return Ok(());
+    };
+    let copies = ProjectCopies {
+        root_dir: &cwd,
+        graph: &LockfileGraph::default(),
+        aube_dir: &aube_dir,
+        virtual_store_dir_max_length: max_length,
+        placements: None,
+    };
+    own_scripts
+        .run(
+            copies,
+            plan.has_workspace,
+            &modules_dir_name,
+            &settings_ctx,
+            || Ok(()),
+        )
+        .await
 }
 
 /// Link the installed tree again under the current build policy, as pnpm's
@@ -424,7 +610,7 @@ async fn relink_to_build(
     cwd: &std::path::Path,
     manifest: &aube_manifest::PackageJson,
     modules_dir_name: &str,
-    scripts: super::LifecycleScripts,
+    scripts: LifecycleScripts,
 ) -> miette::Result<()> {
     let mut opts = super::install::InstallOptions::with_mode(super::install::FrozenMode::Frozen);
     opts.project_dir = Some(cwd.to_path_buf());
@@ -483,13 +669,22 @@ async fn run_filtered(
         // one pass, as pnpm does.
         if let Some(importers) = root_lockfile_importers(&root, &matched)? {
             super::retarget_cwd(&root)?;
-            return rebuild_project(&root, &args.packages, Some(&importers)).await;
+            return rebuild_project(&root, args.wanted(), Some(&importers)).await;
+        }
+        // A project's own scripts can use what those of its dependencies make.
+        let mut projects = Vec::with_capacity(matched.len());
+        for pkg in matched {
+            projects.push((
+                super::workspace_importer_path(&root, &pkg.dir)?,
+                pkg.manifest,
+            ));
         }
         let mut ignored_builds = None;
-        for pkg in matched {
-            super::retarget_cwd(&pkg.dir)?;
+        for (importer, _) in super::install::in_script_order(&root, &projects)? {
+            let dir = super::install::importer_project_dir(&root, &importer);
+            super::retarget_cwd(&dir)?;
             super::install::defer_ignored_builds(
-                Box::pin(rebuild_project(&pkg.dir, &args.packages, None)).await,
+                Box::pin(rebuild_project(&dir, args.wanted(), None)).await,
                 &mut ignored_builds,
             )?;
         }

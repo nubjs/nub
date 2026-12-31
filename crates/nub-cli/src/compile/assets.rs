@@ -24,13 +24,13 @@
 //! `createReadStream`, `fs.promises`, native addons opening paths from C — that a
 //! real tree gives for free and that Bun's and Deno's VFS holes are made of.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
 /// One file to embed verbatim.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Asset {
     /// Where the file is on the build machine.
     pub source: PathBuf,
@@ -55,6 +55,8 @@ pub struct Layout {
     /// prefix, so the prefix IS the observable form of where the anchor landed.
     pub entry_prefix: String,
     pub assets: Vec<Asset>,
+    /// The `package.json` at the top of the app dir, unless an asset takes that place.
+    pub manifest: Vec<u8>,
 }
 
 impl Layout {
@@ -64,6 +66,104 @@ impl Layout {
             name.to_string()
         } else {
             format!("{}/{name}", self.entry_prefix)
+        }
+    }
+
+    /// Where something goes that the bundler left as a file. A package that ships as
+    /// installed is at the top, where a file finds it that `--include` ships from anywhere.
+    pub fn native_path(&self, name: &str) -> String {
+        if name.starts_with("node_modules/") || name.starts_with("__nub_closure/") {
+            name.to_string()
+        } else {
+            self.bundle_path(name)
+        }
+    }
+
+    /// This layout for an entry that only starts a file of a package: beside `node_modules`,
+    /// and not among the files of that package.
+    pub fn starting_a_package(&self) -> Self {
+        Self {
+            anchor: self.anchor.clone(),
+            entry_prefix: String::new(),
+            assets: self.assets.clone(),
+            manifest: self.manifest.clone(),
+        }
+    }
+
+    /// This layout with `files` in it, which the program names from where its modules are.
+    /// They are placed as it names them, so a folder it reaches through a link keeps the
+    /// link's name.
+    pub fn with(&self, entry_dir: &Path, files: &[PathBuf]) -> Result<Self> {
+        let mut anchor = self.anchor.clone();
+        for file in files {
+            anchor =
+                common_ancestor(&anchor, file.parent().unwrap_or(file)).with_context(|| {
+                    format!("{} is on another drive than the entry", file.display())
+                })?;
+        }
+        let below = relative_slash(&anchor, &self.anchor)?;
+        let below = |rel: &str| match below.as_str() {
+            "" => rel.to_string(),
+            below => format!("{below}/{rel}"),
+        };
+        let mut all: BTreeMap<String, PathBuf> = BTreeMap::new();
+        for file in files {
+            all.insert(relative_slash(&anchor, file)?, file.clone());
+        }
+        let included = self.assets.iter();
+        all.extend(included.map(|asset| (below(&asset.rel), asset.source.clone())));
+        Ok(Self {
+            entry_prefix: relative_slash(&anchor, entry_dir)?,
+            anchor,
+            assets: all
+                .into_iter()
+                .map(|(rel, source)| Asset { source, rel })
+                .collect(),
+            manifest: self.manifest.clone(),
+        })
+    }
+}
+
+/// What `--include` and `--exclude` settled.
+#[derive(Default)]
+pub struct Flags {
+    /// The files `--include` ships, each as [`resolve_parent`] has it.
+    pub included: BTreeSet<PathBuf>,
+    pub excludes: Excludes,
+}
+
+impl Flags {
+    /// Whether `path` ships because of a flag.
+    pub fn include(&self, path: &Path) -> bool {
+        !self.included.is_empty() && self.included.contains(&resolve_parent(path))
+    }
+
+    /// Whether a flag says what happens with `path`, or with something in it.
+    pub fn settle(&self, path: &Path) -> bool {
+        let path = resolve_parent(path);
+        self.excludes.cover(&path)
+            || self
+                .included
+                .range(path.clone()..)
+                .next()
+                .is_some_and(|file| file.starts_with(&path))
+    }
+}
+
+/// The `--exclude` tokens of one build.
+#[derive(Default)]
+pub struct Excludes(Vec<Matcher>);
+
+impl Excludes {
+    pub fn parse(cwd: &Path, tokens: &[String]) -> Result<Self> {
+        let parsed = tokens.iter().map(|token| Matcher::parse(cwd, token));
+        parsed.collect::<Result<_>>().map(Self)
+    }
+
+    pub fn cover(&self, path: &Path) -> bool {
+        !self.0.is_empty() && {
+            let path = resolve_parent(path);
+            self.0.iter().any(|token| token.matches(&path))
         }
     }
 }
@@ -79,10 +179,7 @@ pub fn plan(
     include: &[String],
     exclude: &[String],
 ) -> Result<Layout> {
-    let excludes = exclude
-        .iter()
-        .map(|token| Matcher::parse(cwd, token))
-        .collect::<Result<Vec<_>>>()?;
+    let excludes = Excludes::parse(cwd, exclude)?;
 
     // Roots first: the anchor depends on every include, so nothing can be made
     // relative until all of them are known.
@@ -110,7 +207,7 @@ pub fn plan(
         let found = m.walk()?;
         let mut hits = 0usize;
         for file in &found {
-            if excludes.iter().any(|e| e.matches(file)) {
+            if excludes.cover(file) {
                 continue;
             }
             let rel = relative_slash(&anchor, file)?;
@@ -141,7 +238,31 @@ pub fn plan(
             .into_iter()
             .map(|(rel, source)| Asset { source, rel })
             .collect(),
+        manifest: manifest(entry_dir),
     })
+}
+
+/// The program's own manifest: the nearest one, as Node looks for it.
+pub fn own_manifest(entry_dir: &Path) -> Option<(PathBuf, serde_json::Value)> {
+    let mut manifests = entry_dir.ancestors().map(|dir| dir.join("package.json"));
+    manifests.find_map(|path| {
+        let manifest = nub_core::package_json::load(&path).ok()?;
+        Some((path, manifest))
+    })
+}
+
+/// What a program finds when it looks for its own `package.json`. Only the fields a program
+/// prints about itself: the others can name private packages and paths, and whoever runs
+/// the program can read this file.
+fn manifest(entry_dir: &Path) -> Vec<u8> {
+    let (_, own) = own_manifest(entry_dir).unwrap_or_default();
+    let mut manifest = serde_json::Map::from_iter([("private".to_string(), true.into())]);
+    for field in ["name", "version", "description"] {
+        if let Some(value) = own.get(field).filter(|value| value.is_string()) {
+            manifest.insert(field.to_string(), value.clone());
+        }
+    }
+    format!("{}\n", serde_json::Value::Object(manifest)).into_bytes()
 }
 
 /// One `--include`/`--exclude` token, split into the literal directory it walks
@@ -333,7 +454,7 @@ fn resolve(path: &Path) -> PathBuf {
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
     let mut probe = normalized.as_path();
     loop {
-        if let Ok(real) = probe.canonicalize() {
+        if let Ok(real) = super::bundle::canonicalize(probe) {
             let mut out = real;
             out.extend(tail.iter().rev());
             return out;
@@ -374,7 +495,7 @@ fn walk_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
 /// Lexical `..`/`.` removal. Not `fs::canonicalize`: a glob's literal prefix may
 /// name a directory that does not exist, and resolving symlinks here would make
 /// the anchor jump outside the project tree the user is describing.
-fn normalize(path: &Path) -> PathBuf {
+pub(super) fn normalize(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for c in path.components() {
         match c {
@@ -449,7 +570,7 @@ mod tests {
         fs::write(d.join("assets/img/tmp.png"), "png").unwrap();
         // Normalized so `strip_prefix` lines up with the normalized include roots
         // on macOS, where temp_dir() is itself a symlink (/var → /private/var).
-        fs::canonicalize(&d).unwrap()
+        super::super::bundle::canonicalize(&d).unwrap()
     }
 
     #[test]
@@ -459,6 +580,30 @@ mod tests {
         assert_eq!(plan.entry_prefix, "");
         assert_eq!(plan.bundle_path("main.js"), "main.js");
         assert!(plan.assets.is_empty());
+    }
+
+    #[test]
+    fn the_programs_manifest_says_who_it_is_and_nothing_else() {
+        let d = fixture("manifest");
+        let written = |text: &str| -> serde_json::Value {
+            fs::write(d.join("package.json"), text).unwrap();
+            let layout = plan(&d.join("src"), &d, &[], &[]).unwrap();
+            serde_json::from_slice(&layout.manifest).unwrap()
+        };
+        let own = serde_json::json!({
+            "private": true, "name": "tool", "version": "1.2.3", "description": "A tool",
+        });
+        assert_eq!(
+            written(
+                r#"{"name":"tool","version":"1.2.3","description":"A tool","type":"module",
+                    "dependencies":{"@acme/secret":"file:../secret"}}"#
+            ),
+            own
+        );
+        assert_eq!(
+            written(r#"{"version":1}"#),
+            serde_json::json!({ "private": true })
+        );
     }
 
     #[test]

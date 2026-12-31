@@ -15,6 +15,7 @@
 pub mod content_sniff;
 pub mod default_trust;
 pub mod direct;
+mod jail_env;
 pub mod policy;
 
 #[cfg(target_os = "linux")]
@@ -27,6 +28,7 @@ pub use content_sniff::{Suspicion, SuspicionKind, sniff_lifecycle};
 pub use default_trust::is_default_trusted;
 pub use policy::{
     AllowDecision, BuildPolicy, BuildPolicyError, normalize_source_key, pattern_matches,
+    split_name_and_versions,
 };
 
 use aube_manifest::PackageJson;
@@ -88,6 +90,8 @@ pub struct ScriptSettings {
     /// runtime-specific field. Default-empty = behavior-preserving: a stock
     /// aube spawns exactly as before.
     pub env_overlay: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+    /// Like [`Self::env_overlay`], but only for the scripts of dependencies.
+    pub dep_env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
     /// Embedder-supplied PATH entries prepended (in order, ahead of the
     /// existing PATH) to every lifecycle spawn. Counterpart to `env_overlay`
     /// for the one variable whose composition aube already owns: an embedder
@@ -107,12 +111,12 @@ pub struct ScriptSettings {
     /// `npm_config_node_gyp` unset.
     pub node_gyp_js: Option<PathBuf>,
     /// Project root the lazy node-gyp shim bootstraps against, exported as
-    /// `AUBE_NODE_GYP_PROJECT_DIR`. The bootstrap copies this dir's
-    /// `.npmrc` into its tool dir, so a private registry / auth token
-    /// configured at project scope reaches it. Travels with
+    /// `AUBE_NODE_GYP_PROJECT_DIR`. The bootstrap goes by this project's
+    /// settings, so a private registry / auth token configured at project
+    /// scope reaches it. Travels with
     /// [`Self::node_gyp_js`] — a dep lifecycle script runs with its own
     /// package dir as cwd, so without this the shim's cwd fallback would
-    /// resolve the bootstrap against a dep dir that has no `.npmrc`.
+    /// resolve the bootstrap against a dep dir that has no settings.
     pub node_gyp_project_dir: Option<PathBuf>,
     /// The resolved default registry URL, exported as
     /// `npm_config_registry` (npm/pnpm parity) so dependency lifecycle
@@ -145,6 +149,8 @@ pub struct ScriptJail {
     pub read_paths: Vec<PathBuf>,
     pub write_paths: Vec<PathBuf>,
     pub network: bool,
+    /// Variables from the embedder (`EngineContext::jail_env`).
+    pub embedder_env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
 }
 
 impl ScriptJail {
@@ -155,6 +161,7 @@ impl ScriptJail {
             read_paths: Vec::new(),
             write_paths: Vec::new(),
             network: false,
+            embedder_env: Vec::new(),
         }
     }
 
@@ -177,7 +184,15 @@ impl ScriptJail {
         self.network = network;
         self
     }
+
+    fn reaches_network(&self) -> bool {
+        self.network || !JAIL_LIMITS_ACCESS
+    }
 }
+
+/// Whether [`jailed_shell_command`] closes files and the network here. Elsewhere a
+/// jailed script only gets other variables.
+pub const JAIL_LIMITS_ACCESS: bool = cfg!(any(target_os = "linux", target_os = "macos"));
 
 pub struct ScriptJailHomeCleanup {
     path: PathBuf,
@@ -1170,8 +1185,8 @@ fn apply_script_settings_env(cmd: &mut tokio::process::Command, settings: &Scrip
     // `__node-gyp-bootstrap`, never an inherited/user-set value (which
     // could be stale or wrong). `aube run` stamps the same value at its
     // own spawn site; keeping both unconditional holds the two paths in
-    // lockstep. `AUBE_NODE_GYP_PROJECT_DIR` pins the dir whose `.npmrc`
-    // the bootstrap inherits; the shim falls back to its own cwd when it
+    // lockstep. `AUBE_NODE_GYP_PROJECT_DIR` pins the project whose settings
+    // the bootstrap goes by; the shim falls back to its own cwd when it
     // is absent, which for a dep hook would be the dep's package dir.
     if let Some(node_gyp_js) = settings.node_gyp_js.as_deref() {
         cmd.env("npm_config_node_gyp", node_gyp_js);
@@ -1199,8 +1214,9 @@ fn apply_script_settings_env(cmd: &mut tokio::process::Command, settings: &Scrip
     // but Node's built-in `fetch`/`http`/`https` only read the standard
     // `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY` vars, and only when
     // `NODE_USE_ENV_PROXY=1` is set (Node 24+). Stamp all four so a
-    // dependency's install script hits the same proxy aube does. A proxy
-    // URL is not a secret, so this is safe to leak past the jail. Skip
+    // dependency's install script hits the same proxy aube does. The
+    // address can hold a login, so a jailed script without the network
+    // loses them again (`jail_env::fit_to_jail`). Skip
     // the whole block when no proxy is configured — no reason to flip
     // Node's experimental env-proxy flag (which warns on Node 24) for a
     // direct connection. Use the plain env var, never
@@ -1298,53 +1314,22 @@ fn inherited_package_env<'a>(
     inherited: impl IntoIterator<Item = std::ffi::OsString> + 'a,
     stamped: &'a [&'a str],
 ) -> impl Iterator<Item = String> + 'a {
-    let same = |a: &str, b: &str| {
-        if cfg!(windows) {
-            a.eq_ignore_ascii_case(b)
-        } else {
-            a == b
-        }
-    };
     inherited.into_iter().filter_map(move |key| {
         let key = key.to_str()?.to_string();
-        let prefixed = key.get(..12).is_some_and(|head| same(head, "npm_package_"));
-        (prefixed && !stamped.iter().any(|stamp| same(stamp, &key))).then_some(key)
+        let prefixed = key
+            .get(..12)
+            .is_some_and(|head| same_name(head, "npm_package_"));
+        (prefixed && !stamped.iter().any(|stamp| same_name(stamp, &key))).then_some(key)
     })
 }
 
-fn safe_jail_env_key(key: &str) -> bool {
-    const EXACT: &[&str] = &[
-        "PATH",
-        "HOME",
-        "TERM",
-        "LANG",
-        "LC_ALL",
-        "INIT_CWD",
-        "npm_lifecycle_event",
-        "npm_package_name",
-        "npm_package_version",
-    ];
-    if EXACT.contains(&key) {
-        return true;
+/// Whether two spellings name one variable: on Windows in any case.
+fn same_name(a: &str, b: &str) -> bool {
+    if cfg!(windows) {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
     }
-    let lower = key.to_ascii_lowercase();
-    if lower.contains("token")
-        || lower.contains("auth")
-        || lower.contains("password")
-        || lower.contains("credential")
-        || lower.contains("secret")
-    {
-        return false;
-    }
-    key.starts_with("npm_config_")
-}
-
-fn inherit_jail_env_key(key: &str, extra_env: &[String]) -> bool {
-    (safe_jail_env_key(key) || extra_env.iter().any(|env| env == key))
-        && !matches!(
-            key,
-            "PATH" | "HOME" | "npm_lifecycle_event" | "npm_package_name" | "npm_package_version"
-        )
 }
 
 fn jail_home(package_dir: &Path) -> PathBuf {
@@ -1407,8 +1392,8 @@ fn apply_jail_env(
         let Some(key_str) = key.to_str() else {
             continue;
         };
-        if inherit_jail_env_key(key_str, extra_env) {
-            cmd.env(key, val);
+        if let Some(name) = jail_env::inherited_name(key_str, &val, extra_env) {
+            cmd.env(name, val);
         }
     }
 }
@@ -1492,6 +1477,15 @@ pub const NPM_MEMBER_HOOKS: [LifecycleHook; 4] = [
 /// The project stages of an install that leaves devDependencies out
 /// (`--prod`): the `prepare` family is a development step, so it is dropped.
 pub const PROJECT_INSTALL_HOOKS: [LifecycleHook; 3] = DEP_LIFECYCLE_HOOKS;
+
+/// What pnpm's `rebuild` runs for each project up to pnpm 11.
+pub const PNPM_REBUILD_HOOKS: [LifecycleHook; 5] = [
+    LifecycleHook::PreInstall,
+    LifecycleHook::Install,
+    LifecycleHook::PostInstall,
+    LifecycleHook::Prepublish,
+    LifecycleHook::Prepare,
+];
 
 /// What `remove` runs in each project losing a dependency, before anything
 /// is unlinked.
@@ -1583,7 +1577,7 @@ pub fn write_line_to_real_stderr(line: &str) {
     let Ok(owned) = borrowed.try_clone_to_owned() else {
         return;
     };
-    let mut file = std::fs::File::from(owned);
+    let mut file = nub_output::Waiting(std::fs::File::from(owned));
     let mut buf = String::with_capacity(line.len() + 1);
     buf.push_str(line);
     buf.push('\n');
@@ -1592,7 +1586,7 @@ pub fn write_line_to_real_stderr(line: &str) {
 
 #[cfg(not(unix))]
 pub fn write_line_to_real_stderr(line: &str) {
-    eprintln!("{line}");
+    nub_output::eprintln!("{line}");
 }
 
 /// Spawn `cmd`, wait for it, and on Windows attach the shell to a
@@ -1641,8 +1635,7 @@ async fn run_command_killing_descendants(
     }
     // Dependencies' scripts run side by side, and any of them may leave a daemon.
     nub_given_files::only(cmd.as_std_mut());
-    let mut child = cmd
-        .spawn()
+    let mut child = nub_given_files::start(|| cmd.spawn())
         .map_err(|e| Error::Spawn(script_name.to_string(), e.to_string()))?;
     #[cfg(windows)]
     let _job = match windows_job::JobObject::new() {
@@ -1788,6 +1781,8 @@ mod script_output_tests {
 /// `&[]` — their transitive bins are already hoisted into the
 /// project-level `.bin`.
 ///
+/// `env` is set over everything but the manifest's own variables.
+///
 /// Inherits stdio from the parent so the user sees script output live, unless
 /// an embedding host installed a [`ScriptOutputReporter`].
 /// Returns Err on non-zero exit so install fails fast if a lifecycle
@@ -1801,6 +1796,7 @@ pub async fn run_script(
     script_name: &str,
     script_cmd: &str,
     extra_bin_dirs: &[&Path],
+    env: &[(std::ffi::OsString, std::ffi::OsString)],
     jail: Option<&ScriptJail>,
 ) -> Result<(), Error> {
     // Per-script diag span. Tags the package name (when present) and the
@@ -1881,12 +1877,15 @@ pub async fn run_script(
             &jail.env,
         );
         apply_script_settings_env(&mut cmd, settings);
+        cmd.envs(jail.embedder_env.iter().map(|(name, value)| (name, value)));
+        jail_env::fit_to_jail(cmd.as_std_mut(), jail);
     } else {
         // The lazy node-gyp shim needs the outer project for registry/auth
         // settings and bootstrap locking. The jailed branch restores this in
         // `apply_jail_env` after clearing the environment.
         cmd.env("AUBE_NODE_GYP_PROJECT_DIR", project_root);
     }
+    cmd.envs(env.iter().map(|(key, value)| (key, value)));
 
     // npm-compat manifest env, applied last so it survives the jail's
     // `env_clear`: name/version/json plus the deep-flattened
@@ -1996,6 +1995,7 @@ pub async fn run_member_hook(
         name,
         script_cmd,
         &extra,
+        &[],
         None,
     )
     .await?;
@@ -2036,6 +2036,7 @@ pub async fn run_root_script_by_name(
         manifest,
         name,
         script_cmd,
+        &[],
         &[],
         None,
     )
@@ -2143,15 +2144,12 @@ pub fn has_dep_lifecycle_work(package_dir: &Path, manifest: &PackageJson) -> boo
 /// recursed into. Errors are surfaced so a half-broken copy never
 /// silently leaves a script writing through a live store link.
 ///
-/// Cheap on the common path: the walk only `lstat`s each entry and acts
-/// solely on the (few) files that are still store-linked. The byte copy
-/// cost is bounded by the size of the one package being built, and only
-/// paid on hardlink filesystems for packages that actually run a build.
-#[cfg(unix)]
+/// Cheap on the common path: the walk only `lstat`s each entry (Windows has
+/// to open a file to count its links) and acts solely on the (few) files that
+/// are still store-linked. The byte copy cost is bounded by the size of the one
+/// package, and only paid on hardlink filesystems.
 pub fn break_cas_hardlinks(package_dir: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-
-    let mut stack = vec![package_dir.to_path_buf()];
+    let mut stack = vec![aube_util::path::with_literal_names(package_dir).into_owned()];
     while let Some(dir) = stack.pop() {
         let entries = match std::fs::read_dir(&dir) {
             Ok(e) => e,
@@ -2181,13 +2179,36 @@ pub fn break_cas_hardlinks(package_dir: &Path) -> std::io::Result<()> {
             // nlink == 1 means this file already owns its inode (reflink
             // or copy strategy, or already unshared): leave it untouched
             // so reflink/copy filesystems stay byte-for-byte unchanged.
-            if meta.nlink() <= 1 {
+            if hard_links(&path, &meta)? <= 1 {
                 continue;
             }
-            unshare_one_file(&path, meta.permissions().mode())?;
+            unshare_one_file(&path, meta.permissions())?;
         }
     }
     Ok(())
+}
+
+/// How many names the file has.
+#[cfg(unix)]
+fn hard_links(_path: &Path, meta: &std::fs::Metadata) -> std::io::Result<u64> {
+    Ok(std::os::unix::fs::MetadataExt::nlink(meta))
+}
+
+/// How many names the file has, which on Windows only an open file says.
+#[cfg(windows)]
+fn hard_links(path: &Path, _meta: &std::fs::Metadata) -> std::io::Result<u64> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+
+    let file = std::fs::File::open(path)?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the handle is open for as long as `file` lives, and `info` is ours to write.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(info.nNumberOfLinks.into())
 }
 
 /// Replace a single hardlinked file with a private copy on a fresh
@@ -2198,10 +2219,7 @@ pub fn break_cas_hardlinks(package_dir: &Path) -> std::io::Result<()> {
 /// inode for writing, so the store blob is never touched. A plain
 /// unlink+rewrite would also work but leaves a window where the file is
 /// absent; the temp+rename keeps the path continuously present.
-#[cfg(unix)]
-fn unshare_one_file(path: &Path, mode: u32) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-
+fn unshare_one_file(path: &Path, permissions: std::fs::Permissions) -> std::io::Result<()> {
     let bytes = std::fs::read(path)?;
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let file_name = path
@@ -2222,8 +2240,8 @@ fn unshare_one_file(path: &Path, mode: u32) -> std::io::Result<()> {
     // stay executable. The fresh inode owner is always us, so it is
     // owner-writable enough for the build to overwrite it (the store
     // blobs are 0o644 / 0o755, both owner-writable).
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))?;
-    if let Err(e) = std::fs::rename(&tmp, path) {
+    std::fs::set_permissions(&tmp, permissions)?;
+    if let Err(e) = aube_util::fs_atomic::rename_with_retry(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
@@ -2330,6 +2348,7 @@ pub async fn run_dep_hook(
         name,
         script_cmd,
         &bin_dirs,
+        &script_settings_state().settings.dep_env,
         jail,
     )
     .await?;
@@ -2669,7 +2688,9 @@ mod spawn_program_tests {
     #[tokio::test]
     async fn spawn_program_runs_the_program_with_its_args() {
         let mut cmd = spawn_program(Path::new("/bin/echo"), "echo", ["a b", "$HOME"]);
-        let out = cmd.output().await.unwrap();
+        cmd.stdout(std::process::Stdio::piped());
+        let echo = nub_given_files::start(|| cmd.spawn()).unwrap();
+        let out = echo.wait_with_output().await.unwrap();
         assert!(out.status.success());
         // `$HOME` arrives literally: there is no shell to expand it.
         assert_eq!(String::from_utf8_lossy(&out.stdout), "a b $HOME\n");
@@ -2717,26 +2738,6 @@ mod jail_tests {
         }
 
         assert!(!home.exists());
-    }
-
-    #[test]
-    fn parent_env_cannot_override_explicit_jail_metadata() {
-        for key in [
-            "PATH",
-            "HOME",
-            "npm_lifecycle_event",
-            "npm_package_name",
-            "npm_package_version",
-        ] {
-            assert!(!inherit_jail_env_key(key, &[]));
-        }
-        assert!(inherit_jail_env_key("INIT_CWD", &[]));
-        assert!(inherit_jail_env_key("npm_config_arch", &[]));
-        assert!(!inherit_jail_env_key("npm_config__authToken", &[]));
-        assert!(inherit_jail_env_key(
-            "SHARP_DIST_BASE_URL",
-            &["SHARP_DIST_BASE_URL".to_string()]
-        ));
     }
 
     #[test]
@@ -3226,14 +3227,13 @@ mod shell_resolution_tests {
         spawn.env("npm_package_name", "acme");
         let prologue = busybox_prologue(&spawn, "");
         for arrived in ["npm_package_name", "NPM_PACKAGE_NAME"] {
-            let out = std::process::Command::new("sh")
-                .arg("-c")
+            let mut sh = std::process::Command::new("sh");
+            sh.arg("-c")
                 .arg(format!("{prologue}printf %s \"$npm_package_name\""))
                 .env_remove("npm_package_name")
                 .env_remove("NPM_PACKAGE_NAME")
-                .env(arrived, "acme")
-                .output()
-                .unwrap();
+                .env(arrived, "acme");
+            let out = nub_given_files::output(&mut sh).unwrap();
             assert_eq!(
                 String::from_utf8_lossy(&out.stdout),
                 "acme",
@@ -3253,15 +3253,14 @@ mod shell_resolution_tests {
             (&[("TEMP", "c")], "c"),
             (&[("TMPDIR", "d"), ("TMP", "a b"), ("TEMP", "c")], "d"),
         ] {
-            let out = std::process::Command::new("sh")
-                .arg("-c")
+            let mut sh = std::process::Command::new("sh");
+            sh.arg("-c")
                 .arg(format!("{prologue}printf %s \"$TMPDIR\""))
                 .env_remove("TMPDIR")
                 .env_remove("TMP")
                 .env_remove("TEMP")
-                .envs(set.iter().copied())
-                .output()
-                .unwrap();
+                .envs(set.iter().copied());
+            let out = nub_given_files::output(&mut sh).unwrap();
             assert_eq!(String::from_utf8_lossy(&out.stdout), taken, "with {set:?}");
         }
     }
@@ -3351,10 +3350,12 @@ mod shell_resolution_tests {
             }),
             ..Default::default()
         };
-        let out = spawn_shell_with_settings("echo \"ok=${X:-1}\"", &settings)
-            .output()
-            .await
-            .expect("the composed shell must be spawnable");
+        let mut shell = spawn_shell_with_settings("echo \"ok=${X:-1}\"", &settings);
+        shell.stdout(std::process::Stdio::piped());
+        shell.stderr(std::process::Stdio::piped());
+        let started = nub_given_files::start(|| shell.spawn());
+        let started = started.expect("the composed shell must be spawnable");
+        let out = started.wait_with_output().await.unwrap();
         assert!(
             out.status.success(),
             "spawn failed: {}",
@@ -3433,9 +3434,10 @@ mod non_zero_exit_display_tests {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod break_cas_hardlinks_tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     fn unique_dir(tag: &str) -> PathBuf {
@@ -3447,6 +3449,47 @@ mod break_cas_hardlinks_tests {
         ));
         std::fs::create_dir_all(&base).unwrap();
         base
+    }
+
+    fn names_of(path: &Path) -> u64 {
+        hard_links(path, &std::fs::metadata(path).unwrap()).unwrap()
+    }
+
+    /// Builds run side by side. What one starts has the file that another is writing, until
+    /// it runs its own program. So the other tests here start theirs through
+    /// `nub_given_files` too.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn a_file_runs_while_other_builds_start_and_write() {
+        let root = unique_dir("busy");
+        let program = format!("#!/bin/sh\nexit 0\n{}", "#".repeat(1 << 20));
+        let builds = (0..8).map(|build| {
+            let (stored, package) = (
+                root.join(format!("stored-{build}")),
+                root.join(build.to_string()),
+            );
+            std::fs::create_dir(&package).unwrap();
+            std::fs::write(&stored, &program).unwrap();
+            std::fs::set_permissions(&stored, std::fs::Permissions::from_mode(0o755)).unwrap();
+            (stored, package.join("run"))
+        });
+        let builds: Vec<_> = builds.collect();
+        let builds = builds.into_iter().map(|(stored, program)| {
+            tokio::spawn(async move {
+                for _ in 0..50 {
+                    let _ = std::fs::remove_file(&program);
+                    std::fs::hard_link(&stored, &program).unwrap();
+                    break_cas_hardlinks(program.parent().unwrap()).unwrap();
+                    let command = tokio::process::Command::new(&program);
+                    let ran = run_command_killing_descendants(command, "install").await;
+                    assert!(ran.unwrap().success());
+                }
+            })
+        });
+        for build in builds.collect::<Vec<_>>() {
+            build.await.unwrap();
+        }
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     // The core invariant: when a materialized package file is hardlinked
@@ -3466,7 +3509,7 @@ mod break_cas_hardlinks_tests {
         // the store blob's inode.
         std::fs::hard_link(&store_blob, &materialized).unwrap();
         assert_eq!(
-            std::fs::metadata(&materialized).unwrap().nlink(),
+            names_of(&materialized),
             2,
             "precondition: materialized file shares the store inode"
         );
@@ -3475,12 +3518,12 @@ mod break_cas_hardlinks_tests {
 
         // After unsharing, both files have their own inode.
         assert_eq!(
-            std::fs::metadata(&materialized).unwrap().nlink(),
+            names_of(&materialized),
             1,
             "materialized file should own a private inode after the break"
         );
         assert_eq!(
-            std::fs::metadata(&store_blob).unwrap().nlink(),
+            names_of(&store_blob),
             1,
             "store blob should no longer be shared"
         );
@@ -3505,6 +3548,7 @@ mod break_cas_hardlinks_tests {
     // On a reflink/copy filesystem the linker produces private inodes
     // (nlink == 1), so the pass must be a no-op: it must not touch the
     // file's inode identity, contents, or mode.
+    #[cfg(unix)]
     #[test]
     fn nlink_one_files_are_left_untouched() {
         let root = unique_dir("noop");
@@ -3528,6 +3572,7 @@ mod break_cas_hardlinks_tests {
 
     // The +x bit and nested-directory structure must survive the copy:
     // CLIs shipped via npm depend on their executable mode.
+    #[cfg(unix)]
     #[test]
     fn preserves_executable_mode_and_recurses_into_subdirs() {
         let root = unique_dir("mode");
@@ -3559,6 +3604,7 @@ mod break_cas_hardlinks_tests {
     // Symlinks must be left exactly as-is — they are recreated by the
     // linker and never share a store inode; following them could deref a
     // store path we must not edit or walk out of the package.
+    #[cfg(unix)]
     #[test]
     fn leaves_symlinks_in_place() {
         let root = unique_dir("symlink");

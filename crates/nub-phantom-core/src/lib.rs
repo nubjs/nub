@@ -11,8 +11,8 @@
 //! - [`specifier`] — bare-vs-relative-vs-nonpackage classification + package-name
 //!   extraction (`lodash/fp` → `lodash`).
 //! - [`builtins`] — Node builtin recognition (never a phantom).
-//! - [`module_syntax`] — whether a file's syntax makes it an ES module, as Node decides
-//!   it, which `nub-native` asks for every file whose package does not say.
+//! - [`module_syntax`] — whether a file's syntax makes it an ES module, which
+//!   `nub <file>` and `nub compile` have to answer alike.
 //!
 //! The *verdict* layer (what counts as a phantom against a given declared
 //! surface) is deliberately NOT here: the CLI's project-source scan and the

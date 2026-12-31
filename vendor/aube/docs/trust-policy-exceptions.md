@@ -20,9 +20,10 @@ signal to investigate, not just another version-resolution error.
 
 ## What the failure means
 
-An earlier-published version had npm staged-publish approval, trusted-publisher
-identity, or provenance metadata that the selected version no longer has. That
-can indicate a compromised publisher, stolen token, malicious co-maintainer, or
+An earlier-published version had npm staged-publish approval or a trusted
+publisher, and the selected version has neither. Or the earlier one had
+provenance metadata, and the selected version has no evidence at all. That can
+indicate a compromised publisher, stolen token, malicious co-maintainer, or
 a release built outside the repository's expected CI workflow.
 
 There are also less dramatic explanations:

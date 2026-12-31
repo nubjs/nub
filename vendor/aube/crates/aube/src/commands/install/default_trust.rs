@@ -506,10 +506,8 @@ pub(crate) fn complete_commits(
         let approved = pkg
             .source_approval_key()
             .and_then(|key| policy.approved_commit(&key));
-        if let (Some(commit), Some(aube_lockfile::LocalSource::Git(git))) =
-            (approved, &mut pkg.local_source)
-        {
-            git.resolved = commit.to_string();
+        if let Some(commit) = approved {
+            pkg.complete_commit(commit);
         }
     }
 }

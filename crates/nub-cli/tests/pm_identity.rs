@@ -9,12 +9,9 @@
 //! the registry at a dead port proves no network is involved), and the
 //! error rows fail in preflight before any resolution.
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
+mod scratch;
 
-fn nub_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
-}
+use std::path::{Path, PathBuf};
 
 /// A unique temp project dir under the system temp root (never under $HOME,
 /// so manifest/lockfile walk-ups can't escape into stray ancestors). The
@@ -22,29 +19,21 @@ fn nub_binary() -> PathBuf {
 fn project(tag: &str, manifest: &str) -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "nub-pm-identity-{tag}-{}-{}",
-        std::process::id(),
-        N.fetch_add(1, Ordering::Relaxed)
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = scratch::dir().join(format!("{tag}-{}", N.fetch_add(1, Ordering::Relaxed)));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("package.json"), manifest).unwrap();
     std::fs::write(dir.join(".npmrc"), "registry=http://127.0.0.1:1/\n").unwrap();
     dir
 }
 
-/// Spawn `nub <args>` in `dir` with the engine store/cache isolated to fresh
-/// temp roots.
+/// Spawn `nub <args>` in `dir`.
 fn run(dir: &Path, args: &[&str]) -> (String, String, i32) {
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .args(args)
         .current_dir(dir)
         // These fixtures pin a differing `nub@<v>` to exercise nub identity, not
         // the self-shim — opt out so a PM verb doesn't try to provision that nub.
         .env("NUB_SELF_SHIM", "0")
-        .env("XDG_DATA_HOME", dir.join("xdg-data"))
-        .env("XDG_CACHE_HOME", dir.join("xdg-cache"))
         .output()
         .expect("failed to spawn nub");
     (
@@ -314,16 +303,14 @@ fn transient_runs_do_not_error_on_multi_lockfile_projects() {
     #[cfg(unix)]
     {
         let nubx = dir.join("nubx");
-        std::os::unix::fs::symlink(nub_binary(), &nubx).unwrap();
+        std::os::unix::fs::symlink(scratch::nub_binary(), &nubx).unwrap();
         // `-y` clears the registry-consent gate: this test runs non-interactively
         // (no TTY), where `nubx` now fails closed by default. The escape hatch lets
         // it proceed to the fetch, which is the property under test (identity
         // preflight cleared → reaches the dead-port registry).
-        let out = Command::new(&nubx)
+        let out = scratch::command(&nubx)
             .args(["-y", "cowsay", "hi"])
             .current_dir(&dir)
-            .env("XDG_DATA_HOME", dir.join("xdg-data"))
-            .env("XDG_CACHE_HOME", dir.join("xdg-cache"))
             .output()
             .expect("failed to spawn nubx");
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -442,13 +429,11 @@ fn cache_scratch_installs_never_inherit_ambient_identity() {
 
     // The exact recursive invocation the bootstrap spawns — cwd is the tool
     // dir while XDG_CACHE_HOME points at the cache root above it (the layout
-    // the walk must not escape), so the shared `run` helper (which pins the
-    // XDG roots to its cwd) doesn't fit here.
-    let out = Command::new(nub_binary())
+    // the walk must not escape).
+    let out = scratch::nub()
         .args(["install", "--ignore-scripts", "--silent"])
         .current_dir(&tool_dir)
         .env("NUB_SELF_SHIM", "0")
-        .env("XDG_DATA_HOME", dir.join("xdg-data"))
         .env("XDG_CACHE_HOME", dir.join("xdg-cache"))
         .output()
         .expect("failed to spawn nub");
@@ -690,15 +675,12 @@ fn lock_yaml_is_nub_identity_and_conflicts_are_loud() {
 /// whose value would echo any honored file source. All four plants set
 /// `minimumReleaseAge`; with every branded file ignored the setting falls back
 /// to its built-in default, so the readout is NOT any planted value.
-///
-/// HOME + XDG_CONFIG_HOME are pinned to throwaway dirs so the user-scope plant
-/// is hermetic (never the developer's real `~/.config`).
 #[test]
 fn nub_profile_reads_no_branded_user_or_project_config_file() {
     let dir = project("config-file-brand", r#"{"name":"app","version":"1.0.0"}"#);
-    let xdg_config = dir.join("xdg-config");
+    let xdg_config = scratch::home().join(".config");
 
-    // User scope (XDG_CONFIG_HOME): both the aube leak and a would-be nub home.
+    // User scope: both the aube leak and a would-be nub home.
     std::fs::create_dir_all(xdg_config.join("aube")).unwrap();
     std::fs::write(
         xdg_config.join("aube").join("config.toml"),
@@ -726,14 +708,9 @@ fn nub_profile_reads_no_branded_user_or_project_config_file() {
     )
     .unwrap();
 
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .args(["config", "get", "minimumReleaseAge"])
         .current_dir(&dir)
-        .env("HOME", dir.join("home"))
-        .env("USERPROFILE", dir.join("home"))
-        .env("XDG_CONFIG_HOME", &xdg_config)
-        .env("XDG_DATA_HOME", dir.join("xdg-data"))
-        .env("XDG_CACHE_HOME", dir.join("xdg-cache"))
         .output()
         .expect("failed to spawn nub");
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -753,15 +730,9 @@ fn nub_profile_reads_no_branded_user_or_project_config_file() {
     // Write side: a `config set` must never AUTHOR a branded config file under
     // nub — the value lands on the neutral `.npmrc`, and the pre-existing
     // branded plants are left byte-for-byte untouched.
-    std::fs::create_dir_all(dir.join("home")).unwrap();
-    let set = Command::new(nub_binary())
+    let set = scratch::nub()
         .args(["config", "set", "--global", "minimumReleaseAge", "1000"])
         .current_dir(&dir)
-        .env("HOME", dir.join("home"))
-        .env("USERPROFILE", dir.join("home"))
-        .env("XDG_CONFIG_HOME", &xdg_config)
-        .env("XDG_DATA_HOME", dir.join("xdg-data"))
-        .env("XDG_CACHE_HOME", dir.join("xdg-cache"))
         .output()
         .expect("failed to spawn nub");
     assert_eq!(
@@ -771,7 +742,7 @@ fn nub_profile_reads_no_branded_user_or_project_config_file() {
         String::from_utf8_lossy(&set.stderr)
     );
     assert!(
-        dir.join("home").join(".npmrc").exists(),
+        scratch::home().join(".npmrc").exists(),
         "the write must land on the neutral .npmrc"
     );
     assert_eq!(
@@ -801,7 +772,7 @@ fn nub_profile_reads_no_branded_user_or_project_config_file() {
 ///    brand-crossed even once identity was correct.
 ///
 /// The run path is the probe because it is the one that regressed; the
-/// assertion is on the whole isolated home, so any new brand-crossed write
+/// assertion is on the project, the home and the temp folder, so any new brand-crossed write
 /// from any subsystem trips it. `npm_config_node_gyp` is asserted positively
 /// too — absence alone would also pass if the var stopped being exported.
 #[test]
@@ -810,18 +781,10 @@ fn nub_never_writes_an_aube_branded_path() {
         "brand-path",
         r#"{"name":"app","version":"1.0.0","scripts":{"probe":"node -e \"console.log(process.env.npm_config_node_gyp)\""}}"#,
     );
-    let home = dir.join("home");
-    std::fs::create_dir_all(&home).unwrap();
-
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .args(["run", "probe"])
         .current_dir(&dir)
         .env("NUB_SELF_SHIM", "0")
-        .env("HOME", &home)
-        .env("USERPROFILE", &home)
-        .env("XDG_CONFIG_HOME", home.join(".config"))
-        .env("XDG_DATA_HOME", dir.join("xdg-data"))
-        .env("XDG_CACHE_HOME", dir.join("xdg-cache"))
         .output()
         .expect("failed to spawn nub");
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
@@ -837,7 +800,7 @@ fn nub_never_writes_an_aube_branded_path() {
         .find(|l| l.contains("node-gyp"))
         .unwrap_or_else(|| panic!("script did not print npm_config_node_gyp: {stdout}"));
     // Separator-normalized: `cache_namespace` is the literal "nub/pm", so on
-    // Windows `Path::join` yields `…\\xdg-cache\\nub/pm\\tools\\…` — a raw
+    // Windows `Path::join` yields `…\\.cache\\nub/pm\\tools\\…` — a raw
     // `contains("/nub/")` fails there while the leak it guards is unchanged.
     let normalized = node_gyp.replace('\\', "/");
     assert!(
@@ -846,7 +809,9 @@ fn nub_never_writes_an_aube_branded_path() {
     );
 
     let mut offenders = Vec::new();
-    collect_brand_crossed_paths(&dir, &mut offenders);
+    for root in [&dir, &scratch::dir()] {
+        collect_brand_crossed_paths(root, &mut offenders);
+    }
     assert!(
         offenders.is_empty(),
         "nub wrote aube-branded path(s): {offenders:#?}"

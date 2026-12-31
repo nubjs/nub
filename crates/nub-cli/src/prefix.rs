@@ -132,7 +132,7 @@ fn locate(program: &str, bin_dirs: &[PathBuf]) -> Option<PathBuf> {
         return in_bin;
     }
     let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
+    nub_core::path_dirs(&path)
         .flat_map(|dir| names.iter().map(move |name| dir.join(name)))
         .find(|candidate| candidate.is_file())
 }

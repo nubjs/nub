@@ -15,17 +15,14 @@
 //! they run offline. The remove-seeding test does a real install and is
 //! `#[ignore]`d (network) per the install-engine convention.
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
+mod scratch;
 
-fn nub_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
-}
+use std::path::{Path, PathBuf};
 
 fn tmp_workspace(tag: &str) -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
+    let dir = scratch::dir().join(format!(
         "nub-ws-{tag}-{}-{}",
         std::process::id(),
         N.fetch_add(1, Ordering::Relaxed)
@@ -43,14 +40,9 @@ fn write(path: &Path, contents: &str) {
 }
 
 fn run_nub(dir: &Path, args: &[&str]) -> (String, String, i32) {
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .args(args)
         .current_dir(dir)
-        .env("XDG_DATA_HOME", tmp_workspace("xdg-data"))
-        .env("XDG_CACHE_HOME", tmp_workspace("xdg-cache"))
-        // Either one skips the pre-run freshness gate, whatever the shell has.
-        .env_remove("NODE_COMPAT")
-        .env_remove("npm_lifecycle_event")
         .output()
         .expect("failed to spawn nub");
     (
@@ -151,6 +143,115 @@ fn sequential_and_parallel_schedule_a_lone_packages_own_scripts() {
     );
 }
 
+/// `--include-workspace-root` adds the root to a run across the workspace and starts
+/// none itself, as in pnpm and npm.
+#[test]
+fn include_workspace_root_counts_only_in_a_recursive_run() {
+    let root = script_workspace("include-root");
+    write(
+        &root.join("package.json"),
+        r#"{"name":"e2e-root","version":"1.0.0","private":true,"workspaces":["packages/*"],"scripts":{"dev":"echo DEV:root"}}"#,
+    );
+    let api = root.join("packages/api");
+    let ran = |dir: &Path, args: &[&str]| {
+        let (stdout, stderr, code) = run_nub(dir, args);
+        assert_eq!(code, 0, "{args:?}\n{stdout}{stderr}");
+        let lines = stdout.lines();
+        let mut ran: Vec<_> = lines.filter_map(|line| line.split("DEV:").nth(1)).collect();
+        ran.sort_unstable();
+        ran.join(" ")
+    };
+    let alone = ["run", "--include-workspace-root", "dev"];
+    assert_eq!(ran(&root, &alone), "root");
+    assert_eq!(ran(&api, &alone), "api");
+    let across = ["run", "-r", "--include-workspace-root", "dev"];
+    assert_eq!(ran(&api, &across), "api root web");
+
+    #[cfg(unix)]
+    {
+        for (package, name) in [(&root, "root"), (&api, "api")] {
+            let bin = package.join("node_modules/.bin/who");
+            write(&bin, "");
+            let script = format!("#!/bin/sh\necho DEV:{name}\n");
+            nub_core::test_support::write_executable(&bin, &script);
+        }
+        assert_eq!(
+            ran(&api, &["exec", "--include-workspace-root", "who"]),
+            "api"
+        );
+        let across = ["exec", "-r", "--include-workspace-root", "who"];
+        assert_eq!(ran(&api, &across), "api root root root");
+    }
+}
+
+/// Under `--ignore-workspace`, a script and `exec` don't find what only the workspace's root has.
+#[cfg(unix)]
+#[test]
+fn a_project_that_ignores_its_workspace_has_its_own_programs_alone() {
+    let root = script_workspace("ignore-workspace");
+    let api = root.join("packages/api");
+    write(
+        &api.join("package.json"),
+        r#"{"name":"api","version":"1.0.0","scripts":{"own":"own","shared":"shared","who":"echo IS:api","p:1":"echo IS:1","p:2":"echo IS:2"}}"#,
+    );
+    write(
+        &root.join("package.json"),
+        r#"{"name":"e2e-root","version":"1.0.0","private":true,"workspaces":["packages/*"],"scripts":{"who":"echo IS:root"}}"#,
+    );
+    write(&api.join("src/index.js"), "");
+    for (package, name, script) in [
+        (&root, "shared", "echo IS:shared"),
+        (&root, "wraps", "echo IS:wrapped; exec \"$@\""),
+        (&api, "own", "echo IS:own"),
+        (
+            &api,
+            "looks",
+            "command -v shared >/dev/null && echo IS:found || echo IS:alone",
+        ),
+    ] {
+        let bin = package.join("node_modules/.bin").join(name);
+        write(&bin, "");
+        nub_core::test_support::write_executable(&bin, &format!("#!/bin/sh\n{script}\n"));
+    }
+    let ran = |dir: &Path, args: &[&str]| {
+        let (stdout, stderr, code) = run_nub(dir, args);
+        let lines = stdout.lines();
+        let mut ran: Vec<_> = lines.filter_map(|line| line.split("IS:").nth(1)).collect();
+        ran.sort_unstable();
+        assert_eq!(ran.is_empty(), code != 0, "{args:?}\n{stdout}{stderr}");
+        ran.join(" ")
+    };
+    for (args, inside, alone) in [
+        (&["run", "shared"][..], "shared", ""),
+        (&["exec", "shared"], "shared", ""),
+        (&["exec", "looks"], "found", "alone"),
+        (&["run", "own"], "own", "own"),
+        (&["exec", "own"], "own", "own"),
+        (&["run", "-w", "who"], "root", "root"),
+    ] {
+        for dir in [&api, &api.join("src")] {
+            assert_eq!(ran(dir, args), inside, "{args:?}");
+            let args = [args, &["--ignore-workspace"]].concat();
+            let args = [
+                &args[..1],
+                &args[args.len() - 1..],
+                &args[1..args.len() - 1],
+            ]
+            .concat();
+            assert_eq!(ran(dir, &args), alone, "{args:?}");
+        }
+    }
+    let every = ["run", "--ignore-workspace", "--parallel", "/^p:/"];
+    assert_eq!(ran(&api, &every), "1 2");
+    let every = ["exec", "--ignore-workspace", "-r", "shared"];
+    assert_eq!(ran(&api, &every), "");
+
+    // The workspace's `nub.jsonc` still counts, so the program that it names has to be found.
+    write(&root.join("nub.jsonc"), r#"{"prefix":["wraps"]}"#);
+    let own = ["run", "--ignore-workspace", "own"];
+    assert_eq!(ran(&api, &own), "own wrapped");
+}
+
 #[test]
 fn recursive_run_discovers_object_form_workspace_packages() {
     let root = tmp_workspace("object-form");
@@ -178,19 +279,48 @@ fn recursive_run_discovers_object_form_workspace_packages() {
 }
 
 #[test]
-fn recursive_run_with_no_matching_script_anywhere_notifies_and_exits_zero() {
+fn a_script_that_no_selected_project_has_is_an_error() {
     let root = script_workspace("none-have-it");
-    let (stdout, stderr, code) = run_nub(&root, &["run", "-r", "absent-everywhere"]);
-    // pnpm 10.x prints "None of the selected packages has a ..." on stdout and
-    // exits 0 — it's informational, not a failure.
-    assert_eq!(
-        code, 0,
-        "all-missing recursive run matches pnpm's exit 0\nstderr: {stderr}"
-    );
-    assert!(
-        stdout.contains("None of the selected packages has a \"absent-everywhere\" script"),
-        "the pnpm-style notice must print on stdout, got stdout: {stdout}"
-    );
+    let manifest = std::fs::read_to_string(root.join("package.json")).unwrap();
+    let with_root: &[&str] = &["-r", "--include-workspace-root"];
+    // Before 10.28.1, pnpm only failed where every project was asked.
+    for (manager, fails) in [
+        ("", true),
+        ("npm@11.6.2", true),
+        ("bun@1.4.2", true),
+        ("pnpm@10.28.0", false),
+        ("pnpm@10.28.1", true),
+        ("pnpm@12.30.1", true),
+    ] {
+        let mut json: serde_json::Value = serde_json::from_str(&manifest).unwrap();
+        if !manager.is_empty() {
+            json["packageManager"] = manager.into();
+        }
+        write(&root.join("package.json"), &json.to_string());
+        if manager.starts_with("pnpm") {
+            write(
+                &root.join("pnpm-workspace.yaml"),
+                "packages: ['packages/*']\n",
+            );
+        }
+        for (options, script, fails, which) in [
+            (&["-r"][..], "absent", fails, "selected packages"),
+            (&["--filter", "api"], "absent", fails, "selected packages"),
+            (with_root, "absent", true, "packages"),
+            (&["-r", "--if-present"], "absent", false, ""),
+            (&["-r"], "test", false, ""),
+        ] {
+            let (stdout, stderr, code) = run_nub(&root, &[&["run"], options, &[script]].concat());
+            let why = format!("{manager} {options:?} {script}: {stdout}{stderr}");
+            assert_eq!(code, i32::from(fails), "{why}");
+            let text = if fails { &stderr } else { &stdout };
+            let said = match which {
+                "" => "None of the".to_string(),
+                _ => format!("None of the {which} has a \"{script}\" script"),
+            };
+            assert_eq!(text.contains(&said), !which.is_empty(), "{why}");
+        }
+    }
 }
 
 #[test]
@@ -268,6 +398,27 @@ fn built_in(dir: &Path, args: &[&str]) -> Vec<String> {
     names
 }
 
+fn git(dir: &Path, args: &[&str]) {
+    let identity = ["user.name=t", "user.email=t@t", "commit.gpgsign=false"];
+    let out = scratch::command("git")
+        .args(identity.iter().flat_map(|it| ["-c", it]))
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("git");
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn commit_all(dir: &Path) {
+    git(dir, &["init", "-q"]);
+    git(dir, &["add", "-A"]);
+    git(dir, &["commit", "-qm", "init"]);
+}
+
 /// pnpm's `[<since>]` compares against the working tree, so unstaged and
 /// staged edits count, and a `{dir}` part narrows the diff by glob.
 #[test]
@@ -277,35 +428,13 @@ fn a_changed_since_selector_sees_uncommitted_edits_and_globs_its_directory() {
         &root.join("package.json"),
         r#"{"name":"e2e-root","private":true,"workspaces":["packages/*"],"scripts":{"build":"echo BUILD:e2e-root"}}"#,
     );
-    let git = |args: &[&str]| {
-        let out = Command::new("git")
-            .args([
-                "-c",
-                "user.name=t",
-                "-c",
-                "user.email=t@t",
-                "-c",
-                "commit.gpgsign=false",
-            ])
-            .args(args)
-            .current_dir(&root)
-            .output()
-            .expect("git");
-        assert!(
-            out.status.success(),
-            "git {args:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    };
-    git(&["init", "-q"]);
-    git(&["add", "-A"]);
-    git(&["commit", "-qm", "init"]);
+    commit_all(&root);
     write(&root.join("packages/api/src.txt"), "unstaged");
-    git(&["add", "-N", "packages/api/src.txt"]);
+    git(&root, &["add", "-N", "packages/api/src.txt"]);
     write(&root.join("packages/utils/src.txt"), "staged");
-    git(&["add", "packages/utils/src.txt"]);
+    git(&root, &["add", "packages/utils/src.txt"]);
     write(&root.join("notes.txt"), "root");
-    git(&["add", "notes.txt"]);
+    git(&root, &["add", "notes.txt"]);
 
     assert_eq!(
         built_in(&root, &["run", "--filter", "[HEAD]", "build"]),
@@ -315,6 +444,47 @@ fn a_changed_since_selector_sees_uncommitted_edits_and_globs_its_directory() {
         built_in(&root, &["run", "--filter", "{./packages/*}[HEAD]", "build"]),
         ["api", "utils"]
     );
+}
+
+/// An install settles once which projects a filter selects. Here the root's `preinstall`
+/// takes back the edit that `[HEAD]` found; a lockfile written as it was committed does so
+/// too.
+#[test]
+fn an_install_links_the_projects_that_were_changed_when_it_started() {
+    let root = script_workspace("changed-until");
+    write(
+        &root.join("package.json"),
+        r#"{"name":"e2e-root","private":true,"workspaces":["packages/*"],"scripts":{"preinstall":"node restore.js"}}"#,
+    );
+    write(
+        &root.join("restore.js"),
+        "require('fs').writeFileSync('packages/api/src.txt', 'committed')",
+    );
+    write(
+        &root.join("dep/package.json"),
+        r#"{"name":"dep","version":"1.0.0"}"#,
+    );
+    for project in ["api", "web"] {
+        write(
+            &root.join(format!("packages/{project}/package.json")),
+            &format!(
+                r#"{{"name":"{project}","version":"1.0.0","dependencies":{{"dep":"file:../../dep"}}}}"#
+            ),
+        );
+    }
+    write(&root.join("packages/api/src.txt"), "committed");
+    commit_all(&root);
+    write(&root.join("packages/api/src.txt"), "edited");
+
+    let (stdout, stderr, code) = run_nub(&root, &["install", "--filter", "[HEAD]"]);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let read = std::fs::read_to_string(root.join("packages/api/src.txt")).unwrap();
+    assert_eq!(read, "committed", "the hook ran");
+    let linked = |project: &str| {
+        root.join(format!("packages/{project}/node_modules/dep"))
+            .exists()
+    };
+    assert!(linked("api") && !linked("web"));
 }
 
 /// A directory selector resolves against the project the command runs in,
@@ -681,7 +851,8 @@ fn a_workspace_with_no_members_yet_selects_among_its_root() {
     );
     assert_tree_unchanged(&root, &before, "the failure runs no hook");
 
-    let (_, stderr, code) = run_nub(&root, &["install", "--filter", "ws-root"]);
+    // `--force`, because an install with nothing to do runs no hook.
+    let (_, stderr, code) = run_nub(&root, &["install", "--force", "--filter", "ws-root"]);
     assert_eq!(code, 0, "{stderr}");
     assert_eq!(
         std::fs::read_to_string(&hook_log).unwrap(),
@@ -795,4 +966,48 @@ fn run_script_finds_bin_created_mid_run() {
         stdout.contains("IT-WORKS"),
         "the mid-run-created tool must run and print its output\n{combined}"
     );
+}
+
+/// Node switches the pipe it inherits to non-blocking, for every process that shares it. A
+/// write that finds no room then fails instead of waiting.
+#[cfg(unix)]
+#[test]
+fn output_waits_for_a_reader_that_falls_behind() {
+    use std::io::{Read, Write};
+    use std::os::{fd::OwnedFd, unix::net::UnixStream};
+
+    let root = script_workspace("slow-reader");
+    for (args, to_stderr) in [
+        (&["run"][..], false),
+        (&["run", "missing"], true),
+        (&["-r", "--workspace-concurrency=1", "run", "build"], false),
+    ] {
+        let (stdout, stderr, code) = run_nub(&root, args);
+        let expected = if to_stderr { stderr } else { stdout };
+        assert!(!expected.is_empty(), "{args:?} prints nothing there");
+
+        let (mut full, mut reader) = UnixStream::pair().unwrap();
+        full.set_nonblocking(true).unwrap();
+        let mut before = 0;
+        while let Ok(written) = full.write(&[b'.'; 1024]) {
+            before += written;
+        }
+        let mut nub = scratch::nub();
+        nub.args(args).current_dir(&root);
+        let output = OwnedFd::from(full);
+        if to_stderr {
+            nub.stdout(std::process::Stdio::null()).stderr(output);
+        } else {
+            nub.stdout(output).stderr(std::process::Stdio::null());
+        }
+        let mut child = nub.spawn().unwrap();
+        // Holds the writing end too.
+        drop(nub);
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let mut read = Vec::new();
+        reader.read_to_end(&mut read).unwrap();
+        let printed = String::from_utf8_lossy(&read[before..]);
+        assert_eq!(printed, expected, "{args:?}");
+        assert_eq!(child.wait().unwrap().code(), Some(code), "{args:?}");
+    }
 }

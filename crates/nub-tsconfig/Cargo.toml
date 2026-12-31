@@ -42,6 +42,8 @@ jsonc-parser = { version = "0.32.4", features = ["serde"] }
 # The raw-text nesting bound + the pinned JSONC dialect, shared with the addon's
 # data-format parsers.
 nub-json-guard = { path = "../nub-json-guard" }
+# Printing that waits for a slow reader.
+nub-output = { path = "../nub-output" }
 
 [dev-dependencies]
 # Each test needs its OWN directory: the resolved-tsconfig cache is process-lifetime

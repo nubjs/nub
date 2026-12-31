@@ -60,6 +60,7 @@ export const ALL_PAGE_GROUPS: NavGroup[] = [
         chip: 'nub pm',
         items: [{ title: 'Corepack-style shims', href: '/docs/pm/pm-shim' }],
       },
+      { title: 'CLI reference', href: '/docs/cli', chip: 'nub --help' },
       { title: 'Config reference', href: '/docs/config', chip: 'nub.jsonc' },
       {
         title: 'Deployment',
@@ -105,6 +106,7 @@ export const EYEBROW_BY_URL: Record<string, string> = {
   '/docs/pm': 'nub pm',
   '/docs/watch': 'nub watch',
   '/docs/standalone': 'nubr',
+  '/docs/cli': 'nub --help',
   '/docs/config': 'nub.jsonc',
 };
 

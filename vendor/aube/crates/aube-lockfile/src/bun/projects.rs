@@ -4,7 +4,8 @@
 //! and what it declares is placed from there. A version other than the root's nests
 //! under it, as `app/semver`.
 
-use crate::npm::dep_value_as_version;
+use super::place::{Root, Section};
+use crate::npm::{canonical_key_from_dep_path, dep_value_as_version};
 use crate::{DepType, DirectDep, LocalSource, LockedPackage, LockfileGraph};
 use aube_manifest::PackageJson;
 use aube_util::path::normalize_dep_path;
@@ -33,6 +34,7 @@ pub(super) struct Project<'a> {
     node: LockedPackage,
     /// Its keys in the tree: one for each name something links it by.
     keys: BTreeSet<String>,
+    sections: BTreeMap<String, Section>,
 }
 
 /// The `package.json` of each project but the root, by path. The caller only hands the
@@ -58,7 +60,7 @@ impl<'a> Projects<'a> {
         graph: &'a LockfileGraph,
         root_manifest: &PackageJson,
         member_manifests: &'a BTreeMap<String, PackageJson>,
-    ) -> (Self, Vec<DirectDep>) {
+    ) -> (Self, Vec<Root>) {
         let mut links: BTreeMap<String, Vec<&'a LockedPackage>> = BTreeMap::new();
         for pkg in graph.packages.values() {
             if let Some(link @ LocalSource::Link(_)) = &pkg.local_source {
@@ -92,6 +94,7 @@ impl<'a> Projects<'a> {
                     path,
                     scope: String::new(),
                     manifest,
+                    sections: sections(graph, path, manifest),
                     keys: std::iter::once(known_as)
                         .chain(names)
                         .map(|name| format!("{name}@{version}"))
@@ -146,16 +149,12 @@ impl<'a> Projects<'a> {
                 scope(member.name, member.path, holds)
             })
             .collect();
-        let mut declared: Vec<&DirectDep> = declared.iter().collect();
-        declared.sort_by_key(|dep| {
-            let group = match dep.dep_type {
-                _ if is_only_a_peer(root_manifest, &dep.name) => 3,
-                DepType::Dev => 0,
-                DepType::Optional => 1,
-                DepType::Production => 2,
-            };
-            (group, &dep.name)
-        });
+        // After a switch from npm its link of the root is still there. bun makes none.
+        let declared = declared
+            .iter()
+            .filter(|dep| !graph.is_link_npm_adds_to_root(dep));
+        let mut declared: Vec<&DirectDep> = declared.collect();
+        declared.sort_by_key(|dep| (section(root_manifest, dep), &dep.name));
         let declared: Vec<(String, String)> = declared
             .into_iter()
             .filter_map(|dep| edge(graph, &members, root, dep))
@@ -171,11 +170,9 @@ impl<'a> Projects<'a> {
             .map(|member| (member.scope.clone(), member.node.dep_path.clone()))
             .chain(declared)
             .filter(|(name, _)| names.insert(name.clone()))
-            .map(|(name, dep_path)| DirectDep {
+            .map(|(name, dep_path)| Root {
                 name,
-                dep_path,
-                dep_type: DepType::Production,
-                specifier: None,
+                key: canonical_key_from_dep_path(&dep_path),
             })
             .collect();
         (Self(members), roots)
@@ -192,6 +189,17 @@ impl<'a> Projects<'a> {
         self.0.iter().find(|member| member.keys.contains(key))
     }
 
+    /// The section in which the project `key` lists `name`.
+    pub(super) fn section(&self, key: &str, name: &str) -> Option<Section> {
+        self.by_key(key)?.sections.get(name).copied()
+    }
+
+    /// The scopes that aren't the name of their project.
+    pub(super) fn path_scopes(&self) -> Vec<&str> {
+        let scopes = self.0.iter().map(|member| member.scope.as_str());
+        scopes.filter(|scope| scope.starts_with("./")).collect()
+    }
+
     /// The manifests an entry at `segs` may have its spelling from, first the project
     /// it is nested under.
     pub(super) fn declaring(&self, segs: &[String]) -> Vec<(&'a str, &'a PackageJson)> {
@@ -202,6 +210,25 @@ impl<'a> Projects<'a> {
         manifests
             .map(|member| (member.path, member.manifest))
             .collect()
+    }
+}
+
+fn sections(
+    graph: &LockfileGraph,
+    path: &str,
+    manifest: &PackageJson,
+) -> BTreeMap<String, Section> {
+    let deps = graph.importers.get(path).into_iter().flatten();
+    deps.map(|dep| (dep.name.clone(), section(manifest, dep)))
+        .collect()
+}
+
+fn section(manifest: &PackageJson, dep: &DirectDep) -> Section {
+    match dep.dep_type {
+        _ if is_only_a_peer(manifest, &dep.name) => Section::Peer,
+        DepType::Dev => Section::Dev,
+        DepType::Optional => Section::Optional,
+        DepType::Production => Section::Production,
     }
 }
 

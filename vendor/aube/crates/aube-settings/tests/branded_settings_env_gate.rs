@@ -51,7 +51,6 @@ static MYTOOL_NO_BRANDED_ENV: Embedder = Embedder {
     gvs_incompatible_warning: true,
     gvs_over_default_hoist: false,
     no_churn_lockfile_write: false,
-    primer_ttl: None,
     cpu_budget: None,
     run_child: None,
     tty_progress: false,

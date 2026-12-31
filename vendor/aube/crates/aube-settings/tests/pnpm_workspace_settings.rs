@@ -81,7 +81,6 @@ const NOT_READ: &[(&str, &[&str])] = &[
     (
         "no such feature",
         &[
-            "addMissingPeerTypes",
             "autoInstallPeersFromHighestMatch",
             "bootConfig",
             "cargo",
@@ -103,7 +102,6 @@ const NOT_READ: &[(&str, &[&str])] = &[
             "initVersion",
             "legacyDirFiltering",
             "maxTarballUnpackedSize",
-            "mergeGitBranchLockfiles",
             "minimumReleaseAgeExcludePrune",
             "packageConfigs",
             "packageLock",

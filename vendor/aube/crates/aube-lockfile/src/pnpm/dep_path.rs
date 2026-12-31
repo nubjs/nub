@@ -1,11 +1,12 @@
 use crate::LockedPackage;
+use aube_util::named_registry::{aliased_version, plain_version};
 use std::collections::BTreeMap;
 
 pub(super) fn version_to_dep_path(name: &str, version: &str) -> String {
     format!("{name}@{version}")
 }
 
-pub(super) fn dep_path_tail<'a>(dep_path: &'a str, name: &str) -> &'a str {
+pub(crate) fn dep_path_tail<'a>(dep_path: &'a str, name: &str) -> &'a str {
     dep_path
         .strip_prefix(&format!("{name}@"))
         .unwrap_or(dep_path)
@@ -279,6 +280,16 @@ pub(super) fn parse_dep_path(dep_path: &str) -> Option<(String, String)> {
     Some((name, version))
 }
 
+/// What follows an alias in its key while a file is read, for the `version` of `package`.
+/// Folders, repositories, and archives are found by their address alone.
+pub(super) fn alias_tail(package: &str, version: &str) -> String {
+    let plain = plain_version(version).split('(').next();
+    match plain.is_some_and(|it| node_semver::Version::parse(it).is_ok()) {
+        true => aliased_version(package, version),
+        false => version.to_string(),
+    }
+}
+
 /// Detect npm-aliased entries inside a snapshot's `dependencies` /
 /// `optionalDependencies` map and rewrite them to aube's internal shape.
 ///
@@ -287,9 +298,9 @@ pub(super) fn parse_dep_path(dep_path: &str) -> Option<(String, String)> {
 /// for its `"string-width-cjs": "npm:string-width@^4.2.0"` dep). Aube's
 /// linker keys sibling symlinks against `<dep_name>@<dep_value>`, so a raw
 /// pnpm value yields a broken `string-width-cjs@string-width@4.2.3` virtual
-/// store path. This helper rewrites the value to the bare resolved version
+/// store path. This helper rewrites the value to [`alias_tail`]
 /// (preserving any peer-context suffix) and pushes onto `alias_remaps` so
-/// the synthesis loop creates a `<alias>@<resolved>` `LockedPackage` with
+/// the synthesis loop creates a `LockedPackage` of that key with
 /// `alias_of=Some(real)`. After that the linker resolves the alias symlink
 /// to the synthetic dir and the resolver's lockfile-reuse path enqueues
 /// transitives with `range = <resolved>` (not the malformed
@@ -314,10 +325,10 @@ pub(super) fn rewrite_snapshot_alias_deps(
             continue;
         }
         let peer_suffix = dep_value.find('(').map(|i| &dep_value[i..]).unwrap_or("");
-        let alias_dep_path = format!("{dep_name}@{resolved}{peer_suffix}");
-        let real_dep_path = dep_value.clone();
+        let version = alias_tail(&real_name, &format!("{resolved}{peer_suffix}"));
+        let alias_dep_path = format!("{dep_name}@{version}");
+        let real_dep_path = std::mem::replace(dep_value, version);
         alias_remaps.push((alias_dep_path, real_dep_path, dep_name.clone(), real_name));
-        *dep_value = format!("{resolved}{peer_suffix}");
     }
 }
 

@@ -57,6 +57,10 @@ pub const INLINE_LOCATOR_MAGIC: &[u8; 16] = b"\x00nub-inline-app\x00";
 /// Magic + `u64` back-distance + `u64` app-region length.
 pub const INLINE_LOCATOR_LEN: usize = 16 + 8 + 8;
 
+/// Every function in the `libatomic.so.1` that the launcher brings
+/// (`crates/nub-launcher/src/libatomic.c`).
+pub const LIBATOMIC_FUNCTIONS: &[&str] = &["__atomic_compare_exchange"];
+
 const MAGIC: &[u8; 4] = b"NUBC";
 const FORMAT_VERSION_V1: u8 = 1;
 const FORMAT_VERSION_V2: u8 = 2;
@@ -161,9 +165,9 @@ pub struct Manifest {
     /// cached official Node. Empty for `smol`.
     #[serde(default)]
     pub node_sha256: String,
-    /// BLAKE3 (hex) of the DECOMPRESSED embedded Node, retained as format headroom
-    /// for a future verification or migration policy. The current launcher's warm
-    /// path checks [`Self::node_size`] instead and does not read this field.
+    /// BLAKE3 (hex) of the DECOMPRESSED embedded Node. The first start after the
+    /// computer was restarted compares it, if the unpacked file was not known to be on
+    /// the disk by then. Every other start checks [`Self::node_size`] instead.
     /// Empty for `smol`.
     #[serde(default)]
     pub node_blake3: String,
@@ -188,6 +192,13 @@ pub struct Manifest {
     /// the launcher falls back to the digest then, so old artifacts keep working.
     #[serde(default)]
     pub node_size: u64,
+    /// The length in the payload of each zstd frame that holds a part of the embedded
+    /// Node, in the order of the parts. The launcher unpacks the frames side by side,
+    /// and to find them itself it would first have to read through the whole blob.
+    ///
+    /// Empty for `smol`, and in a payload from before this field: its blob is one frame.
+    #[serde(default)]
+    pub node_frames: Vec<u64>,
     /// The locales `--icu` kept in the embedded Node, comma-joined. Empty means the
     /// Node is the official one, untrimmed — which is the default, and what every
     /// manifest written before this field existed describes.
@@ -200,6 +211,15 @@ pub struct Manifest {
     /// and the publisher would be unable to reproduce their own user's bug.
     #[serde(default)]
     pub node_icu: String,
+    /// Whether the embedded Node links `libatomic.so.1` and also looks for it in its own
+    /// folder. The launcher puts [its own](LIBATOMIC_FUNCTIONS) there for a machine that has
+    /// none. Never set where that one lacks a function this Node takes.
+    #[serde(default)]
+    pub node_brings_libatomic: bool,
+    /// Whether only that Node has the program unpacked. With one that doesn't link the library
+    /// the same program is a single executable.
+    #[serde(default)]
+    pub unpacks_for_node: bool,
     /// Whether each app file's bytes are individually zstd-compressed.
     ///
     /// Per FILE, not per region: this module is a pure container (see the header —
@@ -216,6 +236,16 @@ pub struct Manifest {
     /// Content hash (hex) of the app payload region — the app-extraction cache key.
     #[serde(default)]
     pub app_sha256: String,
+    /// Directories of the extracted app that no app file creates, `/`-separated and
+    /// relative to its root. A bundled module that reads its own location is told
+    /// the directory it had in the source tree, and when that held only code nothing
+    /// else in the payload would make it — while `__dirname + "/../data"` needs it
+    /// to exist, since the kernel resolves the `..` through it.
+    ///
+    /// Omitted when empty, which is most payloads and every manifest written before
+    /// the field existed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub app_dirs: Vec<String>,
     /// Whether the bundle was minified (informational; affects nothing at runtime).
     #[serde(default)]
     pub minify: bool,
@@ -1020,9 +1050,13 @@ mod tests {
             node_sha256: "abc123".into(),
             node_blake3: String::new(),
             node_size: 0,
+            node_frames: Vec::new(),
             node_icu: String::new(),
+            node_brings_libatomic: false,
+            unpacks_for_node: false,
             app_compressed: false,
             app_sha256: "def456".into(),
+            app_dirs: Vec::new(),
             minify: false,
             install_message: None,
             node_flags: Vec::new(),
@@ -1053,9 +1087,13 @@ mod tests {
             node_sha256: "abc123".into(),
             node_blake3: String::new(),
             node_size: 0,
+            node_frames: Vec::new(),
             node_icu: String::new(),
+            node_brings_libatomic: false,
+            unpacks_for_node: false,
             app_compressed: false,
             app_sha256: "def456".into(),
+            app_dirs: Vec::new(),
             minify: true,
             install_message: Some("Setting up app".into()),
             // Non-empty on purpose: an empty vec round-trips through almost any
@@ -1112,9 +1150,13 @@ mod tests {
             node_sha256: String::new(),
             node_blake3: String::new(),
             node_size: 0,
+            node_frames: Vec::new(),
             node_icu: String::new(),
+            node_brings_libatomic: false,
+            unpacks_for_node: false,
             app_compressed: false,
             app_sha256: "aa".into(),
+            app_dirs: Vec::new(),
             minify: false,
             install_message: None,
             // Empty here, so the pair covers both ends of the field.
@@ -1170,11 +1212,11 @@ mod tests {
         manifest
             .as_object_mut()
             .unwrap()
-            .remove("smol_exact_target");
+            .shift_remove("smol_exact_target");
         manifest
             .as_object_mut()
             .unwrap()
-            .remove("smol_version_range");
+            .shift_remove("smol_version_range");
         let manifest = serde_json::to_vec(&manifest).unwrap();
         let mut app = Vec::new();
         app.extend_from_slice(&1u32.to_le_bytes());

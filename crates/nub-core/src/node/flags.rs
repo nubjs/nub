@@ -821,10 +821,11 @@ mod tests {
     /// flags — so the Stage-4 intersection drops NOTHING on a current, supported Node
     /// (it only ever bites a FUTURE Node that removed a flag). If this fails, nub is
     /// injecting a flag the running Node rejects (a real startup-crash bug), not a
-    /// test artifact. Skips when no `node` is discoverable.
+    /// test artifact. Skips when no `node` is discoverable. Asked for outside this
+    /// checkout, whose `package.json` pins another Node than an older host has.
     #[test]
     fn host_node_accepts_every_injected_flag() {
-        let Ok(node) = crate::node::discovery::discover_node(std::path::Path::new(".")) else {
+        let Ok(node) = crate::node::discovery::discover_node(&std::env::temp_dir()) else {
             eprintln!("skipping: no node discoverable");
             return;
         };
@@ -860,7 +861,7 @@ mod tests {
     #[test]
     fn host_node_that_knows_import_text_gets_it_injected() {
         let it = "--experimental-import-text";
-        let Ok(node) = crate::node::discovery::discover_node(std::path::Path::new(".")) else {
+        let Ok(node) = crate::node::discovery::discover_node(&std::env::temp_dir()) else {
             eprintln!("skipping: no node discoverable");
             return;
         };

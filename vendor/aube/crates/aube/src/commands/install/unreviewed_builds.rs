@@ -8,9 +8,17 @@ use crate::state;
 /// content-sniff data build `UnreviewedBuild`s directly from
 /// `unreviewed_dep_builds`.
 pub(super) fn from_state(cwd: &std::path::Path) -> Vec<UnreviewedBuild> {
-    state::read_state_unreviewed_builds(cwd)
-        .into_iter()
+    let keys = state::read_state_unreviewed_builds(cwd);
+    let policy = match keys.is_empty() {
+        true => None,
+        false => crate::commands::ignored_builds::build_policy(cwd).ok(),
+    };
+    keys.into_iter()
         .map(|spec_key| UnreviewedBuild {
+            look_alike: policy.as_ref().and_then(|policy| {
+                let (name, _) = aube_scripts::split_name_and_versions(&spec_key);
+                policy.look_alike_allow(name).map(str::to_string)
+            }),
             spec_key,
             suspicions: Vec::new(),
         })
@@ -65,11 +73,22 @@ pub(super) fn report(
     }
     emit_suspicions(unreviewed);
     let spec_keys: Vec<&str> = unreviewed.iter().map(|b| b.spec_key.as_str()).collect();
+    // An approval takes the name as written, so one with a `*` approves nothing.
+    let look_alikes: String = unreviewed
+        .iter()
+        .filter_map(|build| {
+            let entry = build.look_alike.as_deref()?;
+            let (name, _) = aube_scripts::split_name_and_versions(&build.spec_key);
+            Some(format!(
+                "`{entry}` approves no build, since an approval names a package as written. Approve `{name}` by its name. "
+            ))
+        })
+        .collect();
     if strict && !crate::commands::global::is_global_install_dir(cwd) {
         return Err(miette::miette!(
             code = aube_codes::errors::ERR_AUBE_IGNORED_BUILDS,
             help = format!(
-                "Run `{}` to pick which dependencies may run their build scripts, or set `strictDepBuilds=false` to install without them.",
+                "{look_alikes}Run `{}` to pick which dependencies may run their build scripts, or set `strictDepBuilds=false` to install without them.",
                 aube_util::cmd("approve-builds")
             ),
             "Ignored build scripts: {}",
@@ -94,7 +113,7 @@ pub(super) fn report(
         code = aube_codes::warnings::WARN_AUBE_IGNORED_BUILD_SCRIPTS,
         count = unreviewed.len(),
         packages = ?spec_keys,
-        "ignored build scripts for {} package(s): {}. Run `{}` to review and enable them.",
+        "ignored build scripts for {} package(s): {}. {look_alikes}Run `{}` to review and enable them.",
         unreviewed.len(),
         list,
         aube_util::cmd("approve-builds")

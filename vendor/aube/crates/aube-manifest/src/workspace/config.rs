@@ -9,7 +9,6 @@
 use super::document::Document;
 use crate::UpdateConfig;
 use aube_settings::Heir;
-use aube_util::PnpmSettings;
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -46,14 +45,16 @@ type AnsweringYaml = (PathBuf, bool);
 
 /// The workspace yamls that answer for `project_dir`, the nearest first: its own, and
 /// for one alone inside a workspace that doesn't list it the workspace's, which gives
-/// it the safeguards ([`Heir::Enclosed`]).
+/// it the safeguards ([`Heir::Enclosed`]). Where the workspace is ignored, its own gives
+/// no more than that either.
 fn answering_yamls(project_dir: &Path) -> Vec<AnsweringYaml> {
     if workspace_yaml_names().is_empty() {
         return Vec::new();
     }
     let around = super::enclosing_workspaces(project_dir);
     let around = around.iter().filter_map(|dir| workspace_yaml_existing(dir));
-    let own = workspace_yaml_existing(project_dir).map(|path| (path, false));
+    let is_ignored = super::WorkspaceRule::current().is_ignored();
+    let own = workspace_yaml_existing(project_dir).map(|path| (path, is_ignored));
     own.into_iter()
         .chain(around.map(|path| (path, true)))
         .collect()
@@ -283,8 +284,8 @@ pub struct WorkspaceConfig {
     #[serde(default)]
     pub hoist_pattern: Option<Vec<String>>,
 
-    /// Whether workspace packages get symlinked into each importer's
-    /// `node_modules/`. Default true.
+    /// Whether the hoist patterns apply to workspace packages too.
+    /// Default true.
     #[serde(default)]
     pub hoist_workspace_packages: Option<bool>,
 
@@ -403,6 +404,11 @@ pub struct WorkspaceConfig {
         alias = "allowNonAppliedPatches"
     )]
     pub allow_unused_patches: Option<bool>,
+
+    /// Whether a package is installed all the same where its patch doesn't fit. pnpm 10 has it
+    /// in both files too.
+    #[serde(default, rename = "ignorePatchFailures")]
+    pub ignore_patch_failures: Option<bool>,
 
     /// os/cpu/libc widening set. pnpm v10 moved this alongside
     /// `overrides` — users generating a cross-platform lockfile on
@@ -904,9 +910,10 @@ impl WorkspaceConfig {
 
 /// The settings the engine takes from either file of a pnpm project. The lists
 /// of builds that may run are left out: those count wherever they are.
-const IN_EITHER_FILE: [&str; 9] = [
+const IN_EITHER_FILE: [&str; 10] = [
     "allowUnusedPatches",
     "allowedDeprecatedVersions",
+    "ignorePatchFailures",
     "ignoredOptionalDependencies",
     "overrides",
     "packageExtensions",
@@ -916,25 +923,42 @@ const IN_EITHER_FILE: [&str; 9] = [
     "updateConfig",
 ];
 
-/// Parse the workspace yaml, without what `package.json` gives in its place.
-/// No lookup joins the two files after this, so none can get the order wrong.
+/// Whether the setting `key` counts in the workspace yaml: in a pnpm project, whether the
+/// project's pnpm takes it from there. What limits which packages may be installed and run
+/// counts under every pnpm, as the refusals in `package.json` do (see
+/// `PackageJson::build_policy_objects`), and so does a setting that no pnpm has.
+pub fn yaml_setting_counts(key: &str) -> bool {
+    let ctx = aube_util::engine_context();
+    !ctx.read_branded_pnpm_config
+        || ctx.pnpm_reaches(aube_util::pnpm_yaml_since(key))
+        || Heir::Enclosed.takes_workspace_yaml_key(key)
+        || aube_settings::is_not_in_pnpm_yaml_key(key)
+}
+
+/// Parse the workspace yaml, without the settings that don't count there and those that
+/// `package.json` gives in their place. No lookup joins the two files after this, so none
+/// can get the order wrong.
 fn parse<T: serde::de::DeserializeOwned>(
     project_dir: &Path,
     path: &Path,
     content: String,
 ) -> Result<T, crate::Error> {
-    let mut given = IN_EITHER_FILE.to_vec();
-    given.retain(|name| content.contains(name));
-    if given.is_empty() || !manifest_settings_are_read() {
+    let undeclared = aube_util::engine_context().declared_pnpm.is_none();
+    let all_count = undeclared && !IN_EITHER_FILE.iter().any(|name| content.contains(name));
+    if all_count || !manifest_settings_are_read() {
         return crate::parse_yaml(path, content);
     }
-    let manifest = crate::PackageJson::from_path(&project_dir.join("package.json"));
-    given.retain(|name| manifest.as_ref().is_ok_and(|m| m.gives_pnpm_setting(name)));
+    let manifest = crate::PackageJson::from_path(&project_dir.join("package.json")).ok();
+    let given = |key: &str| {
+        let either = IN_EITHER_FILE.contains(&key);
+        either && (manifest.as_ref()).is_some_and(|manifest| manifest.gives_pnpm_setting(key))
+    };
     let mut value: yaml_serde::Value = crate::parse_yaml(path, content.clone())?;
     if let Some(settings) = value.as_mapping_mut() {
-        for name in given {
-            settings.shift_remove(name);
-        }
+        settings.retain(|key, _| {
+            let counts = |key| yaml_setting_counts(key) && !given(key);
+            key.as_str().is_none_or(counts)
+        });
     }
     yaml_serde::from_value(value).map_err(|e| crate::Error::parse_yaml_err(path, content, &e))
 }
@@ -1242,7 +1266,7 @@ pub enum ConfigWriteTarget {
 /// Whether this is a pnpm project whose pnpm reads settings from `package.json`.
 fn manifest_settings_are_read() -> bool {
     let ctx = aube_util::engine_context();
-    ctx.read_branded_pnpm_config && ctx.pnpm_settings != PnpmSettings::Workspace
+    ctx.read_branded_pnpm_config && ctx.pnpm_reads_manifest
 }
 
 /// Pick which file a workspace-level config write should mutate. Pure
@@ -1261,16 +1285,16 @@ pub fn config_write_target(project_dir: &Path) -> ConfigWriteTarget {
     let ctx = aube_util::engine_context();
     match workspace_yaml_existing(project_dir) {
         Some(path) => ConfigWriteTarget::WorkspaceYaml(path),
-        None if ctx.read_branded_pnpm_config && ctx.pnpm_settings == PnpmSettings::Workspace => {
+        None if ctx.read_branded_pnpm_config && !ctx.pnpm_reads_manifest => {
             ConfigWriteTarget::WorkspaceYaml(workspace_yaml_target(project_dir))
         }
         None => ConfigWriteTarget::PackageJson,
     }
 }
 
-/// [`config_write_target`] for the map `name` in a pnpm project: the file its
-/// pnpm takes the map from. Before 10.5 that is `package.json`, although a
-/// workspace has the yaml for its members and may hold a map there.
+/// [`config_write_target`] for the setting `name` in a pnpm project: the file its
+/// pnpm takes it from. Before 10.5 that is `package.json`, although a workspace has
+/// the yaml for its members.
 pub(super) fn pnpm_setting_target(
     project_dir: &Path,
     name: &str,
@@ -1278,12 +1302,9 @@ pub(super) fn pnpm_setting_target(
     let manifest = project_dir.join("package.json");
     if manifest_settings_are_read() && manifest.exists() {
         let manifest = crate::PackageJson::from_path(&manifest)?;
-        let from_manifest = match aube_util::engine_context().pnpm_settings {
-            PnpmSettings::Manifest => true,
-            PnpmSettings::ManifestOverrides => name == "overrides",
-            PnpmSettings::ManifestFirst | PnpmSettings::Workspace => false,
-        };
-        if from_manifest || manifest.gives_pnpm_setting(name) {
+        let since = aube_util::pnpm_yaml_since(name);
+        let in_yaml = aube_util::engine_context().pnpm_reaches(since);
+        if !in_yaml || manifest.gives_pnpm_setting(name) {
             return Ok(ConfigWriteTarget::PackageJson);
         }
     }

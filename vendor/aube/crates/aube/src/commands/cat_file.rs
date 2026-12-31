@@ -8,7 +8,8 @@
 //! This is a read-only introspection command: no lockfile, no node_modules,
 //! no project lock.
 
-use miette::{IntoDiagnostic, miette};
+use crate::diagnostic::IntoDiagnostic;
+use miette::miette;
 use std::io::Write;
 
 use crate::commands::open_store;
@@ -42,7 +43,7 @@ pub async fn run(args: CatFileArgs) -> miette::Result<()> {
         .map_err(|e| miette!("failed to read {}: {e}", path.display()))?;
 
     // Write raw bytes — no line conversion, no trailing newline.
-    std::io::stdout()
+    nub_output::stdout()
         .write_all(&bytes)
         .into_diagnostic()
         .map_err(|e| miette!("failed to write to stdout: {e}"))?;

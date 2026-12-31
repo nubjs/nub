@@ -19,7 +19,7 @@ A bare `import`/`require` in a package's **published, reachable** code (the grap
 from `exports`/`main`/`bin`) that is NOT covered by any of: the package's own
 `dependencies`/`optionalDependencies`/`peerDependencies` (including
 `peerDependenciesMeta` optional peers), Node builtins, a self reference, or a
-bundled dep.
+bundled dep. A name that the package lists as bundled but doesn't ship isn't covered.
 
 The classifier is built to **not false-flag**:
 

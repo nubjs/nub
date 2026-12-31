@@ -1,11 +1,14 @@
 use aube_util::env::PnpmConfigRoots;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use super::apply::inherited_npmrc_value;
 use super::env::{bun_env_entries_from, bun_env_entries_from_std, npm_config_env_entries_from};
 use super::npmrc::{parse_npmrc, parse_npmrc_untrusted};
 use super::replace_host::ReplaceRegistryHost;
+use super::saved_logins::{LoginRegistries, SavedLogins};
 use super::types::{NpmConfig, NpmrcSource};
 use super::yarnrc;
 use aube_settings::Heir;
@@ -26,7 +29,7 @@ fn reads_pnpm_global_config() -> bool {
 /// `pnpm-workspace.yaml`/`config.yaml`). Matched on the key exactly as pnpm
 /// spells it — note `no-proxy` (hyphen) is allowlisted while npm's `noproxy`
 /// is not.
-fn is_pnpm11_npmrc_readable_key(key: &str) -> bool {
+pub fn is_pnpm11_npmrc_readable_key(key: &str) -> bool {
     key.starts_with('@')
         || key.starts_with("//")
         || matches!(
@@ -40,30 +43,47 @@ fn is_pnpm11_npmrc_readable_key(key: &str) -> bool {
 }
 
 /// Apply pnpm 11's `.npmrc` settings allowlist when the embedder profile
-/// requests it ([`aube_util::EngineContext::npmrc_settings_allowlist`]);
-/// otherwise return the entries untouched — the open key space that is
-/// standalone aube's default (pnpm ≤10 / npm semantics). Gates the
-/// settings-facing `.npmrc` readers only; the registry-client auth track walks
-/// `.npmrc` on its own path and keeps every auth key regardless, so this never
-/// affects auth resolution.
-fn apply_npmrc_settings_allowlist(entries: Vec<(String, String)>) -> Vec<(String, String)> {
-    let ctx = aube_util::engine_context();
-    if !ctx.npmrc_settings_allowlist {
-        return entries;
+/// requests it ([`aube_util::EngineContext::npmrc_settings_allowlist`]), and leave
+/// out [`aube_util::EngineContext::pnpm_only_settings`]; otherwise return the
+/// entries untouched — the open key space that is standalone aube's default
+/// (pnpm ≤10 / npm semantics). Gates the settings-facing `.npmrc` readers only;
+/// the registry-client auth track walks `.npmrc` on its own path and keeps every
+/// auth key regardless, so this never affects auth resolution.
+fn apply_npmrc_settings_allowlist(mut entries: Vec<(String, String)>) -> Vec<(String, String)> {
+    entries.retain(|(key, _)| npmrc_setting_counts(key));
+    entries
+}
+
+/// Whether `key` counts in this project's `.npmrc` files, as
+/// `aube_manifest::workspace::yaml_setting_counts` says it of the workspace yaml. What
+/// writes a setting asks this too, so it never lands where nothing reads it.
+pub fn npmrc_setting_counts(key: &str) -> bool {
+    if aube_settings::is_pnpm_only_npmrc_key(key) {
+        return false;
     }
+    let ctx = aube_util::engine_context();
     // The allowlist drops layout keys only because pnpm 11 takes them from the
     // workspace YAML instead. An embedder that also refuses the YAML as a
     // layout source (`read_layout_from_workspace_yaml = false`) would otherwise
     // be left with no config file at all for its own layout axis, so the two
     // postures move together.
-    let keep_layout = !ctx.read_layout_from_workspace_yaml;
-    entries
-        .into_iter()
-        .filter(|(k, _)| {
-            is_pnpm11_npmrc_readable_key(k)
-                || (keep_layout && aube_settings::is_layout_npmrc_key(k))
-        })
-        .collect()
+    !ctx.npmrc_settings_allowlist
+        || is_read_from_pnpm11_npmrc(key, !ctx.read_layout_from_workspace_yaml)
+        || is_npmrc_auth_file_key(key)
+}
+
+/// The registry client looks this one up in each `.npmrc` as it stands, under every pnpm.
+fn is_npmrc_auth_file_key(key: &str) -> bool {
+    matches!(key, "npmrcAuthFile" | "npmrc-auth-file")
+}
+
+/// Whether a pnpm 11 project's `.npmrc` sets `key`: one of pnpm's allowlist, a
+/// setting that no pnpm has, which the allowlist has no say over, or the layout
+/// where `keep_layout` holds.
+pub fn is_read_from_pnpm11_npmrc(key: &str, keep_layout: bool) -> bool {
+    is_pnpm11_npmrc_readable_key(key)
+        || aube_settings::is_not_in_pnpm_npmrc_key(key)
+        || (keep_layout && aube_settings::is_layout_npmrc_key(key))
 }
 
 impl NpmConfig {
@@ -141,7 +161,7 @@ impl NpmConfig {
         env: &[(String, String)],
     ) -> Vec<(NpmrcSource, String, String)> {
         let auth_ini = pnpm_auth_ini(&PnpmConfigRoots::from_env());
-        let home = home_dir();
+        let home = npmrc_home();
         // `NPM_CONFIG_USERCONFIG` / `npm_config_userconfig` move the
         // user-level `.npmrc` off the default `$HOME/.npmrc`. npm and
         // pnpm both honor this for XDG layouts and CI secret mounts.
@@ -164,8 +184,9 @@ impl NpmConfig {
         let mut tagged = merge_yarnrc_tagged_entries(tagged, home.as_deref(), project_dir);
         // In pnpm both yamls beat every `.npmrc`. Only the user's own one expands
         // `${VAR}`: the other is committed, as a project's `.npmrc` is.
-        let global_yaml = yaml_entries(&load_global_config_yaml()).into_iter();
-        tagged.extend(global_yaml.map(|(k, v)| (NpmrcSource::PnpmConfigYaml, k, v)));
+        let global_yaml = load_global_config_yaml();
+        let users = |(key, value)| (NpmrcSource::PnpmConfigYaml, key, value);
+        tagged.extend(yaml_entries(&global_yaml).into_iter().map(users));
         let workspace_yaml = workspace_yaml_entries(project_dir).into_iter();
         tagged.extend(workspace_yaml.map(|(k, v)| (NpmrcSource::WorkspaceYaml, k, v)));
         if aube_util::engine_context().read_yarn_config {
@@ -193,6 +214,15 @@ impl NpmConfig {
                     .map(|(k, v)| (NpmrcSource::Env, k, v)),
             );
         }
+        let of_file = SavedLogins::from_yaml(&global_yaml).unwrap_or_default();
+        let of_env = SavedLogins::from_env(env).unwrap_or_default();
+        let set = (tagged.iter()).map(|(_, key, url)| (key.as_str(), url.as_str()));
+        let registries = LoginRegistries::new(&of_file, &of_env, set);
+        let envs = |(key, value)| (NpmrcSource::Env, key, value);
+        tagged.splice(0..0, registries.beneath.into_iter().map(users));
+        tagged.extend(registries.above.into_iter().map(envs));
+        tagged.extend(of_file.tokens.into_iter().map(users));
+        tagged.extend(of_env.tokens.into_iter().map(envs));
         tagged
     }
 
@@ -250,7 +280,7 @@ fn source_place(
     env: &[(String, String)],
     tagged: &[(NpmrcSource, String, String)],
 ) -> Place {
-    let home = home_dir();
+    let home = npmrc_home();
     let home = home.as_deref();
     let global_paths =
         || resolve_global_npmrc_paths(|name| Some(env.iter().find(|(k, _)| k == name)?.1.clone()));
@@ -453,18 +483,18 @@ pub fn beneath_own_npmrc(
 /// Concatenating `user` and `project` (in that order) yields the same
 /// list as [`load_npmrc_entries`].
 pub fn load_npmrc_entries_split(project_dir: &Path) -> SplitNpmrcEntries {
-    use std::sync::{Mutex, OnceLock};
     type CacheMap = std::collections::HashMap<NpmrcCacheKey, SplitNpmrcEntries>;
     static CACHE: OnceLock<Mutex<CacheMap>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
     let key = npmrc_cache_key(project_dir);
+    assert_unchanged(&key);
     if let Ok(map) = cache.lock()
         && let Some(hit) = map.get(&key)
     {
         return hit.clone();
     }
     let auth_ini = pnpm_auth_ini(&PnpmConfigRoots::from_env());
-    let home = home_dir();
+    let home = npmrc_home();
     let user_rc_override =
         userconfig_env_value().and_then(|raw| expand_userconfig_path(&raw, home.as_deref()));
     let global_paths = resolve_global_npmrc_paths_from_std_env();
@@ -545,7 +575,7 @@ pub struct SplitNpmrcEntries {
 /// project files that can block or be attacker-controlled.
 pub fn load_user_npmrc_entries(project_dir: &Path) -> Vec<(String, String)> {
     let auth_ini = pnpm_auth_ini(&PnpmConfigRoots::from_env());
-    let home = home_dir();
+    let home = npmrc_home();
     let user_rc_override =
         userconfig_env_value().and_then(|raw| expand_userconfig_path(&raw, home.as_deref()));
     let global_paths = resolve_global_npmrc_paths_from_std_env();
@@ -576,7 +606,7 @@ pub fn load_user_npmrc_settings(project_dir: &Path) -> Vec<(String, String)> {
 /// It deliberately skips user/global npmrc, user auth sidecars, and pnpm's
 /// user/global `auth.ini`.
 pub fn load_project_npmrc_entries(project_dir: &Path) -> Vec<(String, String)> {
-    let home = home_dir();
+    let home = npmrc_home();
     let mut tagged = load_project_npmrc_entries_tagged(home.as_deref(), project_dir);
     tagged.extend(
         yarnrc::load_project_yarnrc_entries(project_dir)
@@ -616,11 +646,11 @@ pub fn load_npmrc_entries(project_dir: &Path) -> Vec<(String, String)> {
     // (main startup, `with_settings_ctx`, install::run) invoke this
     // repeatedly with the same path. Same pattern as
     // `aube_lockfile::aube_lock_filename`.
-    use std::sync::{Mutex, OnceLock};
     type CacheMap = std::collections::HashMap<NpmrcCacheKey, Vec<(String, String)>>;
     static CACHE: OnceLock<Mutex<CacheMap>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
     let key = npmrc_cache_key(project_dir);
+    assert_unchanged(&key);
     if let Ok(map) = cache.lock()
         && let Some(hit) = map.get(&key)
     {
@@ -630,7 +660,7 @@ pub fn load_npmrc_entries(project_dir: &Path) -> Vec<(String, String)> {
     // `_with_home` helper takes the roots, so that no test picks up the
     // auth tokens in the developer's real pnpm config.
     let auth_ini = pnpm_auth_ini(&PnpmConfigRoots::from_env());
-    let home = home_dir();
+    let home = npmrc_home();
     // `*_CONFIG_USERCONFIG` relocates the user-level `.npmrc` (XDG
     // layouts, `~/.config/npm/npmrc`, etc.). Read directly rather than
     // collecting `std::env::vars()` — we only need these keys, and
@@ -675,6 +705,37 @@ pub fn load_npmrc_entries(project_dir: &Path) -> Vec<(String, String)> {
     entries
 }
 
+/// How often settings were to be read again.
+static REREADS: AtomicUsize = AtomicUsize::new(0);
+
+/// Read settings again from here on. A process reads a folder's once, so a command that
+/// changes an `.npmrc` and goes on calls this.
+pub fn reread_npmrc() {
+    REREADS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Stop a debug build where a folder's `.npmrc` has changed since its settings were read.
+/// What it says now wouldn't count, and no message would say so.
+fn assert_unchanged(key: &NpmrcCacheKey) {
+    type Read = BTreeMap<(PathBuf, usize), Option<Vec<u8>>>;
+    static READ: Mutex<Read> = Mutex::new(BTreeMap::new());
+    if !cfg!(debug_assertions) {
+        return;
+    }
+    let file = key.project_dir.join(".npmrc");
+    let now = std::fs::read(&file).ok();
+    let is_same = {
+        let mut read = READ.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let first = read.entry((file.clone(), key.rereads));
+        *first.or_insert_with(|| now.clone()) == now
+    };
+    let file = file.display();
+    assert!(
+        is_same,
+        "{file} changed after its settings were read: write it first, or call `reread_npmrc`"
+    );
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct NpmrcCacheKey {
     project_dir: PathBuf,
@@ -682,6 +743,7 @@ struct NpmrcCacheKey {
     read_branded_pnpm_config: bool,
     read_pnpm_config_env_registry: bool,
     npmrc_settings_allowlist: bool,
+    pnpm_only_settings: &'static [&'static str],
     npmrc_lossy_env: bool,
     workspace_npmrc: aube_util::WorkspaceNpmrc,
     synthetic_npmrc_wins: bool,
@@ -691,6 +753,8 @@ struct NpmrcCacheKey {
     yarn_env_entries: Vec<(String, String)>,
     bun_env_entries: Vec<(String, String)>,
     pnpm_auth_ini: Option<PathBuf>,
+    npmrc_home: Option<PathBuf>,
+    rereads: usize,
 }
 
 fn npmrc_cache_key(project_dir: &Path) -> NpmrcCacheKey {
@@ -711,6 +775,7 @@ fn npmrc_cache_key(project_dir: &Path) -> NpmrcCacheKey {
         read_branded_pnpm_config: ctx.read_branded_pnpm_config,
         read_pnpm_config_env_registry: ctx.read_pnpm_config_env_registry,
         npmrc_settings_allowlist: ctx.npmrc_settings_allowlist,
+        pnpm_only_settings: ctx.pnpm_only_settings,
         npmrc_lossy_env: ctx.npmrc_lossy_env,
         workspace_npmrc: ctx.workspace_npmrc,
         synthetic_npmrc_wins: ctx.synthetic_npmrc_wins,
@@ -720,6 +785,8 @@ fn npmrc_cache_key(project_dir: &Path) -> NpmrcCacheKey {
         yarn_env_entries,
         bun_env_entries,
         pnpm_auth_ini: pnpm_auth_ini(&PnpmConfigRoots::from_env()),
+        npmrc_home: ctx.npmrc_home.dir(),
+        rereads: REREADS.load(Ordering::Relaxed),
     }
 }
 
@@ -1063,7 +1130,7 @@ fn read_project_npmrc_layers(project_dir: &Path, user_rc: Option<&Path>) -> Vec<
         };
         let anchor_auth_file = dir != project_dir;
         out.extend(entries.into_iter().filter_map(|(k, v)| {
-            if matches!(k.as_str(), "npmrcAuthFile" | "npmrc-auth-file") {
+            if is_npmrc_auth_file_key(&k) {
                 let anchor = anchor_auth_file && !v.starts_with('~') && Path::new(&v).is_relative();
                 let path = anchor.then(|| dir.join(&v).to_string_lossy().into_owned());
                 return Some((k, path.unwrap_or(v)));
@@ -1170,7 +1237,7 @@ fn resolve_npmrc_auth_file_tagged(
     let (source, _, raw) = entries
         .iter()
         .rev()
-        .find(|(_, k, _)| matches!(k.as_str(), "npmrcAuthFile" | "npmrc-auth-file"))?;
+        .find(|(_, k, _)| is_npmrc_auth_file_key(k))?;
     let path = resolve_npmrc_auth_file_path(home, project_dir, raw)?;
     Some((path, *source))
 }
@@ -1294,15 +1361,49 @@ pub(super) fn userconfig_override_from_env(
     }
     None
 }
-pub(super) fn home_dir() -> Option<PathBuf> {
-    aube_util::env::home_dir()
+
+/// The folder of the user's `.npmrc`, by the rule of the project's package manager. `~/`
+/// in that file means it too.
+pub fn npmrc_home() -> Option<PathBuf> {
+    aube_util::engine_context().npmrc_home.dir()
+}
+
+/// What npm's setting `key` is given for the project at `project_dir`: in the environment,
+/// or else in the files as [`load_npmrc_entries`] orders them.
+pub fn npm_setting(project_dir: &Path, key: &str) -> Option<String> {
+    npm_setting_in(
+        &aube_util::env::utf8_vars(),
+        &load_npmrc_entries(project_dir),
+        key,
+    )
+}
+
+/// An empty variable is passed over, and the last line of the files wins.
+pub(super) fn npm_setting_in(
+    env: &[(String, String)],
+    files: &[(String, String)],
+    key: &str,
+) -> Option<String> {
+    let variable = format!("npm-config-{key}");
+    let names_it = |name: &str| name.to_ascii_lowercase().replace('_', "-") == variable;
+    let from_env = env
+        .iter()
+        .rfind(|(name, value)| names_it(name) && !value.is_empty());
+    let set = from_env.or_else(|| files.iter().rfind(|(name, _)| name == key));
+    set.map(|(_, value)| value.trim().to_string())
+}
+
+/// Whether npm takes a setting's `value` as off. One that isn't a boolean stays text, and any
+/// text counts as on: `0`, `no`, and a `${VAR}`, whatever it holds.
+pub fn npm_reads_as_off(value: &str) -> bool {
+    matches!(value, "false" | "null" | "undefined")
 }
 
 /// The user-level `.npmrc` the engine reads: a `*_CONFIG_USERCONFIG` override,
-/// else `$HOME/.npmrc`. For an embedder that reads the user rc itself (nub's
+/// else the one in [`npmrc_home`]. For an embedder that reads the user rc itself (Nub's
 /// package-manager download) and must agree with the engine on which file it is.
 pub fn user_npmrc_path() -> Option<PathBuf> {
-    resolve_user_rc_path(home_dir().as_deref())
+    resolve_user_rc_path(npmrc_home().as_deref())
 }
 
 /// The registry-client settings the process environment sets, as `.npmrc`

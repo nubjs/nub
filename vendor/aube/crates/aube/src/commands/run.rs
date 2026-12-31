@@ -1,6 +1,7 @@
 use super::ensure_installed_in;
+use crate::diagnostic::IntoDiagnostic;
 use aube_manifest::PackageJson;
-use miette::{Context, IntoDiagnostic, miette};
+use miette::{Context, miette};
 use std::io::IsTerminal;
 use std::path::Path;
 
@@ -448,7 +449,7 @@ pub(crate) fn print_script_completions(dir: Option<&Path>) {
         out.push_str(&completion_line(&name, &cmd));
         out.push('\n');
     }
-    let _ = std::io::Write::write_all(&mut std::io::stdout(), out.as_bytes());
+    let _ = std::io::Write::write_all(&mut nub_output::stdout(), out.as_bytes());
 }
 
 pub(crate) fn script_completion_candidates(dir: Option<&Path>) -> Vec<(String, String)> {

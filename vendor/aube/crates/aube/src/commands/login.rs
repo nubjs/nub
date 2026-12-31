@@ -1,22 +1,23 @@
-//! `aube login` — store a registry auth token in the user's `~/.npmrc`.
+//! `aube login` — store a registry auth token in the user's `.npmrc`.
 //!
 //! Two flows are supported via `--auth-type`:
 //!
 //! - `legacy` (default): the token comes from `$AUBE_AUTH_TOKEN`, piped
 //!   stdin, or a masked interactive prompt — in that order — and is
-//!   written straight to `~/.npmrc` as `//host/:_authToken=<tok>`.
+//!   written straight to that file as `//host/:_authToken=<tok>`.
 //! - `web`: the npm OAuth web flow. POSTs `{registry}/-/v1/login`, opens
 //!   the returned `loginUrl` in the user's browser, and polls `doneUrl`
 //!   until the registry returns the minted token, which is then written
-//!   to `~/.npmrc` exactly like the legacy case.
+//!   to the file exactly like the legacy case.
 //!
 //! If `--scope` is given, the scope->registry mapping is written
 //! alongside the token so the next `aube install` will route that
 //! scope's packages to the right registry without further config.
 
 use crate::commands::npmrc::{NpmrcEdit, registry_host_key, resolve_registry, user_npmrc_path};
+use crate::diagnostic::IntoDiagnostic;
 use aube_registry::config::npmrc_token_key_scope;
-use miette::{IntoDiagnostic, miette};
+use miette::miette;
 use std::io::{BufRead, IsTerminal};
 use std::time::{Duration, Instant};
 
@@ -24,19 +25,18 @@ const MAX_TOKEN_RESPONSE_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, usage_rs::Args)]
 pub struct LoginArgs {
-    /// Authentication flow: `legacy` (token paste; default) or `web`
-    /// (OAuth flow against `{registry}/-/v1/login`).
+    /// How to sign in: `legacy` asks for a token, and `web` uses the browser.
     #[usage(long, value_name = "TYPE", default = "legacy")]
     pub auth_type: String,
 
-    /// Scope to bind this registry to (e.g. `@myorg`).
+    /// Use this registry for a scope, such as `@acme`.
     ///
     /// When set, the scope->registry mapping is also written to
-    /// `~/.npmrc`.
+    /// your user `.npmrc`.
     #[usage(long, value_name = "SCOPE")]
     pub scope: Option<String>,
     #[usage(flatten)]
-    pub network: crate::cli_args::NetworkArgs,
+    pub network: crate::cli_args::RegistryArgs,
 }
 
 pub async fn run(args: LoginArgs) -> miette::Result<()> {
@@ -55,6 +55,7 @@ pub async fn run(args: LoginArgs) -> miette::Result<()> {
     }
 
     let registry = resolve_registry(args.network.registry.as_deref(), args.scope.as_deref())?;
+    super::exportable_manifest::ensure_registry_address(&registry)?;
     let host_key = registry_host_key(&registry);
     let token = if args.auth_type == "web" {
         web_login(&registry).await?
@@ -151,7 +152,7 @@ async fn web_login(registry: &str) -> miette::Result<String> {
     };
     let login_endpoint = format!("{base}-/v1/login");
 
-    let client = aube_util::http::with_webpki_root_fallback(reqwest::Client::builder())
+    let client = aube_util::http::client_builder()
         .user_agent(aube_util::embedder().user_agent)
         // The five-minute limit below is checked between requests, so a
         // registry that stops answering one would outlast it.
@@ -204,7 +205,7 @@ async fn web_login(registry: &str) -> miette::Result<String> {
         .env_prefix
         .is_some_and(|prefix| std::env::var_os(format!("{prefix}_NO_BROWSER")).is_some());
     if std::io::stderr().is_terminal() && !no_browser {
-        let _ = open_browser(&login_url);
+        let _ = super::browser::open(&login_url);
     }
     eprintln!("Waiting for authentication...");
 
@@ -288,77 +289,4 @@ async fn read_token_response(mut resp: reqwest::Response) -> miette::Result<serd
     serde_json::from_slice(&body)
         .into_diagnostic()
         .map_err(|e| miette!("failed to parse doneUrl response: {e}"))
-}
-
-/// Best-effort launch the OS's default browser. Failures are intentionally
-/// swallowed by the caller — the URL is always printed first, so the user
-/// can copy it manually if we can't spawn a browser (headless env, missing
-/// `xdg-open`, etc).
-///
-/// The URL is validated against a strict `http(s)://` shape before being
-/// passed to the platform launcher. On Windows the launcher goes through
-/// `cmd /c start`, and `cmd.exe` re-parses its argument after
-/// stdlib quoting so a URL containing `&`, `|`, `^`, or `%VAR%` from a
-/// hostile registry login response would otherwise become a command
-/// injection primitive (same class as CVE-2024-24576 / BatBadBut).
-fn open_browser(url: &str) -> std::io::Result<()> {
-    if !is_safe_browser_url(url) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("refusing to open non-http(s) or unsafe URL: {url:?}"),
-        ));
-    }
-    #[cfg(target_os = "macos")]
-    {
-        std::process::Command::new("open").arg(url).status()?;
-    }
-    #[cfg(target_os = "windows")]
-    {
-        // `cmd.exe` expands `%VAR%` inside double-quoted args, so the
-        // stdlib arg quoting alone cannot neutralize a hostile URL
-        // containing `%SYSTEMROOT%` or similar. Double every `%` to
-        // suppress expansion, matching the same escape the lifecycle
-        // script runner already applies in `aube-scripts`.
-        let escaped = url.replace('%', "%%");
-        std::process::Command::new("cmd")
-            .args(["/c", "start", "", &escaped])
-            .status()?;
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        std::process::Command::new("xdg-open").arg(url).status()?;
-    }
-    Ok(())
-}
-
-/// Reject anything that isn't a plain `http(s)://` URL, or that contains
-/// a character `cmd.exe` re-parses after stdlib arg quoting. Accepts the
-/// set of characters needed for a realistic OAuth / device-code flow
-/// (query strings, percent-encoding, fragments).
-fn is_safe_browser_url(url: &str) -> bool {
-    let rest = match url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))
-    {
-        Some(r) => r,
-        None => return false,
-    };
-    if rest.is_empty() || rest.len() > 2048 {
-        return false;
-    }
-    // RFC 3986 unreserved + reserved chars. Excludes whitespace, any
-    // control character, and `"` / `\\` / `|` / `^` / `<` / `>` / `` ` ``
-    // so a hostile URL can neither close the stdlib's double-quoted arg
-    // nor pivot into a shell metachar. `%` stays in the allow list for
-    // legitimate percent-encoding; the Windows `start` path separately
-    // doubles every `%` to suppress `cmd.exe` variable expansion.
-    rest.chars().all(|c| {
-        matches!(c,
-            'a'..='z' | 'A'..='Z' | '0'..='9'
-            | '-' | '_' | '.' | '~'
-            | ':' | '/' | '?' | '#' | '[' | ']' | '@'
-            | '!' | '$' | '&' | '\'' | '(' | ')' | '*' | '+' | ','
-            | ';' | '=' | '%'
-        )
-    })
 }

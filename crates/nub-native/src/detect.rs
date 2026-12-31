@@ -37,7 +37,7 @@ use oxc_napi::get_source_type;
 #[napi(object)]
 pub struct ModuleInfo {
     /// True when the source carries VALUE-level ESM syntax (the module-format
-    /// signal): `nub_phantom_core::module_syntax`.
+    /// signal): `nub_phantom_core::module_syntax`, which `nub compile` asks too.
     pub has_value_esm_syntax: bool,
 
     /// True when the source contains `@decorator` syntax anywhere (class or class

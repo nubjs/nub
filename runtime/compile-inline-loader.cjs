@@ -5,7 +5,7 @@
 // bootstrap entry. The launcher decompresses it and hands it to Node as `-e`,
 // which is what removes the last reason a qualifying artifact needed a writable
 // directory: with no `--require` there is no file to require, and with the chunks
-// served as `data:` URLs there is no file to import.
+// served out of the executable there is no file to import.
 //
 // It runs as CommonJS, before any ESM in the process, with the bootstrap's frozen
 // builtin accessors already published — so every builtin here comes off that
@@ -17,8 +17,11 @@
   const boot = process[Symbol.for("nub.compile.bootstrap")];
   const fs = boot.getBuiltin("node:fs");
   const zlib = boot.getBuiltin("node:zlib");
+  const Module = boot.getBuiltin("node:module");
 
   const ENTRY = "__NUB_INLINE_ENTRY__";
+  // What stands in a chunk for the name of another one.
+  const CHUNK = "nub-inline:";
   // The virtual root every chunk reports as its own location, and the same string
   // `nub compile` bakes into each chunk's `import.meta.url` — see
   // `compile::inline::VIRTUAL_ROOT`, which carries the reason for the drive
@@ -40,12 +43,6 @@
   if (typeof selfPath !== "string" || selfPath.length === 0) {
     throw new Error("nub: the compiled executable's path was not published to its own process");
   }
-
-  // Node's own argv under `-e` is [execPath, ...userArgs]: there is no script, so
-  // the first USER argument lands where every program expects its own path. Splice
-  // the artifact in, which is both the fix and an improvement on the extracted
-  // shape, where argv[1] leaked the cache directory.
-  process.argv.splice(1, 0, selfPath);
 
   // `-e` puts the whole script into execArgv. The launcher publishes what the flags
   // actually were, so a program that reads execArgv — or forwards it to a Worker,
@@ -137,19 +134,37 @@
   // Brotli, not zstd: this is the one decompressor that has to run in JavaScript,
   // and `zlib.zstdDecompressSync` is absent on Node 23.5 and 23.6 while brotli is
   // present on every version nub supports.
-  const sources = new Map();
-  for (const [name, index] of entries) {
-    if (name.endsWith(".mjs")) {
-      sources.set(name, zlib.brotliDecompressSync(records[index]).toString("utf8"));
-    }
+  const chunks = new Map(entries.filter(([name]) => name.endsWith(".mjs")));
+  const read = (name) => {
+    const index = chunks.get(name);
+    if (index === undefined) throw new Error(`nub: the compiled payload is missing ${name}`);
+    return zlib.brotliDecompressSync(records[index]);
+  };
+
+  // As in a single executable (compile-sea-loader.cjs): each chunk is a module at its own
+  // URL, and Node keeps its compiled code for the next start. From a `data:` URL a start
+  // takes 13 to 24 ms longer.
+  if (typeof Module.registerHooks === "function") {
+    keepCompiledCode("__NUB_INLINE_COMPILE_CACHE__", Module);
+    Module.registerHooks({
+      resolve(specifier, context, next) {
+        if (!specifier.startsWith(CHUNK)) return next(specifier, context);
+        const url = ROOT + specifier.slice(CHUNK.length);
+        return { url, format: "module", shortCircuit: true };
+      },
+      load(url, context, next) {
+        const name = url.startsWith(ROOT) ? url.slice(ROOT.length) : "";
+        if (!chunks.has(name)) return next(url, context);
+        return { source: read(name), format: "module", shortCircuit: true };
+      },
+    });
+    watchEntry(import(CHUNK + ENTRY), ROOT + ENTRY, boot.getBuiltin);
+    return;
   }
 
-  // Each chunk becomes its own `data:` module, deepest first, with the
-  // placeholders `nub compile` left in place of the cross-chunk specifiers
-  // replaced by the URL of the chunk they named. Substitution rather than a
-  // resolve hook is the whole point: a `data:` URL has no base, so a relative
-  // specifier cannot resolve, and `module.registerHooks` would put a floor of
-  // Node 22.15/23.5 on a mode that otherwise has none.
+  // Node before 22.15, and 23.0 to 23.4, has no such hooks. There each chunk becomes a
+  // `data:` module of its own, deepest first, and the URL of a chunk takes the place of
+  // its name in the others, because nothing resolves against a `data:` URL.
   const built = new Map();
   const building = new Set();
   const urlFor = (name) => {
@@ -162,10 +177,9 @@
       throw new Error(`nub: the compiled payload has a cyclic chunk graph at ${name}`);
     }
     building.add(name);
-    let code = sources.get(name);
-    if (code === undefined) throw new Error(`nub: the compiled payload is missing ${name}`);
-    for (const [dep] of entries) {
-      const token = `"nub-inline:${dep}"`;
+    let code = read(name).toString("utf8");
+    for (const dep of chunks.keys()) {
+      const token = `"${CHUNK}${dep}"`;
       if (code.includes(token)) code = code.split(token).join(JSON.stringify(urlFor(dep)));
     }
     // Trailing, so it wins over anything the bundle already carries and so the
@@ -179,46 +193,5 @@
   };
 
   const entryUrl = urlFor(ENTRY);
-  // The promise has to be OBSERVED, because Node decides two things by watching
-  // its own entry module's evaluation and this import is not that: an entry ending
-  // in an unsettled top-level await exits 0 rather than 13, and a throwing entry
-  // under `--unhandled-rejections=warn` exits 0 rather than 1. Both measured
-  // against the same file run through `nub`.
-  // Both raised from `exit`, and the line written rather than emitted, for the
-  // reasons the single-executable loader spells out: `beforeExit` can run any
-  // number of times so it proves nothing, `process.emitWarning` cannot write from
-  // `exit`, and `process.noProcessWarnings` is the parsed option Node's own copy
-  // of this diagnostic is gated on.
-  const warningsEnabled = !process.noProcessWarnings;
-
-  let settled = false;
-  const unsettled = () => {
-    if (settled || process.exitCode !== undefined) return;
-    process.exitCode = 13;
-    if (warningsEnabled) {
-      fs.writeSync(2, `Warning: Detected unsettled top-level await at ${ROOT}${ENTRY}\n`);
-    }
-  };
-  const done = () => {
-    settled = true;
-    process.off("exit", unsettled);
-  };
-  process.on("exit", unsettled);
-  import(entryUrl).then(
-    () => {
-      done();
-    },
-    (error) => {
-      done();
-      // Reported as an uncaught exception, never an unhandled rejection, through
-      // the throwing diagnostics_channel subscriber the single-executable loader
-      // explains — so the header names the line that threw rather than this one.
-      const channel = Symbol("nub.compile.entry-failure");
-      const dc = boot.getBuiltin("node:diagnostics_channel");
-      dc.subscribe(channel, () => {
-        throw error;
-      });
-      dc.channel(channel).publish();
-    },
-  );
+  watchEntry(import(entryUrl), `${ROOT}${ENTRY}`, boot.getBuiltin);
 })();

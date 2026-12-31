@@ -65,7 +65,7 @@ Examples:
 
 #[derive(Debug, usage_rs::Args)]
 pub struct ViewArgs {
-    /// Package to view, optionally with a version or dist-tag.
+    /// Package to show, such as `react` or `react@next`.
     ///
     /// Examples: `lodash`, `lodash@4.17.21`, `react@next`, `express@^4`.
     pub package: Option<String>,

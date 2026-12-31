@@ -805,6 +805,34 @@ impl Range {
         }
     }
 
+    /// The range that all of `ranges` admit, or `None` where that is no version. As
+    /// [`Self::intersect`], without the sets that no version meets, so that it stays short
+    /// however many there are.
+    pub fn common(ranges: impl IntoIterator<Item = Range>) -> Option<Range> {
+        let mut ranges = ranges.into_iter();
+        let mut common = ranges.next()?;
+        let any = Range {
+            sets: vec![vec![Comparator(None)]],
+            ..common.clone()
+        };
+        for range in ranges.chain([any]) {
+            let mut sets: Vec<Vec<Comparator>> = Vec::new();
+            for joined in common.intersect(&range).sets {
+                let mut set: Vec<Comparator> = Vec::new();
+                for comparator in joined {
+                    if !set.contains(&comparator) {
+                        set.push(comparator);
+                    }
+                }
+                if bounds_leave_room(set.iter()) && !sets.contains(&set) {
+                    sets.push(set);
+                }
+            }
+            common.sets = sets;
+        }
+        (!common.sets.is_empty()).then_some(common)
+    }
+
     /// npm's `semver.minVersion(range)`: the lowest version the range admits,
     /// or `None` when it admits none.
     pub fn min_version(&self) -> Option<Version> {

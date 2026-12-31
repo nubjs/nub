@@ -23,7 +23,7 @@ pub(crate) fn shim_dir() -> Option<PathBuf> {
     }
     let data_home = match aube_util::env::xdg_data_home() {
         Some(xdg) => xdg,
-        None => aube_util::env::home_dir()?.join(".local/share"),
+        None => aube_util::home::shell_home()?.join(".local/share"),
     };
     Some(data_home.join(ns).join("shims"))
 }

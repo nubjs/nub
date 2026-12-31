@@ -6,16 +6,13 @@
 //! hermetically, with no network and no coupling to a loader version. Whether the
 //! loader resolves a graph correctly is its own test suite's job.
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
+mod scratch;
 
-fn nub_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
-}
+use std::path::{Path, PathBuf};
 
 /// A project that reports what reached the child.
 fn project(files: &[(&str, &str)]) -> tempfile::TempDir {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempfile::tempdir_in(scratch::dir()).expect("tempdir");
     write(
         dir.path(),
         "probe.mjs",
@@ -129,13 +126,11 @@ fn run(dir: &Path) -> Run {
 
 fn run_args(dir: &Path, args: &[&str]) -> Run {
     let node_dir = which_node_dir();
-    let output = Command::new(nub_binary())
+    let output = scratch::nub()
         .args(args)
         .current_dir(dir)
         .env("PATH", &node_dir)
         .env_remove("APP_ENV")
-        .env_remove("NODE_ENV")
-        .env_remove("NODE_OPTIONS")
         .output()
         .expect("spawn nub");
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -149,7 +144,7 @@ fn run_args(dir: &Path, args: &[&str]) -> Run {
 }
 
 fn which_node_dir() -> PathBuf {
-    let out = Command::new("sh")
+    let out = scratch::command("sh")
         .args(["-c", "command -v node"])
         .output()
         .expect("locate node");
@@ -317,11 +312,10 @@ fn nub_watch_also_puts_the_loader_in_front_of_node() {
     let tally = dir.path().join("tally");
     install_stub_loader(dir.path(), &tally);
 
-    let mut child = Command::new(nub_binary())
+    let mut child = scratch::nub()
         .args(["watch", "probe.mjs"])
         .current_dir(dir.path())
         .env("PATH", which_node_dir())
-        .env_remove("NODE_OPTIONS")
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
@@ -361,14 +355,12 @@ fn a_watcher_inside_the_loader_still_honours_declared_sources() {
         ("custom.env", "FROM_DOTENV=declared\n"),
         ("nub.jsonc", r#"{ "envFile": ["custom.env"] }"#),
     ]);
-    let root = std::fs::canonicalize(dir.path()).expect("canonicalize");
 
-    let mut child = Command::new(nub_binary())
+    let mut child = scratch::nub()
         .args(["watch", "probe.mjs"])
         .current_dir(dir.path())
         .env("PATH", which_node_dir())
-        .env("__VARLOCK_ENV", resolved_blob(&root))
-        .env_remove("NODE_OPTIONS")
+        .env("__VARLOCK_ENV", resolved_blob(dir.path()))
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
@@ -461,14 +453,13 @@ fn a_nested_nub_behind_the_loader_does_not_load_env_files() {
     let tally = dir.path().join("tally");
     install_stub_loader(dir.path(), &tally);
     let node_dir = which_node_dir();
-    let output = Command::new(nub_binary())
+    let output = scratch::nub()
         .arg("probe.mjs")
         .current_dir(dir.path())
         .env("PATH", &node_dir)
         // The blob carries the resolved project's root, so a nested nub can tell
         // "this project is already behind the loader" from "some other one is".
         .env("__VARLOCK_ENV", resolved_blob(dir.path()))
-        .env_remove("NODE_OPTIONS")
         .output()
         .expect("spawn nub");
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -505,11 +496,10 @@ fn a_declared_but_missing_loader_is_fatal() {
         (".env.schema", "# ---\nA=1\n"),
     ]);
     let node_dir = which_node_dir();
-    let output = Command::new(nub_binary())
+    let output = scratch::nub()
         .arg("probe.mjs")
         .current_dir(dir.path())
         .env("PATH", &node_dir)
-        .env_remove("NODE_OPTIONS")
         .output()
         .expect("spawn nub");
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -547,11 +537,10 @@ fn a_schema_without_any_loader_is_fatal() {
         (".env.schema", "# ---\nA=1\n"),
     ]);
     let node_dir = which_node_dir();
-    let output = Command::new(nub_binary())
+    let output = scratch::nub()
         .arg("probe.mjs")
         .current_dir(dir.path())
         .env("PATH", &node_dir)
-        .env_remove("NODE_OPTIONS")
         .output()
         .expect("spawn nub");
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -652,7 +641,7 @@ fn a_different_project_inside_the_wrap_still_wraps_its_own() {
     install_stub_loader(dir.path(), &tally);
 
     let node_dir = which_node_dir();
-    let output = Command::new(nub_binary())
+    let output = scratch::nub()
         .arg("probe.mjs")
         .current_dir(dir.path())
         // A parent nub wrapped, and the loader ran, for a DIFFERENT project.
@@ -662,7 +651,6 @@ fn a_different_project_inside_the_wrap_still_wraps_its_own() {
             resolved_blob(Path::new("/somewhere/else/entirely")),
         )
         .env("PATH", &node_dir)
-        .env_remove("NODE_OPTIONS")
         .output()
         .expect("spawn nub");
     let run = Run {
@@ -682,13 +670,11 @@ fn a_different_project_inside_the_wrap_still_wraps_its_own() {
 #[cfg(unix)]
 fn try_run(dir: &Path, args: &[&str]) -> (bool, String, String) {
     let node_dir = which_node_dir();
-    let output = Command::new(nub_binary())
+    let output = scratch::nub()
         .args(args)
         .current_dir(dir)
         .env("PATH", &node_dir)
         .env_remove("APP_ENV")
-        .env_remove("NODE_ENV")
-        .env_remove("NODE_OPTIONS")
         .output()
         .expect("spawn nub");
     (
@@ -875,21 +861,17 @@ fn a_global_env_file_displaces_a_project_schema() {
     let tally = dir.path().join("tally");
     install_stub_loader(dir.path(), &tally);
 
-    let home = tempfile::tempdir().expect("tempdir");
     write(
-        home.path(),
+        &scratch::home(),
         ".config/nub/nub.jsonc",
         r#"{ "envFile": false }"#,
     );
 
     let run_with_home = |dir: &Path| {
-        let output = Command::new(nub_binary())
+        let output = scratch::nub()
             .arg("probe.mjs")
             .current_dir(dir)
             .env("PATH", which_node_dir())
-            .env("HOME", home.path())
-            .env_remove("XDG_CONFIG_HOME")
-            .env_remove("NODE_OPTIONS")
             .output()
             .expect("spawn nub");
         Run {
@@ -972,11 +954,10 @@ fn a_script_that_runs_the_loader_itself_gets_one_resolution() {
     // `node_modules/.bin`, which is where the script's `varlock` comes from.
     let path = std::env::join_paths([which_node_dir(), PathBuf::from("/bin"), "/usr/bin".into()])
         .expect("join PATH");
-    let output = Command::new(nub_binary())
+    let output = scratch::nub()
         .args(["run", "go"])
         .current_dir(dir.path())
         .env("PATH", path)
-        .env_remove("NODE_OPTIONS")
         .output()
         .expect("spawn nub run");
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();

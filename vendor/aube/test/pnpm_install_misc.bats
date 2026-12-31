@@ -79,13 +79,12 @@ YAML
 	assert_file_not_exists aube-lock.yaml
 }
 
-@test "aube install --lockfile-dir: writes the lockfile to a parent dir with a relative importer key" {
+@test "lockfileDir: writes the lockfile to a parent dir with a relative importer key" {
 	# Ported from pnpm/test/install/misc.ts:112 ('install with external
 	# lockfile directory'). pnpm `install <pkg> --lockfile-dir ../`
-	# becomes aube `install --lockfile-dir ..` with the dep already
-	# declared in package.json, since aube's flag is install-only and
-	# `aube install` doesn't take a package argument. is-positive
-	# substituted with is-odd. Implementation landed in #431.
+	# becomes the setting with the dep already declared in package.json,
+	# since `aube install` doesn't take a package argument. is-positive
+	# substituted with is-odd.
 	mkdir project
 	cat >project/package.json <<'JSON'
 {
@@ -96,7 +95,7 @@ YAML
 JSON
 
 	cd project || return
-	run aube install --lockfile-dir .. --no-frozen-lockfile
+	npm_config_lockfile_dir=.. run aube install --no-frozen-lockfile
 	assert_success
 	assert_file_exists node_modules/is-odd/index.js
 	# Lockfile must land in the parent dir, not next to package.json.

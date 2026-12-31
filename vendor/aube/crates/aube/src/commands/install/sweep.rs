@@ -15,7 +15,7 @@ pub(super) fn invalidate_changed_aube_entries(
         if real_dirs_only && !aube_util::fs::is_real_dir(&path) {
             continue;
         }
-        let result = std::fs::remove_dir_all(&path).or_else(|_| std::fs::remove_file(&path));
+        let result = aube_store::remove_entry(&path);
         match result {
             Ok(()) => removed += 1,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -141,13 +141,7 @@ pub(super) fn sweep_orphaned_aube_entries(
             continue;
         }
         let path = entry.path();
-        let file_type = metadata.file_type();
-        let result = if file_type.is_symlink() {
-            aube_util::fs::remove_link(&path)
-        } else {
-            std::fs::remove_dir_all(&path).or_else(|_| std::fs::remove_file(&path))
-        };
-        match result {
+        match aube_store::remove_entry(&path) {
             Ok(()) => removed += 1,
             Err(e) => tracing::debug!(
                 "modulesCacheMaxAge: failed to remove {}: {e}",

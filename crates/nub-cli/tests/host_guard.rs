@@ -7,12 +7,10 @@
 //! is refused before any connection, and the one that is let through names a
 //! host that cannot resolve.
 
+mod scratch;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-
-fn nub_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
-}
 
 fn fresh(base: &Path, tag: &str) -> PathBuf {
     let dir = base.join(format!("nub-host-guard-{tag}-{}", std::process::id()));
@@ -34,17 +32,16 @@ fn persistent_root(tag: &str) -> PathBuf {
 }
 
 fn temp_root(tag: &str) -> PathBuf {
-    fresh(&std::env::temp_dir(), tag)
+    fresh(&scratch::dir(), tag)
 }
 
 /// nub with HOME at `home`, every data directory under `data`, a zsh `SHELL`,
 /// and no marker naming the host disposable (GitHub Actions' included), so the
 /// child sees a developer machine even on a CI runner.
 fn nub(cwd: &Path, home: &Path, data: &Path) -> Command {
-    let mut cmd = Command::new(nub_binary());
+    let mut cmd = scratch::nub();
     cmd.current_dir(cwd)
-        .env("HOME", home)
-        .env("USERPROFILE", home)
+        .envs(scratch::home_env(home))
         .env("SHELL", "/bin/zsh")
         .env("XDG_DATA_HOME", data.join("data"))
         .env("XDG_CACHE_HOME", data.join("cache"))
@@ -271,7 +268,7 @@ fn a_git_dependency_prepare_is_refused_off_disposable_hosts() {
             "init",
         ][..],
     ] {
-        let status = Command::new("git")
+        let status = scratch::command("git")
             .args(args)
             .envs(git_env.iter().cloned())
             .current_dir(&repo)

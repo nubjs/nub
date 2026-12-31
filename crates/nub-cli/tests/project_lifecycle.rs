@@ -4,6 +4,8 @@
 //! uninstall stages, `exec/lifecycle`). Offline: the only dependencies are
 //! local directories.
 
+mod scratch;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -20,14 +22,10 @@ const HOOKS: [&str; 10] = [
     "postuninstall",
 ];
 
-fn nub_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
-}
-
 fn tmpdir(tag: &str) -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
+    let dir = scratch::dir().join(format!(
         "nub-lifecycle-{tag}-{}-{}",
         std::process::id(),
         N.fetch_add(1, Ordering::Relaxed)
@@ -81,8 +79,6 @@ struct Fixture {
     dir: PathBuf,
     log: PathBuf,
     home: PathBuf,
-    data: PathBuf,
-    cache: PathBuf,
 }
 
 impl Fixture {
@@ -92,8 +88,6 @@ impl Fixture {
             dir: root.join("proj"),
             log: root.join("lc.log"),
             home: root.join("home"),
-            data: root.join("xdg-data"),
-            cache: root.join("xdg-cache"),
         }
     }
 
@@ -104,18 +98,12 @@ impl Fixture {
 
     /// `nub <args>` in the subdirectory `sub`, with the fixture's environment.
     fn command(&self, sub: &str, args: &[&str]) -> Command {
-        let mut command = Command::new(nub_binary());
+        let mut command = scratch::nub();
         command
             .args(args)
             .current_dir(self.dir.join(sub))
+            .envs(scratch::home_env(&self.home))
             .env("LC_LOG", &self.log)
-            .env("HOME", &self.home)
-            .env("USERPROFILE", &self.home)
-            .env("XDG_CONFIG_HOME", self.home.join("config"))
-            .env("XDG_STATE_HOME", self.home.join("state"))
-            .env("XDG_DATA_HOME", &self.data)
-            .env("XDG_CACHE_HOME", &self.cache)
-            .env_remove("NODE_COMPAT")
             .env("CI", "false");
         command
     }
@@ -373,7 +361,7 @@ fn a_project_script_can_run_nub_in_its_own_project() {
         std::fs::write(&fx.log, "").unwrap();
         let mut outer = fx
             .command(".", &["install"])
-            .env("LC_NUB", nub_binary())
+            .env("LC_NUB", scratch::nub_binary())
             .spawn()
             .unwrap();
 
@@ -438,7 +426,7 @@ fn the_directories_a_project_script_links_are_each_built_once() {
 
     let out = f
         .command(".", &["install"])
-        .env("LC_NUB", nub_binary())
+        .env("LC_NUB", scratch::nub_binary())
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}");
@@ -495,7 +483,7 @@ fn a_retried_add_builds_the_directory_whose_hook_failed() {
 
     let out = f
         .command(".", &["install"])
-        .env("LC_NUB", nub_binary())
+        .env("LC_NUB", scratch::nub_binary())
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}");
@@ -715,7 +703,7 @@ fn a_tree_that_a_script_changed_keeps_the_state_of_that_change() {
         let install = |nest: bool| {
             let mut cmd = f.command(".", &["install"]);
             if nest {
-                cmd.env("LC_NEST", nub_binary());
+                cmd.env("LC_NEST", scratch::nub_binary());
             }
             let out = cmd.output().expect("failed to spawn nub");
             assert!(out.status.success(), "{linker}: {out:?}");
@@ -774,7 +762,7 @@ fn a_tree_a_script_relinked_without_recording_it_stays_unfinished() {
     let install = |nest: bool| {
         let mut cmd = f.command(".", &["install"]);
         if nest {
-            cmd.env("LC_NEST", nub_binary());
+            cmd.env("LC_NEST", scratch::nub_binary());
         }
         let out = cmd.output().expect("failed to spawn nub");
         assert!(out.status.success(), "{out:?}");

@@ -29,7 +29,8 @@
 //! auto-install check.
 
 use crate::commands::{fetch_version, make_client, split_name_spec};
-use miette::{IntoDiagnostic, miette};
+use crate::diagnostic::IntoDiagnostic;
+use miette::miette;
 use serde::Serialize;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
@@ -43,19 +44,18 @@ pub struct StoreArgs {
 
 #[derive(Debug, usage_rs::Subcommands)]
 pub enum StoreCommand {
-    /// Add one or more packages to the global store without linking them
-    /// into any project.
+    /// Download packages into the store without installing them.
     ///
     /// Each argument is a package spec: `lodash`, `lodash@4.17.21`,
     /// `react@next`, or `express@^4`.
     Add {
-        /// Package specs to fetch into the store.
-        #[usage(arg, required)]
+        /// Packages to download, such as `react@19`.
+        #[usage(arg, required, name = "PACKAGE")]
         packages: Vec<String>,
     },
-    /// Show the store path.
+    /// Print the store's directory.
     Path,
-    /// Remove unreferenced packages from the global store.
+    /// Delete virtual store packages that no project uses, and leftover files.
     ///
     /// Operates on the store printed by `aube store path`; it does not touch
     /// project node_modules directories, manifests, or lockfiles.
@@ -72,7 +72,7 @@ pub enum StoreCommand {
     /// project reachability, so content-store pruning relies on cached package
     /// indexes. Global virtual-store reachability comes from project links.
     Prune(PruneCliArgs),
-    /// Verify the store against cached package indexes.
+    /// Check that no file in the store is missing or damaged.
     ///
     /// Confirms every file referenced by a cached package index is
     /// still present in the store and that its BLAKE3 hash matches.
@@ -86,10 +86,10 @@ static PRUNE_JSON_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, usage_rs::Args)]
 pub struct PruneCliArgs {
-    /// Do not actually delete anything; report what would be pruned.
+    /// Print what would be deleted without deleting it.
     #[usage(long)]
     dry_run: bool,
-    /// Emit the dry-run plan as one machine-readable JSON document.
+    /// Print the dry run as JSON. Requires `--dry-run`.
     #[usage(long, requires = "--dry-run")]
     json: bool,
 }
@@ -2266,7 +2266,7 @@ mod extracted_tree_prune_tests {
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("built.node"), "built").unwrap();
             let used = std::time::SystemTime::now() - std::time::Duration::from_secs(days * 86_400);
-            aube_util::fs::set_dir_date(&dir, used).unwrap();
+            aube_util::fs::set_date(&dir, used).unwrap();
         };
         build("used@1.0.0", 29);
         build("unused@1.0.0", 31);
@@ -2276,7 +2276,7 @@ mod extracted_tree_prune_tests {
         let staged = engine.join(".tmp-side-effects-0011223344556677-1");
         std::fs::create_dir_all(&staged).unwrap();
         let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(40 * 86_400);
-        aube_util::fs::set_dir_date(&staged, long_ago).unwrap();
+        aube_util::fs::set_date(&staged, long_ago).unwrap();
 
         let plan = plan_builds_prune(&root);
         assert_eq!((plan.entries.len(), plan.held), (1, 1));

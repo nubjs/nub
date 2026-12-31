@@ -13,8 +13,10 @@ mod write;
 #[cfg(test)]
 mod tests;
 
-pub use checksum::{package_extensions_checksum, pnpmfile_checksum};
-pub(crate) use dep_path::respell_reference;
+pub use checksum::{
+    RecordedHash, has_pnpm_9_checksums, package_extensions_checksum, patch_hash, pnpmfile_checksum,
+};
+pub(crate) use dep_path::{dep_path_tail, respell_reference};
 pub use env::{
     EnvDependency, EnvLockfile, compose_with_env_document, has_main_document,
     preserved_env_document, read_env_document, render_package_manager_env, split_env_document,
@@ -22,9 +24,62 @@ pub use env::{
 pub(crate) use project_fields::PROJECT_FIELDS;
 pub use project_fields::linked_dir;
 pub(crate) use read::parse_str;
-pub use read::{parse, parse_with_options};
+pub use read::{check_version, parse, parse_with_options};
+use std::collections::BTreeMap;
 pub(crate) use write::render;
 pub use write::write;
+
+/// Whether the text of a pnpm lockfile has a package that depends on another version of itself,
+/// as `react_ujs@3.3.0` does on `react_ujs@^2.7.1`.
+pub fn has_dependent_on_itself(lockfile: &str) -> bool {
+    let mut package = "";
+    lockfile.lines().any(|line| {
+        let text = line.trim_start_matches(' ');
+        let entry = text.trim_start_matches(['\'', '"']);
+        match line.len() - text.len() {
+            // A key, which older lockfiles begin with a slash: `lib@1.0.0`, `/lib/1.0.0`.
+            2 => {
+                package = entry.trim_start_matches('/');
+                false
+            }
+            6 => {
+                let name = entry.split(['\'', '"', ':']).next().unwrap_or_default();
+                let version = package.strip_prefix(name).filter(|_| !name.is_empty());
+                version.is_some_and(|version| version.starts_with(['@', '/']))
+            }
+            _ => false,
+        }
+    })
+}
+
+/// Whether the text of a pnpm lockfile has an alias and another package of its name and
+/// version: `inner: alt@1.1.0` and `inner@1.1.0`, or `inner: beta@1.1.0`.
+pub fn has_alias_of_a_taken_name(lockfile: &str) -> bool {
+    let mut packages = BTreeMap::new();
+    let mut dependency = "";
+    lockfile.lines().any(|line| {
+        let text = line.trim_start_matches(' ');
+        let (key, value) = text.split_once(": ").unwrap_or((text, ""));
+        let key = key.trim_end_matches(':').trim_matches(['\'', '"']);
+        let (name, spelled) = match line.len() - text.len() {
+            2 => (None, key),
+            6 => {
+                dependency = key;
+                (Some(key), value.trim_matches(['\'', '"']))
+            }
+            8 if key == "version" => (Some(dependency), value.trim_matches(['\'', '"'])),
+            _ => return false,
+        };
+        let head = spelled.split('(').next().unwrap_or_default();
+        let Some((package, version)) = head.rsplit_once('@').filter(|(it, _)| !it.is_empty())
+        else {
+            return false;
+        };
+        let installed_as = (name.unwrap_or(package), version);
+        let other = packages.insert(installed_as, package);
+        other.is_some_and(|other| other != package)
+    })
+}
 
 /// Benchmark-only shims comparing the byte-cursor subset parser against
 /// the general `yaml_serde` parser on raw `pnpm-lock.yaml` content.

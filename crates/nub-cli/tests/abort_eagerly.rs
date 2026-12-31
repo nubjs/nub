@@ -9,17 +9,14 @@
 //! All three are hermetic — the fatals abort before any fetch, and the
 //! optional case has nothing left to install — so none need `#[ignore]`.
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
+mod scratch;
 
-fn nub_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
-}
+use std::path::{Path, PathBuf};
 
 fn tmpdir(tag: &str) -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
+    let dir = scratch::dir().join(format!(
         "nub-abort-{tag}-{}-{}",
         std::process::id(),
         N.fetch_add(1, Ordering::Relaxed)
@@ -29,13 +26,11 @@ fn tmpdir(tag: &str) -> PathBuf {
     dir
 }
 
-/// Spawn `nub <args>` in `dir`, isolating the store/cache to fresh temp roots.
+/// Spawn `nub <args>` in `dir`.
 fn run(dir: &Path, args: &[&str]) -> (String, i32) {
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .args(args)
         .current_dir(dir)
-        .env("XDG_DATA_HOME", tmpdir("xdg-data"))
-        .env("XDG_CACHE_HOME", tmpdir("xdg-cache"))
         .output()
         .expect("failed to spawn nub");
     let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();

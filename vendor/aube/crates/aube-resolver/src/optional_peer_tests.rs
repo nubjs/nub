@@ -4,11 +4,15 @@
 
 use super::*;
 use crate::tests::make_packument;
+use crate::version_choice_tests::{resolve, resolver_of};
 use aube_lockfile::{LockedPackage, LockfileGraph};
 use aube_manifest::PackageJson;
+use aube_registry::client::RegistryClient;
+use aube_registry::config::{FetchPolicy, NpmConfig};
 use aube_registry::{Packument, RegistryPackage};
-use std::collections::{BTreeMap, HashMap};
-use std::sync::Mutex;
+use aube_workspace::Members;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{LazyLock, Mutex};
 
 /// A package with the given optional peers and dependencies.
 pub(super) fn pkg(
@@ -45,10 +49,20 @@ pub(super) fn manifest(deps: &[(&str, &str)]) -> PackageJson {
 }
 
 pub(super) fn resolver(packuments: impl IntoIterator<Item = (String, Packument)>) -> Resolver {
-    let client = Arc::new(aube_registry::client::RegistryClient::new(
-        "http://127.0.0.1:0",
-    ));
-    let mut resolver = Resolver::new(client);
+    // One for all, since each new one reads the system's certificates. Nothing answers there,
+    // so a second try would only be a wait.
+    static CLIENT: LazyLock<Arc<RegistryClient>> = LazyLock::new(|| {
+        let config = NpmConfig {
+            registry: "http://127.0.0.1:0/".to_string(),
+            ..Default::default()
+        };
+        let policy = FetchPolicy {
+            retries: 0,
+            ..Default::default()
+        };
+        Arc::new(RegistryClient::from_config_with_policy(config, policy))
+    });
+    let mut resolver = Resolver::new(CLIENT.clone());
     cache(&mut resolver, packuments);
     resolver
 }
@@ -78,21 +92,23 @@ async fn relock(
             .iter()
             .map(|(path, deps)| ((*path).to_string(), manifest(deps))),
     );
-    // pnpm's lockfile keeps no declarations beside a package's edges.
-    let locked = locked.map(|mut graph| {
-        for pkg in graph.packages.values_mut() {
-            pkg.declared_dependencies.clear();
-            pkg.declared_dependencies_known = false;
-        }
-        graph
-    });
+    let locked = locked.map(as_pnpm_locks);
     resolver
-        .resolve_workspace(&manifests, locked.as_ref(), &HashMap::new())
+        .resolve_workspace(&manifests, locked.as_ref(), &Members::default())
         .await
         .expect("resolve failed")
 }
 
-fn copies<'g>(graph: &'g LockfileGraph, name: &str) -> Vec<&'g str> {
+/// pnpm's lockfile keeps no declarations beside a package's edges.
+pub(super) fn as_pnpm_locks(mut graph: LockfileGraph) -> LockfileGraph {
+    for pkg in graph.packages.values_mut() {
+        pkg.declared_dependencies.clear();
+        pkg.declared_dependencies_known = false;
+    }
+    graph
+}
+
+pub(super) fn copies<'g>(graph: &'g LockfileGraph, name: &str) -> Vec<&'g str> {
     graph
         .packages
         .values()
@@ -451,6 +467,7 @@ fn linked(graph: LockfileGraph, policy: &DependencyPolicy) -> LockfileGraph {
     let peers = crate::DatabasePeers {
         extensions: &policy.package_extensions,
         resolve_from_workspace_root: true,
+        root_path_peers: Default::default(),
         lockfile_per_project: false,
     };
     peers.link(graph, std::path::Path::new("nowhere"))
@@ -574,6 +591,76 @@ async fn a_database_peer_is_what_the_paths_to_its_package_provide() {
     }
 }
 
+/// `adapter` has `types` as a peer and `typescript` 5.9.3 as a dependency of its own. That
+/// says nothing about `types`, which comes from the project, declared there or not. `around`
+/// brings `adapter` and has 5.9.3 too, which counts only where the project has none. It is
+/// the version that the `types` of `adapter` would get if it declared the peer.
+#[tokio::test]
+async fn a_database_peer_is_not_what_a_consumer_of_its_package_depends_on() {
+    let adapter = ("adapter", "1.0.0");
+    let around = ("around", "1.0.0");
+    let types = ("types", "1.0.0");
+    let older = ("typescript", "5.8.3");
+    let newer = ("typescript", "5.9.3");
+    type Projects<'a> = &'a [(&'a str, &'a [(&'a str, &'a str)])];
+    let cases: &[(Projects, Option<&str>)] = &[
+        (&[(".", &[adapter, types, older])], Some("5.8.3")),
+        (&[(".", &[adapter, types])], None),
+        (&[(".", &[adapter, older])], Some("5.8.3")),
+        (&[(".", &[adapter])], None),
+        (&[(".", &[around, types, older])], Some("5.8.3")),
+        (&[(".", &[around, older])], Some("5.8.3")),
+        (&[(".", &[around])], Some("5.9.3")),
+        (&[(".", &[around, types])], None),
+        // Another project that has `types` itself doesn't change what this one provides.
+        (&[("a", &[adapter, older]), ("b", &[types])], Some("5.8.3")),
+        (&[("a", &[around, older]), ("b", &[types])], Some("5.8.3")),
+        (&[("a", &[around]), ("b", &[types])], Some("5.9.3")),
+        (&[("a", &[adapter]), ("b", &[types])], None),
+        (
+            &[("a", &[adapter, newer]), ("b", &[types, older])],
+            Some("5.9.3"),
+        ),
+        (
+            &[(".", &[types, older]), ("a", &[adapter, newer])],
+            Some("5.9.3"),
+        ),
+    ];
+    for (projects, expected) in cases {
+        let mut packument = make_packument("adapter", &["1.0.0"], "1.0.0");
+        let meta = packument.versions.get_mut("1.0.0").unwrap();
+        meta.dependencies = [("typescript".into(), "5.9.3".into())].into();
+        meta.peer_dependencies = [("types".into(), "1.0.0".into())].into();
+        let resolved = async |declared: &[(&str, &str)]| {
+            let mut resolver = resolver([
+                ("adapter".to_string(), packument.clone()),
+                pkg("around", "1.0.0", &[], &[adapter, newer]),
+                pkg("types", "1.0.0", declared, &[]),
+                typescript(),
+            ]);
+            members(&mut resolver, projects).await
+        };
+        let graph = linked(
+            resolved(&[]).await,
+            &database_entry("types@*", "typescript", "*"),
+        );
+        let types = &graph.packages["types@1.0.0"];
+        let found = types.dependencies.get("typescript").map(String::as_str);
+        assert_eq!(found, *expected, "{projects:?}");
+
+        // pnpm takes any version in the tree for an optional peer that nothing provides.
+        if expected.is_some() {
+            let graph = resolved(&[("typescript", "*")]).await;
+            let mut packages = graph.packages.values();
+            let adapter = packages.find(|pkg| pkg.name == "adapter").unwrap();
+            let types = graph.edge_target("types", &adapter.dependencies["types"]);
+            let types = &graph.packages[&types.unwrap()];
+            let found = types.dependencies.get("typescript").map(String::as_str);
+            assert_eq!(found, *expected, "{projects:?}, declared");
+        }
+    }
+}
+
 /// Projects with a lockfile each are linked alone, as each of them installs.
 #[tokio::test]
 async fn a_database_peer_is_the_projects_own_with_a_lockfile_per_project() {
@@ -587,6 +674,7 @@ async fn a_database_peer_is_the_projects_own_with_a_lockfile_per_project() {
     let peers = crate::DatabasePeers {
         extensions: &policy.package_extensions,
         resolve_from_workspace_root: false,
+        root_path_peers: Default::default(),
         lockfile_per_project: true,
     };
     let graph = peers.link(graph, std::path::Path::new("nowhere"));
@@ -887,7 +975,7 @@ async fn a_lockfile_keeps_a_database_peer_while_its_target_stays() {
                 ("packages/b".to_string(), manifest(&[("backend", "1.0.0")])),
             ],
             Some(&locked_optional_edge()),
-            &HashMap::new(),
+            &Members::default(),
         )
         .await
         .expect("resolve failed");
@@ -1104,11 +1192,12 @@ async fn a_relock_moves_a_peer_with_the_dependency_that_provides_it() {
 
 /// The root's version of a member's missing peer, when it is out of range or a
 /// higher one is in range too. pnpm hoists an optional peer before the root's can
-/// stand in for it, unless pnpm 11 finds that one in range. npm keeps every peer in
+/// stand in for it, unless pnpm 11.18 finds that one in range. npm keeps every peer in
 /// range where it can, and Bun binds the root's version whatever its range.
 #[tokio::test]
 async fn whether_the_roots_version_provides_an_optional_peer_depends_on_the_rules() {
     let (pnpm_11, pnpm_10) = (PeerHoisting::Pnpm11, PeerHoisting::Pnpm10);
+    let early_pnpm_11 = PeerHoisting::EarlyPnpm11;
     let (npm, bun) = (PeerHoisting::Npm, PeerHoisting::Bun);
     let beside_tsx: &[(&str, &str)] = &[("tsx", "4.0.0"), ("vite", "8.0.0")];
     let alone: &[(&str, &str)] = &[("vite", "8.0.0")];
@@ -1120,6 +1209,7 @@ async fn whether_the_roots_version_provides_an_optional_peer_depends_on_the_rule
         (pnpm_11, "0.25.0", alone, "0.25.0"),
         (pnpm_10, "0.25.0", alone, "0.25.0"),
         (pnpm_11, "0.27.0", beside_tsx, "0.27.0"),
+        (early_pnpm_11, "0.27.0", beside_tsx, "0.28.0"),
         (pnpm_10, "0.27.0", beside_tsx, "0.28.0"),
         (npm, "0.27.0", beside_tsx, "0.27.0"),
     ] {
@@ -1129,6 +1219,99 @@ async fn whether_the_roots_version_provides_an_optional_peer_depends_on_the_rule
 
         let bound = format!("vite@8.0.0(esbuild@{esbuild})");
         assert_eq!(copies(&graph, "vite"), [bound], "{rules:?}, root {root}");
+    }
+}
+
+/// The same where the lockfile has the version of another member for it.
+#[tokio::test]
+async fn whether_a_recorded_peer_moves_to_the_roots_version_depends_on_the_rules() {
+    let a: (&str, &[(&str, &str)]) = ("packages/a", &[("vite", "8.0.0")]);
+    let b: (&str, &[(&str, &str)]) = ("packages/b", &[("tsx", "4.0.0")]);
+    for (rules, root, esbuild) in [
+        (PeerHoisting::Pnpm11, "0.27.0", "0.27.0"),
+        (PeerHoisting::EarlyPnpm11, "0.27.0", "0.28.0"),
+        (PeerHoisting::Pnpm10, "0.27.0", "0.28.0"),
+        (PeerHoisting::Pnpm11, "0.25.0", "0.28.0"),
+    ] {
+        let mut resolver = vite_and_esbuild().with_peer_hoisting(rules);
+        let locked = members(&mut resolver, &[a, b]).await;
+        assert_eq!(copies(&locked, "vite"), ["vite@8.0.0(esbuild@0.28.0)"]);
+
+        let deps: &[(&str, &str)] = &[("esbuild", root)];
+        let graph = relock(&mut resolver, &[(".", deps), a, b], Some(locked)).await;
+
+        let bound = format!("vite@8.0.0(esbuild@{esbuild})");
+        assert_eq!(copies(&graph, "vite"), [bound], "{rules:?}, root {root}");
+    }
+}
+
+/// pnpm goes by the range that the root asks for, here with a version in it that the root
+/// doesn't have.
+#[tokio::test]
+async fn a_peer_stays_in_the_range_that_the_root_asks_for() {
+    type Deps<'a> = &'a [(&'a str, &'a str)];
+    let (alone, beside): (Deps, Deps) = (
+        &[("vite", "8.0.0")],
+        &[("unrelated", "1.0.0"), ("vite", "8.0.0")],
+    );
+    let b: (&str, Deps) = ("packages/b", &[("tsx", "4.0.0")]);
+    let rows = [
+        (false, PeerHoisting::Pnpm11, "0.27.0"),
+        (false, PeerHoisting::EarlyPnpm11, "0.28.0"),
+        (false, PeerHoisting::Pnpm10, "0.28.0"),
+        (true, PeerHoisting::Pnpm11, "0.27.0"),
+        (true, PeerHoisting::Pnpm10, "0.27.0"),
+    ];
+    for (required, rules, out_of_range) in rows {
+        let catalog = BTreeMap::from([("esbuild".to_string(), ">=0.27.0".to_string())]);
+        let mut resolver = vite_and_esbuild()
+            .with_peer_hoisting(rules)
+            .with_catalogs(BTreeMap::from([("default".to_string(), catalog)]));
+        if required {
+            let vite = RegistryPackage::configured("vite");
+            let vite = resolver.cache.get_mut(&vite).unwrap();
+            let vite = vite.versions.get_mut("8.0.0").unwrap();
+            vite.peer_dependencies_meta.clear();
+        }
+        // What pnpm gives a new peer there is what it has without a root.
+        let locked = [
+            (".", &[("esbuild", "0.27.0")][..]),
+            ("packages/a", alone),
+            b,
+        ];
+        resolver.resolve_peers_from_workspace_root = false;
+        let locked = members(&mut resolver, &locked).await;
+        resolver.resolve_peers_from_workspace_root = true;
+        assert_eq!(copies(&locked, "vite"), ["vite@8.0.0(esbuild@0.28.0)"]);
+
+        for (range, esbuild) in [
+            (">=0.27.0", "0.28.0"),
+            ("catalog:", "0.28.0"),
+            ("~0.27.0", out_of_range),
+        ] {
+            let deps = [(".", &[("esbuild", range)][..]), ("packages/a", beside), b];
+            let graph = relock(&mut resolver, &deps, Some(locked.clone())).await;
+
+            assert_eq!(
+                direct(&graph, ".", "esbuild"),
+                Some("esbuild@0.27.0"),
+                "{range}"
+            );
+            let bound = format!("vite@8.0.0(esbuild@{esbuild})");
+            let case = format!("{rules:?}, required {required}, {range}");
+            assert_eq!(copies(&graph, "vite"), [bound], "{case}");
+        }
+    }
+
+    let mut resolver = vite_and_esbuild();
+    let root: Deps = &[("esbuild", "0.27.0")];
+    let locked = members(&mut resolver, &[(".", root), b]).await;
+    for (range, esbuild) in [(">=0.27.0", "0.28.0"), ("~0.27.0", "0.27.0")] {
+        let deps = [(".", &[("esbuild", range)][..]), ("packages/a", alone), b];
+        let graph = relock(&mut resolver, &deps, Some(locked.clone())).await;
+
+        let bound = format!("vite@8.0.0(esbuild@{esbuild})");
+        assert_eq!(copies(&graph, "vite"), [bound], "new, {range}");
     }
 }
 
@@ -1361,6 +1544,39 @@ async fn a_relock_binds_one_version_for_every_range_a_member_declares() {
     }
 }
 
+/// Another member depends on 2.0.0 itself, and `any` takes only that. pnpm 10 binds the
+/// highest version to a range such as `^1.0.0`, but not to the one version an override names.
+#[tokio::test]
+async fn a_relock_keeps_the_one_version_that_a_peer_takes_for_pnpm_10() {
+    let packuments = [
+        ("any".to_string(), required_peer("any", "backend", "^2.0.0")),
+        ("old".to_string(), required_peer("old", "backend", "^1.0.0")),
+        (
+            "backend".to_string(),
+            make_packument("backend", &["1.0.0", "2.0.0"], "2.0.0"),
+        ),
+    ];
+    let overrides = OverrideMap::from([("old>backend".to_string(), "1.0.0".to_string())]);
+    let alone: &[(&str, &str)] = &[("old", "1.0.0")];
+    let beside_any: &[(&str, &str)] = &[("any", "1.0.0"), ("old", "1.0.0")];
+    for deps in [alone, beside_any] {
+        let mut resolver = resolver(packuments.clone())
+            .with_overrides(overrides.clone())
+            .with_peer_hoisting(PeerHoisting::Pnpm10);
+        let project = [
+            ("packages/a", deps),
+            ("packages/b", &[("backend", "2.0.0")]),
+        ];
+        let mut locked = None;
+        for round in ["fresh", "relocked", "relocked again"] {
+            let graph = relock(&mut resolver, &project, locked).await;
+            let old = direct(&graph, "packages/a", "old");
+            assert_eq!(old, Some("old@1.0.0(backend@1.0.0)"), "{round}, {deps:?}");
+            locked = Some(graph);
+        }
+    }
+}
+
 /// The copy of `debug` without `color` gave way to the one beside it, so every copy the
 /// lockfile holds binds the version out of range. `tool` was named before that.
 #[tokio::test]
@@ -1415,6 +1631,244 @@ async fn a_relock_binds_a_meta_only_peer_from_the_path_alone() {
 
         assert_eq!(copies(&graph, "debug"), [bound]);
         assert_eq!(copies(&graph, "color").len(), colors);
+    }
+}
+
+/// pnpm 9 and 10 hoist `db` for `orm` alone, and `query` finds it there. The lockfile already
+/// has one for `orm`, which is no reason to leave it out of the project.
+#[tokio::test]
+async fn a_relock_keeps_a_meta_only_peer_that_is_hoisted_for_another_package() {
+    let (name, mut query) = pkg("query", "1.0.0", &[("db", "*")], &[]);
+    let meta = query.versions.get_mut("1.0.0").unwrap();
+    meta.peer_dependencies.clear();
+    let packuments = [
+        (name, query),
+        pkg("orm", "1.0.0", &[("db", "^3.0.0")], &[]),
+        pkg("db", "3.1.0", &[], &[]),
+        pkg("added", "1.0.0", &[], &[]),
+    ];
+    let mut resolver = resolver(packuments).with_peer_hoisting(PeerHoisting::Pnpm10);
+    let deps = [("orm", "1.0.0"), ("query", "1.0.0"), ("added", "1.0.0")];
+    let project = |deps| [("packages/a", deps), ("packages/b", &[("db", "3.1.0")][..])];
+    let fresh = members(&mut resolver, &project(&deps[..2])).await;
+    let mut locked = fresh.clone();
+    // What a lockfile read gives back.
+    for package in locked.packages.values_mut() {
+        package.meta_only_peers.clear();
+    }
+    let relocked = relock(&mut resolver, &project(&deps), Some(locked)).await;
+    for (graph, round) in [(fresh, "fresh"), (relocked, "relocked")] {
+        assert_eq!(copies(&graph, "orm"), ["orm@1.0.0(db@3.1.0)"], "{round}");
+        assert_eq!(
+            copies(&graph, "query"),
+            ["query@1.0.0(db@3.1.0)"],
+            "{round}"
+        );
+    }
+}
+
+/// Every project of a pnpm workspace sees what the root got for its own packages, `db` for
+/// `orm` here. That goes for one out of range where nothing else is there, and for a package
+/// that names `db` only in its meta field.
+#[tokio::test]
+async fn a_relock_keeps_a_peer_that_the_root_got_for_another_package() {
+    let hoistings = [
+        (PeerHoisting::Pnpm10, true),
+        (PeerHoisting::Pnpm10, false),
+        (PeerHoisting::EarlyPnpm11, false),
+        (PeerHoisting::Pnpm11, false),
+    ];
+    for (hoisting, meta_only) in hoistings {
+        let (name, mut query) = pkg("query", "1.0.0", &[("db", "^2.0.0")], &[]);
+        if meta_only {
+            let meta = query.versions.get_mut("1.0.0").unwrap();
+            meta.peer_dependencies.clear();
+        }
+        let packuments = [
+            (name, query),
+            pkg("orm", "1.0.0", &[("db", "^3.0.0")], &[]),
+            pkg("db", "3.1.0", &[], &[]),
+            pkg("added", "1.0.0", &[], &[]),
+        ];
+        let mut resolver = resolver(packuments).with_peer_hoisting(hoisting);
+        let root = [("orm", "1.0.0"), ("added", "1.0.0")];
+        let project = |root| {
+            [
+                (".", root),
+                ("packages/a", &[("query", "1.0.0")][..]),
+                ("packages/b", &[("db", "3.1.0")][..]),
+            ]
+        };
+        let fresh = members(&mut resolver, &project(&root[..1])).await;
+        let mut locked = fresh.clone();
+        // What a lockfile read gives back.
+        for package in locked.packages.values_mut() {
+            package.meta_only_peers.clear();
+        }
+        let relocked = relock(&mut resolver, &project(&root), Some(locked)).await;
+        for (graph, round) in [(fresh, "fresh"), (relocked, "relocked")] {
+            let case = format!("{round}, {hoisting:?}, {meta_only}");
+            assert_eq!(copies(&graph, "orm"), ["orm@1.0.0(db@3.1.0)"], "{case}");
+            assert_eq!(copies(&graph, "query"), ["query@1.0.0(db@3.1.0)"], "{case}");
+        }
+    }
+}
+
+/// `runner` is there for `config` alone, and `swc` in turn for `runner`. `bundler` finds that
+/// where the range of `runner` alone counts. So is `linter`, which has a `swc` of its own.
+#[tokio::test]
+async fn a_relock_keeps_a_peer_that_a_hoisted_package_asks_for() {
+    for (pnpm, asks_alone) in [
+        ("9.6.0", false),
+        ("9.7.0", true),
+        ("10.34.10", true),
+        ("11.0.0", true),
+        ("11.29.1", true),
+        ("12.0.0", false),
+        ("12.30.1", false),
+    ] {
+        let peers = [("linter", "^1.0.0"), ("runner", "^1.0.0")];
+        let packuments = [
+            pkg("bundler", "1.0.0", &[("swc", "^9.0.0")], &[]),
+            pkg("config", "1.0.0", &peers, &[]),
+            pkg("linter", "1.0.0", &[], &[("swc", "1.0.0")]),
+            pkg("runner", "1.0.0", &[("swc", "^1.0.0")], &[]),
+            pkg("swc", "1.0.0", &[], &[]),
+            pkg("added", "1.0.0", &[], &[]),
+        ];
+        let resolver = || resolver_of(pnpm, false, packuments.clone());
+        let mut deps = vec![("bundler", "1.0.0"), ("config", "1.0.0")];
+        let others = vec![("linter", "1.0.0"), ("runner", "1.0.0"), ("swc", "1.0.0")];
+        let project = |deps: &Vec<_>| [("a", deps.clone()), ("b", others.clone())];
+        let fresh = resolve(resolver(), &project(&deps), None).await;
+        deps.push(("added", "1.0.0"));
+        let relocked = resolve(resolver(), &project(&deps), Some(&fresh)).await;
+        let expected = match asks_alone {
+            true => "bundler@1.0.0(swc@1.0.0)",
+            false => "bundler@1.0.0",
+        };
+        for (graph, round) in [(fresh, "fresh"), (relocked, "relocked")] {
+            assert_eq!(copies(&graph, "bundler"), [expected], "{round}, {pnpm}");
+        }
+    }
+}
+
+/// `bundler` has a `css` of its own, and `style` for a peer. That is installed in the project,
+/// so it finds the project's `css`, and in `packages/b` what the lockfile has.
+#[tokio::test]
+async fn a_relock_binds_a_hoisted_peer_beside_the_package_that_asks_for_it() {
+    for hoisting in [
+        PeerHoisting::Pnpm10,
+        PeerHoisting::EarlyPnpm11,
+        PeerHoisting::Pnpm11,
+    ] {
+        let css = make_packument("css", &["1.0.0", "2.0.0"], "2.0.0");
+        let packuments = [
+            pkg(
+                "bundler",
+                "1.0.0",
+                &[("style", "^1.0.0")],
+                &[("css", "2.0.0")],
+            ),
+            ("style".to_string(), required_peer("style", "css", "^1.0.0")),
+            ("css".to_string(), css),
+            pkg("added", "1.0.0", &[], &[]),
+        ];
+        let mut resolver = resolver(packuments).with_peer_hoisting(hoisting);
+        let a = [("bundler", "1.0.0"), ("css", "1.0.0"), ("added", "1.0.0")];
+        let project = |a| {
+            [
+                ("packages/a", a),
+                ("packages/b", &[("bundler", "1.0.0")][..]),
+                ("packages/c", &[("css", "1.0.0"), ("style", "1.0.0")][..]),
+            ]
+        };
+        let fresh = members(&mut resolver, &project(&a[..2])).await;
+        let relocked = relock(&mut resolver, &project(&a), Some(fresh.clone())).await;
+        for (graph, round) in [(fresh, "fresh"), (relocked, "relocked")] {
+            assert_eq!(
+                copies(&graph, "bundler"),
+                ["bundler@1.0.0(style@1.0.0(css@1.0.0))"],
+                "{round}, {hoisting:?}"
+            );
+        }
+    }
+}
+
+/// `sdk` is there for `kit` alone. Its `schema` has to be 1.0.0, and `kit` has 2.0.0 for
+/// `convert`, which asks for 1.0.0 as well.
+#[tokio::test]
+async fn a_hoisted_peer_takes_no_parents_version_that_is_out_of_range() {
+    for hoisting in [
+        PeerHoisting::Pnpm10,
+        PeerHoisting::EarlyPnpm11,
+        PeerHoisting::Pnpm11,
+    ] {
+        let schema = make_packument("schema", &["1.0.0", "2.0.0"], "2.0.0");
+        let packuments = [
+            pkg(
+                "kit",
+                "1.0.0",
+                &[("sdk", "^1.0.0")],
+                &[("convert", "1.0.0"), ("schema", "2.0.0")],
+            ),
+            (
+                "convert".to_string(),
+                required_peer("convert", "schema", "1.0.0"),
+            ),
+            ("sdk".to_string(), required_peer("sdk", "schema", "1.0.0")),
+            ("schema".to_string(), schema),
+            pkg("added", "1.0.0", &[], &[]),
+        ];
+        let mut resolver = resolver(packuments).with_peer_hoisting(hoisting);
+        let a = [("kit", "1.0.0"), ("added", "1.0.0")];
+        let b = [("schema", "1.0.0"), ("sdk", "1.0.0")];
+        let project = |a| [("packages/a", a), ("packages/b", &b[..])];
+        let fresh = members(&mut resolver, &project(&a[..1])).await;
+        let relocked = relock(&mut resolver, &project(&a), Some(fresh.clone())).await;
+        for (graph, round) in [(fresh, "fresh"), (relocked, "relocked")] {
+            let case = format!("{round}, {hoisting:?}");
+            assert_eq!(copies(&graph, "sdk"), ["sdk@1.0.0(schema@1.0.0)"], "{case}");
+            assert_eq!(
+                copies(&graph, "convert"),
+                ["convert@1.0.0(schema@2.0.0)"],
+                "{case}"
+            );
+        }
+    }
+}
+
+/// `schema` is there in a prerelease, which pnpm counts as in range for a peer.
+#[tokio::test]
+async fn a_hoisted_peer_takes_a_parents_prerelease() {
+    for hoisting in [
+        PeerHoisting::Pnpm10,
+        PeerHoisting::EarlyPnpm11,
+        PeerHoisting::Pnpm11,
+    ] {
+        let packuments = [
+            pkg(
+                "kit",
+                "1.0.0",
+                &[],
+                &[("convert", "1.0.0"), ("schema", "2.0.0-beta.1")],
+            ),
+            pkg("convert", "1.0.0", &[("schema", "*")], &[]),
+            pkg("sdk", "1.0.0", &[("schema", "^2.0.0")], &[]),
+            pkg("schema", "2.0.0-beta.1", &[], &[]),
+            pkg("added", "1.0.0", &[], &[]),
+        ];
+        let mut resolver = resolver(packuments).with_peer_hoisting(hoisting);
+        let all = [("kit", "1.0.0"), ("sdk", "1.0.0"), ("added", "1.0.0")];
+        let fresh = members(&mut resolver, &[("packages/a", &all[..2])]).await;
+        let relocked = relock(&mut resolver, &[("packages/a", &all)], Some(fresh.clone())).await;
+        for (graph, round) in [(fresh, "fresh"), (relocked, "relocked")] {
+            assert_eq!(
+                copies(&graph, "sdk"),
+                ["sdk@1.0.0(schema@2.0.0-beta.1)"],
+                "{round}, {hoisting:?}"
+            );
+        }
     }
 }
 
@@ -1558,6 +2012,9 @@ async fn a_dependency_that_is_also_a_peer_goes_by_the_package_managers_rule() {
     let beside: Deps = &[("beside", "1.0.0")];
     let beside_project: Deps = &[("backend", "1.0.0"), ("beside", "1.0.0")];
     let above: Deps = &[("above", "1.0.0")];
+    let above_and_host: Deps = &[("above", "1.0.0"), ("host", "1.0.0")];
+    let asks_above: Deps = &[("above", "1.0.0"), ("asks", "1.0.0")];
+    let asks_in: Deps = &[("asks", "1.0.0"), ("in", "1.0.0")];
     let another_peer: Deps = &[("host", "1.0.0"), ("needs", "1.0.0")];
     let other: Deps = &[("backend", "2.0.0")];
     use PeerHoisting::{Bun, Npm, Pnpm10, Pnpm11};
@@ -1568,6 +2025,12 @@ async fn a_dependency_that_is_also_a_peer_goes_by_the_package_managers_rule() {
         (true, true, Pnpm11, beside, None, "own 1.1.0"),
         (true, true, Pnpm11, beside_project, None, "peer 2.0.0"),
         (true, true, Pnpm11, above, None, "peer 2.0.0"),
+        (true, true, Pnpm11, above, Some(above), "peer 2.0.0"),
+        (true, true, Pnpm11, above, Some(host), "own 1.1.0"),
+        (true, true, Pnpm11, host, Some(above), "own 1.1.0"),
+        (true, true, Pnpm11, above_and_host, None, "own 1.1.0"),
+        (true, true, Pnpm11, asks_above, Some(above), "peer 2.0.0"),
+        (true, true, Pnpm11, asks_in, Some(above), "own 1.1.0"),
         (true, true, Pnpm11, host, Some(other), "own 1.1.0"),
         (true, true, Pnpm11, another_peer, None, "own 1.1.0"),
         (true, true, Pnpm10, host, None, "own 1.1.0"),
@@ -1575,6 +2038,7 @@ async fn a_dependency_that_is_also_a_peer_goes_by_the_package_managers_rule() {
         (true, true, Pnpm10, beside, None, "peer 2.0.0"),
         (true, true, Pnpm10, host, Some(other), "peer 2.0.0"),
         (true, true, Pnpm10, another_peer, None, "peer 2.0.0"),
+        (true, true, Pnpm10, host, Some(above), "peer 2.0.0"),
         (false, true, Pnpm11, host, None, "peer 2.0.0"),
         (false, true, Pnpm10, host, None, "peer 2.0.0"),
         (false, false, Pnpm11, host, None, "own 1.1.0"),
@@ -1604,6 +2068,7 @@ async fn a_dependency_that_is_also_a_peer_goes_by_the_package_managers_rule() {
             package,
             pkg("beside", "1.0.0", &[], project),
             pkg("in", "1.0.0", &[], host),
+            pkg("asks", "1.0.0", &[("host", "*")], &[]),
             pkg(
                 "above",
                 "1.0.0",
@@ -1696,6 +2161,204 @@ async fn a_peer_that_is_not_installed_goes_with_its_provider() {
                 copies(&graph, "backend").first().copied(),
                 expected,
                 "{rules:?}, optional {optional}, auto-install {auto_install}, {after:?}"
+            );
+        }
+    }
+}
+
+/// The same where another project has the peer at another version, so that the lockfile has
+/// two for it.
+#[tokio::test]
+async fn a_peer_that_is_not_installed_goes_to_the_version_that_is_left() {
+    let with = |version| [("backend", version), ("host", "1.0.0")];
+    for (rules, optional) in [
+        (PeerHoisting::Pnpm10, true),
+        (PeerHoisting::Pnpm10, false),
+        (PeerHoisting::Pnpm11, true),
+        (PeerHoisting::Pnpm11, false),
+    ] {
+        let host = match optional {
+            true => pkg("host", "1.0.0", &[("backend", "*")], &[]),
+            false => ("host".into(), required_peer("host", "backend", "*")),
+        };
+        let backend = make_packument("backend", &["1.0.0", "2.0.0"], "2.0.0");
+        let mut resolver = resolver([host, ("backend".into(), backend)])
+            .with_auto_install_peers(false)
+            .with_peer_hoisting(rules);
+        for (kept, changed) in [("packages/a", "packages/b"), ("packages/b", "packages/a")] {
+            let left = (kept, &with("1.0.0")[..]);
+            let locked = members(&mut resolver, &[left, (changed, &with("2.0.0"))]).await;
+            let now = [left, (changed, &with("2.0.0")[1..])];
+            let graph = relock(&mut resolver, &now, Some(locked)).await;
+
+            let case = format!("{rules:?}, optional {optional}, {changed} changes");
+            assert_eq!(copies(&graph, "backend"), ["backend@1.0.0"], "{case}");
+            assert_eq!(
+                copies(&graph, "host"),
+                ["host@1.0.0(backend@1.0.0)"],
+                "{case}"
+            );
+        }
+    }
+}
+
+/// `fmt` has the peer as a dependency too, and the lockfile has the peer in its place for
+/// each of the packages that bring it, as an older pnpm writes it.
+#[tokio::test]
+async fn a_peer_stays_when_another_package_that_brings_it_leaves() {
+    let brings = |name, core| pkg(name, "1.0.0", &[], &[("core", core), ("fmt", "1.0.0")]);
+    let range = &[("core", "^1.0.0")][..];
+    let packuments = [
+        pkg("fmt", "1.0.0", range, range),
+        brings("ls", "1.0.0"),
+        brings("conf", "1.2.0"),
+        (
+            "core".to_string(),
+            make_packument("core", &["1.0.0", "1.2.0"], "1.2.0"),
+        ),
+    ];
+    for (now, fmt) in [
+        (&["conf"][..], "fmt@1.0.0(core@1.2.0)"),
+        (&["ls"], "fmt@1.0.0(core@1.0.0)"),
+        (&["fmt"], "fmt@1.0.0"),
+    ] {
+        let mut resolver = resolver(packuments.clone());
+        // Another project that has both puts the peer in the dependency's place.
+        let both = ("packages/a", &[("core", "1.2.0"), ("fmt", "1.0.0")][..]);
+        let b = &[("conf", "1.0.0"), ("ls", "1.0.0")][..];
+        let mut locked = members(&mut resolver, &[both, ("packages/b", b)]).await;
+        locked.importers.remove("packages/a");
+        assert_eq!(
+            copies(&locked, "fmt"),
+            ["fmt@1.0.0(core@1.0.0)", "fmt@1.0.0(core@1.2.0)"]
+        );
+
+        let now: Vec<_> = now.iter().map(|name| (*name, "1.0.0")).collect();
+        let locked = Some(as_pnpm_locks(locked));
+        let graph = relock(&mut resolver, &[("packages/b", &now)], locked).await;
+
+        assert_eq!(copies(&graph, "fmt"), [fmt], "{now:?}");
+        assert_eq!(copies(&graph, "core").len(), 1, "{now:?}");
+    }
+}
+
+/// `inner` is new and `tool` can have it as a peer now. Only where it is hoisted for `tool`
+/// does it miss a `backend` below 2, and pnpm has the one of `tool` by then.
+#[tokio::test]
+async fn a_hoisted_peers_own_range_doesnt_choose_the_version_beside_it() {
+    let below_2 = |optional| match optional {
+        true => pkg("inner", "1.0.0", &[("backend", "<2.0.0")], &[]),
+        false => ("inner".into(), required_peer("inner", "backend", "<2.0.0")),
+    };
+    // Below a project's own dependencies Nub leaves no required peer out of range.
+    for (rules, optional, inner) in [
+        (PeerHoisting::Pnpm10, true, "2.0.0"),
+        (PeerHoisting::Pnpm10, false, "2.0.0"),
+        (PeerHoisting::Pnpm11, true, "2.0.0"),
+        (PeerHoisting::Pnpm11, false, "1.0.0"),
+    ] {
+        let backend = make_packument("backend", &["1.0.0", "2.0.0"], "2.0.0");
+        let mut resolver = resolver([
+            pkg("tool", "1.0.0", &[("backend", "*"), ("inner", "*")], &[]),
+            pkg("brings", "1.0.0", &[], &[("backend", "2.0.0")]),
+            below_2(optional),
+            ("backend".to_string(), backend),
+        ])
+        .with_peer_hoisting(rules);
+        let a = ("packages/a", &[("tool", "1.0.0")][..]);
+        let b = [
+            ("backend", "1.0.0"),
+            ("brings", "1.0.0"),
+            ("inner", "1.0.0"),
+        ];
+        let locked = members(&mut resolver, &[a, ("packages/b", &b[..2])]).await;
+        assert_eq!(copies(&locked, "tool"), ["tool@1.0.0(backend@2.0.0)"]);
+
+        let graph = relock(&mut resolver, &[a, ("packages/b", &b)], Some(locked)).await;
+
+        let tool = format!("tool@1.0.0(backend@2.0.0)(inner@1.0.0(backend@{inner}))");
+        assert_eq!(
+            copies(&graph, "tool"),
+            [tool],
+            "{rules:?}, optional {optional}"
+        );
+    }
+}
+
+/// The project of `tool` could get the new `backend` for it, but the lockfile has one.
+#[tokio::test]
+async fn a_peer_that_the_lockfile_has_is_not_hoisted_anew() {
+    let backend = make_packument("backend", &["1.0.0", "2.0.0"], "2.0.0");
+    let mut resolver = resolver([
+        pkg("tool", "1.0.0", &[("backend", "*")], &[]),
+        pkg("brings", "1.0.0", &[], &[("backend", "2.0.0")]),
+        ("backend".to_string(), backend),
+    ]);
+    let a = ("packages/a", &[("tool", "1.0.0")][..]);
+    let b = [("backend", "1.0.0"), ("brings", "1.0.0")];
+    let locked = members(&mut resolver, &[a, ("packages/b", &b[..1])]).await;
+    let graph = relock(&mut resolver, &[a, ("packages/b", &b)], Some(locked)).await;
+    assert_eq!(copies(&graph, "tool"), ["tool@1.0.0(backend@1.0.0)"]);
+}
+
+/// Measured with pnpm 10.34 to 12.30. Those before 11.28 and 12.7 install nothing for an
+/// optional peer whose link goes, and Nub the package's own dependency.
+#[tokio::test]
+async fn a_link_to_a_project_goes_with_the_project_that_depended_on_it() {
+    let versions = ["1.0.0", "1.1.0", "3.0.0"];
+    let member = PackageJson {
+        name: Some("backend".to_string()),
+        version: Some("2.0.0".to_string()),
+        ..Default::default()
+    };
+    for (optional, own, auto_install, expected) in [
+        (true, &[("backend", "^1.0.0")][..], true, Some("1.1.0")),
+        (true, &[("backend", "^1.0.0")], false, Some("1.1.0")),
+        (true, &[], true, None),
+        (false, &[("backend", "^1.0.0")], true, Some("3.0.0")),
+        (false, &[("backend", "^1.0.0")], false, Some("1.1.0")),
+        (false, &[], true, Some("3.0.0")),
+        (false, &[], false, None),
+    ] {
+        let mut host = pkg("host", "1.0.0", &[("backend", "*")], own);
+        if !optional {
+            let meta = host.1.versions.get_mut("1.0.0").unwrap();
+            meta.peer_dependencies_meta.clear();
+        }
+        let backend = make_packument("backend", &versions, "3.0.0");
+        let other = pkg("other", "1.0.0", &[], &[]);
+        let mut resolver = resolver([host, other, ("backend".to_string(), backend)])
+            .with_plain_ranges(aube_util::pkg::PlainRanges::Registry)
+            .with_auto_install_peers(auto_install);
+        let linked = &[("backend", "workspace:*"), ("host", "1.0.0")][..];
+        let another = &[linked[0], linked[1], ("other", "1.0.0")][..];
+        let without = &[("host", "1.0.0")][..];
+        for (before, after, expected) in [
+            (None, linked, Some("2.0.0")),
+            (Some(linked), another, Some("2.0.0")),
+            (None, without, expected),
+            (Some(linked), without, expected),
+        ] {
+            let mut locked = None;
+            for deps in before.into_iter().chain([after]) {
+                let projects = [
+                    (".".to_string(), PackageJson::default()),
+                    ("packages/a".to_string(), manifest(deps)),
+                    ("packages/backend".to_string(), member.clone()),
+                ];
+                let members = Members::new(&projects, ".");
+                let graph = resolver.resolve_workspace(&projects, locked.as_ref(), &members);
+                locked = Some(as_pnpm_locks(graph.await.expect("resolve failed")));
+            }
+            let graph = locked.unwrap();
+            let host = direct(&graph, "packages/a", "host").unwrap();
+            let edge = graph.packages[host].dependencies.get("backend");
+            let found = edge.map(|edge| graph.edge_target("backend", edge).unwrap());
+            let found = found.map(|key| graph.packages[&key].version.as_str());
+            assert_eq!(
+                found, expected,
+                "optional {optional}, own {own:?}, auto-install {auto_install}, \
+                 {before:?} to {after:?}"
             );
         }
     }
@@ -2182,4 +2845,166 @@ async fn a_relock_reads_one_manifest_to_tell_a_peer_from_a_dependency() {
     }
     assert_eq!(*small.lock().unwrap(), ["/host/1.0.0"]);
     assert_eq!(*large.lock().unwrap(), ["/host/1.0.0", "/host"]);
+}
+
+/// An optional peer in range is bound again once its version has left the tree, and that takes
+/// the manifest of its package. The server answers for none of the three before it has been
+/// asked for all.
+#[tokio::test]
+async fn a_relock_reads_the_manifests_of_all_whose_peer_moves_at_once() {
+    use super::version_choice_tests::resolver_of;
+
+    let hosts = ["host", "other", "third"];
+    let packuments = hosts.map(|name| pkg(name, "1.0.0", &[("backend", ">=1.0.0")], &[]));
+    let backend = make_packument("backend", &["1.0.0", "2.0.0"], "2.0.0");
+    let backend = ("backend".to_string(), backend);
+    let asked = hosts.map(|name| (name, "1.0.0"));
+    let served = packuments.clone().map(|(_, packument)| packument);
+    let (url, _, server) = crate::tests::serve_together(&served, &[&hosts]).await;
+    for pnpm in ["11.28.6", "12.30.1"] {
+        let peers = |graph: &LockfileGraph| hosts.map(|name| copies(graph, name).join(" "));
+        let bound = |version| hosts.map(|name| format!("{name}@1.0.0(backend@{version})"));
+
+        let all = packuments.iter().cloned().chain([backend.clone()]);
+        let before: &[(&str, &[(&str, &str)])] = &[
+            ("packages/a", &asked),
+            ("packages/b", &[("backend", "1.0.0")]),
+        ];
+        let old = members(&mut resolver_of(pnpm, false, all), before).await;
+        assert_eq!(peers(&old), bound("1.0.0"), "pnpm {pnpm}");
+
+        let mut resolver = resolver_of(pnpm, false, [backend.clone()]);
+        resolver.client = Arc::new(RegistryClient::new(&url));
+        let after: &[(&str, &[(&str, &str)])] = &[
+            ("packages/a", &asked),
+            ("packages/b", &[("backend", "2.0.0")]),
+        ];
+        let relocked = relock(&mut resolver, after, Some(old));
+        let graph = tokio::time::timeout(std::time::Duration::from_secs(5), relocked)
+            .await
+            .expect("one manifest was asked for after the other");
+        assert_eq!(peers(&graph), bound("2.0.0"), "pnpm {pnpm}");
+    }
+    server.abort();
+}
+
+/// What each `(project, package)` of `asked` has as `core` in a workspace whose own `core` is
+/// at 2.0.0: the project itself, or that package of it.
+async fn cores_in_a_workspace(
+    rules: PeerHoisting,
+    overrides: OverrideMap,
+    projects: &[(&str, &str)],
+    asked: &[(&str, &str)],
+) -> Vec<String> {
+    let core = make_packument("core", &["1.0.0", "1.1.0"], "1.1.0");
+    let plugin = required_peer("plugin", "core", "^1.0.0");
+    let packuments = [
+        ("core".to_string(), core),
+        ("plugin".to_string(), plugin),
+        pkg("addon", "1.0.0", &[("core", "^1.0.0")], &[]),
+    ];
+    let core = ("packages/core", r#"{"name":"core","version":"2.0.0"}"#);
+    let manifests: Vec<(String, PackageJson)> = (projects.iter().copied().chain([core]))
+        .map(|(path, json)| (path.to_string(), serde_json::from_str(json).unwrap()))
+        .collect();
+    let members = Members::new(&manifests, ".");
+
+    let mut resolver = resolver(packuments)
+        .with_peer_hoisting(rules)
+        .with_overrides(overrides);
+    let mut locked: Option<LockfileGraph> = None;
+    let mut last = None;
+    // The second time from what the first one locked.
+    for _ in 0..2 {
+        let resolved = resolver.resolve_workspace(&manifests, locked.as_ref(), &members);
+        let mut graph = resolved.await.unwrap();
+        for (importer, deps) in &graph.importers {
+            let names: BTreeSet<_> = deps.iter().map(|dep| &dep.name).collect();
+            assert_eq!(names.len(), deps.len(), "{importer} of {projects:?}");
+        }
+        let answers: Vec<String> = asked
+            .iter()
+            .map(|(importer, package)| {
+                let path = if package.is_empty() {
+                    direct(&graph, importer, "core").map(str::to_string)
+                } else {
+                    let package = &graph.packages[direct(&graph, importer, package).unwrap()];
+                    let tail = package.dependencies.get("core");
+                    tail.map(|tail| dep_path_for("core", tail))
+                };
+                let Some(path) = path else {
+                    return "none".to_string();
+                };
+                match graph.packages.get(&path) {
+                    Some(core) if core.local_source.is_none() => core.version.clone(),
+                    Some(_) => "project".to_string(),
+                    // A project is no package where another one has it directly.
+                    None => path.replace("core@2.0.0", "project"),
+                }
+            })
+            .collect();
+        if let Some(last) = last.replace(answers.clone()) {
+            assert_eq!(answers, last, "{rules:?} {projects:?}");
+        }
+        graph.bun_lockfile_version = (rules == PeerHoisting::Bun).then_some(1);
+        locked = Some(graph);
+    }
+    last.unwrap()
+}
+
+/// Bun gives a peer what the root has of that name, in range or not, and the root of a
+/// workspace has each project. A dependency still goes by its range.
+#[tokio::test]
+async fn a_peer_in_a_bun_workspace_takes_the_project_of_its_name() {
+    let none = r#"{}"#;
+    let own = r#"{"peerDependencies":{"core":"^1.0.0"}}"#;
+    let own_optional = r#"{"peerDependencies":{"core":"^1.0.0"},
+        "peerDependenciesMeta":{"core":{"optional":true}}}"#;
+    let tag = r#"{"peerDependencies":{"core":"latest"}}"#;
+    let alias = r#"{"peerDependencies":{"core":"npm:other@^1.0.0"}}"#;
+    let plugin = r#"{"dependencies":{"plugin":"1.0.0"}}"#;
+    let addon = r#"{"dependencies":{"addon":"1.0.0"}}"#;
+    let both = r#"{"dependencies":{"core":"^1.0.0","plugin":"1.0.0"}}"#;
+    let old = r#"{"dependencies":{"core":"1.0.0"}}"#;
+    let link = r#"{"devDependencies":{"core":"workspace:*"}}"#;
+    let named = r#"{"name":"core","version":"1.0.0"}"#;
+    let (bun, npm) = (PeerHoisting::Bun, PeerHoisting::Npm);
+    for (rules, root, a, package, core) in [
+        (bun, none, own, "", "project"),
+        (bun, none, own_optional, "", "project"),
+        (bun, none, tag, "", "project"),
+        (bun, none, alias, "", "project"),
+        (bun, none, plugin, "plugin", "project"),
+        (bun, none, addon, "addon", "project"),
+        (bun, named, own, "", "project"),
+        (bun, named, plugin, "plugin", "project"),
+        (bun, link, own, "", "project"),
+        (bun, link, plugin, "plugin", "project"),
+        (bun, old, own, "", "1.0.0"),
+        (bun, old, own_optional, "", "none"),
+        (bun, old, plugin, "plugin", "1.0.0"),
+        (bun, none, both, "", "1.1.0"),
+        (bun, none, both, "plugin", "1.1.0"),
+        (npm, none, own, "", "1.1.0"),
+        (npm, none, own_optional, "", "none"),
+        (npm, none, plugin, "plugin", "1.1.0"),
+        (npm, none, addon, "addon", "none"),
+    ] {
+        let projects = [(".", root), ("packages/a", a)];
+        let asked = [("packages/a", package)];
+        let found = cores_in_a_workspace(rules, OverrideMap::new(), &projects, &asked).await;
+        assert_eq!(found, [core], "{rules:?}, root {root}, {a}");
+    }
+
+    // An override comes first, and the root's own peer goes by its range.
+    let version = OverrideMap::from([("core".to_string(), "1.0.0".to_string())]);
+    for (overrides, projects, core) in [
+        (version, vec![(".", none), ("packages/a", own)], "1.0.0"),
+        (OverrideMap::new(), vec![(".", own)], "1.1.0"),
+        (OverrideMap::new(), vec![(".", own_optional)], "none"),
+    ] {
+        let asked = [(projects.last().unwrap().0, "")];
+        let found = cores_in_a_workspace(bun, overrides, &projects, &asked).await;
+        assert_eq!(found, [core], "{projects:?}");
+    }
 }

@@ -21,20 +21,31 @@ pub(super) fn print_already_up_to_date() {
         style::ebold("Already up to date"),
     );
     let line = crate::progress::aube_prefix_line(&msg);
-    let _ = writeln!(std::io::stderr(), "{line}");
+    let _ = writeln!(nub_output::stderr(), "{line}");
 }
 
+/// `resolved` is what `graph` was made from.
 pub(super) fn print_direct_dependency_summary(
     root: &std::path::Path,
     graph: &aube_lockfile::LockfileGraph,
+    resolved: &aube_lockfile::LockfileGraph,
     manifests: &[(String, aube_manifest::PackageJson)],
     direct_dep_info: &std::collections::HashMap<String, aube_resolver::DirectDepInfo>,
 ) {
     use clx::style;
-    let importers: Vec<(&String, &Vec<aube_lockfile::DirectDep>)> = graph
-        .importers
-        .iter()
-        .filter(|(_, deps)| !deps.is_empty())
+    // Under npm's `legacy-peer-deps` a project is linked to what the tree has for its own
+    // peers, which nothing installs for it.
+    let links_peers = aube_util::engine_context().legacy_peer_deps;
+    let installed = |importer: &str, dep: &aube_lockfile::DirectDep| {
+        let mut rows = resolved.importers.get(importer).into_iter().flatten();
+        !links_peers || rows.any(|row| row.name == dep.name)
+    };
+    let importers: Vec<(&String, Vec<&aube_lockfile::DirectDep>)> = (graph.importers.iter())
+        .map(|(importer, deps)| {
+            let deps = deps.iter().filter(|dep| installed(importer, dep));
+            (importer, deps.collect())
+        })
+        .filter(|(_, deps): &(_, Vec<_>)| !deps.is_empty())
         .collect();
     if importers.is_empty() {
         return;
@@ -81,13 +92,14 @@ pub(super) fn should_print_human_install_summary() -> bool {
 fn print_direct_dependency_section(
     importer_dir: &std::path::Path,
     graph: &aube_lockfile::LockfileGraph,
-    deps: &[aube_lockfile::DirectDep],
+    deps: &[&aube_lockfile::DirectDep],
     dep_type: aube_lockfile::DepType,
     direct_dep_info: &std::collections::HashMap<String, aube_resolver::DirectDepInfo>,
 ) {
     use clx::style;
-    let mut deps: Vec<&aube_lockfile::DirectDep> =
-        deps.iter().filter(|dep| dep.dep_type == dep_type).collect();
+    let mut deps: Vec<&aube_lockfile::DirectDep> = (deps.iter().copied())
+        .filter(|dep| dep.dep_type == dep_type)
+        .collect();
     if deps.is_empty() {
         return;
     }

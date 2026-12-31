@@ -53,13 +53,6 @@ pub struct InstallArgs {
     /// Skip all lifecycle scripts, the project's own and its dependencies'.
     #[usage(long, value_name = "BOOL", require_equals, default_missing = "true")]
     pub ignore_scripts: Option<bool>,
-    /// Read and write the lockfile in the given directory.
-    ///
-    /// Instead of placing the lockfile alongside `package.json`, the
-    /// project becomes an importer keyed by its relative path from the
-    /// lockfile directory. Mirrors pnpm's `--lockfile-dir`.
-    #[usage(long, value_name = "PATH")]
-    pub lockfile_dir: Option<String>,
     /// Resolve dependencies and write the lockfile, but don't link
     /// `node_modules`.
     ///
@@ -142,8 +135,8 @@ pub struct InstallArgs {
     ///
     /// Overrides `shamefully-hoist` / `shamefullyHoist` from
     /// `.npmrc` / `aube-workspace.yaml` when set.
-    #[usage(long)]
-    pub shamefully_hoist: bool,
+    #[usage(long, value_name = "BOOL", require_equals, default_missing = "true")]
+    pub shamefully_hoist: Option<bool>,
     /// Cache post-build side effects for dependency packages.
     ///
     /// Defaults to on and only applies to packages allowed by
@@ -197,17 +190,14 @@ impl InstallArgs {
         if let Some(linker) = self.node_linker.as_deref() {
             out.push(("node-linker".to_string(), linker.to_string()));
         }
-        if let Some(d) = self.lockfile_dir.as_deref() {
-            out.push(("lockfile-dir".to_string(), d.to_string()));
-        }
         if let Some(method) = self.package_import_method.as_deref() {
             out.push(("package-import-method".to_string(), method.to_string()));
         }
         for pattern in &self.public_hoist_pattern {
             out.push(("public-hoist-pattern".to_string(), pattern.to_string()));
         }
-        if self.shamefully_hoist {
-            out.push(("shamefully-hoist".to_string(), "true".to_string()));
+        if let Some(hoists) = self.shamefully_hoist {
+            out.push(("shamefully-hoist".to_string(), hoists.to_string()));
         }
         out.extend(global_gvs.to_cli_flag_bag());
         if let Some(ovr) = global {
@@ -281,6 +271,10 @@ impl InstallArgs {
             pnpmfile: self.pnpmfile,
             global_pnpmfile: self.global_pnpmfile,
             picks: Default::default(),
+            placements: Default::default(),
+            picks_anew: false,
+            stays_in_project: false,
+            clean: false,
             pre_resolution_hook_already_ran: false,
             root_preinstall_already_ran: false,
             dry_run: self.dry_run,
@@ -309,6 +303,7 @@ impl InstallArgs {
             project_stages: ProjectStages::Install,
             run_dev_preinstall: true,
             script_command: "install",
+            peer_check: PeerCheck::Every,
             // Argumentless `aube install` doesn't force the live-API
             // transitive gate by itself. `install::run` still runs
             // the gate when it detects fresh resolution (no
@@ -387,6 +382,19 @@ pub struct InstallOptions {
     /// What `add` picked for each direct dependency it saved. The range it saved may
     /// admit others.
     pub picks: aube_resolver::Picks,
+    /// Where `add` saved those, by project and name. An npm project saves the range again if a
+    /// peer brings about another version.
+    pub placements: crate::commands::add::Placements,
+    /// Set by an `add` that has a version from somewhere else than the range it was given: a
+    /// tag, no range at all, or no registry. pnpm then resolves even where the lockfile has
+    /// what the project asks for now.
+    pub picks_anew: bool,
+    /// Set by a `prune`. If the packages are in the project, as after `nub ci`, they stay
+    /// there, unless a setting says otherwise. In the store that projects share, everything
+    /// would be linked anew.
+    pub stays_in_project: bool,
+    /// Set by `ci`: install as into a fresh checkout. See [`super::old_tree::OldTree`].
+    pub clean: bool,
     /// Set by a command that already ran `preResolution` itself and is
     /// now chaining an install to materialize what it resolved — today
     /// only `aube update`. pnpm fires the hook once per install
@@ -499,7 +507,7 @@ pub struct InstallOptions {
     /// which also skips dep scripts. `with_mode()` defaults to `true`
     /// (chained-call constructor). The exceptions are argumentless
     /// `aube install` (`InstallArgs::into_options`), argumentless
-    /// `aube update`, `aube ci` / `aube deploy` (literal struct
+    /// `aube update`, `aube dedupe`, `aube ci` / `aube deploy` (literal struct
     /// constructions), and the nested git-prepare install — that one's
     /// "root" IS the git dep itself and running its `prepare` is the
     /// whole point.
@@ -520,6 +528,7 @@ pub struct InstallOptions {
     /// `npm_command`. Chained callers override the install default so hooks
     /// can distinguish `add` and `update`.
     pub script_command: &'static str,
+    pub peer_check: PeerCheck,
     /// Run the post-resolve transitive OSV `MAL-*` gate against
     /// the live OSV API (not the mirror). Flipped on by commands
     /// whose whole point is fresh resolution — `aube add` and
@@ -546,6 +555,17 @@ pub struct InstallOptions {
     pub embedder_runtime: Option<crate::runtime::EmbedderRuntime>,
 }
 
+/// Under `strict-peer-dependencies`, which pnpm checks the peers of what a command resolves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerCheck {
+    /// `install` and `dedupe`, and what installs by itself.
+    Every,
+    /// `add` and `update`.
+    Since12,
+    /// `remove`.
+    None,
+}
+
 /// The stage list a command runs in each project whose own hooks it runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProjectStages {
@@ -562,6 +582,12 @@ pub enum ProjectStages {
     /// or not, and no `pnpm:devPreinstall`. Set by an embedder mirroring a
     /// typed npm command.
     Npm,
+    /// pnpm's `rebuild` up to 11: [`aube_scripts::PNPM_REBUILD_HOOKS`], without
+    /// `prepare` when devDependencies are left out.
+    PnpmRebuild,
+    /// npm's `rebuild`: [`aube_scripts::DEP_LIFECYCLE_HOOKS`] at the root and
+    /// [`aube_scripts::NPM_MEMBER_HOOKS`] in workspace members.
+    NpmRebuild,
 }
 
 impl ProjectStages {
@@ -574,7 +600,10 @@ impl ProjectStages {
             Self::Install if include_dev => &aube_scripts::PROJECT_LIFECYCLE_HOOKS,
             Self::Install | Self::InstallSome => &aube_scripts::PROJECT_INSTALL_HOOKS,
             Self::Npm if is_root => &aube_scripts::NPM_PROJECT_HOOKS,
-            Self::Npm => &aube_scripts::NPM_MEMBER_HOOKS,
+            Self::PnpmRebuild if include_dev => &aube_scripts::PNPM_REBUILD_HOOKS,
+            Self::PnpmRebuild => aube_scripts::PNPM_REBUILD_HOOKS.split_last().unwrap().1,
+            Self::NpmRebuild if is_root => &aube_scripts::DEP_LIFECYCLE_HOOKS,
+            Self::Npm | Self::NpmRebuild => &aube_scripts::NPM_MEMBER_HOOKS,
         }
     }
 }
@@ -587,6 +616,19 @@ impl InstallOptions {
     pub fn set_ignore_scripts(&mut self, flag: Option<bool>) {
         self.cli_flags
             .extend(crate::commands::ignore_scripts_flag(flag));
+    }
+
+    /// The pnpmfiles this install runs in `cwd`.
+    pub(super) fn pnpmfiles(
+        &self,
+        cwd: &std::path::Path,
+    ) -> miette::Result<crate::pnpmfile::Pnpmfiles> {
+        let flags = crate::pnpmfile::PnpmfileFlags {
+            ignore: self.ignore_pnpmfile,
+            local: self.pnpmfile.clone(),
+            global: self.global_pnpmfile.clone(),
+        };
+        flags.resolve(cwd, &self.cli_flags)
     }
 
     /// Construct with the given frozen mode and all other flags at their
@@ -604,6 +646,10 @@ impl InstallOptions {
             pnpmfile: None,
             global_pnpmfile: None,
             picks: Default::default(),
+            placements: Default::default(),
+            picks_anew: false,
+            stays_in_project: false,
+            clean: false,
             pre_resolution_hook_already_ran: false,
             root_preinstall_already_ran: false,
             dry_run: false,
@@ -623,11 +669,9 @@ impl InstallOptions {
             source_scripts: None,
             build_policy_override: None,
             workspace_filter: aube_workspace::selector::EffectiveFilter::default(),
-            // pnpm parity: every chained-call site (add / remove / update
-            // / dedupe / dlx / patch / ensure_installed / git prepare)
-            // skips root lifecycle hooks. Argumentless `aube install` is
-            // the only construction path that runs them and it goes
-            // through `InstallArgs::into_options`, not here.
+            // Off for a command that installs for its own purpose, such as
+            // dlx or patch. One that pnpm runs the projects' hooks for turns
+            // them on, and says for which projects.
             skip_root_lifecycle: true,
             // Chained callers opt in individually. pnpm runs this hook for
             // add/update, but not for unrelated internal installs.
@@ -635,6 +679,7 @@ impl InstallOptions {
             project_stages: ProjectStages::Install,
             run_dev_preinstall: false,
             script_command: "install",
+            peer_check: PeerCheck::Every,
             // Default `false`. `aube add` and `aube update` flip
             // this on at construction. Other chained callers
             // (remove, dedupe, patch_commit, ...) leave it off so

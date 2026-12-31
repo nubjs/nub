@@ -12,16 +12,23 @@
 //! lives in `src/main.rs` so embedders keep control of their own
 //! allocator.
 
+// `println!` and its siblings wait for a slow reader. Unit tests keep std's, whose text the
+// harness captures.
+#[cfg_attr(not(test), macro_use)]
+extern crate nub_output;
+
 mod argv;
 pub mod cli_args;
 pub mod command_effects;
 pub mod commands;
 mod dep_chain;
 mod deprecations;
+pub mod diagnostic;
 mod dirs;
 pub mod embed;
 mod engines;
 pub mod package_manager_pin;
+mod patch_package;
 mod patches;
 mod pnpmfile;
 mod process_guard;
@@ -34,10 +41,11 @@ mod tool_shims;
 mod update_check;
 mod version;
 
-pub use state::unfinished_change_since;
+pub use state::{lockfile_place, unfinished_change_since};
 
+use crate::diagnostic::IntoDiagnostic;
 use argv::{extract_config_overrides, lift_per_subcommand_flags, rewrite_multicall_argv};
-use miette::{Context, IntoDiagnostic};
+use miette::Context;
 use startup::{
     ColorMode, PackageManagerGuard, ci_renders_ansi, command_needs_package_manager_guard,
     compute_effective_filter, diag_config_from_flag, enforce_package_manager_guardrails,
@@ -808,7 +816,7 @@ fn inner_main() -> miette::Result<i32> {
     // a clean argv, and the parsed pairs feed every `ResolveCtx::cli`
     // through the process-global slot in `aube_settings`.
     let config_overrides = extract_config_overrides(&mut argv);
-    aube_settings::set_global_cli_overrides(config_overrides);
+    aube_settings::add_global_cli_overrides(config_overrides);
     // Shell activation prepends aube's shim dir so `node` / `pnpm` /
     // `yarn` resolve to this binary. Once aube is running, scrub that
     // directory before any runtime probe or child spawn can recursively
@@ -1192,7 +1200,7 @@ async fn async_main(cli: Cli, invoked_as_aubr: bool) -> miette::Result<Option<i3
         Some(Commands::Owner(args)) => {
             return Ok(Some(commands::npm_fallback::run("owner", &args)?));
         }
-        Some(Commands::Pack(args)) => commands::pack::run(args).await?,
+        Some(Commands::Pack(args)) => commands::pack::run(args, effective_filter.clone()).await?,
         Some(Commands::Patch(args)) => commands::patch::run(args).await?,
         Some(Commands::PatchCommit(args)) => commands::patch_commit::run(args).await?,
         Some(Commands::PatchRemove(args)) => commands::patch_remove::run(args).await?,

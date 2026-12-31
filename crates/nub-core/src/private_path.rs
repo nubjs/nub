@@ -43,7 +43,7 @@ pub fn canonical(path: &Path) -> io::Result<PathBuf> {
 }
 
 #[cfg(unix)]
-pub use unix::{Refusal, private_entry, walk};
+pub use unix::{Refusal, private_entry, walk, walk_to_read};
 
 #[cfg(unix)]
 mod unix {
@@ -93,30 +93,41 @@ mod unix {
     /// The whole chain counts: whoever can write a parent can rename the directory below
     /// it and put another in its place, whatever mode that one has.
     pub fn walk(path: &Path, create: bool) -> Result<bool, Refusal> {
-        walk_for(path, create, &own_group)
+        walk_for(path, create, false, &own_group)
     }
 
-    /// Whether an entry of a directory [`walk`] passed is this user's, and nobody else
-    /// can write it. `metadata` describes `path` itself, not what a symlink leads to.
+    /// [`walk`] for a directory that is only read, which may be root's own: an image is
+    /// built as root and its program then runs as somebody else.
+    pub fn walk_to_read(path: &Path) -> Result<bool, Refusal> {
+        walk_for(path, false, true, &own_group)
+    }
+
+    /// Whether an entry of a directory [`walk`] or [`walk_to_read`] passed is this user's or
+    /// root's, and nobody else can write it. `metadata` describes `path` itself, not what a
+    /// symlink leads to.
     pub fn private_entry(path: &Path, metadata: &Metadata) -> bool {
         // SAFETY: `geteuid` has no preconditions and cannot fail.
-        metadata.uid() == unsafe { libc::geteuid() }
+        (metadata.uid() == unsafe { libc::geteuid() } || metadata.uid() == 0)
             && !others_can_write(path, metadata, &own_group)
     }
 
     fn walk_for(
         path: &Path,
         create: bool,
+        root_may_own: bool,
         own_group: &dyn Fn() -> Option<u32>,
     ) -> Result<bool, Refusal> {
         // SAFETY: `geteuid` has no preconditions and cannot fail.
         let euid = unsafe { libc::geteuid() };
+        let is_own = |entry: &Metadata| entry.uid() == euid || root_may_own && entry.uid() == 0;
         let mut chain: Vec<&Path> = path.ancestors().collect();
         chain.reverse();
         let mut parent: Option<(&Path, Metadata)> = None;
         for (index, component) in chain.iter().enumerate() {
             let guard = |child: Option<&Metadata>| match &parent {
-                Some((path, metadata)) => protects(path, metadata, child, euid, own_group),
+                Some((path, metadata)) => {
+                    protects(path, metadata, child.is_none_or(is_own), euid, own_group)
+                }
                 None => Ok(()),
             };
             let mut metadata = match fs::symlink_metadata(component) {
@@ -147,7 +158,7 @@ mod unix {
                 return Err(Refusal::Io(io::ErrorKind::NotADirectory.into()));
             }
             if index + 1 == chain.len() {
-                if metadata.uid() != euid {
+                if !is_own(&metadata) {
                     return Err(Refusal::ForeignOwner);
                 }
                 if others_can_write(component, &metadata, own_group) {
@@ -159,11 +170,12 @@ mod unix {
         Ok(true)
     }
 
-    /// Whether nobody else can put another entry in the place of `child`.
+    /// Whether nobody else can put another entry in the place of one in `path`. `is_own` is
+    /// false when the entry is there and belongs to somebody else.
     fn protects(
         path: &Path,
         parent: &Metadata,
-        child: Option<&Metadata>,
+        is_own: bool,
         euid: u32,
         own_group: &dyn Fn() -> Option<u32>,
     ) -> Result<(), Refusal> {
@@ -180,9 +192,9 @@ mod unix {
         if parent.mode() & 0o1000 == 0 {
             return Err(Refusal::Shared);
         }
-        match child {
-            Some(child) if child.uid() != euid => Err(Refusal::ForeignOwner),
-            _ => Ok(()),
+        match is_own {
+            true => Ok(()),
+            false => Err(Refusal::ForeignOwner),
         }
     }
 
@@ -332,11 +344,26 @@ mod unix {
                 fs::set_permissions(dir, fs::Permissions::from_mode(mode)).unwrap();
             }
             let gid = fs::metadata(&dirs[1]).unwrap().gid();
-            [Some(gid), None].map(|own| match walk_for(&dirs[1], false, &|| own) {
+            [Some(gid), None].map(|own| match walk_for(&dirs[1], false, false, &|| own) {
                 Ok(exists) => exists,
                 Err(Refusal::Shared) => false,
                 Err(other) => panic!("{parent:o}/{leaf:o}: {other}"),
             })
+        }
+
+        #[test]
+        fn a_directory_of_roots_is_only_good_for_reading() {
+            // SAFETY: `geteuid` has no preconditions and cannot fail.
+            if unsafe { libc::geteuid() } == 0 {
+                return;
+            }
+            let of_root = Path::new("/usr");
+            assert!(matches!(walk(of_root, true), Err(Refusal::ForeignOwner)));
+            assert!(walk_to_read(of_root).unwrap());
+            assert!(private_entry(
+                of_root,
+                &fs::symlink_metadata(of_root).unwrap()
+            ));
         }
 
         #[test]
@@ -395,7 +422,7 @@ mod unix {
             }
             assert_eq!(fs::metadata(dir).unwrap().mode() & 0o777, 0o770);
             assert!(matches!(
-                walk_for(dir, false, &|| Some(gid)),
+                walk_for(dir, false, false, &|| Some(gid)),
                 Err(Refusal::Shared)
             ));
         }

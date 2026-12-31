@@ -17,23 +17,19 @@ end-to-end, not a standalone shell.
 shell to bundle — by driving each shell standalone. This probe is the acceptance
 test for the choice that won (busybox), through the integrated CLI.
 
-### Both shell layouts, plus a negative control
+### Both builds of the shell, plus a negative control
 
-The binary resolves its shell relative to itself, and there are two places that
-shell legitimately lives. The full case matrix runs against each:
+The binary takes the shell beside itself, which is how the win32 npm package, the
+release `.zip` behind `install.ps1`, and `nub upgrade`'s `~/.nub/bin` lay it out.
+The full case matrix runs against each set of files:
 
-| layout | shape | who produces it |
+| layout | beside `nub.exe` | who gets it |
 | --- | --- | --- |
-| `sidecar` | `busybox.exe` beside `nub.exe` | the win32 npm package, the release `.zip` behind `install.ps1`, `nub upgrade`'s `~/.nub/bin` |
-| `relocated` | `nub-sh/busybox.exe`, **no** sibling | the npm launcher, after hardlinking `nub.exe` into npm's global bin dir for the PATHEXT fast path (`healWindowsBinDir`) |
-
-The `relocated` layout is [#687](https://github.com/nubjs/nub/issues/687): 0.7.0
-started relocating the binary and the resolution could not follow, so every
-`nub run` on a Windows npm install failed from the second invocation onward. The
-sidecar-only probe passed throughout — it never built the shape that breaks.
+| `sidecar` | what the caller staged, on x64 both builds | Windows 10 1903 and later |
+| `plain` | `busybox.exe` alone | an older Windows |
 
 `no_busybox_anywhere_fails_cleanly` is the negative control, and it is what makes
-the other two rows mean anything: a `nub.exe` with neither candidate present must
+the other two rows mean anything: a `nub.exe` without a shell beside it must
 fail with the shell-resolution error. Without it, a binary that found a shell by
 some unintended third route would show all-green while the resolution under test
 did nothing.

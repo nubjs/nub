@@ -29,32 +29,32 @@ use crate::commands::exportable_manifest::{
     ensure_registry_address, publish_registry, published_name,
 };
 use crate::commands::{encode_package_name, ensure_registry_auth_for_package, split_name_spec};
+use crate::diagnostic::IntoDiagnostic;
 use aube_manifest::PackageJson;
 use aube_registry::client::RegistryClient;
 use aube_registry::config::{NpmConfig, normalize_registry_url_pub};
 use aube_util::url::redact_url;
-use miette::{Context, IntoDiagnostic, miette};
+use miette::{Context, miette};
 use serde_json::Value;
 
 #[derive(Debug, usage_rs::Args)]
 pub struct UnpublishArgs {
-    /// Don't talk to the registry; print what the command would do.
+    /// Print what would be removed without removing it.
     #[usage(long)]
     pub dry_run: bool,
-    /// Required for whole-package unpublish (no `@version` in the spec).
+    /// Allow removing every version of the package.
     ///
     /// Single-version unpublish works without it — matching npm,
     /// which is more permissive about dropping one version than
     /// nuking every version in one call.
     #[usage(short, long)]
     pub force: bool,
-    /// One-time password for registries that require 2FA.
+    /// One-time password for two-factor authentication.
     ///
     /// Sent verbatim as the `npm-otp` header.
     #[usage(long, value_name = "CODE")]
     pub otp: Option<String>,
-    /// Package spec: `name`, `name@version`, or omitted to use the
-    /// current project's `package.json`.
+    /// Package or version to remove. Defaults to the current package.
     pub spec: Option<String>,
     #[usage(flatten)]
     pub network: crate::cli_args::NetworkArgs,
@@ -412,7 +412,7 @@ fn strip_version(
         .get_mut("versions")
         .and_then(Value::as_object_mut)
         .ok_or_else(|| miette!("packument for {name} has no `versions` map"))?;
-    let doomed = versions.remove(version).ok_or_else(|| {
+    let doomed = versions.shift_remove(version).ok_or_else(|| {
         miette!("version {version} is not published for {name} — nothing to unpublish")
     })?;
 
@@ -430,7 +430,7 @@ fn strip_version(
         .map(|seg| seg.split(['?', '#']).next().unwrap_or(seg).to_string());
 
     if let Some(time) = obj.get_mut("time").and_then(Value::as_object_mut) {
-        time.remove(version);
+        time.shift_remove(version);
     }
     // Remaining version numbers, for the `latest` reassignment below.
     // Collected *before* we touch `dist-tags` so the borrow checker is

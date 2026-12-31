@@ -1623,6 +1623,32 @@ fn intersect_joins_every_set_of_both() {
 }
 
 #[test]
+fn a_common_range_has_only_what_a_version_can_meet() {
+    let common = |ranges: &[&str]| {
+        let ranges = ranges.iter().map(|range| Range::parse(range).unwrap());
+        Range::common(ranges).map(|range| range.to_string())
+    };
+    for (ranges, expected) in [
+        (&["^1.0.0", "~1.1.0"][..], Some("^1.0.0 ~1.1.0")),
+        (
+            &["^1.0.0 || ^2.0.0", "~1.1.0 || ^2.1.0 || ^3.0.0"],
+            Some("^1.0.0 ~1.1.0 || ^2.0.0 ^2.1.0"),
+        ),
+        (&["^1.0.0 || ^2.0.0"; 40], Some("^1.0.0 || ^2.0.0")),
+        (&["*", ">=1.0.0"], Some(">=1.0.0")),
+        (&["*", "*"], Some("*")),
+        (&["1.2.0", "^1.0.0"], Some("1.2.0 ^1.0.0")),
+        (&["^1.0.0", "^2.0.0"], None),
+        (&["^1.0.0", "1.x || ^2.0.0", "^2.0.0"], None),
+        (&["<2.0.0 >=2.0.0"], None),
+        (&[], None),
+    ] {
+        let expected = expected.map(|range| Range::parse(range).unwrap().to_string());
+        assert_eq!(common(ranges), expected, "{ranges:?}");
+    }
+}
+
+#[test]
 fn parse_range_refuses_only_what_loose_npm_refuses_and_the_empty_spec() {
     assert!(parse_range("").is_err() && parse_range(" \u{FEFF}").is_err());
     assert!(parse_range("latest").is_err());

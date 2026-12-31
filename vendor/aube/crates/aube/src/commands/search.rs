@@ -12,15 +12,15 @@ use crate::commands::make_client;
 
 #[derive(Debug, usage_rs::Args)]
 pub struct SearchArgs {
-    /// Search terms. Joined with spaces into a single query.
+    /// Words to search for.
     #[usage(arg, required)]
     pub query: Vec<String>,
 
-    /// Print the raw package objects as JSON.
+    /// Print JSON.
     #[usage(long)]
     pub json: bool,
 
-    /// Maximum number of results to show (default: 20).
+    /// Number of results to show.
     #[usage(long, value_name = "N", default_value_t = 20, default = "20")]
     pub search_limit: u32,
 

@@ -9,7 +9,8 @@ pub enum FrozenMode {
     /// a spec that still fits its locked version keeps it. A lockfile that
     /// can't be read is left aside with a warning, and an entry without an
     /// integrity gets one. `--no-frozen-lockfile`, `--force` and
-    /// `preferFrozenLockfile: false`, which upgrade nothing in pnpm either.
+    /// `preferFrozenLockfile: false`, which upgrade nothing in pnpm either and
+    /// mostly don't resolve there (`resolve::Reuse`).
     No,
     /// Re-resolve as `No` does, but stop on a lockfile that can't be read
     /// and leave its entries as they are. `--fix-lockfile`, `add`, `remove`.
@@ -17,14 +18,15 @@ pub enum FrozenMode {
 }
 
 /// CLI override for `--frozen-lockfile` / `--no-frozen-lockfile` /
-/// `--prefer-frozen-lockfile`. These three flags are mutually
-/// exclusive (clap enforces this), so at most one state is reachable
-/// — `None` on the enclosing `Option` means none was supplied.
+/// `--prefer-frozen-lockfile` and its negation. The parser lets only one of
+/// them through — `None` on the enclosing `Option` means none was supplied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrozenOverride {
     Frozen,
     No,
     Prefer,
+    /// `--prefer-frozen-lockfile=false`, for which pnpm resolves whatever the lockfile says.
+    NoPrefer,
 }
 
 impl FrozenOverride {
@@ -34,6 +36,7 @@ impl FrozenOverride {
             Self::Frozen => "--frozen-lockfile",
             Self::No => "--no-frozen-lockfile",
             Self::Prefer => "--prefer-frozen-lockfile",
+            Self::NoPrefer => "--no-prefer-frozen-lockfile",
         }
     }
 
@@ -48,7 +51,7 @@ impl FrozenOverride {
             Some(false) => Some(Self::No),
             None => {
                 let prefer = aube_settings::resolved::prefer_frozen_lockfile(ctx)?;
-                Some(if prefer { Self::Prefer } else { Self::No })
+                Some(if prefer { Self::Prefer } else { Self::NoPrefer })
             }
         }
     }
@@ -61,11 +64,11 @@ impl FrozenOverride {
     /// setting says no.
     pub fn chosen(flag: Option<Self>, configured: Option<Self>) -> Option<Self> {
         let chosen = match (flag, configured) {
-            (Some(Self::Prefer), Some(Self::Frozen)) => configured,
+            (Some(Self::Prefer | Self::NoPrefer), Some(Self::Frozen)) => configured,
             _ => flag.or(configured),
         };
         let is_default = aube_util::engine_context().ci_freezes_preferred_lockfile
-            && configured != Some(Self::No);
+            && !matches!(configured, Some(Self::No | Self::NoPrefer));
         chosen.filter(|it| !(is_default && *it == Self::Prefer))
     }
 
@@ -77,6 +80,7 @@ impl FrozenOverride {
             Self::Frozen => ("frozen-lockfile", "true"),
             Self::No => ("frozen-lockfile", "false"),
             Self::Prefer => ("prefer-frozen-lockfile", "true"),
+            Self::NoPrefer => ("prefer-frozen-lockfile", "false"),
         }
     }
 }
@@ -128,7 +132,7 @@ impl FrozenMode {
     pub fn from_override(chosen: Option<FrozenOverride>, lockfile_only: bool) -> Self {
         match chosen {
             Some(FrozenOverride::Frozen) => Self::Frozen,
-            Some(FrozenOverride::No) => Self::No,
+            Some(FrozenOverride::No | FrozenOverride::NoPrefer) => Self::No,
             Some(FrozenOverride::Prefer) => Self::Prefer,
             None => Self::default_for_env(lockfile_only),
         }
@@ -159,7 +163,7 @@ mod tests {
             (Some("true"), Some("false"), Some(FrozenOverride::Frozen)),
             (Some("false"), Some("true"), Some(FrozenOverride::No)),
             (None, Some("true"), Some(FrozenOverride::Prefer)),
-            (None, Some("false"), Some(FrozenOverride::No)),
+            (None, Some("false"), Some(FrozenOverride::NoPrefer)),
             (None, None, None),
         ] {
             let set = |key: &str, value: Option<&str>| {

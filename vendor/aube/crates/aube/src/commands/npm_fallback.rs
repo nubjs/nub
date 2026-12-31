@@ -7,7 +7,8 @@
 //! where `aube whoami` would otherwise try to run a `whoami` script from
 //! `package.json` and produce a confusing "script not found" error.
 
-use miette::{Context, IntoDiagnostic, miette};
+use crate::diagnostic::IntoDiagnostic;
+use miette::{Context, miette};
 
 #[derive(Debug, usage_rs::Args)]
 pub struct FallbackArgs {

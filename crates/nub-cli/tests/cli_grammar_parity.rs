@@ -34,19 +34,14 @@
 //! A form pnpm documents but nub rejects goes in an `#[ignore]`d test that names
 //! its follow-up, so the gap is documented-not-silently-missing.
 
-use std::path::PathBuf;
-use std::process::Command;
-
-fn nub_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
-}
+mod scratch;
 
 /// Spawn `nub <args> --help` in an isolated, network-free-ish env and return
 /// whether clap REJECTED the grammar (its `unexpected argument` /
 /// `unrecognized` markers). A non-reject (parse OK → help printed, or a runtime
 /// error past the parser) returns `false`.
 fn clap_rejected(args: &[&str]) -> (bool, String) {
-    let tmp = std::env::temp_dir().join(format!(
+    let tmp = scratch::dir().join(format!(
         "nub-grammar-{}-{}",
         std::process::id(),
         args.join("_").replace(['/', ' ', '='], "-")
@@ -59,15 +54,10 @@ fn clap_rejected(args: &[&str]) -> (bool, String) {
         r#"{"name":"t","version":"1.0.0"}"#,
     );
 
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .args(args)
         .arg("--help")
         .current_dir(&tmp)
-        // Isolate cache/home so no real global/cache state is touched.
-        .env("HOME", &tmp)
-        .env("XDG_CACHE_HOME", tmp.join("cache"))
-        .env("XDG_DATA_HOME", tmp.join("data"))
-        .env("PNPM_HOME", tmp.join("pnpm"))
         .output()
         .expect("spawn nub");
     let combined = format!(
@@ -134,6 +124,10 @@ fn install_family_grammar_accepts_documented_forms() {
             (&["install", "--prod"], "pnpm --prod"),
             (&["install", "-D"], "pnpm -D / --dev (dev only)"),
             (&["install", "--ignore-scripts"], "pnpm --ignore-scripts"),
+            (
+                &["install", "--shamefully-hoist"],
+                "pnpm --shamefully-hoist",
+            ),
             // The pnpmfile trio (`pnpm install --help`, `installing/commands/src/install.ts`).
             // Naming a path is also the remedy nub's own "pnpmfile ignored"
             // warning offers a non-pnpm-incumbent project, so a missing flag
@@ -196,6 +190,10 @@ fn install_family_grammar_accepts_documented_forms() {
             (&["install", "express", "--save-dev"], "pnpm --save-dev"),
             (&["install", "express", "-e"], "pnpm -e / --save-exact"),
             (&["install", "express", "--save-exact"], "pnpm --save-exact"),
+            (
+                &["install", "express", "--save-prefix", "~"],
+                "pnpm --save-prefix",
+            ),
             (&["install", "express", "-o"], "pnpm -o / --save-optional"),
             (
                 &["install", "express", "--save-optional"],
@@ -264,7 +262,7 @@ fn leading_global_flags_before_info_verb_reach_engine() {
     // on the crash markers that path emits. Engine dispatch (even when it then
     // bails on a missing lockfile) never emits these.
     fn fell_through_to_file_runner(args: &[&str]) -> (bool, String) {
-        let tmp = std::env::temp_dir().join(format!(
+        let tmp = scratch::dir().join(format!(
             "nub-route-{}-{}",
             std::process::id(),
             args.join("_").replace(['/', ' ', '='], "-")
@@ -280,13 +278,9 @@ fn leading_global_flags_before_info_verb_reach_engine() {
             r#"{"name":"a","version":"1.0.0"}"#,
         );
 
-        let out = Command::new(nub_binary())
+        let out = scratch::nub()
             .args(args)
             .current_dir(&tmp)
-            .env("HOME", &tmp)
-            .env("XDG_CACHE_HOME", tmp.join("cache"))
-            .env("XDG_DATA_HOME", tmp.join("data"))
-            .env("PNPM_HOME", tmp.join("pnpm"))
             .output()
             .expect("spawn nub");
         let combined = format!(
@@ -362,11 +356,10 @@ fn an_option_the_command_lacks_is_refused_by_name() {
         &["agent", "docs"],
         &["global", "config", "list"],
     ] {
-        let out = Command::new(nub_binary())
+        let out = scratch::nub()
             .arg("--bogus")
             .args(command)
-            .current_dir(std::env::temp_dir())
-            .env("HOME", std::env::temp_dir())
+            .current_dir(scratch::dir())
             .output()
             .expect("spawn nub");
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -426,6 +419,9 @@ fn engine_add_grammar_accepts_documented_forms() {
             (&["add", "foo", "--save-dev"], "pnpm --save-dev"),
             (&["add", "foo", "-E"], "pnpm -E / --save-exact"),
             (&["add", "foo", "--save-exact"], "pnpm --save-exact"),
+            (&["add", "--save-prefix", "~", "foo"], "pnpm --save-prefix"),
+            (&["add", "foo", "--save-prefix="], "pnpm --save-prefix"),
+            (&["add", "foo", "--tilde"], "pnpm --tilde"),
             (&["add", "foo", "-O"], "pnpm -O / --save-optional"),
             (&["add", "foo", "--save-optional"], "pnpm --save-optional"),
             (&["add", "foo", "--save-peer"], "pnpm --save-peer"),
@@ -437,6 +433,8 @@ fn engine_add_grammar_accepts_documented_forms() {
             (&["add", "foo", "-g"], "pnpm -g / --global"),
             (&["add", "foo", "--global"], "pnpm --global"),
             (&["add", "foo", "-w"], "pnpm -w (add to workspace root)"),
+            (&["add", "foo", "--workspace-root"], "pnpm --workspace-root"),
+            (&["add", "foo", "--workspace"], "pnpm --workspace"),
             (&["add", "foo", "-r"], "pnpm -r"),
             (&["add", "foo", "-F", "bar"], "pnpm -F <pattern>"),
             (&["add", "foo", "--ignore-scripts"], "pnpm --ignore-scripts"),
@@ -488,7 +486,20 @@ fn engine_remove_update_grammar_accepts_documented_forms() {
             (&["un", "foo"], "pnpm un (alias)"),
             (&["remove", "foo", "-g"], "pnpm remove -g"),
             (&["remove", "foo", "-D"], "remove from devDependencies"),
+            (&["remove", "foo", "-w"], "pnpm -w"),
+            (
+                &["remove", "foo", "--workspace-root"],
+                "pnpm --workspace-root",
+            ),
+            (
+                &["remove", "foo", "--workspace"],
+                "Nub's earlier name for -w",
+            ),
             (&["remove", "foo", "-r"], "pnpm -r remove"),
+            (
+                &["remove", "foo", "--lockfile-only"],
+                "pnpm remove --lockfile-only",
+            ),
             (&["remove", "foo", "--offline"], "pnpm 12 remove --offline"),
             (
                 &["remove", "foo", "--prefer-offline"],
@@ -503,6 +514,9 @@ fn engine_remove_update_grammar_accepts_documented_forms() {
             (&["update", "-L"], "pnpm -L / --latest"),
             (&["update", "-i"], "pnpm -i (interactive)"),
             (&["update", "-r"], "pnpm -r update"),
+            (&["update", "-w"], "pnpm -w"),
+            (&["update", "--workspace-root"], "pnpm --workspace-root"),
+            (&["update", "foo", "--workspace"], "pnpm --workspace"),
             (&["update", "--offline"], "pnpm update --offline"),
             (
                 &["update", "--prefer-offline"],
@@ -523,6 +537,10 @@ fn engine_misc_verbs_grammar_accepts_documented_forms() {
             (
                 &["dedupe", "--prefer-offline"],
                 "pnpm dedupe --prefer-offline",
+            ),
+            (
+                &["dedupe", "--ignore-scripts"],
+                "pnpm dedupe --ignore-scripts",
             ),
             (&["link", "foo"], "pnpm link <dir>"),
             (&["unlink", "foo"], "pnpm unlink"),

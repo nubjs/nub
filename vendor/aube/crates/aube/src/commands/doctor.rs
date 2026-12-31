@@ -19,7 +19,7 @@
 
 use miette::Context;
 use serde_json::{Map, Value};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 pub const AFTER_LONG_HELP: &str = "\
 Examples:
@@ -392,8 +392,8 @@ fn check_virtual_store_links(anchor: &Path, report: &mut Report) -> miette::Resu
 
 fn display_path_owned(p: impl AsRef<Path>) -> String {
     let p = p.as_ref();
-    if let Some(home) = std::env::var_os("HOME")
-        && let Ok(rest) = p.strip_prefix(PathBuf::from(&home))
+    if let Some(home) = aube_util::home::user_home()
+        && let Ok(rest) = p.strip_prefix(home)
     {
         return format!("~/{}", rest.display());
     }

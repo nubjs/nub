@@ -35,7 +35,8 @@
 //! works. Multiplexing only kicks in once the user opts into parallel
 //! and is paying for the loss of color anyway.
 
-use miette::{IntoDiagnostic, WrapErr, miette};
+use crate::diagnostic::IntoDiagnostic;
+use miette::{WrapErr, miette};
 use std::io::IsTerminal;
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::Command;
@@ -85,8 +86,7 @@ pub(crate) async fn run_command(
         .stderr(std::process::Stdio::piped());
     // Several packages' programs run side by side, for as long as they like.
     nub_given_files::only(cmd.as_std_mut());
-    let mut child = cmd
-        .spawn()
+    let mut child = nub_given_files::start(|| cmd.spawn())
         .into_diagnostic()
         .wrap_err("failed to spawn child process")?;
     // `.expect` is sound here: we just set both streams to `piped()`

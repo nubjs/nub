@@ -32,7 +32,7 @@ use std::time::Duration;
 #[derive(Clone, Copy)]
 pub(super) enum RetryCause {
     /// `send()` itself failed: connection refused, TLS failure, DNS,
-    /// or the request exceeded `fetchTimeout` / `fetchStallTimeout`.
+    /// or the registry stayed silent for `fetchTimeout`.
     Transport,
     /// The response arrived but its body could not be read or decoded.
     BodyDecode,
@@ -183,13 +183,9 @@ impl<'a> RetryPolicy<'a> {
     /// rendered by the caller, so this says *why we stopped*, not what
     /// broke.
     ///
-    /// The `elapsed` argument is the request's own measured wall-clock,
-    /// and it has to be measured rather than derived from `fetchTimeout`.
-    /// A timeout error can now come from either bound, and reqwest's
-    /// `is_timeout` cannot tell them apart, so reporting the
-    /// `fetchTimeout` value would claim 300s for a request that actually
-    /// spent 60s on the stall bound. This is the line the reporter of
-    /// the originating issue sees, so its one number has to be true.
+    /// The `elapsed` argument is the request's own measured wall-clock.
+    /// `fetchTimeout` counts from the last part that arrived, so a body
+    /// that stalls halfway has taken longer than that.
     pub(super) fn warn_giving_up(
         &self,
         cause: RetryCause,
@@ -201,8 +197,8 @@ impl<'a> RetryPolicy<'a> {
             label = self.label,
             elapsed_ms = elapsed.as_millis() as u64,
             code = cause.code(),
-            "{}: {} — not retrying, this request has already spent {}s; raise fetchStallTimeout \
-             or fetchTimeout if the registry is simply slow",
+            "{}: {} — not retrying, this request has already spent {}s; raise fetchTimeout if \
+             the registry is simply slow",
             self.label,
             cause.what_happened(),
             elapsed.as_secs().max(1),
@@ -210,8 +206,7 @@ impl<'a> RetryPolicy<'a> {
     }
 }
 
-/// Whether a `reqwest` error is timeout-shaped. Both `fetchTimeout` and
-/// `fetchStallTimeout` surface through this, and reqwest reports them as
+/// Whether a `reqwest` error is timeout-shaped. reqwest reports one as
 /// a request-kind error whose *source* is its `TimedOut` marker, so the
 /// check has to walk the source chain — which `is_timeout` does.
 pub(super) fn is_timeout_error(err: &reqwest::Error) -> bool {

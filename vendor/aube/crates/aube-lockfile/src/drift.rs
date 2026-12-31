@@ -1,18 +1,44 @@
+use crate::patch_groups::{PatchKeyForm, classify_patch_key};
 use crate::{
     DepType, DirectDep, LocalSource, LockfileGraph, LockfileKind, Projects, SectionPrecedence,
     dep_type_label,
 };
-use aube_manifest::catalogs::catalog_range;
-use aube_util::overrides::{Above, Blocks, OverrideMap, target_name};
-use aube_util::pkg::{NpmSpec, is_path_spec, parse_npm_spec};
+use aube_manifest::catalogs::{CatalogMap, catalog_range};
+use aube_util::name_match::NamePatternSet;
+use aube_util::overrides::{
+    Above, Blocks, Declared, OverrideMap, OverrideRule, Section, Segment, target,
+};
+use aube_util::pkg::{NpmSpec, catalog_name, is_catalog_spec, is_path_spec, parse_npm_spec};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// What the check of one project takes from the workspace around it.
-#[derive(Default)]
 struct Workspace<'a> {
+    /// The overrides in effect, compiled once for every project.
+    overrides: Vec<OverrideRule>,
+    /// What a `catalog:` dependency takes its range from.
+    catalogs: &'a BTreeMap<String, BTreeMap<String, String>>,
     link_names: std::collections::HashSet<&'a str>,
     /// See [`crate::project_blocks`].
     blocks: BTreeMap<String, Blocks>,
+}
+
+impl<'a> Workspace<'a> {
+    fn new(
+        overrides: &OverrideMap,
+        catalogs: &'a BTreeMap<String, BTreeMap<String, String>>,
+        projects: Projects<'_>,
+        precedence: SectionPrecedence,
+    ) -> Self {
+        let overrides = aube_util::overrides::compile(overrides);
+        let selection = aube_util::engine_context().override_selections[0];
+        let blocks = crate::project_blocks(&overrides, selection, projects, precedence);
+        Self {
+            overrides,
+            catalogs,
+            link_names: Default::default(),
+            blocks,
+        }
+    }
 }
 
 /// Record that `name` is declared in `dep_type`'s section.
@@ -31,6 +57,18 @@ fn declare_dep_type<'a>(
     if !entry.contains(&dep_type) {
         entry.push(dep_type);
     }
+}
+
+/// The dependencies `manifest`'s `bundleDependencies` names.
+pub(crate) fn bundled_names(manifest: &aube_manifest::PackageJson) -> BTreeSet<String> {
+    manifest
+        .bundled_dependencies
+        .as_ref()
+        .map(|bundled| bundled.names(&manifest.dependencies))
+        .unwrap_or_default()
+        .into_iter()
+        .map(str::to_string)
+        .collect()
 }
 
 impl LockfileGraph {
@@ -53,13 +91,35 @@ impl LockfileGraph {
             .collect()
     }
 
+    /// What each of the [`Self::file_link_importers`] ships itself, by
+    /// importer: the dependencies its `bundleDependencies` names. npm
+    /// installs none of them for it, since Arborist takes bundled
+    /// dependencies only from the root and the workspace members, so no row
+    /// records one and an install leaves the directory's own copies alone.
+    pub fn linked_directory_bundles(
+        &self,
+        project_root: &std::path::Path,
+    ) -> BTreeMap<&str, BTreeSet<String>> {
+        self.file_link_importers()
+            .into_iter()
+            .filter_map(|importer| {
+                let manifest = aube_manifest::PackageJson::from_path(
+                    &project_root.join(importer).join("package.json"),
+                )
+                .ok()?;
+                let names = bundled_names(&manifest);
+                (!names.is_empty()).then_some((importer, names))
+            })
+            .collect()
+    }
+
     /// The importer `dep` links to, when it is a link to one.
     pub fn link_importer(&self, dep: &DirectDep) -> Option<&str> {
         self.linked_importer(self.packages.get(&dep.dep_path)?)
     }
 
     /// The importer `package` is a link to, when it is one.
-    pub(crate) fn linked_importer(&self, package: &crate::LockedPackage) -> Option<&str> {
+    pub fn linked_importer(&self, package: &crate::LockedPackage) -> Option<&str> {
         match &package.local_source {
             Some(link @ LocalSource::Link(_)) => {
                 let path = aube_util::path::normalize_dep_path(&link.path_posix());
@@ -76,7 +136,7 @@ impl LockfileGraph {
     pub fn reach_linked_importers(
         &self,
         projects: BTreeSet<String>,
-        linked: &BTreeSet<&str>,
+        linked: &BTreeSet<String>,
     ) -> BTreeSet<String> {
         let mut reached = projects;
         let mut queue: Vec<String> = reached.iter().cloned().collect();
@@ -120,22 +180,14 @@ impl LockfileGraph {
             };
             linked.push((importer.to_string(), manifest));
         }
-        let workspace = Workspace {
-            blocks: crate::project_blocks(
-                &aube_util::overrides::compile(&effective),
-                aube_util::engine_context().override_selections[0],
-                projects,
-                SectionPrecedence::Npm,
-            ),
-            ..Default::default()
-        };
+        let precedence = SectionPrecedence::Npm;
+        let workspace = Workspace::new(&effective, workspace_catalogs, projects, precedence);
         for (importer, manifest) in &linked {
-            match self.check_drift_for_importer_with_workspace_links(
+            match self.check_drift_for_importer(
                 importer,
                 manifest,
-                &effective,
-                workspace_catalogs,
                 &workspace,
+                &bundled_names(manifest),
                 Some(LockfileKind::Npm),
             ) {
                 DriftStatus::Fresh => continue,
@@ -143,6 +195,38 @@ impl LockfileGraph {
             }
         }
         DriftStatus::Fresh
+    }
+
+    /// Whether npm's lockfile has each folder that a project depends on as npm would install
+    /// it now. A link and a copy are locked differently, and `install-links` picks.
+    pub fn check_npm_folders(&self, projects: Projects<'_>) -> DriftStatus {
+        let is_project = |path: &str| projects.manifests.iter().any(|(dir, _)| dir == path);
+        let rows = self.importers.values().flatten();
+        let reason = rows.into_iter().find_map(|row| {
+            let spec = row.specifier.as_deref()?;
+            let source = self.packages.get(&row.dep_path)?.local_source.as_ref()?;
+            let is_link = match source {
+                LocalSource::Link(_) => true,
+                LocalSource::Directory(_) => false,
+                _ => return None,
+            };
+            let path = source.pnpm_path();
+            if !(spec.starts_with("file:") || is_path_spec(spec)) {
+                return None;
+            }
+            let links = is_project(&path) || crate::npm::links_folder(spec, &path);
+            let name = &row.name;
+            match (is_link, links) {
+                (true, false) => Some(format!(
+                    "{name}: the lockfile links {path}, and npm's install-links copies it"
+                )),
+                (false, true) => Some(format!(
+                    "{name}: the lockfile has a copy of {path}, and npm links it"
+                )),
+                _ => None,
+            }
+        });
+        reason.map_or(DriftStatus::Fresh, |reason| DriftStatus::Stale { reason })
     }
 
     /// Compare this lockfile's root importer against a single manifest.
@@ -281,7 +365,10 @@ impl LockfileGraph {
         {
             return DriftStatus::Stale { reason };
         }
-        self.check_drift_for_importer(".", manifest, &effective, workspace_catalogs, kind)
+        let precedence = kind.map(SectionPrecedence::of).unwrap_or_default();
+        let alone = Projects::unlinked(&[]);
+        let workspace = Workspace::new(&effective, workspace_catalogs, alone, precedence);
+        self.check_drift_for_importer(".", manifest, &workspace, &BTreeSet::new(), kind)
     }
 
     fn check_drift_workspace_with_options(
@@ -316,26 +403,26 @@ impl LockfileGraph {
             }
             None => OverrideMap::new(),
         };
+        let precedence = kind.map(SectionPrecedence::of).unwrap_or_default();
         let workspace = Workspace {
             link_names: manifests
                 .iter()
                 .filter(|(path, _)| path != ".")
                 .filter_map(|(_, manifest)| manifest.name.as_deref())
                 .collect(),
-            blocks: crate::project_blocks(
-                &aube_util::overrides::compile(&effective_overrides),
-                aube_util::engine_context().override_selections[0],
-                projects,
-                kind.map(SectionPrecedence::of).unwrap_or_default(),
-            ),
-        };
-        for (importer_path, manifest) in manifests {
-            match self.check_drift_for_importer_with_workspace_links(
-                importer_path,
-                manifest,
+            ..Workspace::new(
                 &effective_overrides,
                 workspace_catalogs,
+                projects,
+                precedence,
+            )
+        };
+        for (importer_path, manifest) in manifests {
+            match self.check_drift_for_importer(
+                importer_path,
+                manifest,
                 &workspace,
+                &BTreeSet::new(),
                 kind,
             ) {
                 DriftStatus::Fresh => continue,
@@ -410,24 +497,41 @@ impl LockfileGraph {
         }
     }
 
-    /// Drop each importer that is no longer one of `projects`, nor a directory a
-    /// `file:` dependency links to, with the packages only it reached. Returns
-    /// whether there was one. pnpm compares the projects it has and installs
-    /// nothing for the rest, while a plain install rewrites the lockfile without
-    /// them.
-    pub fn retain_projects(&mut self, projects: &[(String, aube_manifest::PackageJson)]) -> bool {
+    /// The importers that are no longer one of `projects`, nor a directory a `file:`
+    /// dependency links to.
+    pub(crate) fn gone_projects(
+        &self,
+        projects: &[(String, aube_manifest::PackageJson)],
+    ) -> BTreeSet<String> {
         let current: BTreeSet<&str> = projects.iter().map(|(path, _)| path.as_str()).collect();
-        let gone: Vec<String> = {
-            let links = self.file_link_importers();
-            let kept = |path: &str| current.contains(path) || links.contains(path);
-            let importers = self.importers.keys().filter(|path| !kept(path));
-            importers.cloned().collect()
+        let links = self.file_link_importers();
+        let kept = |path: &str| current.contains(path) || links.contains(path);
+        let importers = self.importers.keys().filter(|path| !kept(path));
+        importers.cloned().collect()
+    }
+
+    /// Drop each importer that is no longer one of `projects`, nor a directory a
+    /// `file:` dependency links to, with the packages only it reached and the link
+    /// that npm makes to every project at the root. Returns whether there was one.
+    /// pnpm compares the projects it has and installs nothing for the rest, while a
+    /// plain install rewrites the lockfile without them.
+    pub fn retain_projects(&mut self, projects: &[(String, aube_manifest::PackageJson)]) -> bool {
+        let gone = self.gone_projects(projects);
+        let leads_there = |dep: &DirectDep| {
+            let path = self.link_importer(dep).filter(|_| dep.specifier.is_none());
+            path.is_some_and(|path| gone.contains(path))
         };
+        let rows = self.importers.get(".").into_iter().flatten();
+        let kept: Vec<DirectDep> = rows.filter(|dep| !leads_there(dep)).cloned().collect();
+        if let Some(rows) = self.importers.get_mut(".") {
+            *rows = kept;
+        }
         for path in &gone {
             self.importers.remove(path);
             self.skipped_optional_dependencies.remove(path);
             self.runtimes.remove(path);
             self.workspace_extra_fields.remove(path);
+            self.recorded_projects.remove(path);
         }
         if !gone.is_empty() {
             self.retain_reached();
@@ -436,19 +540,20 @@ impl LockfileGraph {
     }
 
     /// Record each optional dependency that its project has no row for as one the
-    /// lockfile's own install could not resolve. Returns whether there was one.
+    /// lockfile's own install could not resolve, where `was_skipped` says so of the
+    /// project and the specifier. Returns whether there was one.
     pub fn skip_unresolved_optionals(
         &mut self,
         projects: &[(String, aube_manifest::PackageJson)],
+        was_skipped: impl Fn(&str, &str) -> bool,
     ) -> bool {
         let mut any = false;
         for (importer, manifest) in projects {
-            let Some(rows) = self.importers.get(importer) else {
-                continue;
-            };
+            let rows = self.importers.get(importer).map_or(&[][..], Vec::as_slice);
             for (name, spec) in &manifest.optional_dependencies {
                 if rows.iter().any(|row| row.name == *name)
-                    || self.ignored_optional_dependencies.contains(name)
+                    || self.ignored_optional_dependencies.matches_name(name)
+                    || !was_skipped(importer, spec)
                 {
                     continue;
                 }
@@ -469,7 +574,7 @@ impl LockfileGraph {
         workspace_ignored_optional: &[String],
         workspace_catalogs: &BTreeMap<String, BTreeMap<String, String>>,
     ) -> Option<String> {
-        let locked = resolve_catalog_refs_in_overrides(&self.overrides, workspace_catalogs);
+        let locked = overrides_with_catalogs(&self.overrides, workspace_catalogs);
         overrides_drift_reason(&locked, effective).or_else(|| {
             let mut effective_ignored = manifest.pnpm_ignored_optional_dependencies();
             effective_ignored.extend(workspace_ignored_optional.iter().cloned());
@@ -487,11 +592,9 @@ impl LockfileGraph {
     /// lockfile doesn't record, a moved patch path, or an edited
     /// patch file (hash mismatch) all mean the lockfile is stale.
     ///
-    /// Skipped entirely for lockfile formats that have no
-    /// patched-dependency construct (npm, yarn) — same rule as
-    /// [`kind_records_resolution_metadata`]: a `package-lock.json`
-    /// can never record the block, so comparing against it would
-    /// re-resolve (or frozen-fail) on every install. Hash comparison
+    /// Skipped for npm, whose lockfile records a patch with the package
+    /// ([`crate::LockedPackage::npm_patch`]), and for yarn, whose
+    /// lockfile Nub doesn't write. Hash comparison
     /// is also skipped for lockfile entries that never recorded a
     /// hash (bun.lock, pnpm v8's bare-path form) — those formats
     /// carry no hash to compare against.
@@ -499,7 +602,7 @@ impl LockfileGraph {
         &self,
         kind: LockfileKind,
         effective_paths: &BTreeMap<String, String>,
-        effective_hashes: &BTreeMap<String, String>,
+        effective_hashes: &BTreeMap<String, crate::pnpm::RecordedHash>,
     ) -> DriftStatus {
         if !matches!(
             kind,
@@ -534,8 +637,12 @@ impl LockfileGraph {
         }
         // Bun records only the patches that match an installed package.
         let selectors = effective_paths.keys().map(String::as_str);
-        let unused =
-            crate::patch_groups::unused_patch_keys(selectors, &self.packages).unwrap_or_default();
+        let unused = crate::patch_groups::unused_patch_keys(
+            selectors,
+            &self.packages,
+            crate::patch_groups::PatchNames::Registry,
+        )
+        .unwrap_or_default();
         for (selector, path) in effective_paths {
             match self.patched_dependencies.get(selector) {
                 None if unused.iter().any(|key| key.source_key == selector) => {}
@@ -558,7 +665,7 @@ impl LockfileGraph {
             if let (Some(effective_hash), Some(locked_hash)) = (
                 effective_hashes.get(selector),
                 self.patched_dependency_hashes.get(selector),
-            ) && effective_hash != locked_hash
+            ) && !effective_hash.matches(locked_hash)
             {
                 return DriftStatus::Stale {
                     reason: format!(
@@ -584,7 +691,7 @@ impl LockfileGraph {
     fn check_patched_dependency_hashes_drift(
         &self,
         effective_paths: &BTreeMap<String, String>,
-        effective_hashes: &BTreeMap<String, String>,
+        effective_hashes: &BTreeMap<String, crate::pnpm::RecordedHash>,
     ) -> DriftStatus {
         for selector in self
             .patched_dependency_hashes
@@ -621,7 +728,7 @@ impl LockfileGraph {
                         };
                     }
                 },
-                Some(locked_hash) if locked_hash != effective_hash => {
+                Some(locked_hash) if !effective_hash.matches(locked_hash) => {
                     return DriftStatus::Stale {
                         reason: format!(
                             "patchedDependencies.{selector}: patch file contents changed (hash mismatch)"
@@ -629,6 +736,28 @@ impl LockfileGraph {
                     };
                 }
                 Some(_) => {}
+            }
+        }
+        // Earlier versions of this tool wrote a git package without its version, and the
+        // patch wouldn't find it.
+        for pkg in self.packages.values() {
+            if !matches!(pkg.local_source, Some(LocalSource::Git(_))) || !pkg.version_unrecorded {
+                continue;
+            }
+            let name = pkg.registry_name();
+            let goes_by_version = |selector: &&String| match classify_patch_key(selector) {
+                Ok(PatchKeyForm::Exact { name: of, .. } | PatchKeyForm::Range { name: of, .. }) => {
+                    of == name
+                }
+                _ => false,
+            };
+            if let Some(selector) = effective_hashes.keys().find(goes_by_version) {
+                return DriftStatus::Stale {
+                    reason: format!(
+                        "patchedDependencies.{selector}: the lockfile lacks the version of {name}, \
+                         which comes from a git repository"
+                    ),
+                };
             }
         }
         DriftStatus::Fresh
@@ -652,9 +781,15 @@ impl LockfileGraph {
     /// member's subtree without it, and `npm install` leaves that one unrepaired
     /// too (measured on npm 10.8, 10.9 and 11.21). Real lockfiles carry such holes:
     /// usebruno/bruno's has no `csstype` for a member's `@types/react`.
+    ///
+    /// What [`Self::unlocked_resolutions`] has comes first: it says which entry of
+    /// `resolutions` the missing one is for.
     pub fn check_required_entries(&self, kind: LockfileKind) -> DriftStatus {
-        let from_root = matches!(kind, LockfileKind::Npm | LockfileKind::NpmShrinkwrap);
-        let missing = self.required_edges_without_entry(from_root, |_, _| true);
+        if let Some(unlocked) = self.unlocked_resolutions.first() {
+            let reason = unlocked.reason();
+            return DriftStatus::Stale { reason };
+        }
+        let missing = self.required_edges_without_entry(kind.is_npm(), |_, _| true);
         match missing.first() {
             Some((dep_path, name, tail)) => DriftStatus::Stale {
                 reason: format!(
@@ -834,8 +969,11 @@ impl LockfileGraph {
     /// checksum, under an embedder that stamps it on each one it writes
     /// (`EngineContext::enforce_package_extensions_checksum`); the caller gates
     /// on both.
-    pub fn check_package_extensions_drift(&self, effective_checksum: Option<&str>) -> DriftStatus {
-        if self.package_extensions_checksum.as_deref() == effective_checksum {
+    pub fn check_package_extensions_drift(
+        &self,
+        effective_checksum: Option<&crate::pnpm::RecordedHash>,
+    ) -> DriftStatus {
+        if records_hash(&self.package_extensions_checksum, effective_checksum) {
             DriftStatus::Fresh
         } else {
             DriftStatus::Stale {
@@ -847,8 +985,11 @@ impl LockfileGraph {
     /// Compare the lockfile's recorded `pnpmfileChecksum` against the one the
     /// project's pnpmfiles give now (`None` when none exports hooks): pnpm's
     /// `pnpmfileChecksum` lockfile setting. Only pnpm lockfiles record it.
-    pub fn check_pnpmfile_drift(&self, expected: Option<&str>) -> DriftStatus {
-        if self.pnpmfile_checksum.as_deref() == expected {
+    pub fn check_pnpmfile_drift(
+        &self,
+        expected: Option<&crate::pnpm::RecordedHash>,
+    ) -> DriftStatus {
+        if records_hash(&self.pnpmfile_checksum, expected) {
             DriftStatus::Fresh
         } else {
             DriftStatus::Stale {
@@ -859,6 +1000,8 @@ impl LockfileGraph {
 
     /// Compare a single importer's `DirectDep` list against the corresponding
     /// `package.json`. Used by both [`check_drift`] and [`check_drift_workspace`].
+    /// `ships` names the dependencies the importer ships itself, which no row
+    /// records ([`Self::linked_directory_bundles`]).
     ///
     /// [`check_drift`]: Self::check_drift
     /// [`check_drift_workspace`]: Self::check_drift_workspace
@@ -866,27 +1009,8 @@ impl LockfileGraph {
         &self,
         importer_path: &str,
         manifest: &aube_manifest::PackageJson,
-        effective_overrides: &OverrideMap,
-        workspace_catalogs: &BTreeMap<String, BTreeMap<String, String>>,
-        kind: Option<LockfileKind>,
-    ) -> DriftStatus {
-        self.check_drift_for_importer_with_workspace_links(
-            importer_path,
-            manifest,
-            effective_overrides,
-            workspace_catalogs,
-            &Workspace::default(),
-            kind,
-        )
-    }
-
-    fn check_drift_for_importer_with_workspace_links(
-        &self,
-        importer_path: &str,
-        manifest: &aube_manifest::PackageJson,
-        effective_overrides: &OverrideMap,
-        workspace_catalogs: &BTreeMap<String, BTreeMap<String, String>>,
         workspace: &Workspace<'_>,
+        ships: &BTreeSet<String>,
         kind: Option<LockfileKind>,
     ) -> DriftStatus {
         let specifies_every_declaration = kind_specifies_every_declaration(kind);
@@ -956,7 +1080,7 @@ impl LockfileGraph {
             })
             .collect();
 
-        let override_rules = aube_util::overrides::compile(effective_overrides);
+        let override_rules = &workspace.overrides;
         let selections = aube_util::engine_context().override_selections;
         let importer = crate::project_ident(importer_path, manifest, selections[0]);
         let outside = Blocks::default();
@@ -970,9 +1094,10 @@ impl LockfileGraph {
         let records_peer_override = |name: &str, recorded: &str| {
             matches!(kind, Some(LockfileKind::Aube | LockfileKind::Pnpm))
                 && manifest.peer_dependencies.get(name).is_some_and(|range| {
+                    let declared = Declared::new(name, range, Some(Section::Peer));
                     selections.iter().any(|selection| {
                         selection
-                            .pick(&override_rules, name, range, range, above)
+                            .pick(override_rules, declared, above)
                             .is_some_and(|value| selection.records(recorded, value, importer_path))
                     })
                 })
@@ -1017,7 +1142,7 @@ impl LockfileGraph {
                 manifest
                     .optional_dependencies
                     .iter()
-                    .filter(|(name, _)| !ignored.contains(name.as_str()))
+                    .filter(|(name, _)| !ignored.matches_name(name.as_str()))
                     .map(|(k, v)| (k, v, true, DepType::Optional)),
             )
             // Yarn never installs an importer's own peers, so a yarn.lock has
@@ -1038,38 +1163,54 @@ impl LockfileGraph {
                 .map(|(k, v)| (k, v, false, DepType::Production)),
             );
 
-        // A declaration another section replaces resolves nothing, and the
-        // formats that leave it out record no row for it.
+        // The declaration each name is installed from. One another section
+        // replaces resolves nothing, and the formats that leave it out record
+        // no row for it: their one row per name is the installed declaration's,
+        // under the section it is installed as, which for npm's root link to a
+        // member is production whatever section declares it.
         let precedence = kind.map(SectionPrecedence::of).unwrap_or_default();
         let precedence = precedence.for_importer(importer_path);
         let root = importer_path == ".";
-        let resolved: BTreeMap<&str, (DepType, &str)> =
+        let installed: BTreeMap<&str, crate::Declaration<'_>> =
             crate::declared_dependencies(manifest, ignored, precedence, |name| {
                 root && workspace.link_names.contains(name)
             })
-            .map(|(name, range, section)| (name.as_str(), (section, range.as_str())))
+            .map(|dep| (dep.name.as_str(), dep))
             .collect();
         let omits_replaced = kind_omits_replaced_declarations(kind);
         let bun = kind == Some(LockfileKind::Bun);
         for (name, spec, is_optional, section) in manifest_deps {
-            // The range the name installs under, which Yarn 1 may take from
-            // another section. Bun does too, but has a row for each.
-            let spec = match resolved.get(name.as_str()) {
-                Some((installed, range)) if *installed == section && !bun => *range,
-                _ => spec.as_str(),
+            // The installed declaration's row, under the range it installs
+            // under, which Yarn 1 may take from another section. Bun does too,
+            // but has a row for each.
+            let (row_section, spec) = match installed.get(name.as_str()) {
+                Some(dep) if dep.section == section && !bun => (dep.dep_type, dep.range.as_str()),
+                _ if omits_replaced
+                    && (manifest.dependencies.contains_key(name)
+                        || manifest.dev_dependencies.contains_key(name)
+                        || manifest.optional_dependencies.contains_key(name)) =>
+                {
+                    continue;
+                }
+                _ => (section, spec.as_str()),
             };
             // What the project's pnpm records for this dependency when an
             // override replaces it, for each way it may have selected one.
-            let range = catalog_range(spec, name, workspace_catalogs).unwrap_or(spec);
+            let range = catalog_range(spec, name, workspace.catalogs).unwrap_or(spec);
+            let declared_in = match installed.contains_key(name.as_str()) {
+                true => Section::from(section),
+                false => Section::Peer,
+            };
+            let declared = Declared::new(name, spec, Some(declared_in)).with_range(range);
             let mut overridden = selections.iter().map(|selection| {
-                let value = selection.pick(&override_rules, name, spec, range, above);
+                let value = selection.pick(override_rules, declared, above);
                 (selection, value)
             });
             // A lockfile written under another selection may keep a declaration
             // that every way this project selects one replaces or removes.
             if matches!(kind, Some(LockfileKind::Aube | LockfileKind::Pnpm))
-                && resolved.contains_key(name.as_str())
-                && lockfile_specs_by_section.get(&(name.as_str(), section)) == Some(&spec)
+                && installed.contains_key(name.as_str())
+                && lockfile_specs_by_section.get(&(name.as_str(), row_section)) == Some(&spec)
                 && overridden.clone().all(|(selection, value)| {
                     value.is_some_and(|value| !selection.records(spec, value, importer_path))
                 })
@@ -1082,20 +1223,11 @@ impl LockfileGraph {
             }
             // A name declared in several sections has a row per section; match
             // this declaration against ITS row before falling back.
-            match lockfile_specs_by_section.get(&(name.as_str(), section)) {
-                Some(locked) if *locked == spec => continue,
-                None if bun && root && crate::replaced_by_optional(manifest, name, section) => {
-                    continue;
-                }
-                None if omits_replaced
-                    && (manifest.dependencies.contains_key(name)
-                        || manifest.dev_dependencies.contains_key(name)
-                        || manifest.optional_dependencies.contains_key(name))
-                    && resolved.get(name.as_str()).map(|(s, _)| s) != Some(&section) =>
-                {
-                    continue;
-                }
-                _ => {}
+            if lockfile_specs_by_section.get(&(name.as_str(), row_section)) == Some(&spec) {
+                continue;
+            }
+            if bun && root && crate::replaced_by_optional(manifest, name, section) {
+                continue;
             }
             match lockfile_specs.get(name.as_str()) {
                 None => {
@@ -1121,6 +1253,9 @@ impl LockfileGraph {
                                 "{label}{name}: manifest says {spec}, lockfile (skipped) says {locked_spec}"
                             ),
                         };
+                    }
+                    if ships.contains(name.as_str()) {
+                        continue;
                     }
                     return DriftStatus::Stale {
                         reason: format!("{label}manifest adds {name}@{spec}"),
@@ -1180,7 +1315,7 @@ impl LockfileGraph {
             declare_dep_type(&mut manifest_dep_types, name.as_str(), DepType::Dev);
         }
         for name in manifest.optional_dependencies.keys() {
-            if ignored.contains(name.as_str()) {
+            if ignored.matches_name(name.as_str()) {
                 continue;
             }
             declare_dep_type(&mut manifest_dep_types, name.as_str(), DepType::Optional);
@@ -1218,10 +1353,10 @@ impl LockfileGraph {
             };
             // A format with one row per name records it under the section the
             // name is installed from, which decides whether `--prod` keeps it.
-            let installed_from = resolved
+            let installed_from = installed
                 .get(dep.name.as_str())
                 .filter(|_| omits_replaced)
-                .map(|(section, _)| std::slice::from_ref(section));
+                .map(|kept| std::slice::from_ref(&kept.dep_type));
             let expected = installed_from.unwrap_or(expected.as_slice());
             let is_overridden_peer = dep.dep_type == DepType::Production
                 && dep
@@ -1259,7 +1394,7 @@ impl LockfileGraph {
                 manifest
                     .optional_dependencies
                     .keys()
-                    .filter(|name| !ignored.contains(name.as_str())),
+                    .filter(|name| !ignored.matches_name(name.as_str())),
             )
             .chain(
                 self.settings
@@ -1322,6 +1457,13 @@ impl LockfileGraph {
     }
 }
 
+fn records_hash(recorded: &Option<String>, expected: Option<&crate::pnpm::RecordedHash>) -> bool {
+    match (recorded, expected) {
+        (Some(recorded), Some(expected)) => expected.matches(recorded),
+        (recorded, expected) => recorded.is_none() && expected.is_none(),
+    }
+}
+
 fn retained_peer_spec_is_compatible(peer_range: &str, locked_spec: &str) -> bool {
     if peer_range == locked_spec {
         return true;
@@ -1376,12 +1518,15 @@ impl LockfileGraph {
     /// without that override takes nothing the range excludes. One that `overrides`
     /// still names keeps its range.
     pub fn pin_excluded_versions(&mut self) {
-        let targets = self.overrides.keys().filter_map(|key| target_name(key));
-        let overridden: BTreeSet<String> = targets.collect();
+        let overridden: Vec<Segment> = self
+            .overrides
+            .keys()
+            .filter_map(|key| target(key))
+            .collect();
         let mut pins = Vec::new();
         for (key, package) in &self.packages {
             for (name, range) in &package.declared_dependencies {
-                if overridden.contains(name) {
+                if overridden.iter().any(|target| target.names(name)) {
                     continue;
                 }
                 let locked = self.dependency(package, name);
@@ -1411,7 +1556,7 @@ impl LockfileGraph {
         catalogs: &BTreeMap<String, BTreeMap<String, String>>,
     ) -> Option<String> {
         let rules = aube_util::overrides::compile(overrides);
-        let overridden = |name: &str| rules.iter().any(|rule| rule.target.name == name);
+        let overridden = |name: &str| rules.iter().any(|rule| rule.target.names(name));
         let mut rows = manifests.iter().flat_map(|(path, manifest)| {
             let deps = self.importers.get(path).into_iter().flatten();
             deps.map(move |dep| (path, manifest, dep))
@@ -1485,11 +1630,8 @@ impl LockfileGraph {
         };
         let locked_version = |dep_path: &str| {
             let locked = self.packages.get(dep_path)?;
-            // A plain override leaves an alias alone, and none reaches a package that
-            // ships inside its parent.
-            let from_registry = locked.local_source.is_none()
-                && locked.alias_of.is_none()
-                && !locked.extra_meta.contains_key("bundled");
+            // A plain override leaves an alias alone.
+            let from_registry = locked.local_source.is_none() && locked.alias_of.is_none();
             from_registry.then_some(&locked.version)
         };
         let projects = manifests.iter().find_map(|(path, manifest)| {
@@ -1522,6 +1664,9 @@ impl LockfileGraph {
         projects.or_else(|| {
             self.packages.values().find_map(|pkg| {
                 pkg.dependencies.iter().find_map(|(name, tail)| {
+                    if pkg.ships(name) {
+                        return None;
+                    }
                     let spec = pkg.declared_dependencies.get(name);
                     let spec = spec.or_else(|| pkg.peer_dependencies.get(name))?;
                     let url = url_of((pkg.registry_name(), &pkg.version), name, spec)?;
@@ -1550,7 +1695,7 @@ fn url_of_dependency<'a>(
 ) -> Option<&'a str> {
     let mut about_name = rules
         .iter()
-        .filter(|rule| rule.target.name == name)
+        .filter(|rule| rule.target.names(name))
         .peekable();
     let source = if about_name.peek().is_none() {
         range
@@ -1561,16 +1706,15 @@ fn url_of_dependency<'a>(
             parents: &[(owner.0.to_string(), owner.1.to_string())],
             blocks: &Blocks::default(),
         };
-        selection
-            .pick(rules, name, spec, range, above)
-            .unwrap_or(range)
+        let declared = Declared::new(name, spec, None).with_range(range);
+        selection.pick(rules, declared, above).unwrap_or(range)
     };
     LocalSource::looks_like_remote_tarball_url(source).then_some(source)
 }
 
 /// Whether `range` could have picked `version`. A range no release is in takes a
 /// prerelease, and what is no range at all could have picked anything.
-fn may_admit(range: &str, version: &str) -> bool {
+pub fn may_admit(range: &str, version: &str) -> bool {
     let release = version.split(['-', '+']).next().unwrap_or(version);
     aube_semver::parse_range(range).map_or(true, |range| {
         range.satisfies_str(version) || range.satisfies_str(release)
@@ -1581,7 +1725,7 @@ fn may_admit(range: &str, version: &str) -> bool {
 /// `pnpm-workspace.yaml` on top, whose entries win on key conflict as in
 /// pnpm v10, where the workspace yaml is the canonical home for overrides.
 /// `$name` comes before `catalog:`, because the range it stands for can be one.
-pub(crate) fn effective_overrides(
+pub fn effective_overrides(
     manifest: &aube_manifest::PackageJson,
     workspace_overrides: &OverrideMap,
     workspace_catalogs: &BTreeMap<String, BTreeMap<String, String>>,
@@ -1591,31 +1735,51 @@ pub(crate) fn effective_overrides(
         overrides.insert(k.clone(), v.clone());
     }
     manifest.resolve_override_refs(&mut overrides);
-    resolve_catalog_refs_in_overrides(&overrides, workspace_catalogs)
+    let overrides = spell_out_overrides(overrides, workspace_catalogs);
+    overrides_with_catalogs(&overrides, workspace_catalogs)
 }
 
-/// Rewrite `catalog:` / `catalog:<name>` override values to the catalog's
-/// resolved range. pnpm writes resolved override values into the lockfile
-/// and compares against the resolved form on re-install, so both sides
-/// of the drift check have to see the catalog-substituted map — otherwise
-/// a `"lodash": "catalog:"` workspace-yaml override reads as stale against
-/// a lockfile that recorded `"lodash": "4.17.21"`. Unresolvable references
-/// (missing catalog or missing entry) pass through untouched; the caller
-/// would have errored at resolve time if this ever reached a real install,
-/// so a drift-mismatch here is fine.
-fn resolve_catalog_refs_in_overrides(
-    overrides: &OverrideMap,
-    workspace_catalogs: &BTreeMap<String, BTreeMap<String, String>>,
-) -> OverrideMap {
-    overrides
-        .iter()
-        .map(|(k, v)| {
-            let resolved = target_name(k)
-                .and_then(|package_name| catalog_range(v, &package_name, workspace_catalogs))
-                .unwrap_or(v);
-            (k.clone(), resolved.to_string())
-        })
-        .collect()
+/// `overrides` with one for each package in a catalog in place of a pattern that takes its
+/// versions from there, such as `"@acme/*": "catalog:"`, as pnpm records them. One that
+/// is declared by its name stands, and so does a pattern that finds none. A key that ends in
+/// an `@` gets the version itself, for that decides what it applies to.
+pub fn spell_out_overrides(overrides: OverrideMap, catalogs: &CatalogMap) -> OverrideMap {
+    let mut spelled_out = OverrideMap::new();
+    for (key, value) in overrides {
+        let entries = catalog_name(&value).and_then(|catalog| catalogs.get(catalog));
+        let target = entries.and_then(|_| target(&key));
+        let converges = target.as_ref().filter(|target| target.converges());
+        let version = converges.and_then(|target| entries?.get(&target.name));
+        let value = version.cloned().unwrap_or(value);
+        let pattern = target.filter(Segment::is_pattern);
+        let at = (pattern.as_ref()).and_then(|pattern| key.rfind(&pattern.to_string()));
+        let mut found = Vec::new();
+        if let Some(((entries, pattern), at)) = entries.zip(pattern).zip(at) {
+            let (before, after) = (&key[..at], &key[at + pattern.name.len()..]);
+            let names = entries.keys().filter(|name| pattern.names(name));
+            found.extend(names.map(|name| format!("{before}{name}{after}")));
+        }
+        if found.is_empty() {
+            spelled_out.insert(key, value);
+            continue;
+        }
+        for key in found {
+            spelled_out.entry(key).or_insert_with(|| value.clone());
+        }
+    }
+    spelled_out
+}
+
+/// `overrides` with what the catalogs have in place of each `catalog:` value, which is how
+/// a lockfile records them, also one that no dependency meets. A reference that leads
+/// nowhere, or to another one, stays: the resolve of a dependency that needs it says so.
+pub fn overrides_with_catalogs(overrides: &OverrideMap, catalogs: &CatalogMap) -> OverrideMap {
+    let with_catalogs = overrides.iter().map(|(key, value)| {
+        let entry = target(key).and_then(|it| catalog_range(value, &it.name, catalogs));
+        let entry = entry.filter(|range| !is_catalog_spec(range));
+        (key.clone(), entry.unwrap_or(value).to_string())
+    });
+    with_catalogs.collect()
 }
 
 /// Compare two override maps and return a human-readable reason
@@ -1732,7 +1896,19 @@ fn kind_omits_replaced_declarations(kind: Option<LockfileKind>) -> bool {
 /// npm records the specifier of every dependency a project declares, so a row
 /// its reader leaves without one is no declaration.
 fn kind_specifies_every_declaration(kind: Option<LockfileKind>) -> bool {
-    matches!(kind, Some(LockfileKind::Npm | LockfileKind::NpmShrinkwrap))
+    kind.is_some_and(LockfileKind::is_npm)
+}
+
+impl crate::UnlockedResolution {
+    pub fn reason(&self) -> String {
+        let Self { name, range, .. } = self;
+        match &self.entry {
+            Some(entry) => format!(
+                "`resolutions` in package.json has {range} for {entry}, and the lockfile has no entry for {name}@{range}"
+            ),
+            None => format!("{name}@{range} is locked to a version that isn't in the range"),
+        }
+    }
 }
 
 /// True for importer specifiers that point at a local on-disk source
@@ -1752,9 +1928,7 @@ fn locks_its_dependencies(pkg: &crate::LockedPackage) -> bool {
 /// provided from outside, a bundled dependency ships inside, and a local path
 /// names a folder.
 fn locks_edge(pkg: &crate::LockedPackage, name: &str, tail: &str) -> bool {
-    !pkg.peer_dependencies.contains_key(name)
-        && !pkg.bundled_dependencies.iter().any(|b| b == name)
-        && !is_local_source_spec(tail)
+    !pkg.peer_dependencies.contains_key(name) && !pkg.ships(name) && !is_local_source_spec(tail)
 }
 
 fn is_local_source_spec(spec: &str) -> bool {
@@ -1771,7 +1945,7 @@ mod drift_tests {
     use crate::{CatalogEntry, LockedPackage, LockfileSettings};
     use aube_manifest::PackageJson;
     use std::collections::BTreeMap;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     fn make_manifest(deps: &[(&str, &str)]) -> PackageJson {
         let mut m = PackageJson {
@@ -1854,15 +2028,21 @@ mod drift_tests {
     #[test]
     fn package_extensions_drift_fires_on_checksum_mismatch() {
         let mut graph = make_graph(&[("lodash", "^4.17.0", "lodash@4.17.21")]);
-        graph.package_extensions_checksum = Some("sha256-abc".to_string());
+        let [extensions, edited] = ["1.0.0", "2.0.0"].map(|version| {
+            let extension = serde_json::json!({ "dependencies": { "b": version } });
+            crate::pnpm::package_extensions_checksum(
+                &[("a".to_string(), extension)].into_iter().collect(),
+            )
+        });
+        graph.package_extensions_checksum = extensions.as_ref().map(|h| h.written().to_string());
 
         // Match → Fresh; both-absent → Fresh; any divergence → Stale.
         assert_eq!(
-            graph.check_package_extensions_drift(Some("sha256-abc")),
+            graph.check_package_extensions_drift(extensions.as_ref()),
             DriftStatus::Fresh
         );
         assert!(matches!(
-            graph.check_package_extensions_drift(Some("sha256-xyz")),
+            graph.check_package_extensions_drift(edited.as_ref()),
             DriftStatus::Stale { .. }
         ));
         // Extensions removed from the project (effective None) drifts a
@@ -1880,7 +2060,7 @@ mod drift_tests {
             DriftStatus::Fresh
         );
         assert!(matches!(
-            graph.check_package_extensions_drift(Some("sha256-abc")),
+            graph.check_package_extensions_drift(extensions.as_ref()),
             DriftStatus::Stale { .. }
         ));
     }
@@ -2222,7 +2402,7 @@ mod drift_tests {
         assert_ne!(pnpm_drift(&graph, &member), DriftStatus::Fresh);
 
         let projects = [("editor".to_string(), member.clone())];
-        assert!(graph.skip_unresolved_optionals(&projects));
+        assert!(graph.skip_unresolved_optionals(&projects, |_, _| true));
         assert_eq!(pnpm_drift(&graph, &member), DriftStatus::Fresh);
 
         member.dependencies.insert("added".into(), "^1".into());
@@ -2668,7 +2848,7 @@ mod drift_tests {
         )]);
 
         assert_eq!(
-            resolve_catalog_refs_in_overrides(&overrides, &catalogs),
+            overrides_with_catalogs(&overrides, &catalogs),
             OverrideMap::from([
                 ("parent/lodash@>=4.0.0".to_string(), "4.17.21".to_string(),),
                 ("parent/@scope/pkg@>1.0.0".to_string(), "2.0.0".to_string(),),
@@ -3755,6 +3935,266 @@ mod drift_tests {
     }
 
     #[test]
+    fn drift_reads_an_npm_member_link_from_the_declaration_npm_keeps() {
+        // npm never reads a `dependencies` entry that `optionalDependencies`
+        // also names, so its lockfile records the root's link to member `a`
+        // from the optional declaration, as a production row.
+        let mut importers = BTreeMap::new();
+        importers.insert(
+            ".".to_string(),
+            vec![DirectDep {
+                name: "a".into(),
+                dep_path: "a@1.0.0".into(),
+                dep_type: DepType::Production,
+                specifier: Some("file:./packages/a".into()),
+            }],
+        );
+        importers.insert("packages/a".into(), Vec::new());
+        let graph = LockfileGraph {
+            importers,
+            ..Default::default()
+        };
+        let mut member = make_manifest(&[]);
+        member.name = Some("a".into());
+        let check = |dependency: &str, optional: Option<&str>| {
+            let mut root = make_manifest(&[("a", dependency)]);
+            root.optional_dependencies
+                .extend(optional.map(|spec| ("a".to_string(), spec.to_string())));
+            graph.check_drift_workspace_for_kind(
+                Projects::unlinked(&[
+                    (".".to_string(), root),
+                    ("packages/a".to_string(), member.clone()),
+                ]),
+                &OverrideMap::new(),
+                &[],
+                &BTreeMap::new(),
+                true,
+                LockfileKind::Npm,
+            )
+        };
+        assert_eq!(
+            check("file:./other", Some("file:./packages/a")),
+            DriftStatus::Fresh
+        );
+        for (dependency, optional) in [("file:./other", Some("*")), ("file:./other", None)] {
+            assert!(
+                matches!(check(dependency, optional), DriftStatus::Stale { .. }),
+                "dependencies.a = {dependency}, optionalDependencies.a = {optional:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_change_to_any_declaration_npm_records_is_drift_of_its_own() {
+        // npm records every section that declares a name. `npm install`
+        // rewrites its lockfile when one changes, and `npm ci` goes by
+        // `devDependencies`, the one it installs from.
+        use DepType::{Dev, Production};
+        let declaring = |declared: &[(DepType, &str)]| {
+            let mut manifest = make_manifest(&[]);
+            for (section, spec) in declared {
+                let into = match section {
+                    Dev => &mut manifest.dev_dependencies,
+                    _ => &mut manifest.dependencies,
+                };
+                into.insert("foo".into(), spec.to_string());
+            }
+            manifest
+        };
+        let check = |recorded: &[(DepType, &str)], declared: &[(DepType, &str)]| {
+            let entry = crate::npm::project_fields(".", &declaring(recorded));
+            let graph = LockfileGraph {
+                importers: [(
+                    ".".to_string(),
+                    vec![DirectDep {
+                        name: "foo".into(),
+                        dep_path: "foo@2.0.0".into(),
+                        dep_type: Dev,
+                        specifier: Some("^2".into()),
+                    }],
+                )]
+                .into(),
+                recorded_projects: [(".".to_string(), entry)].into(),
+                ..Default::default()
+            };
+            let manifest = declaring(declared);
+            let manifests = [(".".to_string(), manifest)];
+            let projects = Projects::unlinked(&manifests);
+            let installed = graph.check_drift_workspace_for_kind(
+                projects,
+                &OverrideMap::new(),
+                &[],
+                &BTreeMap::new(),
+                true,
+                LockfileKind::Npm,
+            );
+            assert_eq!(installed, DriftStatus::Fresh, "{recorded:?}, {declared:?}");
+            graph.check_projects_drift(LockfileKind::Npm, projects, false)
+        };
+        let both = [(Production, "^1"), (Dev, "^2")];
+        assert_eq!(check(&both[..], &both[..]), DriftStatus::Fresh);
+        for (recorded, declared) in [
+            (&both[..], &[(Production, "^3"), (Dev, "^2")][..]),
+            (&both[..], &[(Dev, "^2")][..]),
+            (&[(Dev, "^2")][..], &both[..]),
+        ] {
+            assert!(
+                matches!(check(recorded, declared), DriftStatus::Stale { .. }),
+                "recorded {recorded:?}, declared {declared:?}"
+            );
+        }
+    }
+
+    /// Whatever a lockfile copies from a `package.json`, a change to it is noticed twice:
+    /// by the comparison with the lockfile, which is up to date after a write, and
+    /// before that by the digest that lets an install end early.
+    #[test]
+    fn a_change_to_any_field_a_lockfile_copies_from_a_project_is_noticed() {
+        use serde_json::{Value, json};
+        let full = json!({
+            "name": "@acme/app",
+            "version": "1.2.3",
+            "license": { "type": "MIT" },
+            "engines": ["node >= 20"],
+            "os": "linux",
+            "cpu": ["x64"],
+            "libc": "glibc",
+            "funding": "https://example.com/fund",
+            "deprecated": "use another one",
+            "bin": "cli.js",
+            "scripts": { "install": "node install.js" },
+            "workspaces": ["packages/*"],
+            "dependencies": { "a": "1.0.0" },
+            "devDependencies": { "b": "1.0.0" },
+            "optionalDependencies": { "c": "1.0.0" },
+            "peerDependencies": { "d": "1.0.0", "e": "1.0.0" },
+            "peerDependenciesMeta": { "d": {}, "e": { "optional": true } },
+            "bundleDependencies": true,
+            "acceptDependencies": { "a": "2.0.0" },
+        });
+        let mut folder = full.clone();
+        folder.as_object_mut().unwrap().shift_remove("bin");
+        folder["directories"] = json!({ "bin": "bin" });
+        let bun = [
+            "name",
+            "version",
+            "bin",
+            "peerDependencies",
+            "peerDependenciesMeta",
+        ];
+        let bun_folder = ["directories"];
+        let all: Vec<&str> = full
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        for (kind, importer, package, copied) in [
+            (LockfileKind::Npm, ".", &full, &all[..]),
+            (LockfileKind::Npm, "packages/app", &full, &all[..]),
+            (LockfileKind::Bun, ".", &full, &bun[3..]),
+            (LockfileKind::Bun, "packages/app", &full, &bun[..]),
+            (LockfileKind::Bun, "packages/app", &folder, &bun_folder[..]),
+        ] {
+            let project = tempfile::TempDir::new().unwrap();
+            let parsed = |package: &Value| -> aube_manifest::PackageJson {
+                serde_json::from_value(package.clone()).unwrap()
+            };
+            let mut packages = BTreeMap::from([(".", json!({ "name": "root" }))]);
+            packages.insert(importer, package.clone());
+            for (dir, package) in &packages {
+                let dir = project.path().join(dir);
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(dir.join("package.json"), package.to_string()).unwrap();
+            }
+            let importers = packages.keys().map(|dir| (dir.to_string(), Vec::new()));
+            let graph = LockfileGraph {
+                importers: importers.collect(),
+                packages: member_link(importer, "@acme/app"),
+                ..Default::default()
+            };
+            let root = parsed(&packages["."]);
+            crate::write_lockfile_as(project.path(), &graph, &root, kind).unwrap();
+            let written = crate::parse_lockfile(project.path(), &root).unwrap();
+            let check = |package: &Value| {
+                let manifests = [(importer.to_string(), parsed(package))];
+                let read = |path: &Path| aube_manifest::PackageJson::from_path(path).ok();
+                let projects = Projects {
+                    root: project.path(),
+                    manifests: &manifests,
+                    read: &read,
+                };
+                assert_eq!(written.unlisted_project(&manifests), None);
+                written.check_projects_drift(kind, projects, false)
+            };
+            assert_eq!(check(package), DriftStatus::Fresh, "{kind:?} {importer}");
+            for field in package.as_object().unwrap().keys() {
+                let mut changed = package.clone();
+                changed.as_object_mut().unwrap().shift_remove(field);
+                let stale = check(&changed) != DriftStatus::Fresh;
+                let expected = copied.contains(&field.as_str());
+                assert!(stale || !expected, "{kind:?} {importer}: {field}");
+                let digest = aube_util::hash::manifest_install_shape_digest;
+                assert!(
+                    !stale || digest(package) != digest(&changed),
+                    "{kind:?} {importer}: {field} is not in the digest"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn what_npm_records_in_another_form_has_not_changed() {
+        let project = tempfile::TempDir::new().unwrap();
+        // npm lists the commands in the folder, and `lib` is a submodule nobody checked out.
+        let lock = r#"{
+  "name": "app",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": {
+      "name": "app",
+      "dependencies": { "lib": "file:lib" },
+      "devDependencies": {},
+      "bin": { "tool": "commands/tool" }
+    },
+    "lib": { "version": "1.0.0", "license": "MIT" },
+    "node_modules/lib": { "resolved": "lib", "link": true }
+  }
+}"#;
+        std::fs::write(project.path().join("package-lock.json"), lock).unwrap();
+        let root: aube_manifest::PackageJson = serde_json::from_value(serde_json::json!({
+            "name": "app",
+            "version": "",
+            "dependencies": { "lib": "file:lib" },
+            "devDependencies": {},
+            "directories": { "bin": "commands" },
+        }))
+        .unwrap();
+        let graph = crate::parse_lockfile(project.path(), &root).unwrap();
+        assert!(graph.recorded_projects.contains_key("lib"));
+        let manifests = [(".".to_string(), root)];
+        let projects = Projects::unlinked(&manifests);
+        let found = graph.check_projects_drift(LockfileKind::Npm, projects, false);
+        assert_eq!(found, DriftStatus::Fresh);
+    }
+
+    /// The link a lockfile has for the workspace's member `name` at `dir`.
+    fn member_link(dir: &str, name: &str) -> BTreeMap<String, LockedPackage> {
+        let link = LocalSource::Link(dir.into());
+        let dep_path = link.dep_path(name);
+        let package = LockedPackage {
+            name: name.to_string(),
+            version: "1.2.3".to_string(),
+            dep_path: dep_path.clone(),
+            local_source: Some(link),
+            ..Default::default()
+        };
+        let package = (dir != ".").then_some((dep_path, package));
+        package.into_iter().collect()
+    }
+
+    #[test]
     fn drift_fresh_when_a_dep_is_declared_in_two_sections() {
         // npm, pnpm and bun all accept a name in several sections at once, and
         // bun's lockfile then carries one row per section. Real case: opencode's
@@ -4032,6 +4472,21 @@ mod drift_tests {
             .collect()
     }
 
+    /// Each patch's hash, from its text.
+    fn hashes(patches: &[(&str, &str)]) -> BTreeMap<String, crate::pnpm::RecordedHash> {
+        patches
+            .iter()
+            .map(|(key, text)| (key.to_string(), crate::pnpm::patch_hash(text)))
+            .collect()
+    }
+
+    fn recorded(patches: &[(&str, &str)]) -> BTreeMap<String, String> {
+        hashes(patches)
+            .into_iter()
+            .map(|(key, hash)| (key, hash.written().to_string()))
+            .collect()
+    }
+
     // --- patched-dependency drift (issue #15) ---
     //
     // A pnpm lockfile records the patch's per-file *hash* as the
@@ -4043,12 +4498,12 @@ mod drift_tests {
     #[test]
     fn pnpm_patched_dep_fresh_when_hash_matches() {
         let graph = LockfileGraph {
-            patched_dependency_hashes: map(&[("ms@2.1.3", "abc123")]),
+            patched_dependency_hashes: recorded(&[("ms@2.1.3", "abc123")]),
             ..Default::default()
         };
         // The project declares the patch (path + freshly computed hash).
         let effective_paths = map(&[("ms@2.1.3", "patches/ms@2.1.3.patch")]);
-        let effective_hashes = map(&[("ms@2.1.3", "abc123")]);
+        let effective_hashes = hashes(&[("ms@2.1.3", "abc123")]);
         assert_eq!(
             graph.check_patched_dependencies_drift(
                 LockfileKind::Pnpm,
@@ -4062,11 +4517,11 @@ mod drift_tests {
     #[test]
     fn pnpm_patched_dep_stale_when_hash_differs() {
         let graph = LockfileGraph {
-            patched_dependency_hashes: map(&[("ms@2.1.3", "abc123")]),
+            patched_dependency_hashes: recorded(&[("ms@2.1.3", "abc123")]),
             ..Default::default()
         };
         let effective_paths = map(&[("ms@2.1.3", "patches/ms@2.1.3.patch")]);
-        let effective_hashes = map(&[("ms@2.1.3", "def456")]);
+        let effective_hashes = hashes(&[("ms@2.1.3", "def456")]);
         match graph.check_patched_dependencies_drift(
             LockfileKind::Pnpm,
             &effective_paths,
@@ -4081,7 +4536,7 @@ mod drift_tests {
     fn pnpm_patched_dep_stale_when_declared_but_lockfile_missing() {
         let graph = LockfileGraph::default();
         let effective_paths = map(&[("ms@2.1.3", "patches/ms@2.1.3.patch")]);
-        let effective_hashes = map(&[("ms@2.1.3", "abc123")]);
+        let effective_hashes = hashes(&[("ms@2.1.3", "abc123")]);
         assert!(matches!(
             graph.check_patched_dependencies_drift(
                 LockfileKind::Pnpm,
@@ -4102,7 +4557,7 @@ mod drift_tests {
             patched_dependencies: map(&[("ms@2.1.3", "patches/ms@2.1.3.patch")]),
             ..Default::default()
         };
-        let effective_hashes = map(&[("ms@2.1.3", "abc123")]);
+        let effective_hashes = hashes(&[("ms@2.1.3", "abc123")]);
         assert_eq!(
             graph.check_patched_dependencies_drift(
                 LockfileKind::Pnpm,
@@ -4121,9 +4576,43 @@ mod drift_tests {
         }
         // A path-only entry the project no longer declares is stale too.
         assert!(matches!(
-            graph.check_patched_dependencies_drift(LockfileKind::Pnpm, &map(&[]), &map(&[])),
+            graph.check_patched_dependencies_drift(LockfileKind::Pnpm, &map(&[]), &hashes(&[])),
             DriftStatus::Stale { .. }
         ));
+    }
+
+    /// pnpm writes the version of a git package beside its address. A folder has none there.
+    #[test]
+    fn a_patched_git_package_needs_its_version_in_the_lockfile() {
+        let git = "git+ssh://git@git.example.com/acme/dep.git#abc";
+        let git = LocalSource::parse(git, Path::new("")).unwrap();
+        let folder = LocalSource::Directory("dep".into());
+        for (source, is_recorded, selector, fresh) in [
+            (&git, false, "dep@1.0.0", false),
+            (&git, false, "dep@^1.0.0", false),
+            (&git, false, "dep", true),
+            (&git, false, "other@1.0.0", true),
+            (&git, true, "dep@1.0.0", true),
+            (&folder, false, "dep@1.0.0", true),
+        ] {
+            let mut dep = LockedPackage::without_version("dep", source.clone());
+            dep.version_unrecorded = !is_recorded;
+            let hashes = hashes(&[(selector, "abc123")]);
+            let graph = LockfileGraph {
+                patched_dependency_hashes: recorded(&[(selector, "abc123")]),
+                packages: BTreeMap::from([(dep.dep_path.clone(), dep)]),
+                ..Default::default()
+            };
+            let paths = map(&[(selector, "dep.patch")]);
+            for kind in [LockfileKind::Pnpm, LockfileKind::Aube] {
+                let status = graph.check_patched_dependencies_drift(kind, &paths, &hashes);
+                assert_eq!(
+                    status == DriftStatus::Fresh,
+                    fresh,
+                    "{selector}: {status:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -4136,11 +4625,11 @@ mod drift_tests {
         // (which is what the old path-against-empty-map comparison produced
         // for the Aube kind after a `nub pm use nub` conversion).
         let graph = LockfileGraph {
-            patched_dependency_hashes: map(&[("ms@2.1.3", "abc123")]),
+            patched_dependency_hashes: recorded(&[("ms@2.1.3", "abc123")]),
             ..Default::default()
         };
         let effective_paths = map(&[("ms@2.1.3", "patches/ms@2.1.3.patch")]);
-        let effective_hashes = map(&[("ms@2.1.3", "abc123")]);
+        let effective_hashes = hashes(&[("ms@2.1.3", "abc123")]);
         assert_eq!(
             graph.check_patched_dependencies_drift(
                 LockfileKind::Aube,
@@ -4151,13 +4640,13 @@ mod drift_tests {
         );
         // And a changed hash is still Stale under the Aube kind.
         let stale = LockfileGraph {
-            patched_dependency_hashes: map(&[("ms@2.1.3", "abc123")]),
+            patched_dependency_hashes: recorded(&[("ms@2.1.3", "abc123")]),
             ..Default::default()
         };
         match stale.check_patched_dependencies_drift(
             LockfileKind::Aube,
             &effective_paths,
-            &map(&[("ms@2.1.3", "def456")]),
+            &hashes(&[("ms@2.1.3", "def456")]),
         ) {
             DriftStatus::Stale { reason } => assert!(reason.contains("ms@2.1.3"), "{reason}"),
             other => panic!("expected stale on changed hash, got {other:?}"),
@@ -4174,7 +4663,7 @@ mod drift_tests {
             patched_dependencies: map(&[("ms@2.1.3", "patches/ms@2.1.3.patch")]),
             ..Default::default()
         };
-        let effective_hashes = map(&[("ms@2.1.3", "abc123")]);
+        let effective_hashes = hashes(&[("ms@2.1.3", "abc123")]);
         assert_eq!(
             graph.check_patched_dependencies_drift(
                 LockfileKind::Bun,
@@ -4200,7 +4689,7 @@ mod drift_tests {
             graph.check_patched_dependencies_drift(
                 LockfileKind::Bun,
                 &map(&[("ms@2.1.3", "patches/ms@2.1.3.patch")]),
-                &map(&[("ms@2.1.3", "abc123")]),
+                &hashes(&[("ms@2.1.3", "abc123")]),
             )
         };
         assert_eq!(declares(&graph), DriftStatus::Fresh);
@@ -4489,6 +4978,55 @@ mod unasked_version_tests {
         }
     }
 
+    /// As pnpm 12.30 records them. A pattern without an entry of its catalog stays.
+    #[test]
+    fn an_override_that_goes_by_a_catalog_is_spelled_out_where_its_key_needs_it() {
+        let map = |entries: &[(&str, &str)]| -> BTreeMap<String, String> {
+            let entries = entries.iter().map(|(k, v)| (k.to_string(), v.to_string()));
+            entries.collect()
+        };
+        let default = map(&[("@acme/ui", "1.0.0"), ("leaf", "1.1.0"), ("leap", "1.2.0")]);
+        let catalogs = BTreeMap::from([
+            ("default".to_string(), default),
+            ("old".to_string(), map(&[("leaf", "1.0.0")])),
+        ]);
+        type Rules<'a> = &'a [(&'a str, &'a str)];
+        let expected: &[(Rules, Rules)] = &[
+            (
+                &[("lea*", "catalog:")],
+                &[("leaf", "catalog:"), ("leap", "catalog:")],
+            ),
+            (&[("lea*", "catalog:old")], &[("leaf", "catalog:old")]),
+            (&[("@*/*", "catalog:")], &[("@acme/ui", "catalog:")]),
+            (
+                &[("mi*>*f@^1.0.0:prod", "catalog:")],
+                &[("mi*>leaf@^1.0.0:prod", "catalog:")],
+            ),
+            (
+                &[("leap", "1.0.0"), ("lea*", "catalog:")],
+                &[("leap", "1.0.0"), ("leaf", "catalog:")],
+            ),
+            (
+                &[("lea*", "catalog:"), ("leap", "1.0.0")],
+                &[("leaf", "catalog:"), ("leap", "1.0.0")],
+            ),
+            (&[("none*", "catalog:")], &[("none*", "catalog:")]),
+            (&[("lea*", "1.0.0")], &[("lea*", "1.0.0")]),
+            (&[("mi*>leaf", "catalog:")], &[("mi*>leaf", "catalog:")]),
+            (&[("leaf@", "catalog:")], &[("leaf@", "1.1.0")]),
+        ];
+        // An override that is declared before another one goes first.
+        let ordered = |rules: Rules| -> OverrideMap {
+            let rules = rules.iter().map(|(k, v)| (k.to_string(), v.to_string()));
+            rules.collect()
+        };
+        for (declared, recorded) in expected {
+            let (declared, recorded) = (ordered(declared), ordered(recorded));
+            let got = spell_out_overrides(declared.clone(), &catalogs);
+            assert_eq!(got, recorded, "{declared:?}");
+        }
+    }
+
     /// Nub used to give every project of a `bun.lock` the root's version. A version is
     /// refused where the project's own range rules it out, and stands where something
     /// else may have picked it.
@@ -4701,11 +5239,7 @@ mod unasked_version_tests {
             alias_of: Some("other".to_string()),
             ..leaf.clone()
         };
-        let bundled = LockedPackage {
-            extra_meta: BTreeMap::from([("bundled".to_string(), true.into())]),
-            ..leaf.clone()
-        };
-        for other in [from_url, alias, bundled] {
+        for other in [from_url, alias] {
             let status = check(true, "^7.0.0", &[("leaf", URL)], &other);
             assert_eq!(status, DriftStatus::Fresh, "{other:?}");
         }

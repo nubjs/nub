@@ -1,16 +1,16 @@
 #!/usr/bin/env bats
 
 # `hoist`, `hoistPattern`, and `hoistWorkspacePackages` control pnpm's
-# hidden modules tree and workspace-symlink behavior:
+# hidden modules tree and what else is hoisted:
 #
 # - `hoist` (default true) + `hoistPattern` (default ["*"]) decide
 #   which non-local packages get a `node_modules/.aube/node_modules/<name>`
 #   symlink. That directory is the fallback Node finds via its
 #   parent-directory walk when a package inside the virtual store
 #   does `require('undeclared-dep')`.
-# - `hoistWorkspacePackages` (default true) decides whether workspace
-#   packages get their own top-level `node_modules/<ws-pkg>` symlink
-#   in each importer.
+# - `hoistWorkspacePackages` (default true) decides whether the hoist
+#   patterns apply to workspace packages too. An importer gets the
+#   ones it depends on either way.
 
 setup() {
 	load 'test_helper/common_setup'
@@ -208,12 +208,14 @@ JSON
 	assert_success
 }
 
-@test "hoistWorkspacePackages=false omits workspace symlinks" {
-	mkdir -p packages/app packages/lib
+@test "hoistWorkspacePackages=false keeps the links to dependencies" {
+	mkdir -p packages/app packages/lib packages/other
 	cat >pnpm-workspace.yaml <<'YAML'
 packages:
   - 'packages/*'
 hoistWorkspacePackages: false
+publicHoistPattern:
+  - '*'
 YAML
 	cat >package.json <<'JSON'
 {
@@ -236,12 +238,16 @@ JSON
   "version": "1.0.0"
 }
 JSON
+	cat >packages/other/package.json <<'JSON'
+{
+  "name": "other",
+  "version": "1.0.0"
+}
+JSON
 	run aube install
 	assert_success
-	# With hoistWorkspacePackages=false, the importer does NOT get
-	# its `node_modules/lib` symlink. The workspace graph still
-	# records the dep, but a plain require('lib') no longer resolves.
-	assert_not_exists packages/app/node_modules/lib
+	assert_link_exists packages/app/node_modules/lib
+	assert_not_exists node_modules/other
 }
 
 @test "hoistWorkspacePackages default links workspace deps" {

@@ -7,17 +7,14 @@
 //! pnpm judging the reversed state) live in tests/aube-conformance (the
 //! `nub` format leg) and tests/brand-sweep.
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
+mod scratch;
 
-fn nub_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
-}
+use std::path::{Path, PathBuf};
 
 fn project(tag: &str, files: &[(&str, &str)]) -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
+    let dir = scratch::dir().join(format!(
         "nub-two-mode-{tag}-{}-{}",
         std::process::id(),
         N.fetch_add(1, Ordering::Relaxed)
@@ -32,14 +29,12 @@ fn project(tag: &str, files: &[(&str, &str)]) -> PathBuf {
 }
 
 fn run(dir: &Path, args: &[&str]) -> (String, String, i32) {
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .args(args)
         .current_dir(dir)
         // Fixtures pin a differing `nub@<v>` to exercise nub identity, not the
         // self-shim — opt out so a PM verb doesn't try to provision that nub.
         .env("NUB_SELF_SHIM", "0")
-        .env("XDG_DATA_HOME", dir.join("xdg-data"))
-        .env("XDG_CACHE_HOME", dir.join("xdg-cache"))
         .output()
         .expect("failed to spawn nub");
     (
@@ -131,6 +126,35 @@ fn use_nub_migrates_a_single_package_catalog_project_offline_and_idempotently() 
         stdout2.contains("nub.lock: kept"),
         "rerun must keep, not re-convert: {stdout2}"
     );
+}
+
+/// From 10.6 on pnpm reads a setting from the yaml over `.npmrc`, so the yaml's value is
+/// the one that moves. Nub took the layout from `.npmrc`.
+#[test]
+fn use_nub_takes_the_value_that_counted() {
+    for (pnpm, age) in [("10.34.4", "1440"), ("10.4.1", "5")] {
+        let manifest =
+            format!(r#"{{"name":"app","version":"1.0.0","packageManager":"pnpm@{pnpm}"}}"#);
+        let dir = project(
+            "use-nub-both",
+            &[
+                ("package.json", &manifest),
+                ("pnpm-lock.yaml", EMPTY_LOCK),
+                (
+                    "pnpm-workspace.yaml",
+                    "minimumReleaseAge: 1440\nnodeLinker: hoisted\n",
+                ),
+                (".npmrc", "minimum-release-age=5\nnode-linker=isolated\n"),
+            ],
+        );
+        let (stdout, stderr, code) = run(&dir, &["pm", "use", "nub"]);
+        assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+        assert_eq!(
+            std::fs::read_to_string(dir.join(".npmrc")).unwrap(),
+            format!("minimum-release-age={age}\nnode-linker=isolated\n"),
+            "pnpm {pnpm}: {stdout}"
+        );
+    }
 }
 
 /// Only Yarn reads catalogs from `.yarnrc.yml`, so the switch moves them. A
@@ -567,7 +591,9 @@ fn pnpmfile_settings_name_the_hooks_a_pnpm_project_runs() {
         )
     };
     let manifest = |major: u32| {
-        format!(r#"{{"name":"app","version":"1.0.0","packageManager":"pnpm@{major}.0.0"}}"#)
+        // pnpm takes them from the yaml from 10.6 on.
+        let pnpm = if major == 10 { "10.34.9" } else { "11.0.0" };
+        format!(r#"{{"name":"app","version":"1.0.0","packageManager":"pnpm@{pnpm}"}}"#)
     };
     let (default, a, b, g) = (hook("default"), hook("a"), hook("b"), hook("g"));
     let dir = project(
@@ -769,10 +795,14 @@ fn a_changed_pnpmfile_outdates_a_frozen_lockfile() {
         Some("sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="),
         "a global pnpmfile's hooks alone record the hash of no files: {out}"
     );
+    std::fs::write(dir.join("package.json"), manifest(9)).unwrap();
+    let (code, out) = install(&["--lockfile-only", "--global-pnpmfile", "g.cjs"]);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(recorded(), None, "pnpm 9 records nothing for them: {out}");
 }
 
 /// A project pnpmfile that is also the global one: pnpm 10 loads it once, as
-/// the global, and leaves it out of `pnpmfileChecksum`; pnpm 11 hashes it.
+/// the global, and leaves it out of `pnpmfileChecksum`; pnpm 9 and 11 hash it.
 #[test]
 fn a_pnpmfile_named_as_the_global_too_is_hashed_as_each_major_does() {
     let manifest = |major: u32| {
@@ -808,6 +838,9 @@ fn a_pnpmfile_named_as_the_global_too_is_hashed_as_each_major_does() {
         Some("sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="),
         "pnpm 10 hashes no files"
     );
+    let file_hash = recorded(9, &[]);
+    assert_eq!(file_hash.as_ref().map(String::len), Some(26));
+    assert_eq!(recorded(9, &twice), file_hash, "pnpm 9 hashes the file");
 }
 
 /// `nub pm pin` — the lightweight lock. It writes ONLY the two nub identity

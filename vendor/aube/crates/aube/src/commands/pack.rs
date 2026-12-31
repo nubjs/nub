@@ -34,11 +34,13 @@ use self::bundle::BundledPackage;
 use self::glob::Glob;
 use self::ignore_rules::IgnoreRules;
 use super::LifecycleScripts;
+use crate::diagnostic::IntoDiagnostic;
 use aube_manifest::PackageJson;
 use aube_manifest::catalogs::catalog_range;
+use aube_util::PackJson;
 use flate2::Compression;
 use flate2::write::GzEncoder;
-use miette::{Context, IntoDiagnostic, miette};
+use miette::{Context, miette};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -46,20 +48,23 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug, usage_rs::Args)]
 pub struct PackArgs {
-    /// Don't write the tarball; print what would be packed
+    /// List what would be packed without writing the tarball.
     #[usage(long)]
     pub dry_run: bool,
-    /// Skip `prepack` / `prepare` / `postpack` lifecycle scripts.
+    /// Skip pack lifecycle scripts.
     #[usage(long, value_name = "BOOL", require_equals, default_missing = "true")]
     pub ignore_scripts: Option<bool>,
-    /// Print the result as a JSON object
+    /// Print JSON.
     #[usage(long)]
     pub json: bool,
-    /// Directory to write the tarball into (default: current directory)
+    /// Path to write the tarball to, with `%s` for the package's name and `%v` for its version.
+    #[usage(long, value_name = "PATH", conflicts = "--pack-destination")]
+    pub out: Option<String>,
+    /// Directory to write the tarball to. Defaults to the current one.
     #[usage(long, value_name = "DIR")]
     pub pack_destination: Option<PathBuf>,
     #[usage(flatten)]
-    pub network: crate::cli_args::NetworkArgs,
+    pub network: crate::cli_args::HiddenNetworkArgs,
 }
 
 #[derive(Debug, Serialize)]
@@ -67,7 +72,13 @@ struct PackResult {
     name: String,
     version: String,
     filename: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    integrity: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    size: Option<usize>,
     files: Vec<FileEntry>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    manifest: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Serialize)]
@@ -75,28 +86,60 @@ struct FileEntry {
     path: String,
 }
 
-pub async fn run(args: PackArgs) -> miette::Result<()> {
+pub async fn run(
+    args: PackArgs,
+    filter: aube_workspace::selector::EffectiveFilter,
+) -> miette::Result<()> {
     args.network.install_overrides();
-    let invocation_cwd = crate::dirs::cwd()?;
-    let project_root = crate::dirs::project_root()?;
+    let cwd = crate::dirs::cwd()?;
+    if filter.is_empty() {
+        let packed = pack_project(&args, &crate::dirs::project_root()?, &cwd, false).await?;
+        return report(&args, &[packed]);
+    }
 
-    let scripts = LifecycleScripts::for_cwd(&project_root, args.ignore_scripts);
-    run_pack_lifecycle_pre(scripts, &project_root).await?;
-    let packed_dir = packed_dir(&project_root)?;
-    let archive = build_pack_archive(&packed_dir)?;
-    run_pack_lifecycle_post(scripts, &project_root).await?;
+    let root =
+        crate::dirs::find_install_root(&cwd).ok_or_else(|| crate::dirs::no_root_error(&cwd))?;
+    let projects = aube_workspace::find_workspace_packages(&root)
+        .map_err(|e| miette!("failed to discover workspace packages: {e}"))?;
+    let selection = super::select_workspace(&root, &projects, &filter, "pack")?;
+    if selection.selected().is_empty() {
+        return super::no_projects_matched(&root, &filter, super::NoMatchReport::Notice);
+    }
+    let mut packed = Vec::new();
+    for project in selection.into_ordered() {
+        if project.name.is_some() && project.version.is_some() {
+            packed.push(pack_project(&args, &project.dir, &cwd, true).await?);
+        }
+    }
+    if packed.is_empty() {
+        eprintln!("There are no packages that should be packed");
+        return Ok(());
+    }
+    report(&args, &packed)
+}
+
+/// Pack the project at `project_dir`. The tarball of one that a workspace filter `selected`
+/// goes to `cwd` like any other.
+async fn pack_project(
+    args: &PackArgs,
+    project_dir: &Path,
+    cwd: &Path,
+    selected: bool,
+) -> miette::Result<PackResult> {
+    let scripts = LifecycleScripts::for_cwd(project_dir, args.ignore_scripts);
+    run_pack_lifecycle_pre(scripts, project_dir).await?;
+    let packed_dir = packed_dir(project_dir)?;
+    let (archive, manifest) = build_pack_archive(&packed_dir)?;
+    run_pack_lifecycle_post(scripts, project_dir).await?;
 
     // pnpm puts the tarball of a published directory into that directory.
-    let base = if packed_dir == project_root {
-        &invocation_cwd
+    let base = if selected || packed_dir == project_dir {
+        cwd
     } else {
         &packed_dir
     };
-    let dest_dir = match &args.pack_destination {
-        Some(destination) => base.join(destination),
-        None => base.clone(),
-    };
-    let dest_path = dest_dir.join(&archive.filename);
+    let (dest_dir, filename) = destination(args, base, &archive)?;
+    let dest_path = dest_dir.join(&filename);
 
     if !args.dry_run {
         std::fs::create_dir_all(&dest_dir)
@@ -107,39 +150,82 @@ pub async fn run(args: PackArgs) -> miette::Result<()> {
             .wrap_err_with(|| format!("failed to write {}", dest_path.display()))?;
     }
 
-    let relative_filename = if dest_dir == invocation_cwd {
-        archive.filename.clone()
-    } else {
-        dest_path.display().to_string()
-    };
+    let at_hand = if selected { project_dir } else { cwd };
+    let files = archive.files.into_iter();
+    // npm reports the archive of a dry run too, and never says where one is.
+    let is_like_npm = args.json && aube_util::engine_context().pack_json != PackJson::OneOrList;
+    let has_archive = is_like_npm || !args.dry_run;
+    Ok(PackResult {
+        name: archive.name,
+        version: archive.version,
+        filename: if is_like_npm || dest_dir == at_hand {
+            filename
+        } else {
+            dest_path.display().to_string()
+        },
+        integrity: has_archive.then(|| aube_store::sha512_integrity(&archive.tarball)),
+        size: has_archive.then_some(archive.tarball.len()),
+        files: files.map(|path| FileEntry { path }).collect(),
+        manifest: (!is_like_npm).then_some(manifest),
+    })
+}
 
-    let result = PackResult {
-        name: archive.name.clone(),
-        version: archive.version.clone(),
-        filename: relative_filename,
-        files: archive
-            .files
-            .iter()
-            .map(|rel| FileEntry { path: rel.clone() })
-            .collect(),
+/// The directory and the name of the tarball that `archive` is written to. A relative one
+/// starts at `base`.
+fn destination(
+    args: &PackArgs,
+    base: &Path,
+    archive: &BuiltArchive,
+) -> miette::Result<(PathBuf, String)> {
+    let (dir, filename) = match &args.out {
+        None => (args.pack_destination.clone(), archive.filename.clone()),
+        Some(out) => {
+            let path = out
+                .replace("%s", &sanitized_name(&archive.name))
+                .replace("%v", &archive.version);
+            let path = Path::new(&path);
+            let Some(name) = path.file_name() else {
+                return Err(miette!("`--out {out}` names no file"));
+            };
+            let name = name.to_string_lossy().into_owned();
+            (path.parent().map(Path::to_path_buf), name)
+        }
     };
+    let dir = dir.map_or_else(|| base.to_path_buf(), |dir| base.join(dir));
+    // Without the `.` in `./dist`.
+    Ok((dir.components().collect(), filename))
+}
 
+fn report(args: &PackArgs, packed: &[PackResult]) -> miette::Result<()> {
     if args.json {
-        // pnpm/npm return an array even for a single package; match that
-        // so `jq '.[0].filename'`-style consumers keep working.
-        let out = serde_json::to_string_pretty(&[&result]).into_diagnostic()?;
-        println!("{out}");
-    } else {
-        println!("package: {}@{}", result.name, result.version);
+        let json = as_json(aube_util::engine_context().pack_json, packed).into_diagnostic()?;
+        println!("{json}");
+        return Ok(());
+    }
+    for (index, package) in packed.iter().enumerate() {
+        if index > 0 {
+            println!();
+        }
+        println!("package: {}@{}", package.name, package.version);
         println!("Tarball Contents");
-        for f in &result.files {
-            println!("  {}", f.path);
+        for file in &package.files {
+            println!("  {}", file.path);
         }
         println!("Tarball Details");
-        println!("  {}", result.filename);
+        println!("  {}", package.filename);
     }
-
     Ok(())
+}
+
+fn as_json(shape: PackJson, packed: &[PackResult]) -> serde_json::Result<String> {
+    match (shape, packed) {
+        (PackJson::OneOrList, [package]) => serde_json::to_string_pretty(package),
+        (PackJson::OneOrList | PackJson::List, _) => serde_json::to_string_pretty(packed),
+        (PackJson::ByName, _) => {
+            let by_name = packed.iter().map(|package| (&package.name, package));
+            serde_json::to_string_pretty(&by_name.collect::<BTreeMap<_, _>>())
+        }
+    }
 }
 
 /// Run `prepack` then `prepare` against the root manifest, in npm's
@@ -265,8 +351,11 @@ pub(crate) async fn run_root_lifecycle_script(
 /// Sanitize a package name into the tarball filename stem.
 /// `@scope/foo` -> `scope-foo`, `foo` -> `foo`.
 pub(crate) fn tarball_filename(name: &str, version: &str) -> String {
-    let sanitized = name.replace('@', "").replace('/', "-");
-    format!("{sanitized}-{version}.tgz")
+    format!("{}-{version}.tgz", sanitized_name(name))
+}
+
+fn sanitized_name(name: &str) -> String {
+    name.replace('@', "").replace('/', "-")
 }
 
 /// What a package's files are chosen for.
@@ -316,39 +405,35 @@ pub(crate) struct BuiltArchive {
 /// `catalog:` specs. Used for a prepared git dependency, which is packed
 /// outside its workspace; `aube pack` uses [`build_pack_archive`].
 pub(crate) fn build_archive(project_dir: &Path) -> miette::Result<BuiltArchive> {
-    let package_json = rewritten_package_json(project_dir, rewrite_catalog_dependencies)?;
-    let package_json = package_json.map(|(bytes, _)| bytes);
+    let (package_json, _) = rewritten_package_json(project_dir, rewrite_catalog_dependencies)?;
     build_archive_with_package_json(project_dir, package_json, Purpose::Install)
 }
 
 /// Build the `aube pack` tarball: the packed `package.json` is the same
 /// exported manifest `aube publish` uploads (`workspace:` / `catalog:`
 /// resolved, `publishConfig` overrides applied), and a `publishConfig.name`
-/// renames the artifact, as in pnpm.
-pub(crate) fn build_pack_archive(project_dir: &Path) -> miette::Result<BuiltArchive> {
-    let package_json =
+/// renames the artifact, as in pnpm. The packed manifest comes with it.
+fn build_pack_archive(project_dir: &Path) -> miette::Result<(BuiltArchive, serde_json::Value)> {
+    let (package_json, manifest_json) =
         rewritten_package_json(project_dir, super::exportable_manifest::export_manifest)?;
-    let Some((bytes, manifest_json)) = package_json else {
-        return build_archive_with_package_json(project_dir, None, Purpose::Publish);
-    };
-    let mut archive = build_archive_with_package_json(project_dir, Some(bytes), Purpose::Publish)?;
+    let mut archive = build_archive_with_package_json(project_dir, package_json, Purpose::Publish)?;
     if let Some(name) = manifest_json.get("name").and_then(|v| v.as_str())
         && name != archive.name
     {
         archive.name = name.to_string();
         archive.filename = tarball_filename(&archive.name, &archive.version);
     }
-    Ok(archive)
+    Ok((archive, manifest_json))
 }
 
 /// Return an in-memory `package.json` after `rewrite`, preserving the source
-/// file's indent and line endings, alongside the rewritten JSON. The source
+/// file's indent and line endings, alongside its JSON. The source
 /// manifest stays untouched. `None` means `rewrite` changed nothing, so the
 /// archive can copy the original bytes without reformatting them.
 fn rewritten_package_json(
     project_dir: &Path,
     rewrite: impl FnOnce(&Path, &mut serde_json::Value) -> miette::Result<bool>,
-) -> miette::Result<Option<(Vec<u8>, serde_json::Value)>> {
+) -> miette::Result<(Option<Vec<u8>>, serde_json::Value)> {
     let manifest_path = project_dir.join("package.json");
     let raw = aube_util::package_json::read(&manifest_path)
         .into_diagnostic()
@@ -356,7 +441,7 @@ fn rewritten_package_json(
     let mut manifest_json: serde_json::Value =
         aube_manifest::parse_json(&manifest_path, raw.clone()).map_err(miette::Report::new)?;
     if !rewrite(project_dir, &mut manifest_json)? {
-        return Ok(None);
+        return Ok((None, manifest_json));
     }
 
     let indent = aube_manifest::detect_json_indent(&raw);
@@ -379,7 +464,7 @@ fn rewritten_package_json(
     if raw.ends_with(line_ending) {
         rewritten.push_str(line_ending);
     }
-    Ok(Some((rewritten.into_bytes(), manifest_json)))
+    Ok((Some(rewritten.into_bytes()), manifest_json))
 }
 
 /// Rewrite `catalog:` / `catalog:<name>` references in every dependency field
@@ -546,6 +631,7 @@ fn collect_files(
     purpose: Purpose,
     bundled: &[BundledPackage],
 ) -> miette::Result<BTreeMap<String, PathBuf>> {
+    let project_dir = &aube_util::path::with_literal_names(project_dir);
     let own = own_files(project_dir, manifest, purpose)?.into_iter();
     let mut files: BTreeMap<_, _> = own
         .map(|rel| (rel.clone(), project_dir.join(rel)))
@@ -572,8 +658,9 @@ pub(crate) fn bundled_files(
 fn files_of(bundled: &[BundledPackage]) -> miette::Result<Vec<(PathBuf, String)>> {
     let mut files = Vec::new();
     for package in bundled {
-        let own = own_files(&package.dir, &package.manifest, package.purpose)?.into_iter();
-        files.extend(own.map(|rel| (package.dir.join(&rel), format!("{}/{rel}", package.rel))));
+        let dir = &aube_util::path::with_literal_names(&package.dir);
+        let own = own_files(dir, &package.manifest, package.purpose)?.into_iter();
+        files.extend(own.map(|rel| (dir.join(&rel), format!("{}/{rel}", package.rel))));
     }
     Ok(files)
 }
@@ -809,7 +896,9 @@ impl<'a> Walk<'a> {
             } else {
                 format!("{rel_dir}/{name}")
             };
-            if is_never_packed(&rel) || (self.entries.is_none() && is_left_out(&name, self.purpose))
+            if is_never_packed(&rel)
+                || aube_util::fs_atomic::is_own_sibling(&name)
+                || (self.entries.is_none() && is_left_out(&name, self.purpose))
             {
                 continue;
             }
@@ -905,8 +994,9 @@ const ENV_EXAMPLES: [&str; 9] = [
 /// `.env` files and keys, which npm and pnpm pack. Nub leaves them out of a
 /// directory it is told to publish, and packs one that an entry matches itself.
 /// [`ENV_EXAMPLES`] are packed: they are written to be shared, and a template
-/// package that lost its own would be broken without a message.
-fn is_env_or_key(name: &str) -> bool {
+/// package that lost its own would be broken without a message. `nub compile` asks the same
+/// of a file the program names.
+pub fn is_env_or_key(name: &str) -> bool {
     let last_part = name.rsplit('.').next().unwrap_or(name);
     matches!(
         name,
@@ -1131,7 +1221,7 @@ mod tests {
         )
         .unwrap();
 
-        let archive = build_pack_archive(dir.path()).unwrap();
+        let (archive, _) = build_pack_archive(dir.path()).unwrap();
         let package_json = archived_package_json(&archive);
 
         assert_eq!(package_json["dependencies"]["regular"], "^1.2.3");
@@ -1166,7 +1256,7 @@ mod tests {
         )
         .unwrap();
 
-        let archive = build_pack_archive(&app).unwrap();
+        let (archive, _) = build_pack_archive(&app).unwrap();
         let package_json = archived_package_json(&archive);
 
         assert_eq!(package_json["dependencies"]["lib"], "1.2.3");
@@ -1212,7 +1302,7 @@ mod tests {
         )
         .unwrap();
 
-        let archive = build_pack_archive(&app).unwrap();
+        let (archive, _) = build_pack_archive(&app).unwrap();
         let ui = archived_bytes(&archive, "node_modules/ui/package.json");
 
         assert_eq!(
@@ -1254,7 +1344,7 @@ mod tests {
         )
         .unwrap();
 
-        let archive = build_pack_archive(dir.path()).unwrap();
+        let (archive, _) = build_pack_archive(dir.path()).unwrap();
 
         assert_eq!(
             archive.files,
@@ -1517,7 +1607,7 @@ mod tests {
         });
         std::fs::write(pkg.join("package.json"), manifest.to_string()).unwrap();
 
-        let archive = build_pack_archive(&pkg).unwrap();
+        let (archive, _) = build_pack_archive(&pkg).unwrap();
 
         assert_eq!(archive.files, ["README.md", "package.json"]);
     }
@@ -1536,7 +1626,7 @@ mod tests {
         )
         .unwrap();
 
-        let archive = build_pack_archive(dir.path()).unwrap();
+        let (archive, _) = build_pack_archive(dir.path()).unwrap();
         let packed = String::from_utf8(archived_package_json_bytes(&archive)).unwrap();
 
         assert!(packed.ends_with("\r\n"));
@@ -1558,7 +1648,7 @@ mod tests {
     fn packed(root: &Path, files: &[&str]) -> Vec<String> {
         let manifest = serde_json::json!({"name": "x", "version": "1.0.0", "files": files});
         std::fs::write(root.join("package.json"), manifest.to_string()).unwrap();
-        let mut packed = build_pack_archive(root).unwrap().files;
+        let mut packed = build_pack_archive(root).unwrap().0.files;
         packed.retain(|rel| rel != "package.json");
         packed
     }

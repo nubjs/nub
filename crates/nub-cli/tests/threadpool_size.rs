@@ -8,15 +8,13 @@
 //! fingerprint (libuv's own default of 4). A value from an env file is the
 //! user's too, on every launch path, while a shell value still beats the file.
 
+mod scratch;
+
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::mpsc;
 use std::time::Duration;
-
-fn nub_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
-}
 
 fn fixture() -> PathBuf {
     let manifest = std::env::var("CARGO_MANIFEST_DIR").unwrap();
@@ -26,7 +24,7 @@ fn fixture() -> PathBuf {
 /// Run the fixture under `nub [extra_args] [env]` and parse its JSON.
 fn run(extra_args: &[&str], env: &[(&str, &str)]) -> serde_json::Value {
     let f = fixture();
-    let mut cmd = Command::new(nub_binary());
+    let mut cmd = scratch::nub();
     cmd.args(extra_args)
         .arg(&f)
         .current_dir(f.parent().unwrap())
@@ -55,6 +53,7 @@ fn run(extra_args: &[&str], env: &[(&str, &str)]) -> serde_json::Value {
 /// request alone.
 #[test]
 fn augmented_startup_leaves_no_active_resource() {
+    run(&[], &[]); // Sweeps the caches, which one run a day does and arms an immediate for.
     let v = run(&[], &[]);
     let active = v["active"].as_array().expect("active");
     assert!(
@@ -74,7 +73,7 @@ fn augmented_startup_leaves_no_active_resource() {
 /// Node 22.15+ with sync `module.registerHooks`; 23.0–23.4 sort above that floor
 /// without the API and stay on the compat tier.
 fn host_node_on_fast_tier() -> bool {
-    let out = Command::new("node").arg("--version").output().unwrap();
+    let out = scratch::command("node").arg("--version").output().unwrap();
     let v = String::from_utf8_lossy(&out.stdout);
     let mut parts = v.trim().trim_start_matches('v').split('.');
     let major: u32 = parts.next().unwrap().parse().unwrap();
@@ -134,14 +133,14 @@ fn names_workers(v: &serde_json::Value) -> bool {
 /// the same value a direct run gets.
 #[test]
 fn run_script_children_get_the_same_pool() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(scratch::dir()).unwrap();
     std::fs::copy(fixture(), dir.path().join("size.js")).unwrap();
     std::fs::write(
         dir.path().join("package.json"),
         r#"{ "name": "tp", "private": true, "scripts": { "probe": "node size.js" } }"#,
     )
     .unwrap();
-    let mut cmd = Command::new(nub_binary());
+    let mut cmd = scratch::nub();
     cmd.args(["run", "probe"])
         .current_dir(dir.path())
         .env_remove("UV_THREADPOOL_SIZE");
@@ -175,7 +174,7 @@ fn user_value_is_never_overwritten() {
 
 /// A project whose `.env` sets the pool, with both fixtures and a `probe` script.
 fn project_with_env_file() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(scratch::dir()).unwrap();
     for name in ["size.js", "watch-size.js"] {
         std::fs::copy(fixture().with_file_name(name), dir.path().join(name)).unwrap();
     }
@@ -191,7 +190,7 @@ fn project_with_env_file() -> tempfile::TempDir {
 /// The first JSON line `nub <args>` prints from `dir`, killed if it outlives
 /// `limit` (a watch supervisor never exits on its own).
 fn first_json_line(dir: &Path, args: &[&str], env: &[(&str, &str)], limit: Duration) -> String {
-    let mut cmd = Command::new(nub_binary());
+    let mut cmd = scratch::nub();
     cmd.args(args)
         .current_dir(dir)
         .env_remove("UV_THREADPOOL_SIZE")
@@ -263,7 +262,7 @@ fn env_file_value_beats_the_installed_default_under_run() {
 #[cfg(unix)]
 #[test]
 fn env_file_value_survives_exec_of_a_non_node_bin() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(scratch::dir()).unwrap();
     std::fs::write(
         dir.path().join("package.json"),
         r#"{ "name": "tp", "private": true }"#,
@@ -368,12 +367,12 @@ fn node_compat_env_leaves_pool_alone() {
 /// Run a named fixture from the threadpool fixture dir under `nub [extra_args] [env]`.
 fn run_named(name: &str, extra_args: &[&str], env: &[(&str, &str)]) -> serde_json::Value {
     let f = fixture().with_file_name(name);
-    let mut cmd = Command::new(nub_binary());
+    let mut cmd = scratch::nub();
     cmd.args(extra_args)
         .arg(&f)
         .current_dir(f.parent().unwrap())
         .env_remove("UV_THREADPOOL_SIZE")
-        .env("NUB_BIN", nub_binary());
+        .env("NUB_BIN", scratch::nub_binary());
     for (k, v) in env {
         cmd.env(k, v);
     }
@@ -441,7 +440,7 @@ fn under_plain_node(
     env: &[(&str, &str)],
 ) -> serde_json::Value {
     let f = fixture().with_file_name(name);
-    let mut cmd = Command::new("node");
+    let mut cmd = scratch::command("node");
     cmd.args(entry)
         .arg(&f)
         .current_dir(f.parent().unwrap())

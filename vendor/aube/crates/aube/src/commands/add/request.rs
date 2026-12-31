@@ -4,12 +4,14 @@
 use super::manifest::AddManifestOptions;
 use super::spec::{ParsedPkgSpec, parse_pkg_spec_with};
 use crate::commands::catalog_saving::{CatalogSaving, ToSave, reference};
+use crate::commands::member_versions::MemberVersions;
 use crate::commands::specifier;
 use aube_lockfile::DepType;
 use aube_manifest::PackageJson;
 use aube_registry::RegistryPackage;
 use aube_util::pkg::catalog_name;
 use aube_util::{AddConvention, NamedRegistries, NamedRegistry};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -20,6 +22,8 @@ pub(super) struct Project<'a> {
     pub(super) named_registries: &'a NamedRegistries,
     /// See [`parse_pkg_spec_with`].
     pub(super) links_directories: bool,
+    /// Set where every package has to be one of these.
+    pub(super) members: Option<&'a MemberVersions>,
 }
 
 /// One package of the command, as one project takes it.
@@ -103,6 +107,10 @@ impl Request {
             AddConvention::Bun => None,
         }
         .cloned();
+        if let Some(members) = project.members {
+            request.take_from(members, &key)?;
+            return Ok(request);
+        }
 
         let catalogs = project.catalogs;
         let listed = catalogs.listed(&request.to_save())?.map(str::to_string);
@@ -129,6 +137,21 @@ impl Request {
         }
         request.route(project, &key);
         Ok(request)
+    }
+
+    /// Ask for the project of that name. As in pnpm, it's the one that the project has linked
+    /// or gets from elsewhere already, by the same operator, or else by `*`.
+    fn take_from(&mut self, members: &MemberVersions, key: &str) -> miette::Result<()> {
+        members.version_of(key)?;
+        if self.spec.git_spec.is_some() || self.spec.local_spec.is_some() {
+            return Err(members.not_found(&self.text));
+        }
+        let range = self.asked.as_deref().or(self.declared.as_deref());
+        let range = range.unwrap_or("*");
+        self.spec.range = format!("workspace:{}", specifier::member_range(range));
+        self.spec.has_explicit_range = true;
+        self.text = format!("{key}@{}", self.spec.range);
+        Ok(())
     }
 
     /// Have `add` look up what `key` is declared as. An empty range asks for what
@@ -240,12 +263,14 @@ pub(super) fn new_to_some<'a>(
 ) -> miette::Result<Vec<String>> {
     let mut specs = Vec::new();
     for dir in dirs {
+        let members = opts.members(dir)?;
         let project = Project {
             manifest: &crate::commands::load_manifest(&dir.join("package.json"))?,
             catalogs: &opts.catalogs(dir)?,
             named_registries: &aube_util::engine_context().named_registries,
             // What a path is saved as says nothing about a name.
             links_directories: true,
+            members: members.as_ref(),
         };
         for typed in packages {
             // What fails here fails again when it is added.
@@ -277,10 +302,7 @@ fn section_of(manifest: &PackageJson, name: &str) -> Option<DepType> {
         .find(|section| dependencies(manifest, *section).contains_key(name))
 }
 
-fn dependencies(
-    manifest: &PackageJson,
-    section: DepType,
-) -> &std::collections::BTreeMap<String, String> {
+fn dependencies(manifest: &PackageJson, section: DepType) -> &BTreeMap<String, String> {
     match section {
         DepType::Production => &manifest.dependencies,
         DepType::Dev => &manifest.dev_dependencies,
@@ -288,11 +310,34 @@ fn dependencies(
     }
 }
 
-/// Where `add` saves a package.
-struct Placement {
-    section: Option<DepType>,
-    peer: bool,
+fn dependencies_mut(manifest: &mut PackageJson, section: DepType) -> &mut BTreeMap<String, String> {
+    match section {
+        DepType::Production => &mut manifest.dependencies,
+        DepType::Dev => &mut manifest.dev_dependencies,
+        DepType::Optional => &mut manifest.optional_dependencies,
+    }
 }
+
+/// Where `add` saves a package.
+#[derive(Clone, Debug)]
+pub struct Placement {
+    section: Option<DepType>,
+    own_peer: OwnPeer,
+}
+
+/// What happens to the package's range in `peerDependencies`, which is what the project asks
+/// of its own dependents.
+#[derive(Clone, Debug)]
+enum OwnPeer {
+    Saved,
+    /// Beside a dev dependency npm moves it only where the new range has nothing in common
+    /// with this one.
+    MovesFrom(String),
+    Stays,
+}
+
+/// See [`crate::commands::install::InstallOptions::placements`].
+pub type Placements = BTreeMap<String, BTreeMap<String, Placement>>;
 
 impl Placement {
     /// A `--save-*` flag names the section. Without one a dependency stays where
@@ -304,7 +349,7 @@ impl Placement {
             let dev = opts.convention != AddConvention::Npm || section == Some(DepType::Dev);
             return Self {
                 section: dev.then_some(DepType::Dev),
-                peer: true,
+                own_peer: OwnPeer::Saved,
             };
         }
         let flagged = if opts.save_dev {
@@ -317,48 +362,78 @@ impl Placement {
         if flagged.is_some() {
             return Self {
                 section: flagged,
-                peer: false,
+                own_peer: OwnPeer::Stays,
             };
         }
-        let is_peer = manifest.peer_dependencies.contains_key(name);
-        let updates_peer = match section {
-            None => true,
-            // npm keeps a dev dependency and its peer range together.
-            Some(DepType::Dev) => opts.convention == AddConvention::Npm,
-            Some(_) => false,
+        let peer = manifest.peer_dependencies.get(name);
+        let own_peer = match (peer, section) {
+            (Some(_), None) => OwnPeer::Saved,
+            (Some(range), Some(DepType::Dev)) if opts.convention == AddConvention::Npm => {
+                OwnPeer::MovesFrom(range.clone())
+            }
+            _ => OwnPeer::Stays,
         };
         Self {
-            section: section.or((!is_peer).then_some(DepType::Production)),
-            peer: is_peer && updates_peer,
+            section: section.or(peer.is_none().then_some(DepType::Production)),
+            own_peer,
+        }
+    }
+
+    /// Save `name` as `specifier` there, and drop it from the other sections.
+    fn save(&self, manifest: &mut PackageJson, name: &str, specifier: String) {
+        if let Some(range) = self.own_peer(&specifier) {
+            let peers = &mut manifest.peer_dependencies;
+            peers.insert(name.to_string(), range.to_string());
+        }
+        manifest.dependencies.remove(name);
+        manifest.dev_dependencies.remove(name);
+        manifest.optional_dependencies.remove(name);
+        if let Some(section) = self.section {
+            let dependencies = dependencies_mut(manifest, section);
+            dependencies.insert(name.to_string(), specifier);
+        }
+    }
+
+    /// Save `name` as `new` where it was saved as `old`, but for what was edited since.
+    pub(super) fn correct(&self, manifest: &mut PackageJson, name: &str, old: &str, new: &str) {
+        let replace = |ranges: &mut BTreeMap<String, String>, old: &str, new: &str| {
+            if let Some(range) = ranges.get_mut(name).filter(|range| *range == old) {
+                new.clone_into(range);
+            }
+        };
+        if let Some(section) = self.section {
+            replace(dependencies_mut(manifest, section), old, new);
+        }
+        if let Some((old, new)) = self.own_peer(old).zip(self.own_peer(new)) {
+            replace(&mut manifest.peer_dependencies, old, new);
+        }
+    }
+
+    /// What `peerDependencies` gets where `specifier` is saved.
+    fn own_peer<'a>(&'a self, specifier: &'a str) -> Option<&'a str> {
+        let range = |spec: &str| aube_semver::parse_range(spec).ok();
+        match &self.own_peer {
+            OwnPeer::Saved => Some(specifier),
+            OwnPeer::MovesFrom(declared) => {
+                let ranges = range(specifier).zip(range(declared));
+                let still_holds = ranges.is_some_and(|(new, old)| new.intersects(&old));
+                Some(if still_holds { declared } else { specifier })
+            }
+            OwnPeer::Stays => None,
         }
     }
 }
 
-/// Save `name` as `specifier` in the section it belongs to and drop it from the
-/// others. An entry in `peerDependencies` stays: it is what the project asks of
-/// its own dependents.
+/// Save `name` as `specifier` where it belongs, and say where that is.
 pub(super) fn place(
     manifest: &mut PackageJson,
     name: &str,
     specifier: String,
     opts: &AddManifestOptions,
-) {
-    let Placement { section, peer } = Placement::of(manifest, name, opts);
-    if peer {
-        manifest
-            .peer_dependencies
-            .insert(name.to_string(), specifier.clone());
-    }
-    manifest.dependencies.remove(name);
-    manifest.dev_dependencies.remove(name);
-    manifest.optional_dependencies.remove(name);
-    let Some(section) = section else { return };
-    match section {
-        DepType::Production => &mut manifest.dependencies,
-        DepType::Dev => &mut manifest.dev_dependencies,
-        DepType::Optional => &mut manifest.optional_dependencies,
-    }
-    .insert(name.to_string(), specifier);
+) -> Placement {
+    let placement = Placement::of(manifest, name, opts);
+    placement.save(manifest, name, specifier);
+    placement
 }
 
 #[cfg(test)]
@@ -399,6 +474,7 @@ mod tests {
             catalogs: &CatalogSaving::for_test(CatalogMode::Manual, None, CatalogMap::new()),
             named_registries: &NamedRegistries::default(),
             links_directories: true,
+            members: None,
         };
         Request::new(&project, typed, opts).unwrap()
     }
@@ -490,6 +566,25 @@ mod tests {
                     "{convention:?}, {had:?}, flag {flag:?}, {section}"
                 );
             }
+        }
+    }
+
+    /// npm's `updateNodes`, in arborist's `reify.js`.
+    #[test]
+    fn npm_moves_a_dev_dependencys_peer_range_only_where_the_new_one_left_it() {
+        for (declared, flag, saved, peer) in [
+            (">=1.0.0", "", "^2.1.0", ">=1.0.0"),
+            ("^1.0.0 || ^2.0.0", "", "^2.1.0", "^1.0.0 || ^2.0.0"),
+            ("^1.0.0", "", "^2.1.0", "^2.1.0"),
+            (">=1.0.0", "", "file:../x", "file:../x"),
+            (">=1.0.0", "P", "^2.1.0", "^2.1.0"),
+        ] {
+            let mut manifest = manifest("DP");
+            let peers = &mut manifest.peer_dependencies;
+            peers.insert("x".to_string(), declared.to_string());
+            place(&mut manifest, "x", saved.to_string(), &options(flag, Npm));
+            assert_eq!(manifest.dev_dependencies["x"], saved, "{declared}");
+            assert_eq!(manifest.peer_dependencies["x"], peer, "{declared}");
         }
     }
 }

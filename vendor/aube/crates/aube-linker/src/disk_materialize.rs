@@ -2,8 +2,7 @@
 //! flat seed list into a graph-aware selective-subtree materialization plan.
 //!
 //! Standalone aube installs NO hook, so [`expand_disk_materialize`] returns the
-//! seed verbatim (names = the seed) and the linker's disk-materialize pass is
-//! byte-for-byte unchanged. An embedder (nub) installs a hook via
+//! names it is given and the linker's disk-materialize pass is unchanged. An embedder (nub) installs a hook via
 //! [`set_disk_materialize_expand_hook`] that consults the resolved graph to expand
 //! each seed to its ancestor-closure — every package that transitively imports it
 //! — so a transitively-consumed package materializes together with its importers
@@ -17,10 +16,11 @@
 //! seed, the flag gate, vite<8.1 detection) lives in the embedder; aube owns
 //! only the neutral seam and the graph primitive ([`LockfileGraph::importer_closure`]).
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::OnceLock;
 
 use aube_lockfile::LockfileGraph;
+use aube_store::PackageIndex;
 
 /// Match one package-name pattern using the linker's existing `glob` primitive.
 /// Invalid glob syntax falls back to a literal comparison, so adding wildcard
@@ -87,6 +87,66 @@ impl PackageNameMatcher {
     }
 }
 
+/// The materialization plan a [`DmExpandHook`] produces from the resolved graph.
+#[derive(Debug, Default, Clone)]
+pub struct DiskMaterializePlan {
+    /// The expanded set of package NAMES to disk-materialize project-local (the
+    /// seed UNION its ancestor-closure). Fed to
+    /// [`Linker::with_disk_materialize`](crate::Linker::with_disk_materialize),
+    /// matched by exact name, exactly as the raw seed was. Undeclared phantoms an
+    /// ejected package imports are resolved by the linker's collective
+    /// project-local hidden hoist tree over this set (see
+    /// [`Linker::link_hidden_hoist`](crate::Linker)), not a per-importer hoist.
+    pub names: Vec<String>,
+}
+
+/// A hook that expands a disk-materialize seed, and the packages that the project
+/// patches, into a graph-aware plan. It gets the indexes that the install has read,
+/// by dep path, and what [`crate::Linker::with_no_integrity_read_keys`] gets, to find
+/// the others. `Send + Sync` because it is stored in a process-global consulted
+/// from the install pipeline; `'static` because it outlives any single install.
+pub type DmExpandHook = Box<
+    dyn Fn(
+            &LockfileGraph,
+            &BTreeMap<String, PackageIndex>,
+            &BTreeMap<String, String>,
+            &[String],
+            &BTreeSet<String>,
+        ) -> DiskMaterializePlan
+        + Send
+        + Sync
+        + 'static,
+>;
+
+static DM_EXPAND_HOOK: OnceLock<DmExpandHook> = OnceLock::new();
+
+/// Install the embedder's disk-materialize expansion hook. Set-once: a second
+/// call is ignored (the first registration wins), matching aube's other
+/// process-global embedder seams. Called once at engine-session build; standalone
+/// aube never calls it, so the default path stays hook-free.
+pub fn set_disk_materialize_expand_hook(hook: DmExpandHook) {
+    let _ = DM_EXPAND_HOOK.set(hook);
+}
+
+/// Expand a disk-materialize `seed` (the resolved `diskMaterializePackages`
+/// names) into a plan against `graph`. The packages in `patched` are the project's
+/// whatever the settings say: its own scripts write into them. With no hook
+/// installed — standalone aube, every test — the plan is these names verbatim.
+pub fn expand_disk_materialize(
+    graph: &LockfileGraph,
+    indices: &BTreeMap<String, PackageIndex>,
+    no_integrity_read_keys: &BTreeMap<String, String>,
+    seed: &[String],
+    patched: &BTreeSet<String>,
+) -> DiskMaterializePlan {
+    match DM_EXPAND_HOOK.get() {
+        Some(hook) => hook(graph, indices, no_integrity_read_keys, seed, patched),
+        None => DiskMaterializePlan {
+            names: seed.iter().chain(patched).cloned().collect(),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{PackageNameMatcher, package_name_matches};
@@ -125,48 +185,5 @@ mod tests {
             "an uncompilable pattern keeps the literal-comparison fallback"
         );
         assert!(!PackageNameMatcher::default().matches("is-number"));
-    }
-}
-
-/// The materialization plan a [`DmExpandHook`] produces from the resolved graph.
-#[derive(Debug, Default, Clone)]
-pub struct DiskMaterializePlan {
-    /// The expanded set of package NAMES to disk-materialize project-local (the
-    /// seed UNION its ancestor-closure). Fed to
-    /// [`Linker::with_disk_materialize`](crate::Linker::with_disk_materialize),
-    /// matched by exact name, exactly as the raw seed was. Undeclared phantoms an
-    /// ejected package imports are resolved by the linker's collective
-    /// project-local hidden hoist tree over this set (see
-    /// [`Linker::link_hidden_hoist`](crate::Linker)), not a per-importer hoist.
-    pub names: Vec<String>,
-}
-
-/// A hook that expands a disk-materialize seed into a graph-aware plan. `Send +
-/// Sync` because it is stored in a process-global consulted from the install
-/// pipeline; `'static` because it outlives any single install.
-pub type DmExpandHook =
-    Box<dyn Fn(&LockfileGraph, &[String]) -> DiskMaterializePlan + Send + Sync + 'static>;
-
-static DM_EXPAND_HOOK: OnceLock<DmExpandHook> = OnceLock::new();
-
-/// Install the embedder's disk-materialize expansion hook. Set-once: a second
-/// call is ignored (the first registration wins), matching aube's other
-/// process-global embedder seams. Called once at engine-session build; standalone
-/// aube never calls it, so the default path stays hook-free.
-pub fn set_disk_materialize_expand_hook(hook: DmExpandHook) {
-    let _ = DM_EXPAND_HOOK.set(hook);
-}
-
-/// Expand a disk-materialize `seed` (the resolved `diskMaterializePackages`
-/// names) into a plan against `graph`. With no hook installed — standalone aube,
-/// every test — returns the seed verbatim as the plan names, so the caller's
-/// `with_disk_materialize(&plan.names)` is identical to the pre-existing
-/// `with_disk_materialize(&seed)` and nothing else changes.
-pub fn expand_disk_materialize(graph: &LockfileGraph, seed: &[String]) -> DiskMaterializePlan {
-    match DM_EXPAND_HOOK.get() {
-        Some(hook) => hook(graph, seed),
-        None => DiskMaterializePlan {
-            names: seed.to_vec(),
-        },
     }
 }

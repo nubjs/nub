@@ -16,6 +16,8 @@
 //! Windows, or name the extra pinned Nodes it also runs on (`nodes`): a release whose
 //! own behavior one case is about runs that case alone.
 
+mod scratch;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -64,7 +66,7 @@ fn leg(name: &str, dir: Option<PathBuf>, extra: bool) -> Leg {
     let node = dir
         .as_ref()
         .map_or(PathBuf::from("node"), |d| d.join("node"));
-    let out = Command::new(node)
+    let out = scratch::command(node)
         .args([
             "-p",
             "process.versions.node + ' ' + (process.features.require_module === true)",
@@ -180,7 +182,7 @@ fn check(job: &Job<'_>) -> Option<String> {
             .dir
             .as_ref()
             .map_or(PathBuf::from("node"), |d| d.join("node"));
-        let mut command = Command::new(node);
+        let mut command = scratch::command(node);
         let runtime = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
         let loader = job.case["loader"].as_str().unwrap_or("loader-register.mjs");
         let flag = if loader.ends_with(".cjs") {
@@ -191,16 +193,13 @@ fn check(job: &Job<'_>) -> Option<String> {
         command.arg(format!("--{flag}={}/{loader}", runtime.display()));
         command
     } else {
-        Command::new(env!("CARGO_BIN_EXE_nub"))
+        scratch::nub()
     };
     command
         .args(&job.args)
         .current_dir(&job.root)
         .env("PATH", path_with(job.leg.dir.as_deref()))
-        .env("XDG_CACHE_HOME", job.root.join(".cache"))
         .env("PORT", "0")
-        .env_remove("NODE_COMPAT")
-        .env_remove("NODE_OPTIONS")
         .env_remove("__NUB_RUNTIME_CONFIG")
         .env_remove("__NUB_TSCONFIG_REPORTED");
     if let Some(env) = job.case["env"].as_object() {
@@ -237,7 +236,7 @@ fn programs_that_ran_before_the_commonjs_emit_still_run() {
     let cases: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     let cases = cases["cases"].as_array().unwrap();
     let legs = legs();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(scratch::dir()).unwrap();
 
     let mut jobs = Vec::new();
     for (i, case) in cases.iter().enumerate() {

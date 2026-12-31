@@ -19,7 +19,10 @@ use nub_phantom::{PackageReport, analyze, fetch};
 use serde::Serialize;
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
     let code = match args.first().map(String::as_str) {
         Some("analyze") => cmd_analyze(&args[1..]),
         Some("scan") => cmd_scan(&args[1..]),

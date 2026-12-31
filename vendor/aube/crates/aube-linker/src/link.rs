@@ -3,13 +3,13 @@ use tracing::trace;
 use crate::patches::{reconcile_patched_entries, record_applied_patches};
 use crate::pool::with_link_pool;
 use crate::sweep::{
-    EntryState, classify_entry_state, classify_local_entry_state, is_physical_importer, mkdirp,
-    remove_hidden_hoist_tree, sweep_dead_hidden_hoist_entries, sweep_stale_tmp_dirs,
-    sweep_stale_top_level_entries, try_remove_entry,
+    EntryState, classify_entry_state, classify_local_entry_state, clear_store_entry,
+    is_physical_importer, mkdirp, remove_hidden_hoist_tree, sweep_dead_hidden_hoist_entries,
+    sweep_stale_tmp_dirs, sweep_stale_top_level_entries, try_remove_entry, try_remove_store_entry,
 };
 use crate::{Error, HoistedPlacements, LinkStats, Linker, NodeLinker, hoisted, sys};
-use aube_lockfile::{LocalSource, LockedPackage, LockfileGraph};
-use aube_store::PackageIndex;
+use aube_lockfile::{DirectDep, LocalSource, LockedPackage, LockfileGraph};
+use aube_store::{PackageIndex, copy_stays};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -83,18 +83,37 @@ impl Linker {
         if matches!(self.node_linker, NodeLinker::Hoisted) {
             let mut stats = LinkStats::default();
             let mut placements = HoistedPlacements::default();
-            hoisted::link_hoisted_importer(
-                self,
-                hoisted::HoistedImporterDirs {
-                    root: &project_dir,
-                    importer: &project_dir,
-                },
-                graph.root_deps(),
+            let npm_plan = hoisted::plan_npm_tree(
+                &project_dir,
+                &self.modules_dir_name,
+                self.hoisting_limits,
                 graph,
-                package_indices,
-                &mut stats,
-                &mut placements,
-            )?;
+                &["."],
+            );
+            match npm_plan {
+                Some(plan) => hoisted::materialize_plan(
+                    self,
+                    &project_dir,
+                    &plan,
+                    graph,
+                    package_indices,
+                    &mut stats,
+                    &mut placements,
+                )?,
+                None => hoisted::link_hoisted_importer(
+                    self,
+                    hoisted::HoistedImporterDirs {
+                        root: &project_dir,
+                        importer: &project_dir,
+                        projects: &BTreeMap::new(),
+                    },
+                    graph.root_deps(),
+                    graph,
+                    package_indices,
+                    &mut stats,
+                    &mut placements,
+                )?,
+            }
             // Hoisted mode doesn't use the isolated `.aube/` virtual
             // store, so a hidden hoist tree under `.aube/node_modules/`
             // has no consumer. If a previous isolated install left one
@@ -241,17 +260,9 @@ impl Linker {
             };
             let aube_entry = aube_dir.join(self.aube_dir_entry_name(dep_path));
             if replaced_on_full_install(local) {
-                try_remove_entry(&aube_entry);
-                if aube_entry.exists() {
-                    return Err(Error::Io(
-                        aube_entry,
-                        std::io::Error::other(
-                            "failed to remove stale local dependency materialization",
-                        ),
-                    ));
-                }
+                clear_store_entry(&aube_entry, pkg)?;
             }
-            if aube_entry.exists() {
+            if copy_stays(&aube_entry) {
                 stats.packages_cached += 1;
                 crate::quarantine::strip_cached_entry(&aube_entry, &pkg.name, index);
             } else {
@@ -377,7 +388,7 @@ impl Linker {
                         .map(|(dep_path, pkg)| {
                             let mut local_stats = LinkStats::default();
                             let aube_entry = aube_dir.join(self.aube_dir_entry_name(dep_path));
-                            if aube_entry.exists() {
+                            if copy_stays(&aube_entry) {
                                 // Already in place from a previous run —
                                 // count as cached. `install.rs`
                                 // deliberately omits this dep_path from
@@ -583,9 +594,8 @@ impl Linker {
     /// transitives under their direct dep) instead plan each importer's
     /// `node_modules` independently.
     ///
-    /// Either way, sibling workspace packages resolve through symlinks (not
-    /// the placement tree), added in a post-pass gated on
-    /// `hoist_workspace_packages`.
+    /// Either way, sibling workspace packages are symlinks in the tree, which a
+    /// registry package of the same name has to go around.
     fn link_workspace_hoisted(
         &self,
         root_dir: &Path,
@@ -612,13 +622,30 @@ impl Linker {
             .filter(|(p, _)| is_physical_importer(p))
             .collect();
 
-        if matches!(self.hoisting_limits, crate::HoistingLimits::None) && physical.len() > 1 {
-            // One shared tree for the whole workspace. `plan_workspace`
-            // skips workspace-sibling edges (absent from `graph.packages`)
-            // itself, so the raw seeds are safe; the symlink post-pass
-            // below wires those siblings in.
+        // npm's tree, for an npm project.
+        let importers: Vec<&str> = physical.iter().map(|(path, _)| path.as_str()).collect();
+        let npm_plan = hoisted::plan_npm_tree(
+            root_dir,
+            &self.modules_dir_name,
+            self.hoisting_limits,
+            graph,
+            &importers,
+        );
+        if let Some(plan) = &npm_plan {
+            hoisted::materialize_plan(
+                self,
+                root_dir,
+                plan,
+                graph,
+                package_indices,
+                &mut stats,
+                &mut placements,
+            )?;
+        } else if matches!(self.hoisting_limits, crate::HoistingLimits::None) && physical.len() > 1
+        {
+            // One shared tree for the whole workspace.
             let seeds = hoisted::workspace_importer_seeds(root_dir, graph, &self.modules_dir_name);
-            let plan = hoisted::plan_workspace(&seeds, graph)?;
+            let plan = hoisted::plan_workspace(&seeds, graph, workspace_dirs)?;
             hoisted::materialize_plan(
                 self,
                 root_dir,
@@ -633,63 +660,19 @@ impl Linker {
             // limits, or a degenerate single-importer workspace).
             for (importer_path, deps) in &physical {
                 let dir = importer_dir(importer_path);
-                // The resolver omits a `LockedPackage` for workspace-resolved
-                // siblings, so a name match plus a missing package entry means
-                // the sibling was picked — filter those out of the planner
-                // seed (the post-pass symlinks them). A dep whose resolved
-                // package IS in `graph.packages` was pinned to a registry
-                // version and stays on the placement path.
-                let planner_deps: Vec<aube_lockfile::DirectDep> = deps
-                    .iter()
-                    .filter(|d| {
-                        !workspace_dirs.contains_key(&d.name)
-                            || graph.packages.contains_key(&d.dep_path)
-                    })
-                    .cloned()
-                    .collect();
                 hoisted::link_hoisted_importer(
                     self,
                     hoisted::HoistedImporterDirs {
                         root: root_dir,
                         importer: &dir,
+                        projects: workspace_dirs,
                     },
-                    &planner_deps,
+                    deps,
                     graph,
                     package_indices,
                     &mut stats,
                     &mut placements,
                 )?;
-            }
-        }
-
-        // Sibling workspace packages resolve through symlinks, independent
-        // of the placement tree. Runs for both dispatch branches. The
-        // materialize sweep above may have removed a prior install's
-        // symlink (it is not a plan child); re-adding it here converges.
-        if self.hoist_workspace_packages {
-            for (importer_path, deps) in &physical {
-                let nm = self.checked_modules_dir(&importer_dir(importer_path))?;
-                for dep in *deps {
-                    crate::validate_package_link_name(&dep.name)?;
-                    let Some(ws_dir) = workspace_dirs.get(&dep.name) else {
-                        continue;
-                    };
-                    // Skip deps the resolver pinned to a registry version.
-                    if graph.packages.contains_key(&dep.dep_path) {
-                        continue;
-                    }
-                    let link_path = nm.join(&dep.name);
-                    if let Some(parent) = link_path.parent() {
-                        mkdirp(parent)?;
-                    }
-                    try_remove_entry(&link_path);
-                    let link_parent = link_path.parent().unwrap_or(&nm);
-                    let target =
-                        pathdiff::diff_paths(ws_dir, link_parent).unwrap_or(ws_dir.clone());
-                    sys::create_dir_link(&target, &link_path)
-                        .map_err(|e| Error::Io(link_path.clone(), e))?;
-                    stats.top_level_linked += 1;
-                }
             }
         }
 
@@ -808,17 +791,9 @@ impl Linker {
             };
             let aube_entry = aube_dir.join(self.aube_dir_entry_name(dep_path));
             if replaced_on_full_install(local) {
-                try_remove_entry(&aube_entry);
-                if aube_entry.exists() {
-                    return Err(Error::Io(
-                        aube_entry,
-                        std::io::Error::other(
-                            "failed to remove stale local dependency materialization",
-                        ),
-                    ));
-                }
+                clear_store_entry(&aube_entry, pkg)?;
             }
-            if aube_entry.exists() {
+            if copy_stays(&aube_entry) {
                 stats.packages_cached += 1;
                 crate::quarantine::strip_cached_entry(&aube_entry, &pkg.name, index);
                 continue;
@@ -919,7 +894,7 @@ impl Linker {
                         .map(|(dep_path, pkg)| {
                             let mut local_stats = LinkStats::default();
                             let aube_entry = aube_dir.join(self.aube_dir_entry_name(dep_path));
-                            if aube_entry.exists() {
+                            if copy_stays(&aube_entry) {
                                 self.reconcile_aube_dir_entry(
                                     &aube_dir,
                                     dep_path,
@@ -1044,6 +1019,8 @@ impl Linker {
                 None
             };
 
+        let shipped =
+            crate::shipped_by_linked_directories(&root_dir, graph, &self.modules_dir_name);
         for (importer_path, deps) in &graph.importers {
             if !is_physical_importer(importer_path) {
                 continue;
@@ -1067,6 +1044,7 @@ impl Linker {
 
             let mut preserve: std::collections::HashSet<&str> =
                 deps.iter().map(|d| d.name.as_str()).collect();
+            preserve.extend(shipped.get(&nm).into_iter().flatten().map(String::as_str));
             if importer_path == "." {
                 preserve.extend(crate::hoisted_to_root(
                     graph,
@@ -1151,8 +1129,8 @@ impl Linker {
                     //
                     // Gate on the resolver's decision, not just the
                     // name match. The resolver omits a `LockedPackage`
-                    // entry for workspace-resolved siblings (the
-                    // `workspace_packages` branch in resolve.rs only
+                    // entry for workspace-resolved siblings
+                    // (`link_member` in resolve/driver.rs only
                     // pushes a `DirectDep`, never inserts into
                     // `resolved`), so a `dep_path` with no package
                     // entry means "resolver picked the sibling". When
@@ -1169,9 +1147,6 @@ impl Linker {
                         && !graph.packages.contains_key(&dep.dep_path)
                     {
                         let ws_dir = &workspace_dirs[&dep.name];
-                        if !self.hoist_workspace_packages {
-                            return Ok(false);
-                        }
                         let link_parent = link_path.parent().unwrap_or(nm);
                         let rel_target =
                             pathdiff::diff_paths(ws_dir, link_parent).unwrap_or(ws_dir.clone());
@@ -1284,6 +1259,44 @@ impl Linker {
         Ok(stats)
     }
 
+    /// What the projects in `graph` depend on and don't find after a link, each after its
+    /// project: no `node_modules` from there up to `root_dir` has it, or only a link to nothing.
+    /// All that an install leaves out on purpose is gone from the `graph` it links, with the
+    /// project's row.
+    pub fn unlinked<'a>(
+        &self,
+        root_dir: &Path,
+        graph: &'a LockfileGraph,
+    ) -> Vec<(&'a str, &'a str)> {
+        let root_dir = aube_util::path::normalize_lexical(root_dir);
+        // The folder that a `link:` names is the user's, and can come later.
+        let is_folder = |dep: &DirectDep| {
+            let package = graph.packages.get(&dep.dep_path);
+            let source = package.and_then(|package| package.local_source.as_ref());
+            matches!(source, Some(LocalSource::Link(_)))
+        };
+        let is_linked = |project: &Path, dep: &DirectDep| {
+            let above = project.ancestors().skip(1);
+            let above = above.take_while(|dir| dir.starts_with(&root_dir));
+            std::iter::once(project).chain(above).any(|dir| {
+                let link = dir.join(&self.modules_dir_name).join(&dep.name);
+                link.exists() || is_folder(dep) && link.symlink_metadata().is_ok()
+            })
+        };
+        let projects = graph.importers.iter();
+        let projects = projects
+            .filter(|(importer, _)| !self.virtual_store_only && is_physical_importer(importer));
+        projects
+            .flat_map(|(importer, deps)| {
+                let project = aube_util::path::normalize_lexical(&root_dir.join(importer));
+                deps.iter()
+                    .filter(|dep| !graph.links_undeclared_project(dep))
+                    .filter(move |dep| !is_linked(&project, dep))
+                    .map(move |dep| (importer.as_str(), dep.name.as_str()))
+            })
+            .collect()
+    }
+
     /// One registry package's GVS-populate decision: eject it project-local when
     /// it is on the disk-materialize list, else keep the shared-store copy and
     /// point `.aube/<entry>` at it. Extracted so `link_all` (single-package) and
@@ -1360,13 +1373,10 @@ impl Linker {
             // store copy is reflinked/CoW and is exactly what a
             // non-disk-materialized install writes, so this only
             // RESTORES it — it is not a second full byte copy.
-            let store_pkg_dir = self
-                .virtual_store
-                .join(subdir)
-                .join("node_modules")
-                .join(&pkg.name);
-            let local_is_real_dir = aube_util::fs::is_real_dir(&local_aube_entry);
-            if store_pkg_dir.exists() && local_is_real_dir {
+            let store_pkg_dir = global_entry.join("node_modules").join(&pkg.name);
+            let local_is_real_dir =
+                aube_util::fs::is_real_dir(&local_aube_entry) && copy_stays(&local_aube_entry);
+            if store_pkg_dir.exists() && copy_stays(&global_entry) && local_is_real_dir {
                 // Both placements already correct.
                 self.reconcile_aube_dir_entry(aube_dir, dep_path, graph, pkg, nested_link_targets)?;
                 local_stats.packages_cached += 1;
@@ -1427,16 +1437,7 @@ impl Linker {
             // what disk-materialize exists to prevent. Fail loudly
             // instead.
             if std::fs::read_link(&local_aube_entry).is_ok() {
-                try_remove_entry(&local_aube_entry);
-                if std::fs::symlink_metadata(&local_aube_entry).is_ok() {
-                    return Err(Error::Io(
-                        local_aube_entry.clone(),
-                        std::io::Error::other(
-                            "failed to remove stale shared-store link before \
-                             disk-materializing the package",
-                        ),
-                    ));
-                }
+                clear_store_entry(&local_aube_entry, pkg)?;
             }
             // Undeclared imports this ejected package makes are
             // resolved by the collective project-local hidden
@@ -1474,7 +1475,11 @@ impl Linker {
             classify_entry_state(&local_aube_entry, &global_entry)
         };
 
-        if matches!(state, EntryState::Fresh) {
+        // An install that trusts its links has no index here. With one, the shared copy
+        // goes through the same check below as if there were no link to it.
+        if matches!(state, EntryState::Fresh)
+            && (project_local || !package_indices.contains_key(dep_path))
+        {
             if project_local {
                 self.reconcile_aube_dir_entry(aube_dir, dep_path, graph, pkg, nested_link_targets)?;
             } else {
@@ -1505,7 +1510,7 @@ impl Linker {
         };
         if project_local {
             if !matches!(state, EntryState::Missing) {
-                try_remove_entry(&local_aube_entry);
+                try_remove_store_entry(&local_aube_entry);
             }
             self.materialize_into(
                 aube_dir,
@@ -1530,6 +1535,9 @@ impl Linker {
             &mut local_stats,
             nested_link_targets,
         )?;
+        if matches!(state, EntryState::Fresh) {
+            return Ok(local_stats);
+        }
 
         // Only pay the removal syscalls when there is
         // something to remove. `Stale` covers more than a
@@ -1540,11 +1548,11 @@ impl Linker {
         // non-recursive `remove_dir` cannot clear that, and
         // the swallowed error then resurfaces as EEXIST /
         // os-183 from the junction/symlink creation below.
-        // `try_remove_entry` clears dir, symlink, junction,
+        // `clear_store_entry` clears dir, symlink, junction,
         // and dangling-link shapes alike — the same call
         // the git/tarball sibling path already uses.
         if matches!(state, EntryState::Stale) {
-            try_remove_entry(&local_aube_entry);
+            clear_store_entry(&local_aube_entry, pkg)?;
         }
         // Parent dirs were pre-created above the
         // par_iter; no per-package `mkdirp` here.
@@ -1936,29 +1944,7 @@ pub(crate) fn reconcile_top_level_link(
 ) -> Result<bool, Error> {
     #[cfg(windows)]
     {
-        // NTFS junctions store normalized absolute targets
-        // (sometimes `\\?\`-prefixed), so comparing against the
-        // relative `pathdiff::diff_paths` output the callers compute
-        // would never match. Compare the canonical forms instead: if
-        // the junction resolves to the same directory
-        // `expected_target` points at, the link is fresh. Anything
-        // else (dangling, wrong target, not a reparse point) falls
-        // through to a best-effort reclaim.
-        //
-        // The canonical forms are recomputed on every call, never memoized:
-        // the destination is mutable DURING reconciliation and a concurrent
-        // install can repair it, so a cached answer can report a link fresh
-        // that another process has since repointed.
-        let expected_abs = if expected_target.is_absolute() {
-            expected_target.to_path_buf()
-        } else {
-            let parent = link_path.parent().unwrap_or_else(|| Path::new(""));
-            parent.join(expected_target)
-        };
-        if let Ok(link_canon) = link_path.canonicalize()
-            && let Ok(exp_canon) = expected_abs.canonicalize()
-            && link_canon == exp_canon
-        {
+        if crate::sweep::dir_link_is_current(link_path, expected_target) {
             return Ok(true);
         }
         if link_path.symlink_metadata().is_err() {

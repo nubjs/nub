@@ -67,7 +67,7 @@ pub fn mise_tool_installs_dir(tool: &str) -> Option<PathBuf> {
         PathBuf::from(dir).join("installs")
     } else {
         let data_home = aube_util::env::xdg_data_home()
-            .or_else(|| aube_util::env::home_dir().map(|h| h.join(".local/share")))?;
+            .or_else(|| aube_util::home::user_home().map(|h| h.join(".local/share")))?;
         data_home.join("mise/installs")
     };
     Some(installs.join(tool))

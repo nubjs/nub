@@ -306,7 +306,7 @@ pub async fn dlx(
     runtime: Option<EmbedderRuntime>,
 ) -> Result<Option<i32>> {
     let args = crate::commands::dlx::DlxArgs {
-        params,
+        params: params.into_iter().map(Into::into).collect(),
         package: packages,
         ..Default::default()
     };

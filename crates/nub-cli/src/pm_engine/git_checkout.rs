@@ -22,7 +22,8 @@ use std::sync::OnceLock;
 
 use anyhow::{Result, anyhow};
 use aube::commands::install::GitCheckout;
-use miette::{IntoDiagnostic, WrapErr};
+use aube::diagnostic::IntoDiagnostic;
+use miette::WrapErr;
 
 /// The hidden verb the process is started with. The request is on its stdin, so
 /// no approval key, which may be a URL with credentials, is on a command line.
@@ -108,7 +109,13 @@ fn command(request: &Request) -> std::io::Result<tokio::process::Command> {
     stdin.write_all(&serde_json::to_vec(request)?)?;
     stdin.rewind()?;
     let mut command = tokio::process::Command::new(std::env::current_exe()?);
+    let requester = super::lifecycle_node_anchor(&request.requester.node_from);
     command
+        .envs(super::installed_for(&requester))
+        .env(
+            nub_core::node::discovery::GIT_CHECKOUT_ENV,
+            &request.checkout.dir,
+        )
         .arg(VERB)
         .args(super::output::in_effect())
         .stdin(std::process::Stdio::from(stdin));

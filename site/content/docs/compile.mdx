@@ -20,9 +20,9 @@ The default embeds Node; `--smol` does not.
 
 | | Default | `--smol` |
 |---|---|---|
-| Size (macOS arm64) | ~29 MB | ~0.9 MB |
-| Node at runtime | Embedded, extracted once for matching compiled binaries | Found on the machine, else fetched from nodejs.org |
-| Offline machine | Runs with an executable cache location | Runs with a usable Node; the app cache may be `noexec` when that Node is outside it |
+| Size (macOS arm64) | ~108 MB, ~29 MB compressed | ~0.9 MB |
+| Node at runtime | Embedded: the binary is Node with your program inside | Found on the machine, else fetched from nodejs.org |
+| Offline machine | Runs | Runs with a usable Node; the app cache may be `noexec` when that Node is outside it |
 
 ```bash
 nub compile app.ts           # self-contained for this target: embeds Node
@@ -31,11 +31,11 @@ nub compile app.ts --smol    # tiny: finds or provisions Node at first run
 
 A `--smol` binary first looks in Nub's Node store, version-manager installations, and `PATH`. It provisions Node only when none satisfies its target.
 
-The embedded runtime is stripped and compressed, so the file you ship is a fraction of the ~100 MB of Node inside it. Matching compiled binaries share one extracted copy; a second compiled app adds its own bundled code, not another copy of Node.
+A default binary unpacks nothing. It only keeps its compiled code in `~/.cache/nub`, which makes later starts faster, and does without where it can't write. A program that needs real files at run time is packed differently, for example one with a native addon, an unbundled package or an `--include`d file: its Node is compressed inside the binary, which is then about 29 MB, and unpacked on the first run. Matching binaries share that copy.
 
 Large extracted programs built for the host platform on Node 24 or later also carry precompiled ESM bytecode. This increases executable and cache sizes to reduce repeated compilation. Node validates the bytecode before use and falls back to source when it cannot use the cache. Compilation does not run application code.
 
-Both shapes target one operating system and architecture, and both extract the bundled app into a cache directory. The first run must be able to create that cache, or deployment must prewarm it as described below. The cache must allow execution only when Nub will run Node from it. A `--smol` binary that has already proved a usable Node elsewhere stores only app data there, so a `noexec` cache is valid. The default shape also extracts Node unless it can adopt a matching Node from Nub's ordinary store.
+Both shapes target one operating system and architecture. A binary that unpacks files needs a cache directory: the first run must be able to create it, or deployment must prewarm it as described below. The cache must allow execution only when Node will run from it. A `--smol` binary that has already proved a usable Node elsewhere stores only app data there, so a `noexec` cache is valid.
 
 ## Runtime licenses
 
@@ -113,14 +113,17 @@ nub compile app.ts --no-minify   # readable bundle
 
 ## `--no-keep-names`
 
-Minification renames functions and classes, which breaks anything that reads `fn.name` or `Class.name` at runtime — dependency injection containers, ORM entity registration, class-keyed lookup tables. Nub preserves those names by default, so the failure never reaches a shipped binary:
+Names stay as you wrote them, so a program can read them while it runs. Dependency injection containers and ORMs often do:
 
 ```js
 class UserService {}
-console.log(UserService.name);   // "UserService", minified or not
+console.log(UserService.name); // "UserService"
+
+const signup = (db, mailer) => {};
+console.log(signup.toString()); // "(db,mailer)=>{}"
 ```
 
-Turn it off when you want the smaller bundle and know nothing reads a name:
+If nothing reads a name, shorten them for a smaller file:
 
 ```bash
 nub compile app.ts --no-keep-names
@@ -168,6 +171,12 @@ process.arch              // the --platform target's architecture
 process.env.NODE_ENV      // "production"
 ```
 
+Packages therefore take their production path, whatever `NODE_ENV` is when the program starts. To build the development path:
+
+```bash
+nub compile app.ts --define 'process.env.NODE_ENV="development"'
+```
+
 Baking the target's platform in means a cross-compiled branch is eliminated rather than shipped:
 
 ```ts
@@ -204,7 +213,28 @@ const instructions = readFileSync(join(here, "instructions.md"), "utf8");
 const icons = createReadStream(join(here, "..", "assets", "icons.xml"));
 ```
 
-Because they are real files, every filesystem API works on them — `readFile`, `createReadStream`, `stat`, `readdir`, and a native addon opening the path itself.
+Files your code names by a path from its own folder ship without the flag, and the build lists them:
+
+```console wide
+$ nub compile src/main.js
+nub 0.11.9 · compiling src/main.js → main
+note: shipping 2 files the program names by path, 32 B:
+  pages/*.html  2 files, 32 B
+```
+
+What stays out gets a note with the flag that ships it: files that can hold a secret, that the program writes to, or that it reads only when they are there. Read a file your users edit from `dirname(process.execPath)`, the folder the executable is in.
+
+When a path could lead to any file in your program's folder, the build points out the first such place:
+
+```console wide
+$ nub compile src/main.js
+nub 0.11.9 · compiling src/main.js → main
+note: src/main.js:5 finds a file from its own folder, by a name only known when it runs:
+    join(import.meta.dirname, `${process.argv[2]}.html`)
+  Files found that way aren't in the program. To add them: --include <path>
+```
+
+Embedded files are real files, so every filesystem API works on them — `readFile`, `createReadStream`, `stat`, `readdir`, and a native addon opening the path itself.
 
 An embedded file that was executable stays executable, so a platform binary your app spawns keeps working:
 
@@ -250,7 +280,7 @@ Ship a package inside the binary but leave it out of the bundle, in its own inst
 nub compile app.ts --unbundled pino
 ```
 
-Nub already does this for packages it can tell load native code. Reach for the flag when a package loads a file by a path it builds at run time — a worker script, a data file, an addon Nub did not recognise — and so breaks when bundled.
+Nub already does this for packages it can tell load native code or look for their own files when they run. Reach for the flag when it misses one: a package that loads a worker script, a data file or an addon by a path it builds at run time breaks when bundled.
 
 That failure looks like a missing file inside the extracted binary, because the package computed its path from `__dirname` and bundling moved it:
 
@@ -262,14 +292,19 @@ Error: ENOENT: no such file or directory, open
 
 A package that names the same file statically, with `new URL('./table.txt', import.meta.url)`, needs no flag — Nub carries it into the binary and rewrites the reference.
 
-Your own code reaching into a package for an asset needs the flag as well, for a different reason: `require.resolve` answers at run time, against whatever the binary extracted. A package left bundled has no directory there to find, so the call throws even though the build said nothing.
+A package that your own code finds with `require.resolve` ships unbundled too:
 
 ```ts
 const wasm = readFileSync(require.resolve("yoga-wasm-web/dist/yoga.wasm"));
 ```
 
-```bash
-nub compile app.ts --unbundled yoga-wasm-web
+In a `try`, or inside a function of a dependency, the build only names the lookup, and the flag that ships the package:
+
+```console wide
+$ nub compile app.ts
+nub 0.11.9 · compiling app.ts → app
+note: lookups that find nothing, since the package is not there as files:
+  app.ts:4 require.resolve("yoga-wasm-web/dist/yoga.wasm") (--unbundled yoga-wasm-web)
 ```
 
 A package nothing imports ships too, as long as the entry can resolve it. A pino transport is the usual case: pino names it as a string and loads it in a worker, so no import reaches it.
@@ -278,7 +313,7 @@ A package nothing imports ships too, as long as the entry can resolve it. A pino
 nub compile app.ts --unbundled pino-pretty
 ```
 
-When the target is a string literal, as in `pino({ transport: { target: "pino-pretty" } })`, Nub ships it without the flag.
+When the target is a string literal, as in `pino({ transport: { target: "pino-pretty" } })`, Nub ships it without the flag. The same goes for a dependency that your program only names, such as `hbs` for Express in `app.set("view engine", "hbs")`.
 
 The flag also names a dependency of a package that is already shipping unbundled. Nub asks the same question of every package in that dependency's closure and bundles the ones that come back clean, so `--unbundled` is how you overrule it for one of them:
 
@@ -287,6 +322,12 @@ nub compile app.ts --unbundled css-tree
 ```
 
 This is not `--external`. That flag leaves a package *out* of the binary entirely, to be resolved on the machine that runs it. This one still carries the package; it just stops rewriting it.
+
+An installed tool compiles from its own file. If its package has to ship unbundled, it starts there as it does with `node`:
+
+```bash
+nub compile node_modules/typescript/bin/tsc --out tsc
+```
 
 ## `--bundled`
 
@@ -371,15 +412,18 @@ const table = readFileSync(new URL("./table.bin", import.meta.url));
 
 The specifier is resolved per module, so a helper in a subdirectory names its own siblings and keeps working once it is bundled into the entry.
 
-Only a literal specifier can be embedded, since the file has to be known while the binary is being built. Anything else is left exactly as written:
+A computed specifier ships every file it can lead to, when it names a folder. Anything else is left exactly as written:
 
 ```ts
-new URL("./table.bin", import.meta.url)         // embedded
-new URL(`./${locale}.json`, import.meta.url)    // computed — left alone
-new URL("./cache.db", import.meta.url)       // no such file — left alone
+new URL("./table.bin", import.meta.url)            // embedded
+new URL(`./text/${locale}.json`, import.meta.url)  // every .json in text
+new URL(`./${locale}.json`, import.meta.url)       // no folder: left alone
+new URL("./cache.db", import.meta.url)             // no such file
 ```
 
-The last two are also how a program names a file it *writes*, so neither is an error. Embed the files a computed URL might reach with `--include`, and reach them by a path the entry can see (below).
+The last two are also how a program names a file it *writes*, so neither is an error. Embed the files such a URL might reach with [`--include`](#--include).
+
+A file of your own that can hold a secret, such as `.env`, isn't embedded. The build names it, and `--include` ships it.
 
 ## Asset paths keep their source-tree geometry
 
@@ -393,7 +437,7 @@ join(import.meta.dirname, "..", "..", "assets", "icons.xml") // from helper
 
 Both work, and each is the path you would write for plain `node`. Write them exactly as you would without compiling.
 
-The mirror is rooted at the deepest directory holding the entry and everything you `--include`, so including a file from outside the entry's own directory roots it higher:
+The mirror is rooted at the deepest directory holding the entry and every file that ships with it, so including a file from outside the entry's own directory roots it higher:
 
 ```console
 $ nub compile src/index.ts                   # entry at the root, assets
@@ -406,16 +450,31 @@ $ nub compile src/index.ts --include assets  # `assets` is a sibling of
 
 Relative distances survive that either way, which is the point of rooting it there.
 
+## Your `package.json`
+
+Some packages look for your program's `package.json`. `meow` prints your `version` for `--version`, and `conf` names its folder after your `name`.
+
+A program that unpacks files has one with your `name`, `version` and `description`. A program that unpacks nothing has none, and the build names the package that looks for it:
+
+```
+note: read-pkg-up looks for the program's package.json when it runs.
+  That file isn't in the program. To add it: --include package.json
+```
+
+`--include package.json` ships the whole file. So does your own code when it reads the file by a path from its folder.
+
 ## CommonJS dependencies keep `__dirname`
 
 The output is an ES module, but a CommonJS dependency bundled into it still has `__dirname` and `__filename`. Your own code gets the mirrored directory described above. A dependency does not: bundling dissolves its `node_modules` directory, so there is nothing to mirror, and both names resolve against the entry's directory instead.
+
+A dependency that names one of its own files this way ships unbundled, with the file beside it:
 
 ```js
 // node_modules/legacy/index.js, a CommonJS package
 module.exports.config = () => join(__dirname, "config.json");
 ```
 
-Reading that gives `ENOENT` — an error the code can catch, rather than the crash it used to be. `--include` does not help here, because it embeds the file at its own source-tree path rather than beside the entry. A package that reads a file it ships this way needs [`--external`](#--external), which leaves it installed and unbundled.
+When Nub can't tell from the source which file a path leads to, reading it can fail with `ENOENT`. Name the package with [`--unbundled`](#--unbundled).
 
 An ES module is left alone. Node gives ESM no `__dirname`, so code that throws `ReferenceError` under `node` throws the same error in the compiled binary.
 
@@ -442,7 +501,14 @@ const { Worker: Spawn } = globalThis;
 const Spawn = globalThis.Worker ?? NodeWorker; // every arm is a Worker
 ```
 
-The URL itself is read only where it is written inline, as above. A specifier computed into a variable first is not bundled, and neither is a `data:` or `blob:` URL. Those workers still get the preamble, which the artifact loads ahead of their own entry, but their code runs as written. It is not transpiled, and a file it names has to exist at run time.
+A path from the module's own folder is followed for a `node:worker_threads` worker and for `fork`:
+
+```ts
+new NodeWorker(join(import.meta.dirname, "worker.ts"));
+fork(join(import.meta.dirname, "jobs", "mail.ts"));
+```
+
+A URL handed to a function that starts the worker is not bundled, and neither is a `data:` or `blob:` URL. Those workers still get the preamble, which the artifact loads ahead of their own entry, but their code runs as written. It is not transpiled, and a file it names has to exist at run time.
 
 ```ts
 new Worker("data:text/javascript,postMessage(typeof self)"); // "object"
@@ -563,6 +629,12 @@ An option that takes a value needs an equals sign — a bare word after a space 
 
 Three sets of options reach the binary, and they are additive: the ones Nub injects for the target Node version, then yours, then whatever `NODE_OPTIONS` the person running the binary sets. Where they disagree, the later wins.
 
+A file named by an option such as `--env-file` or `--import` is read when the program starts, from the folder it runs in. A program with such an option unpacks Node on its first run.
+
+```console
+$ nub compile app.ts --node-options "--env-file-if-exists=.env"
+```
+
 Flags are not checked against the target's Node while building — a `--platform` you are cross-compiling for is not on this machine to ask — so a flag that Node rejects fails when the binary starts rather than when it is built.
 
 ## `--install-message`
@@ -602,6 +674,15 @@ nub compile app.ts --platform linux-x64     # → ./app, from a Mac
 nub compile app.ts --platform win32-x64     # → ./app.exe
 ```
 
+Repeat the flag to build for several platforms. Each file gets its platform's name:
+
+```bash
+nub compile app.ts --platform linux-x64 --platform win32-x64
+# → ./app-linux-x64, ./app-win32-x64.exe
+```
+
+The builds run in order and stop at the first failure. Files that are already finished stay.
+
 Accepted values:
 
 ```
@@ -640,19 +721,80 @@ const mod = await import(pluginName);     // cannot be resolved
 const mod = await import("./plugins/csv.js");  // bundled
 ```
 
+A specifier can hold a value when it names a folder, of your program or of a package. Every file it can load is bundled:
+
+```ts
+const text = await import(`./locales/${lang}.js`);
+const dates = await import(`dayjs/locale/${lang}.js`);
+```
+
+A function that only imports its argument is followed when every call passes a literal:
+
+```ts
+const load = (name) => import(name);
+const csv = await load("./plugins/csv.js");  // bundled
+```
+
 The build fails by default because deferring it moves the same crash to the machine you ship to, where it is far harder to diagnose. Two flags override that, and both trade self-containment for it.
 
-When the offending import is inside a dependency you cannot edit, take the whole package out of the bundle with [`--external`](#--external). Its source is never read, so its unanalyzable imports never enter the build — at the cost of that package having to exist on the machine you ship to.
+In an installed package, such an import doesn't fail the build. Nub ships the package [as installed](#--unbundled) and names the import:
+
+```console wide
+$ nub compile server.js
+nub 0.11.9 · compiling server.js → server
+note: imports whose name is worked out when the program runs (--include ships a file of your own that one loads):
+  umzug/lib/umzug.js:395 import(fileUrl)
+```
+
+A path or a `file:` URL loads what it does with `node`. A package name finds what is in the binary, and is never looked up on the machine. If the import needs a package that nothing else imports, add it with [`--unbundled`](#--unbundled).
+
+This takes Node 22.15 or newer, other than 23.0 through 23.4. The build fails for an older one.
+
+The commands of an [oclif](https://oclif.io) program load this way. The build names the flags that ship them:
+
+```console wide
+$ nub compile bin/run.js
+nub 0.11.9 · compiling bin/run.js → run
+note: @oclif/core finds commands through package.json and loads them from files that aren't in the program.
+  To add them: --include=package.json --include=commands
+```
+
+An installed package can also name one that isn't installed, such as a database driver it loads when you pick it. That import fails when the program gets to it, as it does with `node`. The build lists it:
+
+```console wide
+$ nub compile server.js
+nub 0.11.9 · compiling server.js → server
+note: left out optional imports that are not installed:
+  @aws-sdk/client-s3 (imported by unzipper)
+```
+
+The build still fails when the program can't start without the package.
+
+A dependency can also ask for a file of its own that was never published, often one it only uses in development. Nub names the flag that ships the package as installed, where a missing file matters only when it is asked for:
+
+```console wide
+$ nub compile server.js
+nub 0.11.9 · compiling server.js → server
+error  the bundler failed:
+  node_modules/next/dist/server/next.js:220:44
+    Could not resolve './dev/next-dev-server' in node_modules/next/dist/server/next.js
+
+  next asks for a file it doesn't have. With node that only matters when
+  the program gets to that line. To make it the same here, ship the
+  package as installed instead of bundling it:
+
+    --unbundled next
+```
 
 When the specifier genuinely cannot be a literal — a plugin loader importing a path the user supplies — [`--allow-dynamic-import`](#--allow-dynamic-import) keeps the import and resolves it when the binary runs.
 
-A `require()` the bundler cannot rewrite fails the same way. The usual source is a package whose `main` is a UMD build: the factory takes `require` as a parameter, so the calls inside are ordinary function calls that survive into the bundle and resolve against the extracted app directory at runtime.
+A `require()` the bundler cannot rewrite fails the same way. The usual source is a UMD file: the factory takes `require` as a parameter, so the calls inside are ordinary function calls that survive into the bundle and resolve against the extracted app directory at runtime.
 
 ```console
 $ nub compile app.ts
 nub 0.8.3 · compiling app.ts → app
 error  1 import could not be resolved at build time:
-  /app/node_modules/umdpkg/lib/main.js:8:18
+  /app/lib/legacy.js:8:18
     require("./helper")
 
   A compiled binary carries no node_modules, so an unresolved import
@@ -663,7 +805,7 @@ error  1 import could not be resolved at build time:
   the package's ESM build, or alias the specifier to it with --alias.
 ```
 
-Nub resolves a package's `module` field ahead of `main`, so a dual package reaches its ESM build and never hits this. A UMD-only package needs `--alias` pointed at an ESM entry. Guarded probes are left alone — a `require()` whose specifier is a variable is nearly always an optional loader inside a `try`/`catch`, and failing on those would break builds that work.
+When a package's `main` is such a file, Nub bundles the file that its `module` field names. A package without that field ships unbundled, and nothing is refused. Guarded probes are left alone — a `require()` whose specifier is a variable is nearly always an optional loader inside a `try`/`catch`, and failing on those would break builds that work.
 
 A local `require` returned by `createRequire()` is another ordinary function binding, so the compiler cannot follow relative calls through it. Replace a relative `createRequire()` call with a static import. Generated native-addon loaders use a narrower recognized pattern and are handled automatically.
 
@@ -808,6 +950,8 @@ Write a report describing what went into the bundle:
 nub compile app.ts --metafile report.json
 ```
 
+With several platforms there is one report for each, such as `report-linux-x64.json`.
+
 The report is JSON in [esbuild's metafile schema](https://esbuild.github.io/api/#metafile), so it opens in the tools already written for that format — esbuild's own `analyzeMetafile`, esbuild-visualizer, bundle-buddy. It has two keys: `inputs`, every module the bundler read with its source length, module format and imports; and `outputs`, every file the bundler emitted with its size and how many bytes each input contributed to it.
 
 The per-input counts are measured before minification while an output's own `bytes` is the file after it, so with minification on the parts sum higher than the whole. Rank inputs against each other with them; do not expect them to account for the final size. They line up under `--no-minify`, unless the output carries an inline source map — that map counts toward the file and belongs to no input, and it is usually larger than the code it describes.
@@ -816,7 +960,7 @@ The report covers the bundled JavaScript and nothing else. It says nothing about
 
 ### `--conditions`
 
-Add `exports` conditions to resolution. They join the defaults (`default`, `node`) rather than replacing them:
+Add `exports` conditions to resolution. They join the ones `nub app.ts` uses, with the `customConditions` of your tsconfig among them:
 
 ```bash
 nub compile app.ts --conditions production --conditions custom
@@ -830,12 +974,7 @@ Leave a package out of the bundle and resolve it when the executable runs. Repea
 nub compile app.ts --external better-sqlite3 --external prettier
 ```
 
-Two cases justify it:
-
-- A dependency whose own dynamic imports are unanalyzable and whose source you cannot change.
-- A native addon whose path is only known at runtime, which the build cannot find and embed (see [Native addons](#native-addons)).
-
-Bundle everything else.
+Use it for a native addon whose path is only known at runtime, which the build cannot find and embed (see [Native addons](#native-addons)). Bundle everything else.
 
 An externalized package must be installed on the machine that runs the binary — the executable is no longer self-contained, and that is the trade. Resolution preserves the lookup base of the source module that imported it, rather than using one launch-directory base for every external. That also applies to a package shipped unbundled, and the binary carries no copy of the external even when one is installed at build time. A package that came from a global store counts as installed in the launch directory's `node_modules`. A package that cannot be found there fails at startup, naming it:
 
@@ -904,7 +1043,7 @@ Bare, the flag excuses every computed import in the program. Give it a glob and 
 nub compile app.ts --allow-dynamic-import 'src/plugins/**'
 ```
 
-Repeat it for more than one directory. The glob is matched against the path of the file the `import()` is written in, relative to the directory you run the command from — the same anchor `--include` uses. A file outside that directory, a dependency in particular, matches no relative glob and stays refused.
+Repeat it for more than one directory. The glob is matched against the path of the file the `import()` is written in, relative to the directory you run the command from — the same anchor `--include` uses. A file outside that directory matches no relative glob.
 
 Scoping by the importing file rather than by the specifier is deliberate. A computed specifier has no shape to match on — that is what makes it computed, and what the flag is for — while the file it is written in is always known, and is the part you can vouch for.
 
@@ -928,11 +1067,13 @@ nub compile app.ts --sourcemap=external --sourcemap-exclude-sources
 
 ## Where the runtime is extracted
 
-The default shape extracts Node under `compile-node/<version>-<hash>`, keyed by the runtime's content hash. Compiled binaries with matching embedded Node share that extraction. A compiled artifact can instead adopt a matching Node from Nub's ordinary store, but `nub run` does not reuse `compile-node` extractions. On systems using the XDG base-directory convention, the cache lives under `$XDG_CACHE_HOME/nub`; otherwise it uses `$HOME/.cache/nub` and falls back to a private per-user directory under `$TMPDIR` when needed.
+A binary that unpacks its Node puts it under `compile-node/<version>-<hash>`, keyed by the runtime's content hash. Compiled binaries with matching embedded Node share that extraction. A compiled artifact can instead adopt a matching Node from Nub's ordinary store, but `nub run` does not reuse `compile-node` extractions. On systems using the XDG base-directory convention, the cache lives under `$XDG_CACHE_HOME/nub`; otherwise it uses `$HOME/.cache/nub` and falls back to a private per-user directory under `$TMPDIR` when needed.
 
 Each candidate is tried for real. A read-only cold cache is skipped rather than fatal, and a `noexec` cache is skipped only when that cache must supply Node. A `--smol` binary with a proven external Node can use it for app data. A binary on AWS Lambda or in a `readOnlyRootFilesystem` pod falls through to the temp directory when needed. When no candidate works, the error reports the directories it tried and why each was unsuitable.
 
-The app's extracted files are validated before publication, not scanned on every launch. Later runs check the private cache directory, completion marker, entry file, and bootstrap. If other extracted files are modified or deleted afterward, remove that app's extraction directory to restore them on the next run.
+Each run checks that the app's extracted files are all there and that its code is complete. A file that is missing or damaged is unpacked again. The rest stays as it is, including what your app has written or changed there.
+
+The first run doesn't wait until the files are on the disk. After the machine has restarted, the next run compares them once and unpacks again what a power cut damaged.
 
 For a locked-down Linux deploy, warm the cache at image-build time in an executable XDG cache directory. The extraction lands in an ordinary layer, and the runtime hit writes nothing at all.
 
@@ -942,7 +1083,7 @@ RUN ./app --version || true   # the exit code is irrelevant; the
                               # extraction is the point
 ```
 
-The application's own files land beside it under `compile-app/<hash>`, keyed by the payload's content. That key changes with every rebuild, so a machine that compiles the same program repeatedly accumulates one extraction per build. Each holds the bundle plus any unbundled packages in full — tens of megabytes for a program with one unbundled package, more as that list grows. The embedded Node is not part of it: that is cached once under `compile-node-blob` and shared by every build. Nothing evicts either. Delete the directory to reclaim the space; the next run extracts again:
+The application's own files land beside it under `compile-app/<hash>`, keyed by the payload's content. That key changes with every rebuild, so a machine that compiles the same program repeatedly accumulates one extraction per build. Each holds the bundle plus any unbundled packages in full — tens of megabytes for a program with one unbundled package, more as that list grows. The embedded Node is not part of it: every program with the same Node shares one, and so do builds, under `compile-node-ready` and `compile-node-blob`. Nub removes an extraction that nothing has used for 30 days. Delete the directory to reclaim the space sooner; the next run extracts again:
 
 ```console
 $ rm -rf "${XDG_CACHE_HOME:-$HOME/.cache}/nub/compile-app"
@@ -981,24 +1122,29 @@ The embedded or provisioned runtime is official, unpatched Node. The launcher st
 
 ### Process identity
 
-The application sees the outer artifact as its executable while retaining Node's native process name:
+The application sees the outer artifact as its executable:
 
 ```js
 process.execPath  // the outer compiled executable
 process.argv[0]   // the outer compiled executable
-process.argv[1]   // the extracted bundled entry
-process.argv0     // the underlying Node argv0
-process.title     // the underlying Node process title
+process.argv[1]   // the same, or the extracted bundled entry
+process.argv0     // on macOS and Linux, the name it was started by
+process.title     // the same
 process.execArgv  // the actual underlying Node CLI flags
 ```
 
-The `process.execArgv` array can contain the private bootstrap path and version-dependent flags. Treat those values as runtime plumbing, not a stable application interface. In particular, spawning `process.execPath` with `process.execArgv` does not recreate plain Node: the executable path re-enters the launcher and runs the compiled app again. Discover and pass a Node executable explicitly when a subprocess needs plain Node.
+The `process.execArgv` array can contain the private bootstrap path and version-dependent flags. Treat those values as runtime plumbing, not a stable application interface.
 
 ### Child processes and workers
 
-The `child_process.fork()` function uses the underlying Node when `options.execPath` is omitted or falsy. A truthy explicit `execPath` is honored. The forked module still needs a path available at runtime; bundling it does not preserve its original source path.
+`fork()`, `cluster` and a `spawn()` of `process.execPath` start Node, and the target machine needs none of its own:
 
-Forks prepend the private compiled bootstrap exactly once. When `execArgv` is omitted or falsy, the child otherwise inherits the parent's actual Node flags. An explicit `execArgv` array keeps its authored order after that bootstrap.
+```js
+fork("/srv/jobs/resize.js", { execArgv: ["--max-old-space-size=512"] });
+spawn(process.execPath, ["-e", "console.log(process.version)"]);
+```
+
+The script has to be a file on that machine, because bundling doesn't ship it. It runs on plain Node, without the features Nub adds to your program.
 
 Every worker that is not a traced entry gets one more flag at the front of its `execArgv`, an `--import` of the generated module that loads the preamble. Apart from that flag, an explicit `execArgv` for `node:worker_threads` keeps Node's replacement semantics, and an omitted one inherits the parent's flags. Compiled static workers use a generated wrapper that installs the private bootstrap independently. The global `Worker` API instead merges explicit flags after the inherited flags and keeps one bootstrap at the front.
 

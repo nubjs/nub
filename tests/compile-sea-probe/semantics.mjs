@@ -36,6 +36,16 @@ const CASES = [
     stderrIncludes: "Detected unsettled top-level await",
   },
   {
+    name: "exit listeners of an unsettled top-level await",
+    source: [
+      'process.once("exit", (code) => console.log("once", code, process.exitCode));',
+      'process.on("exit", (code) => { console.log("on", code); process.exitCode = 5; });',
+      "await new Promise(() => {});",
+    ].join("\n"),
+    node: "26.7.0",
+    stderrIncludes: "Detected unsettled top-level await",
+  },
+  {
     name: "throwing entry",
     source: 'throw new Error("boom");',
     node: "26.7.0",

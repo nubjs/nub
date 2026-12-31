@@ -3,24 +3,22 @@
 
 use super::install::settings::resolve_trust_check;
 use super::release_age;
+use crate::diagnostic::IntoDiagnostic;
 use aube_lockfile::{LocalSource, LockedPackage, LockfileGraph};
 use aube_registry::{NetworkMode, RegistryPackage};
 use aube_resolver::{
-    LockedCheck, LockedFindings, LockedVersion, MinimumReleaseAge, TrustCheck, TrustEvidence,
-    TrustRules,
+    LISTED, LockedCheck, LockedFindings, LockedVersion, MinimumReleaseAge, TrustCheck,
+    TrustEvidence, TrustRules, listed, warn_undated,
 };
 use aube_settings::{ResolveCtx, resolved};
 use aube_store::Store;
 use aube_util::named_registry::plain_version;
-use miette::{IntoDiagnostic, miette};
+use miette::miette;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
-
-/// Versions an error lists, as in pnpm.
-const LISTED: usize = 20;
 
 /// What an install does with the versions in its lockfile.
 pub(crate) enum LockedPolicy {
@@ -68,7 +66,7 @@ impl LockedPolicy {
             _ => Self::Checked {
                 limit,
                 trust,
-                needs_times: !resolved::minimum_release_age_ignore_missing_time(ctx),
+                needs_times: !release_age::admits_undated(ctx),
             },
         })
     }
@@ -202,6 +200,42 @@ impl LockedGate {
         }
     }
 
+    /// The versions that don't pass, as `name@1.0.0`, for a command that picks others in
+    /// their place.
+    pub(crate) async fn refused(self) -> miette::Result<BTreeSet<String>> {
+        let Some(Running {
+            check, mut lookups, ..
+        }) = self.0
+        else {
+            return Ok(BTreeSet::new());
+        };
+        let Some(done) = lookups.join_next().await else {
+            return Ok(BTreeSet::new());
+        };
+        let mut findings = done.into_diagnostic()?;
+        warn_undated(
+            check.limit.is_some(),
+            check.trust.is_some(),
+            &findings.undated,
+        );
+        // A limit that gives way for want of an older version does so for want of a
+        // registry too.
+        let gives_way = check.limit.as_ref().is_some_and(|limit| !limit.strict);
+        if let Some(failure) = findings.failure.as_ref().filter(|_| gives_way) {
+            let unknown = std::mem::take(&mut findings.unknown);
+            tracing::warn!(
+                code = aube_codes::warnings::WARN_AUBE_LOCKFILE_CONVERSION_INCOMPLETE,
+                "minimumReleaseAge wasn't checked for {}: {failure}",
+                count(unknown.len())
+            );
+        }
+        let specs = (findings.too_young.keys())
+            .chain(&findings.unknown)
+            .chain(findings.downgraded.keys())
+            .chain(&findings.unjudged);
+        Ok(specs.map(|spec| without_registry(spec)).collect())
+    }
+
     /// Waits for the lookups, and refuses the command if a version that doesn't
     /// pass is still in `result`, the new lockfile, or in the old one if that
     /// stays. Called again after the downloads, it keeps what they prove.
@@ -217,18 +251,6 @@ impl LockedGate {
         };
         if let Some(done) = lookups.join_next().await {
             *findings = done.into_diagnostic()?;
-            if !findings.undated.is_empty() {
-                let policies = match (&check.limit, &check.trust) {
-                    (Some(_), Some(_)) => "minimumReleaseAge and trustPolicy weren't",
-                    (_, None) => "minimumReleaseAge wasn't",
-                    (None, _) => "trustPolicy wasn't",
-                };
-                tracing::warn!(
-                    code = aube_codes::warnings::WARN_AUBE_RELEASE_AGE_MISSING_TIME,
-                    "{policies} checked for {}, because the registry keeps no publish times",
-                    listed(findings.undated.iter().cloned(), ", ")
-                );
-            }
         }
         check.keep_downloaded(findings);
 
@@ -240,15 +262,19 @@ impl LockedGate {
             .collect();
         // Without the registries: a finding names the one that was asked, which isn't
         // always the one in the package's key.
-        let kept: Option<BTreeSet<String>> = result.map(|graph| {
-            registry_packages(graph)
-                .map(|it| format!("{}@{}", it.registry_name(), it.version))
-                .collect()
-        });
+        let kept: Option<BTreeSet<String>> =
+            result.map(|graph| registry_packages(graph).map(spec_of).collect());
         let held = |spec: &String| {
             let spec = without_registry(spec);
             kept.as_ref().is_none_or(|kept| kept.contains(&spec))
         };
+        // Said once, though this runs again after the downloads.
+        let undated = std::mem::take(&mut findings.undated);
+        warn_undated(
+            check.limit.is_some(),
+            check.trust.is_some(),
+            &undated.into_iter().filter(held).collect(),
+        );
         let minutes = check.limit.as_ref().map_or(0, |age| age.limit.minutes());
         let failure = findings.failure.as_ref();
         let failure = failure.map_or(String::new(), |failure| format!("\n{failure}"));
@@ -368,9 +394,15 @@ pub(crate) fn runs_scripts_when_fetched(source: &LocalSource) -> bool {
     source.is_git_prepared() || matches!(source, LocalSource::Exec(_))
 }
 
-fn registry_packages(graph: &LockfileGraph) -> impl Iterator<Item = &LockedPackage> {
+/// The packages of `graph` that a registry has a publish time for. A bundled one comes in
+/// the archive of another.
+pub(crate) fn registry_packages(graph: &LockfileGraph) -> impl Iterator<Item = &LockedPackage> {
     let packages = graph.packages.values();
-    packages.filter(|package| package.local_source.is_none())
+    packages.filter(|package| package.local_source.is_none() && !package.in_bundle)
+}
+
+pub(crate) fn spec_of(package: &LockedPackage) -> String {
+    format!("{}@{}", package.registry_name(), package.version)
 }
 
 /// `name@1.0.0` of `name@work:1.0.0`, which is how a rule names either.
@@ -396,13 +428,4 @@ fn update_of<'a>(specs: impl Iterator<Item = &'a String>) -> String {
 
 fn count(versions: usize) -> String {
     pluralizer::pluralize("version", versions as isize, true)
-}
-
-fn listed(lines: impl ExactSizeIterator<Item = String>, separator: &str) -> String {
-    let more = lines.len().saturating_sub(LISTED);
-    let mut lines: Vec<String> = lines.take(LISTED).collect();
-    if more > 0 {
-        lines.push(format!("…and {more} more"));
-    }
-    lines.join(separator)
 }

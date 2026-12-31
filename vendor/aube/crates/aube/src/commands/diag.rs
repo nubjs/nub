@@ -17,7 +17,8 @@
  * schema additions.
  */
 
-use miette::{IntoDiagnostic, Result, WrapErr};
+use crate::diagnostic::IntoDiagnostic;
+use miette::{Result, WrapErr};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::path::PathBuf;

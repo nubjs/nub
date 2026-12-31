@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
-import { buildMinimalPackument, installsOnSuiteHost } from './seed.mts'
+import { buildMinimalPackument, needsTarball } from './seed.mts'
 
 describe('buildMinimalPackument', () => {
   it('preserves the npm time field for the seeded version', () => {
@@ -52,21 +52,21 @@ describe('buildMinimalPackument', () => {
   })
 })
 
-describe('installsOnSuiteHost', () => {
+describe('needsTarball', () => {
   it('keeps packages with no platform restriction', () => {
-    assert.equal(installsOnSuiteHost({}), true)
-    assert.equal(installsOnSuiteHost({ os: null, cpu: null }), true)
+    assert.equal(needsTarball({}), true)
+    assert.equal(needsTarball({ os: null, cpu: null }), true)
   })
 
   it('keeps a binary for a suite host and drops one no suite host installs', () => {
-    assert.equal(installsOnSuiteHost({ os: ['linux'], cpu: ['x64'] }), true)
-    assert.equal(installsOnSuiteHost({ os: ['darwin'], cpu: ['arm64'] }), true)
-    assert.equal(installsOnSuiteHost({ os: ['win32'], cpu: ['x64'] }), false)
-    assert.equal(installsOnSuiteHost({ os: ['darwin'], cpu: ['x64'] }), false)
+    assert.equal(needsTarball({ os: ['linux'], cpu: ['x64'] }), true)
+    assert.equal(needsTarball({ os: ['darwin'], cpu: ['arm64'] }), true)
+    assert.equal(needsTarball({ os: ['win32'], cpu: ['x64'] }), false)
+    assert.equal(needsTarball({ os: ['darwin'], cpu: ['x64'] }), false)
   })
 
   it('honors negated entries', () => {
-    assert.equal(installsOnSuiteHost({ os: ['!win32'] }), true)
-    assert.equal(installsOnSuiteHost({ os: ['!linux', '!darwin'] }), false)
+    assert.equal(needsTarball({ os: ['!win32'] }), true)
+    assert.equal(needsTarball({ os: ['!linux', '!darwin'] }), false)
   })
 })

@@ -1,9 +1,9 @@
 ---
 title: Google Cloud Run
-description: Build the official Nub image from source and deploy it as a Cloud Run service.
+description: Build a Dockerfile on the official Nub image and deploy it as a Cloud Run service.
 ---
 
-Cloud Run runs any image that follows its [container runtime contract](https://docs.cloud.google.com/run/docs/container-contract). The official Nub image includes the `linux/amd64` variant Cloud Run requires and runs as a non-root user.
+Cloud Run runs any image that follows its [container runtime contract](https://docs.cloud.google.com/run/docs/container-contract). The official Nub image has the `linux/amd64` variant Cloud Run requires, and runs as a non-root user.
 
 ## Dockerfile
 
@@ -52,7 +52,7 @@ gcloud services enable \
   artifactregistry.googleapis.com
 ```
 
-The deployer needs Google's [source-deployment roles](https://docs.cloud.google.com/run/docs/deploying-source-code#before_you_begin). Source builds run as the Compute Engine default service account unless the project selects another builder. A project administrator grants that account the builder role:
+The deployer needs Google's [source-deployment roles](https://docs.cloud.google.com/run/docs/deploying-source-code#before_you_begin). Source builds run as the Compute Engine default service account, unless the project selects another builder. A project administrator grants that account the builder role:
 
 ```bash
 PROJECT_NUMBER=$(gcloud projects describe PROJECT_ID \
@@ -88,7 +88,7 @@ Read the [full docs](https://docs.cloud.google.com/run/docs/authenticating/publi
 
 ### Private services
 
-Callers of a private service need the Cloud Run Invoker role. Test one with an identity token:
+Callers of a private service need the Cloud Run Invoker role. To test one, use an identity token:
 
 ```bash
 TOKEN=$(gcloud auth print-identity-token)
@@ -97,7 +97,7 @@ curl --fail -H "Authorization: Bearer $TOKEN" "$URL/alive"
 
 ## Prebuilt images
 
-A source deployment builds `linux/amd64` for you. To build on an Apple Silicon machine instead, select the platform explicitly before pushing to Artifact Registry:
+A source deployment builds `linux/amd64` for you. To build on an Apple Silicon machine instead, name the platform before you push to Artifact Registry:
 
 ```bash
 docker build --platform linux/amd64 -t IMAGE_URL .

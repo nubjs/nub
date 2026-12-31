@@ -360,7 +360,7 @@ fn match_names(
             packages[idx]
                 .name
                 .as_deref()
-                .is_some_and(|name| glob_match(pattern, name))
+                .is_some_and(|name| aube_util::name_match::pattern_matches(pattern, name))
         })
         .collect();
     if matches.is_empty() && !pattern.starts_with('@') && !pattern.contains('/') {
@@ -603,40 +603,6 @@ pub enum SelectError {
     #[error("git [ref] filter failed: {0}")]
     #[diagnostic(code(ERR_AUBE_FILTER_GIT_FAILED))]
     GitFailed(String),
-}
-
-/// Minimal glob matcher supporting `*` (any run of chars) and `?` (one
-/// char). We deliberately avoid pulling in the `glob` crate's `Pattern`
-/// here because it's tuned for paths, not package names, and chokes on
-/// `/` inside scoped names like `@babel/*`.
-pub fn glob_match(pattern: &str, s: &str) -> bool {
-    let pat: Vec<char> = pattern.chars().collect();
-    let text: Vec<char> = s.chars().collect();
-    fn inner(pat: &[char], text: &[char]) -> bool {
-        let mut pi = 0;
-        let mut ti = 0;
-        let mut star: Option<(usize, usize)> = None;
-        while ti < text.len() {
-            if pi < pat.len() && (pat[pi] == '?' || pat[pi] == text[ti]) {
-                pi += 1;
-                ti += 1;
-            } else if pi < pat.len() && pat[pi] == '*' {
-                star = Some((pi, ti));
-                pi += 1;
-            } else if let Some((sp, st)) = star {
-                pi = sp + 1;
-                ti = st + 1;
-                star = Some((sp, ti));
-            } else {
-                return false;
-            }
-        }
-        while pi < pat.len() && pat[pi] == '*' {
-            pi += 1;
-        }
-        pi == pat.len()
-    }
-    inner(&pat, &text)
 }
 
 #[cfg(test)]

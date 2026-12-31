@@ -224,7 +224,7 @@ pub(super) fn offer_terminal(pid: u32) {
 /// takes an exit code of 130 for the command's own choice.
 pub(super) fn exit(code: i32) -> ! {
     if code != 0 && job().interrupted {
-        let _ = std::io::stdout().flush();
+        let _ = nub_output::stdout().flush();
         // SAFETY: plain signal calls on nub itself.
         unsafe {
             libc::signal(SIGINT, libc::SIG_DFL);

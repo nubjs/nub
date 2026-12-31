@@ -17,13 +17,12 @@ aube-manifest = { workspace = true }
 aube-lockfile = { workspace = true }
 aube-store = { workspace = true }
 aube-util = { workspace = true }
+aube-workspace = { workspace = true }
 node-semver = { workspace = true }
 aube-semver = { workspace = true, features = ["node-semver"] }
 smallvec = { workspace = true }
-serde = { workspace = true }
 serde_json = { workspace = true }
 sonic-rs = { workspace = true }
-base64 = { workspace = true }
 flate2 = { workspace = true }
 tar = { workspace = true }
 zstd = { workspace = true }
@@ -56,8 +55,5 @@ harness = false
 required-features = ["bench"]
 
 [build-dependencies]
-base64 = { workspace = true }
-serde = { workspace = true }
 serde_json = { workspace = true }
-# To train the dictionary the primer is compressed with.
-zstd = { workspace = true, features = ["zdict_builder"] }
+zstd = { workspace = true }

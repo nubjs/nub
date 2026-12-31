@@ -1,7 +1,7 @@
 //! Where npm's nested overrides reach into a workspace.
 use crate::{LocalSource, LockfileGraph, SectionPrecedence, declared_dependencies};
 use aube_manifest::PackageJson;
-use aube_util::overrides::{Above, Blocks, OverrideRule, OverrideSelection};
+use aube_util::overrides::{Above, Blocks, Declared, OverrideRule, OverrideSelection};
 use aube_util::path::{normalize_dep_path, normalize_lexical};
 use aube_util::pkg::{
     NpmSpec, WorkspaceSpec, parse_npm_spec, parse_workspace_spec, split_name_spec,
@@ -51,7 +51,8 @@ impl LockfileGraph {
     }
 }
 
-/// `dep_path` less its peer suffix, which no override goes by.
+/// `dep_path` less its peer suffix, which no override goes by. That starts at the first `(`,
+/// also when a hash stands for a long one. A `_<hex>` at the end belongs to an address.
 pub fn without_peers(dep_path: &str) -> &str {
     dep_path.split('(').next().unwrap_or(dep_path)
 }
@@ -92,8 +93,8 @@ impl<'a> Projects<'a> {
             .filter_map(|(_, member)| member.name.as_deref())
             .collect();
         declared_dependencies(manifest, &IGNORED, precedence, |_| false)
-            .filter(move |(name, ..)| !members.contains(name.as_str()))
-            .map(|(name, spec, _)| (name, spec))
+            .filter(move |dep| !members.contains(dep.name.as_str()))
+            .map(|dep| (dep.name, dep.range))
     }
 }
 
@@ -147,7 +148,8 @@ pub fn project_blocks(
                 parents: &[],
                 blocks: &Blocks::default(),
             };
-            let (_, entered) = selection.enter(rules, name, version, version, outside);
+            let member = Declared::new(name, version, None);
+            let (_, entered) = selection.enter(rules, member, outside);
             (path.to_string(), entered)
         })
         .collect();
@@ -176,7 +178,8 @@ pub fn project_blocks(
             let declared = range_of(declared);
             let version = target.version.as_deref().unwrap_or(declared);
             let range = aube_semver::parse_range(declared).map_or(version, |_| declared);
-            let (picked, reached) = selection.enter(rules, name, range, range, above);
+            let member = Declared::new(name, range, None);
+            let (picked, reached) = selection.enter(rules, member, above);
             if !links(picked.map_or(declared, range_of), target) {
                 continue;
             }
@@ -280,6 +283,25 @@ mod tests {
     use aube_util::overrides::compile;
 
     #[test]
+    fn a_key_without_its_peers_ends_at_the_first_parenthesis() {
+        for (key, plain) in [
+            ("a@1.0.0", "a@1.0.0"),
+            ("@scope/a@1.0.0(b@1.0.0)", "@scope/a@1.0.0"),
+            ("a@1.0.0(b@1.0.0(c@2.0.0))(c@2.0.0)", "a@1.0.0"),
+            (
+                "a@git+abc1234567890123(0123456789abcdef0123456789abcdef)",
+                "a@git+abc1234567890123",
+            ),
+            (
+                "a@git+abc1234567890123_0123456789",
+                "a@git+abc1234567890123_0123456789",
+            ),
+        ] {
+            assert_eq!(without_peers(key), plain);
+        }
+    }
+
+    #[test]
     fn a_projects_overrides_hold_where_it_links() {
         let project = |name: &str, dependencies: &[(&str, &str)]| {
             let range = |(name, range): &(&str, &str)| (name.to_string(), range.to_string());
@@ -336,7 +358,8 @@ mod tests {
                     parents: &[],
                     blocks: &blocks[path],
                 };
-                let picked = OverrideSelection::NPM.pick(&rules, "leaf", "^1", "^1", above);
+                let picked =
+                    OverrideSelection::NPM.pick(&rules, Declared::new("leaf", "^1", None), above);
                 picked.is_some()
             };
             let members = manifests.iter().skip(1).map(|(path, _)| path.as_str());

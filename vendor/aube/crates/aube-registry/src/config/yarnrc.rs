@@ -3,6 +3,7 @@ use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use super::load::npmrc_home;
 use super::url::{normalize_registry_url, registry_uri_key};
 use super::util::{read_pem, resolve_config_path};
 
@@ -55,7 +56,7 @@ pub(super) fn load_project_yarnrc_entries(starting_dir: &Path) -> Vec<(String, S
     if !aube_util::engine_context().read_yarn_config {
         return Vec::new();
     }
-    load_project_yarnrc_entries_with_home(aube_util::env::home_dir().as_deref(), starting_dir)
+    load_project_yarnrc_entries_with_home(npmrc_home().as_deref(), starting_dir)
 }
 
 fn load_project_yarnrc_entries_with_home(
@@ -97,7 +98,7 @@ fn load_project_yarnrc_entries_with_home(
 /// selectors unique to an ancestor file survive — and emit it once.
 fn merge_project_yarnrc_entries(per_file: Vec<Vec<(String, String)>>) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    let mut merged_package_extensions: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+    let mut merged_package_extensions = serde_json::Map::new();
     let mut saw_package_extensions = false;
 
     for entries in per_file {
@@ -105,8 +106,8 @@ fn merge_project_yarnrc_entries(per_file: Vec<Vec<(String, String)>>) -> Vec<(St
             if key == "packageExtensions" {
                 if let Ok(serde_json::Value::Object(obj)) = serde_json::from_str(&value) {
                     saw_package_extensions = true;
-                    // Later (child) files win on a duplicate selector key; the
-                    // BTreeMap insert overwrites, matching Yarn's shallow merge.
+                    // Later (child) files win on a duplicate selector key, matching
+                    // Yarn's shallow merge.
                     merged_package_extensions.extend(obj);
                 }
             } else {
@@ -414,7 +415,7 @@ struct YarnRc {
     // as a generic `serde_json::Value` rather than a typed struct so arbitrary
     // nested entries round-trip untouched.
     #[serde(default)]
-    package_extensions: BTreeMap<String, serde_json::Value>,
+    package_extensions: serde_json::Map<String, serde_json::Value>,
     // Yarn Berry's `supportedArchitectures:` — `{ os, cpu, libc }` arrays,
     // each entry a concrete value or the literal `"current"` (the host
     // triple). The shape is identical to pnpm's
@@ -745,14 +746,8 @@ fn host_is_glob(host: &str) -> bool {
 /// Serialize a parsed Yarn `packageExtensions:` map to a JSON object string
 /// under the `packageExtensions` settings key. The settings layer reads that
 /// key with `parse_json_object`, so the value must be a JSON *object* string.
-/// Returns `None` if the map fails to round-trip to a JSON object (it never
-/// should — every captured value is YAML-decodable — but we drop silently
-/// rather than emit a malformed entry).
-fn package_extensions_json(map: &BTreeMap<String, serde_json::Value>) -> Option<String> {
-    let serde_json::Value::Object(obj) = serde_json::to_value(map).ok()? else {
-        return None;
-    };
-    serde_json::to_string(&serde_json::Value::Object(obj)).ok()
+fn package_extensions_json(map: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
+    serde_json::to_string(map).ok()
 }
 
 fn push(out: &mut Vec<(String, String)>, key: impl Into<String>, value: impl Into<String>) {

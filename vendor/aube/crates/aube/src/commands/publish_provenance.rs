@@ -24,7 +24,8 @@
 //! Outside a supported CI environment this module errors with a clear
 //! "need OIDC" message rather than silently producing an unsigned bundle.
 
-use miette::{IntoDiagnostic, miette};
+use crate::diagnostic::IntoDiagnostic;
+use miette::miette;
 use sha2::{Digest as _, Sha512};
 use sigstore_oidc::IdentityToken;
 use sigstore_sign::SigningContext;

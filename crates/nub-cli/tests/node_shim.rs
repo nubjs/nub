@@ -4,17 +4,13 @@
 //! stripped, and the installed shim runs the resolved Node VANILLA (version
 //! management only; augmentation stays on `nub`). Spec: internal/commands/node-versions.md.
 //!
-//! Hermetic: every child gets an explicit HOME + SHELL, so the install writes
-//! into a throwaway tree, never the developer's real `~/.nub` / profiles.
+//! Every test installs into a home of its own, with bash as the login shell.
 
 #![cfg(unix)] // hardlink + shell-script probes; Windows PATH editing is out of scope for v0.
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
+mod scratch;
 
-fn nub_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
-}
+use std::path::{Path, PathBuf};
 
 fn tmp(tag: &str) -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -23,7 +19,7 @@ fn tmp(tag: &str) -> PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!(
+    let dir = scratch::dir().join(format!(
         "nub-nodeshim-{tag}-{}-{nanos:x}-{}",
         std::process::id(),
         N.fetch_add(1, Ordering::Relaxed)
@@ -34,18 +30,14 @@ fn tmp(tag: &str) -> PathBuf {
 
 /// Run the real nub binary with an explicit HOME (+ SHELL for the profile block).
 fn nub(args: &[&str], home: &Path) -> (String, String, i32) {
-    let mut cmd = Command::new(nub_binary());
+    let mut cmd = scratch::nub();
     cmd.args(args)
         .current_dir(home)
-        .env("HOME", home)
+        .envs(scratch::home_env(home))
         // bash so the PATH block lands in a real profile (`sh` is an unknown
         // shell → Manual). bash with no `.bashrc`/`.bash_profile` creates
         // `~/.profile`, which the install test asserts on.
-        .env("SHELL", "/bin/bash")
-        // Hermetic: the shim dir honors XDG_DATA_HOME on a fresh install and this
-        // HOME is always empty, so an ambient variable would relocate the shim and
-        // fail the `~/.local/share/nub/node-shim` assertions.
-        .env_remove("XDG_DATA_HOME");
+        .env("SHELL", "/bin/bash");
     let out = cmd.output().expect("spawn nub failed");
     (
         String::from_utf8_lossy(&out.stdout).to_string(),
@@ -65,7 +57,7 @@ fn shim_installs_the_node_hardlink_and_path_block_then_unshim_reverses_it() {
     assert!(node.is_file(), "the shim dir must carry the `node` entry");
     // The entry is the SAME file as nub (hardlink) — argv0 dispatch re-enters nub.
     assert!(
-        same_file(&node, &nub_binary()),
+        same_file(&node, &scratch::nub_binary()),
         "the `node` shim must be a hardlink/copy of the nub binary"
     );
     assert!(
@@ -124,10 +116,10 @@ fn installed_shim_delegates_to_real_node_and_runs_it_vanilla() {
     ])
     .unwrap();
     let run = |args: &[&std::ffi::OsStr], cwd: &Path| {
-        Command::new(&shim_node)
+        scratch::command(&shim_node)
             .args(args)
             .current_dir(cwd)
-            .env("HOME", &home)
+            .envs(scratch::home_env(&home))
             .env("PATH", &path)
             .output()
             .expect("spawn shim node failed")
@@ -135,7 +127,10 @@ fn installed_shim_delegates_to_real_node_and_runs_it_vanilla() {
 
     // (a) delegates to the real Node.
     let ver = run(&["--version".as_ref()], &home);
-    let real_ver = Command::new(&real_node).arg("--version").output().unwrap();
+    let real_ver = scratch::command(&real_node)
+        .arg("--version")
+        .output()
+        .unwrap();
     assert_eq!(ver.status.code(), Some(0), "`node --version` via the shim");
     assert_eq!(
         String::from_utf8_lossy(&ver.stdout).trim(),

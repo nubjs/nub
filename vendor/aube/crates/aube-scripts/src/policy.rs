@@ -25,14 +25,13 @@
 //! allowlist you're asserting a specific build has been audited, so
 //! range matching would defeat the point.
 //!
-//! Name patterns may also contain `*` wildcards, mirroring pnpm's
-//! `@pnpm/config.matcher`. `@babel/*` matches every package under the
-//! `@babel` scope, `*-loader` matches any name ending in `-loader`,
-//! and a bare `*` matches every package. `*` is the only supported
-//! metacharacter and always matches a possibly-empty run of any
-//! characters. Wildcards must stand alone — combining them with a
-//! version spec (`@babel/*@1.0.0`) is rejected, since a wildcard
-//! name can't be used to assert "this exact build was audited."
+//! An entry that allows takes the name as written, as pnpm takes `allowBuilds` and
+//! `onlyBuiltDependencies`, npm 12 `allowScripts` and Bun `trustedDependencies`:
+//! `esb*` approves no package. An entry that denies may hold `*` for any run of
+//! characters, `/` included, so `@babel/*` denies the whole scope. Read as written, a
+//! denial like that would stop denying, and under `dangerouslyAllowAllBuilds` or the
+//! `defaultTrust` floor those scripts would run. A wildcard takes no version
+//! (`@babel/*@1.0.0` is rejected).
 
 use aube_lockfile::git_commits_match;
 use aube_manifest::AllowBuildRaw;
@@ -71,11 +70,12 @@ pub struct BuildPolicy {
     /// approval, while never approving a different repository by name alone.
     allowed_git_repositories: HashSet<String>,
     denied_git_repositories: HashSet<String>,
-    /// Bare-name patterns containing `*` wildcards. Checked with a
-    /// linear scan after the exact-match sets; wildcard rules are rare
-    /// enough that the linear pass is cheaper than building an
-    /// automaton.
-    allowed_wildcards: Vec<String>,
+    /// Entries that allow with a `*` in the name. They approve nothing, and a build
+    /// they look like is named in the error that reports it.
+    unmatched_allows: Vec<String>,
+    /// Bare-name patterns of the denials containing `*` wildcards. Checked with a
+    /// linear scan after the exact-match sets; wildcard rules are rare enough that
+    /// the linear pass is cheaper than building an automaton.
     denied_wildcards: Vec<String>,
     /// Names, or exact `name@version` keys, that are denied unless a rule
     /// allows them: pnpm 10's `ignoredBuiltDependencies`.
@@ -124,7 +124,7 @@ impl BuildPolicy {
         let mut denied_sources = HashSet::new();
         let mut allowed_git_repositories = HashSet::new();
         let mut denied_git_repositories = HashSet::new();
-        let mut allowed_wildcards = Vec::new();
+        let mut unmatched_allows = Vec::new();
         let mut denied_wildcards = Vec::new();
         let mut warnings = Vec::new();
 
@@ -153,7 +153,7 @@ impl BuildPolicy {
             match expand_spec(pattern) {
                 Ok(expanded) => {
                     let (exact, wild) = if bool_value {
-                        (&mut allowed, &mut allowed_wildcards)
+                        (&mut allowed, &mut unmatched_allows)
                     } else {
                         (&mut denied, &mut denied_wildcards)
                     };
@@ -185,7 +185,7 @@ impl BuildPolicy {
                     &mut allowed,
                     &mut allowed_sources,
                     &mut allowed_git_repositories,
-                    &mut allowed_wildcards,
+                    &mut unmatched_allows,
                 ),
                 Err(e) => warnings.push(e),
             }
@@ -212,7 +212,7 @@ impl BuildPolicy {
                 denied_sources,
                 allowed_git_repositories,
                 denied_git_repositories,
-                allowed_wildcards,
+                unmatched_allows,
                 denied_wildcards,
                 refused: HashSet::new(),
                 exempts: false,
@@ -258,7 +258,7 @@ impl BuildPolicy {
                 denied_sources,
                 allowed_git_repositories: HashSet::new(),
                 denied_git_repositories,
-                allowed_wildcards: Vec::new(),
+                unmatched_allows: Vec::new(),
                 denied_wildcards,
                 refused: HashSet::new(),
                 exempts: true,
@@ -376,10 +376,16 @@ impl BuildPolicy {
         if self.allowed.contains(name) || allowed_versioned {
             return AllowDecision::Allow;
         }
-        if matches_any_wildcard(name, &self.allowed_wildcards) {
-            return AllowDecision::Allow;
-        }
         undecided
+    }
+
+    /// The entry that allows with a `*` and would name `name` if it were a pattern,
+    /// for an error that reports the build as unapproved.
+    pub fn look_alike_allow(&self, name: &str) -> Option<&str> {
+        let entry = self.unmatched_allows.iter();
+        entry
+            .map(String::as_str)
+            .find(|it| matches_wildcard(name, it))
     }
 
     /// The whole commit that an approval names, for a git package whose lockfile
@@ -408,7 +414,6 @@ impl BuildPolicy {
             || !self.allowed.is_empty()
             || !self.allowed_sources.is_empty()
             || !self.allowed_git_repositories.is_empty()
-            || !self.allowed_wildcards.is_empty()
     }
 
     /// Stable fingerprint of the resolved policy shape. Used by the
@@ -423,7 +428,6 @@ impl BuildPolicy {
         hash_set(&mut hasher, b"denied", &self.denied);
         hash_set(&mut hasher, b"allowed_sources", &self.allowed_sources);
         hash_set(&mut hasher, b"denied_sources", &self.denied_sources);
-        hash_vec(&mut hasher, b"allowed_wildcards", &self.allowed_wildcards);
         hash_set(
             &mut hasher,
             b"allowed_git_repositories",
@@ -456,7 +460,7 @@ impl BuildPolicy {
             .extend(other.allowed_git_repositories.iter().cloned());
         self.denied_git_repositories
             .extend(other.denied_git_repositories.iter().cloned());
-        merge_unique(&mut self.allowed_wildcards, &other.allowed_wildcards);
+        merge_unique(&mut self.unmatched_allows, &other.unmatched_allows);
         merge_unique(&mut self.denied_wildcards, &other.denied_wildcards);
         self.refused.extend(other.refused.iter().cloned());
     }
@@ -732,7 +736,7 @@ fn is_source_version(version: &str) -> bool {
 
 /// Split `pattern` into `(name, version_spec)`, respecting a leading
 /// `@` for scoped packages so `@scope/foo@1.0.0` parses correctly.
-fn split_name_and_versions(pattern: &str) -> (&str, &str) {
+pub fn split_name_and_versions(pattern: &str) -> (&str, &str) {
     let scoped = pattern.starts_with('@');
     let search_from = if scoped { 1 } else { 0 };
     match pattern[search_from..].find('@') {
@@ -1281,9 +1285,9 @@ mod tests {
         p.merge(&other);
         p.merge(&other);
 
-        assert_eq!(p.allowed_wildcards, vec!["@babel/*", "@types/*"]);
+        assert_eq!(p.unmatched_allows, vec!["@babel/*", "@types/*"]);
         assert_eq!(p.denied_wildcards, vec!["*-internal"]);
-        assert_eq!(p.decide("@types/node", "1.0.0"), AllowDecision::Allow);
+        assert_eq!(p.decide("@types/node", "1.0.0"), AllowDecision::Unspecified);
         assert_eq!(p.decide("pkg-internal", "1.0.0"), AllowDecision::Deny);
     }
 
@@ -1302,44 +1306,26 @@ mod tests {
     }
 
     #[test]
-    fn wildcard_scope_allows_every_scope_member() {
-        let p = policy(&[("@babel/*", true)]);
-        assert_eq!(p.decide("@babel/core", "7.0.0"), AllowDecision::Allow);
-        assert_eq!(
-            p.decide("@babel/preset-env", "7.22.0"),
-            AllowDecision::Allow
-        );
-        assert_eq!(p.decide("@swc/core", "1.3.0"), AllowDecision::Unspecified);
-        assert_eq!(
-            p.decide("babel-loader", "9.0.0"),
-            AllowDecision::Unspecified
-        );
-        assert!(p.has_any_allow_rule());
-    }
-
-    #[test]
-    fn wildcard_suffix_matches_any_prefix() {
-        let p = policy(&[("*-loader", true)]);
-        assert_eq!(p.decide("css-loader", "6.0.0"), AllowDecision::Allow);
-        assert_eq!(p.decide("babel-loader", "9.0.0"), AllowDecision::Allow);
-        assert_eq!(
-            p.decide("loader-utils", "3.0.0"),
-            AllowDecision::Unspecified
-        );
-    }
-
-    #[test]
-    fn bare_star_matches_everything_and_deny_entries_still_override_it() {
-        let map: BTreeMap<String, AllowBuildRaw> = [
-            ("*".to_string(), AllowBuildRaw::Bool(true)),
-            ("sketchy-pkg".to_string(), AllowBuildRaw::Bool(false)),
-        ]
-        .into_iter()
-        .collect();
-        let (p, errs) = BuildPolicy::from_config(&map, &[], &[], false);
-        assert!(errs.is_empty());
-        assert_eq!(p.decide("esbuild", "0.19.0"), AllowDecision::Allow);
+    fn an_approval_takes_the_name_as_written() {
+        let p = policy(&[("@babel/*", true), ("*", true), ("sketchy-pkg", false)]);
+        assert_eq!(p.decide("@babel/core", "7.0.0"), AllowDecision::Unspecified);
+        assert_eq!(p.decide("esbuild", "0.19.0"), AllowDecision::Unspecified);
         assert_eq!(p.decide("sketchy-pkg", "1.0.0"), AllowDecision::Deny);
+        assert!(!p.has_any_allow_rule());
+        assert_eq!(p.look_alike_allow("esbuild"), Some("*"));
+        let p = policy(&[("*-loader", true)]);
+        assert_eq!(p.look_alike_allow("css-loader"), Some("*-loader"));
+        assert_eq!(p.look_alike_allow("loader-utils"), None);
+    }
+
+    #[test]
+    fn a_denial_keeps_its_wildcard_over_allowing_everything() {
+        let map: BTreeMap<String, AllowBuildRaw> =
+            [("@babel/*".to_string(), AllowBuildRaw::Bool(false))].into();
+        let (p, errs) = BuildPolicy::from_config(&map, &[], &[], true);
+        assert!(errs.is_empty());
+        assert_eq!(p.decide("@babel/core", "7.0.0"), AllowDecision::Deny);
+        assert_eq!(p.decide("esbuild", "0.19.0"), AllowDecision::Allow);
     }
 
     #[test]
@@ -1371,14 +1357,17 @@ mod tests {
     }
 
     #[test]
-    fn wildcards_flow_through_flat_lists_too() {
-        let only_built = vec!["@types/*".to_string()];
+    fn a_flat_list_allows_by_name_and_denies_by_pattern() {
+        let only_built = vec!["@types/*".to_string(), "esbuild".to_string()];
         let never_built = vec!["*-internal".to_string()];
         let (p, errs) =
             BuildPolicy::from_config(&BTreeMap::new(), &only_built, &never_built, false);
         assert!(errs.is_empty());
-        assert_eq!(p.decide("@types/node", "20.0.0"), AllowDecision::Allow);
-        assert_eq!(p.decide("@types/react", "18.0.0"), AllowDecision::Allow);
+        assert_eq!(
+            p.decide("@types/node", "20.0.0"),
+            AllowDecision::Unspecified
+        );
+        assert_eq!(p.decide("esbuild", "0.19.0"), AllowDecision::Allow);
         assert_eq!(p.decide("acme-internal", "1.0.0"), AllowDecision::Deny);
     }
 

@@ -4,28 +4,25 @@
 //! the install-by-default case uses an in-process registry. Design record:
 //! internal/commands/init.md.
 
+mod scratch;
+
 use base64::Engine as _;
 use sha2::{Digest, Sha512};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
-
-fn nub_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
-}
 
 /// Unique temp project dir under the system temp root (never under $HOME, so
 /// manifest walk-ups can't escape into stray ancestors).
 fn tmpdir(tag: &str) -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
+    let dir = scratch::dir().join(format!(
         "nub-init-{tag}-{}-{}",
         std::process::id(),
         N.fetch_add(1, Ordering::Relaxed)
@@ -48,7 +45,7 @@ fn run_init(dir: &Path, args: &[&str]) -> Out {
 }
 
 fn run_init_with_home(dir: &Path, args: &[&str], home: Option<&Path>) -> Out {
-    let mut command = Command::new(nub_binary());
+    let mut command = scratch::nub();
     command
         .arg("init")
         .args(args)
@@ -56,11 +53,7 @@ fn run_init_with_home(dir: &Path, args: &[&str], home: Option<&Path>) -> Out {
         .stdin(std::process::Stdio::piped());
     if let Some(home) = home {
         command
-            .env("HOME", home)
-            .env("USERPROFILE", home)
-            .env("XDG_CONFIG_HOME", home.join("xdg-config"))
-            .env("XDG_DATA_HOME", home.join("xdg-data"))
-            .env("XDG_CACHE_HOME", home.join("xdg-cache"))
+            .envs(scratch::home_env(home))
             .env("NUB_SELF_SHIM", "0");
     }
     let out = command.output().expect("failed to spawn nub");
@@ -391,7 +384,7 @@ fn js_variant_skips_tsconfig_and_type_devdeps() {
 /// pattern list has a negation in it, so matching on file contents would pin
 /// the spelling without proving the effect.
 fn git_ignores(dir: &Path, path: &str) -> bool {
-    Command::new("git")
+    scratch::command("git")
         .args(["check-ignore", "-q", path])
         .current_dir(dir)
         .status()

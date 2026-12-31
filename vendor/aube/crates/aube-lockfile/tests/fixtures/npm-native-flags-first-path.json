@@ -1,0 +1,53 @@
+{
+  "name": "app",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": {
+      "name": "app",
+      "version": "1.0.0",
+      "devDependencies": {
+        "hd": "1.0.0"
+      }
+    },
+    "node_modules/hd": {
+      "version": "1.0.0",
+      "resolved": "https://registry.example.com/hd/-/hd-1.0.0.tgz",
+      "integrity": "sha512-PJLI1eBY04I85t3ayCmwJOg0CJOasxmOCo5GPmqKKja+Y9IyTCPGOgR7Oj/RE4Ek9fngs5750TJjyoituCEL3w==",
+      "dev": true,
+      "optionalDependencies": {
+        "hplug": "1.0.0"
+      }
+    },
+    "node_modules/hdeep": {
+      "version": "1.0.0",
+      "resolved": "https://registry.example.com/hdeep/-/hdeep-1.0.0.tgz",
+      "integrity": "sha512-yHYVtTCTqOhZeDcMJbaKZnzCQ461pFkOHa9P++yFLNE44p3VAFgyBScAeztdSOlRQ61EBKw6PvG/3SumLQ3XVQ==",
+      "dev": true,
+      "optional": true,
+      "peer": true
+    },
+    "node_modules/hpeer": {
+      "version": "1.0.0",
+      "resolved": "https://registry.example.com/hpeer/-/hpeer-1.0.0.tgz",
+      "integrity": "sha512-uxGK6+mu1bNuEgx3gIXQ9o8achchBpj1DTXEp3UDgFSS4R36WNCrVix30fifotW1IdAwyy4ITNfmWGSjsN3Ozw==",
+      "dev": true,
+      "optional": true,
+      "peer": true,
+      "dependencies": {
+        "hdeep": "1.0.0"
+      }
+    },
+    "node_modules/hplug": {
+      "version": "1.0.0",
+      "resolved": "https://registry.example.com/hplug/-/hplug-1.0.0.tgz",
+      "integrity": "sha512-lNqQtkrRO1wVUXtZ+kTtkpsLO0Vonwc6UmwGJ7HB+pBneJj1RUnuv8y44c5ncGBjziOrPjd3dCbF1kumjXMI9g==",
+      "dev": true,
+      "optional": true,
+      "peerDependencies": {
+        "hpeer": "^1.0.0"
+      }
+    }
+  }
+}

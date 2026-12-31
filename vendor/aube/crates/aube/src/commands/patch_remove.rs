@@ -6,15 +6,13 @@
 //! declared patch — useful as a one-shot reset when migrating away
 //! from a vendored fix.
 
+use crate::diagnostic::IntoDiagnostic;
 use crate::patches::{read_patched_dependencies, remove_patched_dependency};
-use miette::{IntoDiagnostic, Result, miette};
+use miette::{Result, miette};
 
 #[derive(Debug, usage_rs::Args)]
 pub struct PatchRemoveArgs {
-    /// Patch keys to remove, formatted as `<name>@<version>`.
-    ///
-    /// Same shape used as the `pnpm.patchedDependencies` map key. With
-    /// no arguments, every declared patch is removed.
+    /// Patches to delete, such as `react@19.2.0`. Defaults to every patch.
     #[usage(arg, name = "PATCH")]
     pub packages: Vec<String>,
 }

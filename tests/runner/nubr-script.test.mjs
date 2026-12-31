@@ -314,3 +314,29 @@ test(
     assert.match(out, /BODY-RAN/);
   },
 );
+
+test("a file has the message channel the runner was started with, to its last message", async () => {
+  writeFileSync(
+    join(fixture, "talks.cjs"),
+    `process.once("message", (message) => {
+      process.send({ message, long: "x".repeat(4e6) }, () => process.exit(3));
+    });\n`,
+  );
+  for (const serialization of ["json", "advanced"]) {
+    const child = spawn(process.execPath, [nubr, "talks.cjs"], {
+      cwd: fixture,
+      serialization,
+      stdio: ["ignore", "inherit", "inherit", "ipc"],
+    });
+    const messages = [];
+    child.on("message", (message) => messages.push(message));
+    child.send({ hello: "\u00e9" });
+    const closed = new Promise((resolve) => child.on("disconnect", resolve));
+    const code = await new Promise((resolve) => child.on("exit", resolve));
+    await closed;
+    assert.equal(code, 3);
+    assert.equal(messages.length, 1);
+    assert.deepEqual(messages[0].message, { hello: "\u00e9" });
+    assert.equal(messages[0].long.length, 4e6);
+  }
+});

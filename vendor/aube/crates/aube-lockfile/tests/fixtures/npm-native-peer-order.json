@@ -1,0 +1,106 @@
+{
+  "name": "root",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": {
+      "name": "root",
+      "version": "1.0.0",
+      "workspaces": [
+        "packages/a",
+        "packages/t",
+        "packages/t/inner"
+      ]
+    },
+    "node_modules/a": {
+      "resolved": "packages/a",
+      "link": true
+    },
+    "node_modules/inner": {
+      "resolved": "packages/t/inner",
+      "link": true
+    },
+    "node_modules/p": {
+      "version": "3.0.0",
+      "resolved": "https://registry.example.com/p/-/p-3.0.0.tgz",
+      "integrity": "sha512-RUIikv8rkjYjw3bJRxUbCsf49OEuJpGF2NCDGiHZfxZr02WGLTshXGIQxea2AEuwSeWy0Lvi6GwVYij0y6MMMQ==",
+      "dependencies": {
+        "t": "3.0.0"
+      }
+    },
+    "node_modules/p/node_modules/p": {
+      "version": "2.0.0",
+      "resolved": "https://registry.example.com/p/-/p-2.0.0.tgz",
+      "integrity": "sha512-3w0hpxPf8LsH+bOV4DnwswEOFpy79Ze2Ynknxot3Ny/uA1vl7hygP00oJ1aNapZFJFDTRxsVKTYOa/KZsof3iQ==",
+      "extraneous": true,
+      "dependencies": {
+        "s": "2.0.0"
+      }
+    },
+    "node_modules/p/node_modules/p/node_modules/s": {
+      "version": "2.0.0",
+      "resolved": "https://registry.example.com/s/-/s-2.0.0.tgz",
+      "integrity": "sha512-eAXHOU2jcJoNp3XZjZYi99KvbUhIKOAJMZtJtppcfGdCZiczMsKGCUJNXtfEAZQ/OV1UuHuxLHyOQV40O/Pr7Q==",
+      "extraneous": true
+    },
+    "node_modules/p/node_modules/r": {
+      "version": "3.0.0",
+      "resolved": "https://registry.example.com/r/-/r-3.0.0.tgz",
+      "integrity": "sha512-2Ci6ykyP55PbVLo6Ek3VheOsSjlcoptgxREwL/rnEqSPBbCC34hhKw1Ill+LwO1SLjhugCETwLfP2xPOywlvfw==",
+      "peerDependencies": {
+        "p": "^2.0.0",
+        "s": "^3.0.0"
+      },
+      "peerDependenciesMeta": {
+        "p": {
+          "optional": true
+        }
+      }
+    },
+    "node_modules/p/node_modules/s": {
+      "version": "3.0.0",
+      "resolved": "https://registry.example.com/s/-/s-3.0.0.tgz",
+      "integrity": "sha512-icxl7c/LMd1OG8Z7QJs+tgWw/ABITdm8DehAtZc1C3H7xoMdBJloguTEGMfkgO2RUF0vVoaGsdoHE4ZxFmWWyA==",
+      "peer": true
+    },
+    "node_modules/p/node_modules/t": {
+      "version": "3.0.0",
+      "resolved": "https://registry.example.com/t/-/t-3.0.0.tgz",
+      "integrity": "sha512-ChJzWFL+zJvcVWOIEVDQxE+BP0DvnxWpzjlblZoifhZNoP8aMB0LCHDO1ABeCNds8Q73lFU/0P+GLq6I02GqeQ==",
+      "dependencies": {
+        "r": "3.0.0"
+      }
+    },
+    "node_modules/r": {
+      "version": "2.0.0",
+      "resolved": "https://registry.example.com/r/-/r-2.0.0.tgz",
+      "integrity": "sha512-Htla1qWUI0rbB4rMvZBhRJDq6scJfdAIdvtG2xUruA939yXck/xbkPI7zMWXvJbvxmeeQkMkBUYvS34bgBgHsA==",
+      "dependencies": {
+        "s": "2.0.0"
+      }
+    },
+    "node_modules/s": {
+      "version": "2.0.0",
+      "resolved": "https://registry.example.com/s/-/s-2.0.0.tgz",
+      "integrity": "sha512-eAXHOU2jcJoNp3XZjZYi99KvbUhIKOAJMZtJtppcfGdCZiczMsKGCUJNXtfEAZQ/OV1UuHuxLHyOQV40O/Pr7Q=="
+    },
+    "node_modules/t": {
+      "resolved": "packages/t",
+      "link": true
+    },
+    "packages/a": {
+      "version": "1.0.0",
+      "dependencies": {
+        "p": "3.0.0",
+        "r": "2.0.0"
+      }
+    },
+    "packages/t": {
+      "version": "0.0.0"
+    },
+    "packages/t/inner": {
+      "version": "1.0.0"
+    }
+  }
+}

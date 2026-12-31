@@ -8,6 +8,8 @@
 
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
+mod scratch;
+
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -62,11 +64,9 @@ process.on("SIGINT", () => {});
 "#;
 
 fn project(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("nub-one-{name}-{}", std::process::id()));
+    let dir = scratch::dir().join(format!("nub-one-{name}"));
     let _ = std::fs::remove_dir_all(&dir);
-    // Resolved, because Node reports the real path of `/tmp` on macOS.
     std::fs::create_dir_all(dir.join("node_modules/.bin")).unwrap();
-    let dir = dir.canonicalize().unwrap();
     let write = |file: &str, text: &str| {
         let path = dir.join(file);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -112,8 +112,8 @@ fn project(name: &str) -> PathBuf {
             &format!("#!/usr/bin/env node\nrequire(\"{script}\")\n"),
         );
     }
-    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_nub"), dir.join("nub")).unwrap();
-    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_nub"), dir.join("nubx")).unwrap();
+    std::os::unix::fs::symlink(scratch::nub_binary(), dir.join("nub")).unwrap();
+    std::os::unix::fs::symlink(scratch::nub_binary(), dir.join("nubx")).unwrap();
     dir
 }
 
@@ -145,17 +145,10 @@ fn each_launch(program: &str, test: impl Fn(&str, &str, &str) + Sync) {
 }
 
 fn command(program: &str, dir: &Path) -> Command {
-    let mut command = Command::new(program);
-    command.current_dir(dir).env("HOME", dir.join("home"));
-    for (name, at) in [
-        ("XDG_DATA_HOME", "data"),
-        ("XDG_CACHE_HOME", "cache"),
-        ("XDG_CONFIG_HOME", "config"),
-        ("XDG_STATE_HOME", "state"),
-    ] {
-        command.env(name, dir.join("home").join(at));
-    }
-    command.env_remove("NODE_OPTIONS").env_remove("NODE_COMPAT");
+    let mut command = scratch::command(program);
+    command
+        .current_dir(dir)
+        .envs(scratch::home_env(&dir.join("home")));
     command
 }
 
@@ -311,9 +304,13 @@ impl Terminal {
     /// and a job that ran in the background all along does not show when that is.
     fn is_lent(&self) -> bool {
         let shell = self.shell.id() as libc::pid_t;
+        within(PATIENCE, || self.front() != shell)
+    }
+
+    /// The process group that gets the keys.
+    fn front(&self) -> libc::pid_t {
         // SAFETY: a plain call on a live fd.
-        let front = || unsafe { libc::tcgetpgrp(self.keyboard.as_raw_fd()) };
-        within(PATIENCE, || front() != shell)
+        unsafe { libc::tcgetpgrp(self.keyboard.as_raw_fd()) }
     }
 }
 
@@ -492,7 +489,7 @@ fn keys_work_after_one_program_has_left_another_running() {
     for reads in [false, true] {
         let first = if reads { "read line </dev/tty; " } else { "" };
         // The shell has `sleep` ignore Ctrl+C.
-        let script = format!("{first}sleep 60 & echo >../../ended-{reads}");
+        let script = format!("{first}sleep 60 & echo $$ >../../ended-{reads}");
         let manifest = format!(r#"{{"name":"left","scripts":{{"go":"{script}"}}}}"#);
         std::fs::write(dir.join("packages/left/package.json"), manifest).unwrap();
         let how = format!("the script read the terminal: {reads}");
@@ -503,7 +500,13 @@ fn keys_work_after_one_program_has_left_another_running() {
         if reads {
             terminal.press("\n");
         }
-        let ended = within(PATIENCE, || dir.join(format!("ended-{reads}")).exists());
+        // The script writes its own process group. A key typed before nub has the terminal
+        // back from it is lost, as in a shell.
+        let ended = within(PATIENCE, || {
+            let group = std::fs::read_to_string(dir.join(format!("ended-{reads}")));
+            let group = group.ok().and_then(|group| group.trim().parse().ok());
+            group.is_some_and(|group: libc::pid_t| terminal.front() != group)
+        });
         assert!(ended, "{how}: {}", terminal.screen());
 
         terminal.press("\x1a");

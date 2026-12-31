@@ -5,19 +5,24 @@ use std::path::{Path, PathBuf};
 pub type DeleteArgs = KeyArgs;
 
 pub fn run(args: DeleteArgs) -> miette::Result<()> {
-    let aliases = resolve_aliases(&args.key);
-    let location = args.effective_location();
-    let meta = aube_config::is_aube_config_key(&args.key);
+    delete(&crate::dirs::cwd()?, &args.key, args.effective_location())
+}
+
+/// Take `key` out of the files at `location`, for the project around `dir`.
+pub(super) fn delete(dir: &Path, key: &str, location: Location) -> miette::Result<()> {
+    let project = super::project_dir(dir);
+    let aliases = resolve_aliases(key);
+    let meta = aube_config::is_aube_config_key(key);
     // `set` routes npm-shared keys to `.npmrc` even when they're also
     // known aube settings (e.g. `engineStrict`, `strict-ssl`,
     // `ignore-scripts`). Delete must follow the same routing or it'll
     // skip the file the value actually lives in.
-    let key_is_npm_shared = super::is_npm_shared_key(&args.key);
+    let key_is_npm_shared = super::is_npm_shared_key(key);
 
     // Dotted aube-map deletes (`allowBuilds.<pkg>`, `overrides.<pkg>`,
     // …) sweep workspace yaml / `package.json#aube.<map>` — symmetric
     // to `try_set_aube_map_entry`.
-    if let Some(handled) = try_delete_aube_map_entry(&args.key, location)? {
+    if let Some(handled) = try_delete_aube_map_entry(key, location)? {
         return Ok(handled);
     }
 
@@ -30,7 +35,7 @@ pub fn run(args: DeleteArgs) -> miette::Result<()> {
     if let Some(meta) = meta
         && matches!(location, Location::Project)
         && let Some(yaml_path) =
-            aube_manifest::workspace::workspace_yaml_existing(&crate::dirs::project_root_or_cwd()?)
+            aube_manifest::workspace::workspace_yaml_existing(&super::workspace_yaml_dir(dir))
         && aube_config::remove_workspace_yaml_aliases(&yaml_path, meta)?
     {
         removed_paths.push(yaml_path);
@@ -42,9 +47,7 @@ pub fn run(args: DeleteArgs) -> miette::Result<()> {
     // under its `meta.name` even when the user typed an alias.
     let config_path = match location {
         Location::User => aube_config::user_aube_config_path()?,
-        Location::Project => {
-            aube_config::project_aube_config_path(&crate::dirs::project_root_or_cwd()?)
-        }
+        Location::Project => aube_config::project_aube_config_path(&project),
     };
     // No branded config file under this profile (e.g. nub) → nothing to sweep
     // there; the `.npmrc` sweep below still runs.
@@ -56,8 +59,8 @@ pub fn run(args: DeleteArgs) -> miette::Result<()> {
         {
             sweep.push(meta.name.to_string());
         }
-        if !sweep.iter().any(|s| s == &args.key) {
-            sweep.push(args.key.clone());
+        if !sweep.iter().any(|s| s == key) {
+            sweep.push(key.to_string());
         }
         if config_edit.remove_aliases(&sweep) {
             config_edit.save(config_path)?;
@@ -69,10 +72,13 @@ pub fn run(args: DeleteArgs) -> miette::Result<()> {
     // free-form / unknown, or a layout setting. Embedders can route known
     // layout settings there even when other known settings live in workspace
     // YAML, so deletion must follow that write route. Other Aube-only settings
-    // (`autoInstallPeers`, `minimumReleaseAge`, …) remain untouched.
-    let should_sweep_npmrc =
-        key_is_npm_shared || meta.is_none() || meta.is_some_and(|meta| meta.layout);
-    let npmrc_path = location.path()?;
+    // (`autoInstallPeers`, `minimumReleaseAge`, …) remain untouched, unless the
+    // profile has no config file: `.npmrc` is then where `set` writes them.
+    let should_sweep_npmrc = config_path.is_none()
+        || key_is_npm_shared
+        || meta.is_none()
+        || meta.is_some_and(|meta| meta.layout);
+    let npmrc_path = location.npmrc(&project)?;
     if should_sweep_npmrc && npmrc_path.exists() {
         let mut edit = NpmrcEdit::load(&npmrc_path)?;
         let mut removed = false;
@@ -81,7 +87,7 @@ pub fn run(args: DeleteArgs) -> miette::Result<()> {
                 removed = true;
             }
         }
-        if !aliases.iter().any(|a| a == &args.key) && edit.remove(&args.key) {
+        if !aliases.iter().any(|a| a == key) && edit.remove(key) {
             removed = true;
         }
         if removed {
@@ -93,23 +99,18 @@ pub fn run(args: DeleteArgs) -> miette::Result<()> {
     if removed_paths.is_empty() {
         // For aube-only settings whose write route does not include `.npmrc`,
         // surface a stale entry there so the user knows what still shadows the
-        // delete. npm-shared, free-form, and layout keys fall through to the
-        // simpler "not set anywhere" message because their `.npmrc` route was
-        // already swept above.
-        if let Some(_meta) = meta
-            && !key_is_npm_shared
-            && !should_sweep_npmrc
-        {
+        // delete. The rest fall through to the simpler "not set anywhere"
+        // message because their `.npmrc` route was already swept above.
+        if let Some(config_path) = config_path.filter(|_| !should_sweep_npmrc) {
             return Err(missing_aube_key_error(
-                &args.key,
+                key,
                 &aliases,
-                config_path.as_deref(),
-                location,
+                &config_path,
+                &npmrc_path,
             ));
         }
         return Err(miette!(
-            "{} not set in {} config or {}",
-            args.key,
+            "{key} not set in {} config or {}",
             aube_util::prog(),
             npmrc_path.display()
         ));
@@ -120,7 +121,7 @@ pub fn run(args: DeleteArgs) -> miette::Result<()> {
         .map(|p| p.display().to_string())
         .collect::<Vec<_>>()
         .join(", ");
-    eprintln!("deleted {} ({})", args.key, joined);
+    eprintln!("deleted {key} ({joined})");
     Ok(())
 }
 
@@ -180,18 +181,12 @@ fn try_delete_aube_map_entry(key: &str, location: Location) -> miette::Result<Op
 fn missing_aube_key_error(
     key: &str,
     aliases: &[String],
-    config_path: Option<&Path>,
-    location: Location,
+    config_path: &Path,
+    npmrc_path: &Path,
 ) -> miette::Report {
-    // `None` (profile with no branded config file, e.g. nub): name the tool's
-    // config surface generically rather than a nonexistent file path.
-    let config_label = config_path.map_or_else(
-        || format!("{} config", aube_util::prog()),
-        |p| p.display().to_string(),
-    );
-    if let Ok(npmrc_path) = location.path()
-        && npmrc_path.exists()
-        && let Ok(edit) = NpmrcEdit::load(&npmrc_path)
+    let config_label = config_path.display();
+    if npmrc_path.exists()
+        && let Ok(edit) = NpmrcEdit::load(npmrc_path)
         && edit.entries().iter().any(|(k, _)| {
             aliases
                 .iter()

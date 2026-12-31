@@ -51,6 +51,10 @@ struct SettingDef {
     /// schema header and `values.rs`.
     #[serde(default)]
     layout: bool,
+    /// Marks a setting that no pnpm release has, which pnpm 11's list of what
+    /// counts in `.npmrc` doesn't govern; see `settings.toml`'s schema header.
+    #[serde(default, rename = "notInPnpm")]
+    not_in_pnpm: bool,
     /// Source precedence for the generated accessor, high-to-low.
     /// Valid entries: scope-qualified leaves `"projectAubeConfig"`,
     /// `"projectNpmrc"`, `"userAubeConfig"`, `"userNpmrc"`,
@@ -185,6 +189,7 @@ fn main() {
         writeln!(out, "        ],").unwrap();
         writeln!(out, "        npm_shared: {},", def.npm_shared).unwrap();
         writeln!(out, "        layout: {},", def.layout).unwrap();
+        writeln!(out, "        not_in_pnpm: {},", def.not_in_pnpm).unwrap();
         writeln!(out, "        managed_policy: {},", lit(&def.managed_policy)).unwrap();
         writeln!(out, "    }},").unwrap();
     }

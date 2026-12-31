@@ -19,14 +19,14 @@
 //! touches the lockfile, `node_modules`, or the local store, so it
 //! deliberately bypasses the project lock.
 
-use crate::commands::{make_client, split_name_spec};
+use crate::commands::{make_client, make_writing_client, split_name_spec};
 use miette::{Context, miette};
 
 #[derive(Debug, usage_rs::Args)]
 pub struct DistTagArgs {
     #[usage(subcommand)]
     pub command: DistTagCommand,
-    /// One-time password from a 2FA authenticator (for add/rm).
+    /// One-time password for two-factor authentication.
     #[usage(long, value_name = "CODE", global)]
     pub otp: Option<String>,
     #[usage(flatten)]
@@ -35,34 +35,30 @@ pub struct DistTagArgs {
 
 #[derive(Debug, usage_rs::Subcommands)]
 pub enum DistTagCommand {
-    /// Add or update a dist-tag on a package.
+    /// Point a dist-tag at a version.
     ///
     /// Spec must include a concrete version: `aube dist-tag add
     /// react@18.2.0 stable`. The tag argument defaults to `latest`.
     Add {
-        /// Package spec in `name@version` form (exact version required,
-        /// ranges and tags aren't resolved here).
+        /// Package and exact version, such as `pkg@1.2.3`.
         spec: String,
-        /// Tag to create or update. Defaults to `latest`.
+        /// Tag to set. Defaults to `latest`.
         tag: Option<String>,
     },
-    /// List every dist-tag for a package.
+    /// List a package's dist-tags.
     ///
     /// Reads the package name from `./package.json` when no argument
     /// is given.
     Ls {
-        /// Package name (no version).
-        ///
-        /// Defaults to the current project's `package.json` `name`
-        /// field.
+        /// Package to list. Defaults to the current one.
         package: Option<String>,
     },
-    /// Remove a dist-tag from a package.
+    /// Delete a dist-tag.
     #[usage(alias = "remove")]
     Rm {
-        /// Package name (no version).
+        /// Package the tag belongs to.
         package: String,
-        /// Tag to remove.
+        /// Tag to delete.
         tag: String,
     },
 }
@@ -112,7 +108,7 @@ async fn add(spec: &str, tag: Option<&str>, otp: Option<&str>) -> miette::Result
     let tag = tag.unwrap_or("latest");
 
     let cwd = crate::dirs::project_root_or_cwd().unwrap_or_else(|_| std::path::PathBuf::from("."));
-    let client = make_client(&cwd);
+    let client = make_writing_client(&cwd, Some(name))?;
 
     client
         .put_dist_tag(name, tag, version, otp)
@@ -141,7 +137,7 @@ async fn rm(package: &str, tag: &str, otp: Option<&str>) -> miette::Result<()> {
     }
 
     let cwd = crate::dirs::project_root_or_cwd().unwrap_or_else(|_| std::path::PathBuf::from("."));
-    let client = make_client(&cwd);
+    let client = make_writing_client(&cwd, Some(name))?;
 
     client
         .delete_dist_tag(name, tag, otp)

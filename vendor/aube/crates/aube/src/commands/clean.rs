@@ -18,7 +18,8 @@
 //! Unlike `aube ci`, `clean` never reinstalls — it's a pure "wipe the
 //! tree" command.
 
-use miette::{Context, IntoDiagnostic};
+use crate::diagnostic::IntoDiagnostic;
+use miette::Context;
 
 #[derive(Debug, usage_rs::Args)]
 pub struct CleanArgs {
@@ -55,7 +56,7 @@ fn lockfile_names() -> Vec<&'static str> {
     names
 }
 
-fn is_managed_modules_entry(name: &std::ffi::OsStr) -> bool {
+pub(super) fn is_managed_modules_entry(name: &std::ffi::OsStr) -> bool {
     let name = name.to_string_lossy();
     let Some(hidden_name) = name.strip_prefix('.') else {
         return true;
@@ -68,7 +69,12 @@ fn is_managed_modules_entry(name: &std::ffi::OsStr) -> bool {
         || hidden_name == "pnpm-workspace-state-v1.json"
         || hidden_name
             .strip_prefix(embedder_name)
-            .is_some_and(|suffix| matches!(suffix, "" | "-state" | "-applied-patches.json"))
+            .is_some_and(|suffix| {
+                matches!(
+                    suffix,
+                    "" | "-state" | "-lockfile" | "-applied-patches.json"
+                )
+            })
 }
 
 pub async fn run(args: CleanArgs) -> miette::Result<Option<i32>> {

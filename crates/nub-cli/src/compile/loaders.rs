@@ -40,7 +40,9 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, bail};
 use rolldown::plugin::{
-    HookLoadArgs, HookLoadOutput, HookLoadReturn, HookUsage, Plugin, SharedLoadPluginContext,
+    HookLoadArgs, HookLoadOutput, HookLoadReturn, HookTransformArgs, HookTransformOutput,
+    HookTransformOutputMap, HookTransformReturn, HookUsage, Plugin, SharedLoadPluginContext,
+    SharedTransformPluginContext,
 };
 use rolldown_common::ModuleType;
 use rolldown_common::side_effects::HookSideEffects;
@@ -220,6 +222,10 @@ impl Assets {
             .map_err(|_| anyhow::anyhow!("the asset collector was poisoned by an earlier panic"))?;
         record_asset(&mut assets, name.clone(), bytes)?;
         Ok(name)
+    }
+
+    pub fn has(&self, name: &str) -> bool {
+        self.0.lock().is_ok_and(|assets| assets.contains_key(name))
     }
 
     /// Every asset this build emitted, in a deterministic order — `app_sha256`
@@ -505,7 +511,22 @@ impl Plugin for DataPlugin {
     }
 
     fn register_hook_usage(&self) -> HookUsage {
-        HookUsage::Load
+        HookUsage::Load | HookUsage::Transform
+    }
+
+    /// Node drops a byte order mark from a JSON file. The bundler's parser refuses one.
+    async fn transform(
+        &self,
+        _ctx: SharedTransformPluginContext,
+        args: &HookTransformArgs<'_>,
+    ) -> HookTransformReturn {
+        let json = matches!(args.module_type, ModuleType::Json);
+        let code = json.then(|| args.code.strip_prefix('\u{feff}')).flatten();
+        Ok(code.map(|code| HookTransformOutput {
+            code: Some(code.to_string()),
+            map: HookTransformOutputMap::Null,
+            ..Default::default()
+        }))
     }
 
     fn load(

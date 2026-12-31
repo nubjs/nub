@@ -3,13 +3,13 @@
 //! `node_contextify.cc`): it runs as CommonJS unless it holds something CommonJS
 //! rejects and an ES module accepts.
 //!
-//! It lives here, and not in the native addon that asks it for `nub <file>`, so that
-//! whatever else has to agree with `nub <file>` can ask the same question.
+//! `nub <file>` asks through the native addon and `nub compile` asks while bundling,
+//! so the rule lives here rather than in either.
 
 use oxc_ast::ast::{
-    AwaitExpression, BindingIdentifier, Declaration, ForOfStatement, FunctionBody,
-    ImportDeclarationSpecifier, MetaProperty, Program, Statement, VariableDeclaration,
-    VariableDeclarationKind,
+    AwaitExpression, BindingIdentifier, Declaration, ExportDefaultDeclarationKind, ForOfStatement,
+    FunctionBody, ImportDeclarationSpecifier, MetaProperty, Program, Statement,
+    TSModuleDeclaration, TSModuleDeclarationBody, VariableDeclaration, VariableDeclarationKind,
 };
 use oxc_ast_visit::{Visit, walk};
 
@@ -51,10 +51,22 @@ impl ModuleSyntax {
 
 /// Whether a program holds a top-level `await` or `import.meta`, which no compilation to
 /// CommonJS can express.
-fn evaluates_as_esm(program: &Program<'_>) -> bool {
+pub fn evaluates_as_esm(program: &Program<'_>) -> bool {
     let mut scan = EsmExpression::default();
     scan.visit_program(program);
     scan.found
+}
+
+/// Whether a statement is an `import` or `export` that type erasure removes.
+pub fn is_type_only(statement: &Statement<'_>) -> bool {
+    matches!(
+        statement,
+        Statement::ImportDeclaration(_)
+            | Statement::ExportNamedDeclaration(_)
+            | Statement::ExportAllDeclaration(_)
+            | Statement::ExportDefaultDeclaration(_)
+    ) && !is_value_import(statement)
+        && !is_value_export(statement)
 }
 
 fn is_value_import(statement: &Statement<'_>) -> bool {
@@ -73,16 +85,40 @@ fn is_value_import(statement: &Statement<'_>) -> bool {
 
 fn is_value_export(statement: &Statement<'_>) -> bool {
     match statement {
-        Statement::ExportDefaultDeclaration(_) => true,
+        Statement::ExportDefaultDeclaration(export) => !matches!(
+            export.declaration,
+            ExportDefaultDeclarationKind::TSInterfaceDeclaration(_)
+        ),
         Statement::ExportAllDeclaration(export) => !export.export_kind.is_type(),
         // `export {}` says nothing but "this is a module", which is what it is for.
         Statement::ExportNamedDeclaration(export) => {
             !export.export_kind.is_type()
-                && (export.declaration.is_some()
-                    || export.specifiers.is_empty()
-                    || export.specifiers.iter().any(|it| !it.export_kind.is_type()))
+                && match &export.declaration {
+                    Some(Declaration::TSModuleDeclaration(it)) => !holds_only_types(it),
+                    Some(_) => true,
+                    None => {
+                        export.specifiers.is_empty()
+                            || export.specifiers.iter().any(|it| !it.export_kind.is_type())
+                    }
+                }
         }
         _ => false,
+    }
+}
+
+/// Whether a `namespace` has nothing in it that runs, so erasure removes it whole.
+fn holds_only_types(namespace: &TSModuleDeclaration<'_>) -> bool {
+    match &namespace.body {
+        Some(TSModuleDeclarationBody::TSModuleDeclaration(inner)) => holds_only_types(inner),
+        Some(TSModuleDeclarationBody::TSModuleBlock(block)) => {
+            block.body.iter().all(|statement| match statement {
+                Statement::ExportNamedDeclaration(_) => !is_value_export(statement),
+                Statement::TSModuleDeclaration(inner) => holds_only_types(inner),
+                Statement::TSInterfaceDeclaration(_) | Statement::TSTypeAliasDeclaration(_) => true,
+                _ => false,
+            })
+        }
+        None => false,
     }
 }
 
@@ -174,7 +210,9 @@ mod tests {
         ModuleSyntax::of(&parsed.program).is_esm()
     }
 
-    /// Each answer is Node's own for the file under a package with no `"type"`.
+    /// Each answer is Node's own for the file under a package with no `"type"`, except
+    /// for `import { type T }`: Node strips the names and keeps the import, and Nub drops
+    /// it as TypeScript does.
     #[test]
     fn a_file_is_an_es_module_for_what_commonjs_rejects() {
         for source in [
@@ -189,6 +227,9 @@ mod tests {
             "const require = f();",
             "let { a: module } = f();",
             "class exports {}",
+            "export default 1;",
+            "export namespace N { export const x = 1; }",
+            "export namespace N { namespace M { f(); } }",
         ] {
             assert!(is_esm("a.ts", source), "{source}");
         }
@@ -203,6 +244,9 @@ mod tests {
             "import { type T } from './t';",
             "export type T = number;",
             "export interface I {}",
+            "export default interface I {}",
+            "export namespace N { export interface I {} }",
+            "export namespace N { namespace M { type T = 1; } }",
             "import fs = require('fs');",
             "declare const module: any;",
         ] {

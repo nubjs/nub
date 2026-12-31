@@ -17,42 +17,17 @@
 //! directory the engine looked in needs no registry — and gives every row a
 //! negative control, since an unset override finds nothing.
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
+mod scratch;
 
-fn nub_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
-}
+use std::path::{Path, PathBuf};
 
 /// Env vars that would silently decide these rows if the developer running
-/// the suite happens to export one. Scrubbed from every child.
-///
-/// The path-redirecting ones matter as much as the value-carrying ones,
-/// because they put a host file back in the chain after `HOME` is pinned:
-/// `userconfig` relocates the user `.npmrc`, and the `prefix` / `globalconfig`
-/// / `builtin_config` family is where the global and builtin npmrc paths come
-/// from (`resolve_global_npmrc_paths`). Running the suite from an npm script,
-/// or in any shell exporting `PREFIX`, would otherwise reach `<prefix>/etc/npmrc`.
+/// the suite happens to export one. Scrubbed from every child, like every
+/// `npm_config_*` by [`scratch::nub`]. A `PREFIX` puts `<prefix>/etc/npmrc` in
+/// the chain (`resolve_global_npmrc_paths`).
 const SCRUBBED: &[&str] = &[
-    "NUB_CACHE_DIR",
     "AUBE_CACHE_DIR",
-    "npm_config_cache_dir",
-    "NPM_CONFIG_CACHE_DIR",
-    "pnpm_config_cache_dir",
-    "PNPM_CONFIG_CACHE_DIR",
-    "npm_config_node_linker",
-    "NPM_CONFIG_NODE_LINKER",
-    "npm_config_http_proxy",
-    "NPM_CONFIG_HTTP_PROXY",
-    "npm_config_userconfig",
-    "NPM_CONFIG_USERCONFIG",
-    "npm_config_prefix",
-    "NPM_CONFIG_PREFIX",
     "PREFIX",
-    "npm_config_globalconfig",
-    "NPM_CONFIG_GLOBALCONFIG",
-    "npm_config_builtin_config",
-    "NPM_CONFIG_BUILTIN_CONFIG",
     "http_proxy",
     "HTTP_PROXY",
     "PROXY",
@@ -72,7 +47,7 @@ struct Fixture {
 fn fixture(tag: &str) -> Fixture {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
-    let root = std::env::temp_dir().join(format!(
+    let root = scratch::dir().join(format!(
         "nub-pm-env-{tag}-{}-{}",
         std::process::id(),
         N.fetch_add(1, Ordering::Relaxed)
@@ -111,21 +86,13 @@ fn npmrc_path(path: &Path) -> String {
     path.display().to_string().replace('\\', "/")
 }
 
-/// Every config root is pinned to the fixture, not just the cache and data
-/// dirs. The user `.npmrc` is resolved from `HOME` (`USERPROFILE` on Windows),
-/// so leaving those on the host puts the developer's own `~/.npmrc` in the
-/// chain — and a `cache-dir` line there falsifies three of the controls below,
-/// which would go red on that one machine and nowhere else.
+/// Run `nub <args>` in the fixture's project as the user of its home.
 fn run(fx: &Fixture, env: &[(&str, &str)], args: &[&str]) -> (String, i32) {
-    let mut cmd = Command::new(nub_binary());
+    let mut cmd = scratch::nub();
     cmd.args(args)
         .current_dir(&fx.project)
-        .env("NUB_SELF_SHIM", "0")
-        .env("HOME", &fx.home)
-        .env("USERPROFILE", &fx.home)
-        .env("XDG_CONFIG_HOME", fx.home.join("xdg-config"))
-        .env("XDG_DATA_HOME", fx.project.join("xdg-data"))
-        .env("XDG_CACHE_HOME", fx.project.join("xdg-cache"));
+        .envs(scratch::home_env(&fx.home))
+        .env("NUB_SELF_SHIM", "0");
     for key in SCRUBBED {
         cmd.env_remove(key);
     }

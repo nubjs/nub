@@ -3,15 +3,10 @@
 //! error. These drive such inputs through the binary and assert the import fails,
 //! or succeeds, the way plain Node's resolution would.
 
-use std::path::PathBuf;
-use std::process::Command;
-
-fn nub_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
-}
+mod scratch;
 
 fn host_node_usable() -> bool {
-    Command::new("node")
+    scratch::command("node")
         .arg("--version")
         .output()
         .is_ok_and(|out| out.status.success())
@@ -28,7 +23,7 @@ fn a_query_after_a_js_extension_falls_through_to_node_instead_of_aborting() {
         eprintln!("skipping: no usable `node` on PATH");
         return;
     }
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(scratch::dir()).unwrap();
     std::fs::write(dir.path().join("b.ts"), "export default \"b\";\n").unwrap();
     std::fs::write(
         dir.path().join("req.cts"),
@@ -40,12 +35,9 @@ fn a_query_after_a_js_extension_falls_through_to_node_instead_of_aborting() {
         "import x from \"./b.js?\u{1F600}\";\nimport code from \"./req.cts\";\nconsole.log(x, code);\n",
     )
     .unwrap();
-    let cache = tempfile::tempdir().unwrap();
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .arg("main.ts")
         .current_dir(dir.path())
-        .env("XDG_CACHE_HOME", cache.path())
-        .env_remove("NODE_COMPAT")
         .output()
         .expect("failed to spawn nub");
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -70,7 +62,7 @@ fn an_overlapping_paths_pattern_is_skipped_and_the_next_alias_resolves() {
         eprintln!("skipping: no usable `node` on PATH");
         return;
     }
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(scratch::dir()).unwrap();
     std::fs::write(
         dir.path().join("tsconfig.json"),
         r#"{ "compilerOptions": { "paths": { "ab*b": ["./nope/*"], "a*": ["./lib/*"] } } }"#,
@@ -83,12 +75,9 @@ fn an_overlapping_paths_pattern_is_skipped_and_the_next_alias_resolves() {
         "import x from \"ab\";\nconsole.log(x);\n",
     )
     .unwrap();
-    let cache = tempfile::tempdir().unwrap();
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .arg("main.ts")
         .current_dir(dir.path())
-        .env("XDG_CACHE_HOME", cache.path())
-        .env_remove("NODE_COMPAT")
         .output()
         .expect("failed to spawn nub");
     let stderr = String::from_utf8_lossy(&out.stderr);

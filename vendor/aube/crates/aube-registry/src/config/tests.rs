@@ -127,6 +127,37 @@ fn an_empty_registry_is_kept_and_one_of_a_scope_is_none() {
     assert_eq!(cfg.registry_for("@acme/ui"), "/");
 }
 
+/// Measured on npm 11.21 and 12.2.
+#[test]
+fn npm_takes_a_setting_from_the_environment_or_the_last_line_that_names_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let is_off = |env: &[(&str, &str)], npmrc: &str| {
+        let path = dir.path().join(".npmrc");
+        std::fs::write(&path, npmrc).unwrap();
+        let env = env.iter().map(|(k, v)| (k.to_string(), v.to_string()));
+        let env: Vec<_> = env.collect();
+        let files = parse_npmrc(&path).unwrap();
+        super::load::npm_setting_in(&env, &files, "package-lock")
+            .map(|value| npm_reads_as_off(&value))
+    };
+    let (on, off) = ("package-lock=true", "package-lock = \"false\"");
+    for (env, npmrc, expected) in [
+        (&[][..], "", None),
+        (&[], on, Some(false)),
+        (&[], off, Some(true)),
+        (&[], "package-lock", Some(false)),
+        (&[], "package-lock=0", Some(false)),
+        (&[], "package-lock=null", Some(true)),
+        (&[], "package-lock=true\npackage-lock=false", Some(true)),
+        (&[], "packageLock=false\npackage_lock=false", None),
+        (&[("npm_config_package_lock", "false")], on, Some(true)),
+        (&[("NPM_CONFIG_PACKAGE_LOCK", "true")], off, Some(false)),
+        (&[("npm_config_package_lock", "")], off, Some(true)),
+    ] {
+        assert_eq!(is_off(env, npmrc), expected, "{env:?} {npmrc}");
+    }
+}
+
 #[test]
 fn yarnrc_translates_registry_and_scope_auth_but_never_the_layout_linker() {
     let entries = translate_yarnrc_content(
@@ -797,7 +828,10 @@ fn pnpm11_npmrc_allowlist_drops_layout_keys_but_keeps_auth_registry_network() {
          //example.test/:_authToken=TKN\n\
          strict-ssl=false\n\
          no-proxy=example.test\n\
-         noproxy=other.test\n",
+         noproxy=other.test\n\
+         default-trust=false\n\
+         jail-builds=true\n\
+         global-dir=/elsewhere\n",
     )
     .unwrap();
 
@@ -822,6 +856,15 @@ fn pnpm11_npmrc_allowlist_drops_layout_keys_but_keeps_auth_registry_network() {
     assert!(
         !has("noproxy"),
         "npm's `noproxy` spelling is not allowlisted"
+    );
+    assert!(
+        has("default-trust"),
+        "no pnpm has this setting, so .npmrc still sets it"
+    );
+    assert!(has("jail-builds"), "no pnpm has this setting either");
+    assert!(
+        !has("global-dir"),
+        "pnpm 11 has this one, and reads it elsewhere"
     );
     assert!(has("registry"), "registry must survive");
     assert!(has("@myorg:registry"), "scoped registry must survive");
@@ -2212,7 +2255,7 @@ fn a_project_npmrc_cannot_name_a_client_certificate_in_the_home_directory() {
          //registry.example.com/:keyfile=~/client.key\n",
     )
     .unwrap();
-    let home = load::home_dir().unwrap();
+    let home = load::npmrc_home().unwrap();
     let in_home = |name: &str| home.join(name).display().to_string();
     let in_project = |name: &str| dir.path().join(name).display().to_string();
     let values = |entries: Vec<(String, String)>| {
@@ -3287,16 +3330,36 @@ fn fetch_policy_default_matches_settings_toml_declared_defaults() {
     // must match them verbatim so callers that skip
     // `FetchPolicy::from_ctx` still get the same behavior.
     let p = FetchPolicy::default();
-    assert_eq!(p.timeout_ms, 300_000);
-    assert_eq!(p.stall_timeout_ms, 60_000);
+    assert_eq!(p.timeout_ms, 60_000);
     assert_eq!(p.retries, 2);
     assert_eq!(p.retry_factor, 10);
     assert_eq!(p.retry_min_timeout_ms, 10_000);
     assert_eq!(p.retry_max_timeout_ms, 60_000);
-    assert!(
-        p.stall_timeout_ms < p.timeout_ms,
-        "the idle bound must trip before the whole-request budget, or it can never fire",
-    );
+}
+
+#[test]
+fn both_names_of_the_fetch_limit_set_one_limit() {
+    let limit = |npmrc: &[(&str, &str)]| {
+        let npmrc: Vec<_> = npmrc
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect();
+        FetchPolicy::from_ctx(&aube_settings::ResolveCtx::files_only(
+            &npmrc,
+            &Default::default(),
+        ))
+        .timeout_ms
+    };
+    assert_eq!(limit(&[]), 60_000);
+    assert_eq!(limit(&[("fetch-timeout", "600000")]), 600_000);
+    assert_eq!(limit(&[("fetch-stall-timeout", "90000")]), 90_000);
+    let both = |a, b| limit(&[("fetch-timeout", a), ("fetch-stall-timeout", b)]);
+    assert_eq!(both("600000", "90000"), 90_000);
+    // `0` leaves it to the other one, and only `fetch-timeout` can have no limit.
+    assert_eq!(both("600000", "0"), 600_000);
+    assert_eq!(both("0", "90000"), 90_000);
+    assert_eq!(limit(&[("fetch-stall-timeout", "0")]), 60_000);
+    assert_eq!(limit(&[("fetch-timeout", "0")]), 0);
 }
 
 #[test]

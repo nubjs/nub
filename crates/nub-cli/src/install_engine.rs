@@ -15,7 +15,9 @@
 //! npm/pnpm/yarn owns. The recorded value is the engine's own artifact-keying
 //! axis (`<os>-<arch>-node<major>` — what the virtual store and the
 //! side-effects cache already segregate builds on), so the stamp cannot
-//! disagree with how the artifacts were actually keyed.
+//! disagree with how the artifacts were actually keyed. The number those two
+//! add to it is left out: when it goes up, the next install makes the builds
+//! again, and no run starts one for it.
 
 use std::path::{Path, PathBuf};
 
@@ -50,11 +52,15 @@ pub(crate) fn recorded(anchor: &Path) -> Option<String> {
 /// materializes ONE tree, so a member's own `.nvmrc` must not name a different
 /// engine than the root the install actually wrote.
 pub(crate) fn record(anchor: &Path, code: i32) {
-    record_for(
-        anchor,
-        code,
-        aube_util::engine_context().runtime_node_version.as_deref(),
-    );
+    let context = aube_util::engine_context();
+    // A pin that names no major yet has nothing to record.
+    let version = match &context.pending_node {
+        Some(node) => {
+            Some(&node.engine).filter(|engine| node_major(&engine_name(engine)).is_some())
+        }
+        None => context.runtime_node_version.as_ref(),
+    };
+    record_for(anchor, code, version.map(String::as_str));
 }
 
 /// The gated write, split from its process-global engine-context read so the

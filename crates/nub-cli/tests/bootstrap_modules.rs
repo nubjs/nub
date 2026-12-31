@@ -11,8 +11,9 @@
 //! `nub --node` runs the same fixture with the preload off, which makes the
 //! baseline a differential against this exact Node rather than a pinned number.
 
+mod scratch;
+
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 /// Realizing any of Node >= 22.3's undici-backed lazy globals loads
 /// `internal/deps/undici/undici`, which drags `http` in behind it. Their presence
@@ -26,10 +27,6 @@ const UNDICI_TREE_MARKERS: [&str; 2] = [
     "NativeModule internal/deps/undici/undici",
 ];
 
-fn nub_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
-}
-
 fn fixture() -> PathBuf {
     let manifest = std::env::var("CARGO_MANIFEST_DIR").unwrap();
     Path::new(&manifest).join("../../tests/fixtures/bootstrap-modules/modules.js")
@@ -37,7 +34,7 @@ fn fixture() -> PathBuf {
 
 fn run(extra_args: &[&str]) -> serde_json::Value {
     let f = fixture();
-    let mut cmd = Command::new(nub_binary());
+    let mut cmd = scratch::nub();
     cmd.args(extra_args)
         .arg(&f)
         .current_dir(f.parent().unwrap());

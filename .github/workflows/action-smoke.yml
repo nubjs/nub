@@ -541,12 +541,14 @@ jobs:
         run: |
           mkdir -p smoke && cd smoke
           echo '{"name":"c","private":true,"dependencies":{"left-pad":"1.3.0"}}' > package.json
+          echo 24.11.0 > .node-version
       - name: setup-node with cache
         id: c1
         uses: ./setup-node
         with:
           cache: "true"
           cache-dependency-path: smoke/package.json
+          working-directory: smoke
       - shell: bash
         working-directory: smoke
         run: |
@@ -554,9 +556,47 @@ jobs:
           time nub install
         env:
           STEPS_C1_OUTPUTS_CACHE_HIT: ${{ steps.c1.outputs.cache-hit }}
-      # NOTE: a true warm-hit assertion needs a second run — within one job
-      # actions/cache won't re-restore. The cache is saved at job end; a re-run
-      # of this workflow exercises the warm path. Informational here.
+
+  # The cache is saved when the job above ends. Node is a version no runner ships, and
+  # with no lockfile an offline install needs the metadata as well as the package.
+  cache-warm:
+    if: github.event_name != 'pull_request' || github.event.label.name == 'ci' || github.event.label.name == 'ci-full'
+    needs: cache
+    permissions:
+      contents: read
+    name: a second job finds Node and packages in the cache (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd  # v5.0.1
+        with:
+          persist-credentials: false
+      - name: the same fixture
+        shell: bash
+        run: |
+          mkdir -p smoke && cd smoke
+          echo '{"name":"c","private":true,"dependencies":{"left-pad":"1.3.0"}}' > package.json
+          echo 24.11.0 > .node-version
+      - uses: ./setup-node
+        id: nub
+        with:
+          cache: "true"
+          cache-dependency-path: smoke/package.json
+          working-directory: smoke
+          provision-node: false
+      - name: nothing has to be downloaded
+        shell: bash
+        working-directory: smoke
+        run: |
+          set -euo pipefail
+          [ "$HIT" = true ] || { echo "::error::cache-hit is '${HIT}', expected true"; exit 1; }
+          nub node which || { echo "::error::Node 24.11.0 is not in the cache"; exit 1; }
+          nub install --offline || { echo "::error::left-pad or its metadata is not in the cache"; exit 1; }
+        env:
+          HIT: ${{ steps.nub.outputs.cache-hit }}
 
   cache-default-on:
     if: github.event_name != 'pull_request' || github.event.label.name == 'ci' || github.event.label.name == 'ci-full'

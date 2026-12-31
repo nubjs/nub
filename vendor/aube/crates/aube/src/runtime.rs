@@ -167,10 +167,7 @@ pub fn scope_current<F: Future>(future: F) -> impl Future<Output = F::Output> {
                 None => future.await,
             }
         };
-        match per_call {
-            Some(per_call) => PER_CALL_RUNTIME.scope(per_call, future).await,
-            None => future.await,
-        }
+        with_per_call(per_call, future).await
     }
 }
 
@@ -191,8 +188,18 @@ pub fn current() -> Option<Arc<RuntimeContext>> {
     }
 }
 
-fn per_call_runtime() -> Option<Arc<RuntimeContext>> {
+pub(crate) fn per_call_runtime() -> Option<Arc<RuntimeContext>> {
     PER_CALL_RUNTIME.try_with(Arc::clone).ok()
+}
+
+pub(crate) async fn with_per_call<F: Future>(
+    runtime: Option<Arc<RuntimeContext>>,
+    future: F,
+) -> F::Output {
+    match runtime {
+        Some(runtime) => PER_CALL_RUNTIME.scope(runtime, future).await,
+        None => future.await,
+    }
 }
 
 /// How an embedder-supplied env var combines with any value aube would
@@ -824,7 +831,7 @@ pub(crate) fn lockfile_node_pin(
         )
         .chain(std::iter::once("pnpm-lock.yaml"))
         .any(|name| {
-            std::fs::read_to_string(project_dir.join(name))
+            aube_lockfile::read_lockfile(&project_dir.join(name))
                 .map(|s| s.contains("specifier: runtime:"))
                 .unwrap_or(false)
         });

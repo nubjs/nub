@@ -201,6 +201,14 @@ export function installCompilePreamble() {
   // #region nub:polyfill:temporal
   installCompiledTemporalLazyGlobal();
   // #endregion
+
+  // Node writes its compile cache when a program ends by itself, and a server is usually
+  // stopped by a signal. The first timer runs when the program has nothing left to do at
+  // once, so its start doesn't wait for the writing. A program may replace the global
+  // `setTimeout`, with a DOM's for example, which has no `unref`.
+  const { flushCompileCache } = bootstrap.getBuiltin("node:module");
+  const { setTimeout } = bootstrap.getBuiltin("node:timers");
+  if (flushCompileCache) setTimeout(() => setTimeout(flushCompileCache, 100).unref()).unref();
 }
 
 // The program root wrapper calls this with the entry's namespace once the entry

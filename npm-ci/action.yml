@@ -13,7 +13,7 @@ inputs:
     description: "Directory holding package.json and the lockfile. Default: the checkout root."
     default: "."
   args:
-    description: "Flags for npm ci, as npm spells them: --omit=dev, --include=optional, --no-optional, --ignore-scripts, --loglevel <level>. A flag the engine does not honor fails the action; nothing falls back to npm."
+    description: "Flags for npm ci, as npm spells them: --omit=dev, --include=optional, --no-optional, --ignore-scripts, --loglevel <level>. A flag the engine does not honor makes Nub hand the install to npm, and the action fails after that."
     default: ""
   cache:
     description: "Cache Nub's store across runs, keyed on the lockfile. Set false to disable."
@@ -43,7 +43,7 @@ runs:
   steps:
     # Nub on PATH and its store cached; Node is left alone (provision-node:
     # false), so whatever setup-node put on PATH stays there. No shim reaches PATH.
-    - uses: nubjs/setup-nub@87aa020050aa77053a070a6b66aad61234298d2a # v0.7.0
+    - uses: nubjs/setup-nub@d2c61935b3f915d28be5bf551ba146cac40c1586 # v0.7.1
       id: nub
       with:
         nub-version: ${{ inputs.nub-version }}

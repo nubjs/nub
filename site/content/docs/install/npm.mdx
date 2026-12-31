@@ -3,7 +3,7 @@ title: npm
 description: When npm owns a project, Nub reads and writes its lockfile in npm's own format, honors npm workspaces and overrides, and reads npm's config cascade.
 ---
 
-When npm is the incumbent — a `packageManager: "npm@…"` field or an existing `package-lock.json` — Nub reads and writes npm's `package-lock.json` and reads npm's config. The CLI you type stays pnpm's; the files are npm's.
+If npm owns the project (a `packageManager: "npm@…"` field or an existing `package-lock.json`), Nub reads and writes npm's `package-lock.json` and reads npm's config. The CLI you type stays pnpm's. The files are npm's.
 
 ## Configuration
 
@@ -21,7 +21,7 @@ When npm is the incumbent — a `packageManager: "npm@…"` field or an existing
     // ── Workspaces ────────────────────────────────────────────────────
     { feature: <><code>workspaces</code></>, status: 'yes' },
     { feature: <>workspace ranges</>, status: 'yes' },
-    { feature: <>workspace selectors</>, status: 'partial', note: 'No git-since ([ref]) selector.' },
+    { feature: <>workspace selectors</>, status: 'yes' },
     // ── Config files ──────────────────────────────────────────────────
     { feature: <>project + user <code>.npmrc</code></>, status: 'yes' },
     { feature: <>global + builtin <code>.npmrc</code></>, status: 'yes' },
@@ -36,7 +36,7 @@ When npm is the incumbent — a `packageManager: "npm@…"` field or an existing
 
 ## `package-lock.json`
 
-Nub reads `lockfileVersion` 2 and 3 and writes the file back in npm's exact format. A no-op install reproduces npm's output byte for byte, so the file doesn't churn and `npm ci` accepts it unchanged.
+Nub reads `lockfileVersion` 2 and 3, and writes the file back in npm's exact format. A no-op install matches npm's output byte for byte, so the file doesn't churn and `npm ci` accepts it unchanged.
 
 ```jsonc title="package-lock.json"
 {
@@ -66,9 +66,9 @@ Nub reads `lockfileVersion` 2 and 3 and writes the file back in npm's exact form
 Read the [full docs](https://docs.npmjs.com/cli/v11/configuring-npm/package-lock-json) on docs.npmjs.com.
 </Callout>
 
-A no-op install keeps the incoming `lockfileVersion`. The first mutating command (`nub add`, `nub remove`) rewrites the lock as v3, npm's default since npm 9, so expect that field in the diff. An `npm-shrinkwrap.json` is read and preserved as-is.
+A no-op install keeps the `lockfileVersion` it finds. The first command that changes dependencies (`nub add`, `nub remove`) rewrites the lockfile as v3, npm's default since npm 9, so expect that field in the diff. An `npm-shrinkwrap.json` is read and kept as-is.
 
-Older formats install too: a `lockfileVersion: 1` lock (npm 5/6) and a pre-2017 `npm-shrinkwrap.json` with no `lockfileVersion` at all. The first mutating command rewrites them as v3, as npm 7+ does.
+Older formats install too: a `lockfileVersion: 1` lockfile (npm 5 and 6), and a pre-2017 `npm-shrinkwrap.json` with no `lockfileVersion`. The same commands rewrite them as v3.
 
 ## `.npmrc`
 
@@ -81,9 +81,9 @@ user      ~/.npmrc, or NPM_CONFIG_USERCONFIG
 project   .npmrc at the workspace root, else ./.npmrc
 ```
 
-Everything at those scopes applies: registries, scoped registries, auth tokens, TLS, proxies, and install keys like `engine-strict` and `save-exact`. Precedence matches npm, highest first: CLI flags, `npm_config_*`, then project, user, global, and builtin `.npmrc`.
+Everything at those scopes applies: registries, scoped registries, auth tokens, TLS, proxies, and install keys such as `engine-strict` and `save-exact`. Precedence matches npm. From highest: CLI flags, `npm_config_*`, then the project, user, global, and builtin `.npmrc`. A project `.npmrc` can't set a proxy, turn off `strict-ssl`, or use `${VAR}` in auth settings.
 
-Corporate CAs, self-signed certificates, and registry client certificates use npm's TLS keys:
+For corporate CAs, self-signed certificates, and client certificates, use npm's TLS keys:
 
 ```ini title=".npmrc"
 cafile=./corp-ca.pem                          # PEM bundle, all registries
@@ -108,7 +108,7 @@ Read the [full docs](https://docs.npmjs.com/cli/v11/configuring-npm/npmrc) on do
 Nub honors npm's own fields:
 
 - `overrides`, applied during resolution and written to the lockfile
-- `workspaces`, plus npm's `--workspace` / `--workspaces` flags
+- `workspaces`, plus npm's `--workspace` and `--workspaces` flags on `nub run`, `nub exec`, and `nubx`
 - `engines`, `os`, `cpu`, and `libc`, enforced during resolution
 
 ```json title="package.json"
@@ -127,18 +127,17 @@ The Yarn-style `resolutions` field means nothing to npm, so Nub drops it with a 
 
 ## Install behavior
 
-The default `node_modules` layout is isolated, and npm's `install-strategy`, `global-style`, and `legacy-bundling` settings do not change it. A project that relies on undeclared dependencies can switch to the flat layout with [`install.linker`](/docs/config#installlinker) or one line in `.npmrc`:
+The default `node_modules` layout is isolated. The npm settings `install-strategy`, `global-style`, and `legacy-bundling` don't change it. If a project relies on undeclared dependencies, switch to the flat layout with [`install.linker`](/docs/config#installlinker), or one line in `.npmrc`:
 
 ```ini title=".npmrc"
 node-linker=hoisted
 ```
 
-A `file:` directory dependency is linked rather than copied, as npm does it. When the directory is inside the project, its dependencies go into its own `node_modules`, dev dependencies included.
+A `file:` directory dependency is linked, not copied, as in npm. If the directory is inside the project, its dependencies go into its own `node_modules`, dev dependencies included.
 
-Dependency build scripts are denied by default, unlike npm. Curated packages that pass the [default-trust floor](/docs/install#default-trust-floor) build automatically. Any other build script fails the install with [`ERR_NUB_IGNORED_BUILDS`](/docs/install#unapproved-build-scripts) until `nub approve-builds` approves or denies it.
+Nub denies dependency build scripts by default, as npm 12 does. Earlier npm versions run them. Curated packages that pass the [default-trust floor](/docs/install#default-trust-floor) build automatically. Any other build script fails the install with [`ERR_NUB_IGNORED_BUILDS`](/docs/install#unapproved-build-scripts) until you approve or deny it with `nub approve-builds`.
 
 ## Gaps
 
-- **Git and `file:` dependencies in a v1 lock** are not read, because v1 records their source in `version` rather than `resolved`. Re-lock under npm 7+, then run `nub install`.
-- **A pre-npm-5 shrinkwrap with no `requires` edges** installs partially, with `WARN_NUB_LOCKFILE_LEGACY_INCOMPLETE_GRAPH` naming what it could not place. Re-lock under npm 7+.
-- **No npm CLI grammar.** Nub does not emulate npm-specific subcommand spellings and flags.
+- **A pre-npm-5 shrinkwrap with no `requires` edges** installs partially, with `WARN_NUB_LOCKFILE_LEGACY_INCOMPLETE_GRAPH` naming what it couldn't place. Re-lock under npm 7 or later.
+- **No npm CLI grammar.** Nub doesn't emulate npm-specific subcommand spellings and flags.

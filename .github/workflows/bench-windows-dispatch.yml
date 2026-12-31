@@ -1,5 +1,5 @@
-# Times a `nub` call from cmd.exe through npm's `nub.cmd` shim against the real
-# `nub.exe` the launcher hardlinks beside it. Runs on demand only, never on a
+# Times a `nub` call from cmd.exe through npm's `nub.cmd` shim against the
+# `nub.exe` the launcher puts beside it. Runs on demand only, never on a
 # push or a pull request: `gh workflow run bench-windows-dispatch.yml`, then
 # download the `windows-dispatch-results` artifact and commit a run worth
 # keeping under tests/bench/windows-dispatch/results/. The README there says

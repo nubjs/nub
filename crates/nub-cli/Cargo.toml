@@ -44,6 +44,7 @@ compile = [
     "dep:string_wizard",
     "dep:rolldown_sourcemap",
     "dep:glob-match",
+    "dep:memchr",
     "dep:pathdiff",
     "dep:unicode-casefold",
     "dep:unicode-normalization",
@@ -99,7 +100,7 @@ oxc_resolver = "=11.24.2"
 libsui = { version = "0.16", optional = true }
 # zstd-19 compression of the embedded Node (encode side; the launcher decodes with
 # pure-Rust ruzstd).
-zstd = { version = "0.13", optional = true }
+zstd = { version = "0.13", features = ["zstdmt"], optional = true }
 # The inline (`no-extract`) payload's codec. Brotli rather than the zstd beside it
 # because the artifact's own JavaScript is what decompresses those bytes, and
 # `zlib.zstdDecompressSync` is absent on Node 23.5 and 23.6.
@@ -108,6 +109,8 @@ brotli = { version = "8", optional = true }
 # nub-core dependency, so the compile feature adds no build cost — declared here
 # rather than reached through nub-core, which does not re-export it.
 glob-match = { version = "0.2", optional = true }
+# Finds the marker in a 120 MB Node that says whether the executable has a program in it.
+memchr = { version = "2", optional = true }
 # Full default/non-Turkic folding for Darwin filesystem collision keys. Simple
 # lowercase misses multi-codepoint folds such as `ß` → `ss`.
 unicode-casefold = { version = "0.2", optional = true }
@@ -191,6 +194,8 @@ aube-scripts = { path = "../../vendor/aube/crates/aube-scripts" }
 # Diagnostics / critical-path recorder: nub's engine_session calls diag::init()
 # so AUBE_DIAG_* env vars work when nub install runs the embedded aube engine.
 aube-util = { path = "../../vendor/aube/crates/aube-util" }
+# Printing that waits for a slow reader.
+nub-output = { path = "../nub-output" }
 # Store dir resolution: the Vite compat post-install step (pm_engine/vite_compat.rs)
 # reads the global virtual-store path via `aube_store::dirs::cache_dir()` (embedder
 # cache_namespace-aware) to write it into `.modules.yaml`. Already a transitive dep.
@@ -212,7 +217,6 @@ clx = "3"
 # clack-style prompt crate the engine already ships, so the dep graph carries
 # one copy and the prompt aesthetic matches the engine's own pickers.
 demand = "2"
-dirs-next.workspace = true
 # The string form of `nub.jsonc#prefix` splits like a POSIX shell word list.
 shlex = "2"
 # `preserve_order` keeps serde_json::Map in INSERTION order (IndexMap-backed) so
@@ -248,8 +252,8 @@ pathdiff = { version = "0.2", optional = true }
 serde_yaml = { package = "yaml_serde", version = "0.10" }
 sha2.workspace = true
 hex = "0.4"
-# Records the embedded Node's optional BLAKE3 format-headroom field. The launcher
-# does not hash the extracted runtime on its current warm path.
+# The digest of the embedded Node by which the launcher finds out, once after a restart,
+# whether the unpacked one reached the disk.
 blake3 = "1"
 tracing.workspace = true
 tempfile = "3"
@@ -273,7 +277,10 @@ url = "2.5"
 rayon = "1"
 
 [dev-dependencies]
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 nub-core = { path = "../nub-core", features = ["test-support"] }
+sha1 = "0.11"
+tar = "0.4"
 
 [target.'cfg(unix)'.dependencies]
 # fd-level capture of the engine's raw println/eprintln hint lines so the

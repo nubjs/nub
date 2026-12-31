@@ -41,27 +41,27 @@ Examples:
 
 #[derive(Debug, usage_rs::Args)]
 pub struct WhyArgs {
-    /// Packages to look up (`react`, `@babel/*`, `react@18`)
+    /// Packages to explain, such as `react`, `@babel/*`, or `react@18`.
     #[usage(arg, required)]
     pub packages: Vec<String>,
 
-    /// Only follow chains that start at a devDependency
+    /// Follow only `devDependencies`.
     #[usage(short = 'D', long, conflicts = "--prod")]
     pub dev: bool,
 
-    /// Only follow chains that start at a production (or optional) dependency
+    /// Skip `devDependencies`.
     #[usage(short = 'P', long, long = "production", conflicts = "--dev")]
     pub prod: bool,
 
-    /// Output as JSON — an array of chain objects
+    /// Print JSON.
     #[usage(long, conflicts = "--parseable")]
     pub json: bool,
 
-    /// Append each node's `.aube/<dep_path>` store path to the tree output
+    /// Also show each package's path in the store.
     #[usage(long)]
     pub long: bool,
 
-    /// Tab-separated output: one line per chain, `importer\tdep_type\tname@ver\t...`
+    /// Print one tab-separated line per dependency path.
     #[usage(long)]
     pub parseable: bool,
 }
@@ -125,14 +125,7 @@ fn run_filtered(
     queries: Vec<PackageQuery>,
     workspace_filter: &aube_workspace::selector::EffectiveFilter,
 ) -> miette::Result<()> {
-    let workspace_root = crate::dirs::find_workspace_root(cwd).ok_or_else(|| {
-        miette!(
-            "{}: --filter requires a workspace root ({}, or package.json with a `workspaces` field) at or above {}",
-            aube_util::cmd("why"),
-            aube_util::workspace_markers(),
-            cwd.display()
-        )
-    })?;
+    let workspace_root = crate::dirs::find_workspace_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
 
     let manifest = super::load_manifest_or_default(&workspace_root)?;
 
@@ -152,14 +145,6 @@ fn run_filtered(
 
     let workspace_pkgs = aube_workspace::find_workspace_packages(&workspace_root)
         .map_err(|e| miette!("failed to discover workspace packages: {e}"))?;
-    if workspace_pkgs.is_empty() {
-        return Err(miette!(
-            "{}: --filter requires a workspace root ({}, or package.json with a `workspaces` field) at {}",
-            aube_util::cmd("why"),
-            aube_util::workspace_markers(),
-            workspace_root.display()
-        ));
-    }
 
     let selected =
         super::select_projects(&workspace_root, &workspace_pkgs, workspace_filter, "why")?;

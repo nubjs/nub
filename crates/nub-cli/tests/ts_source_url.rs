@@ -19,19 +19,16 @@
 //! The fixture supplies its OWN expectation — `pathToFileURL(__filename).href`
 //! plus URLs resolved against it — so the assertion is a differential against
 //! Node's URL for the same files rather than path arithmetic repeated in the
-//! test. Each fixture directory is run TWICE against a private cache directory:
+//! test. Each fixture directory is run TWICE, the second time with a filled cache:
 //! the sourceURL is baked into the cached body, so a cold transform and a warm
 //! cache hit are separate claims.
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
+mod scratch;
 
-fn nub_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
-}
+use std::path::Path;
 
 fn host_node_usable() -> bool {
-    Command::new("node")
+    scratch::command("node")
         .arg("--version")
         .output()
         .is_ok_and(|out| out.status.success())
@@ -61,7 +58,7 @@ session.post("Debugger.enable", async () => {
 
 /// Write the fixture into `dir`, run it, and assert every TypeScript file in the
 /// graph reported Node's own URL for itself as its script identity.
-fn assert_script_urls(dir: &Path, cache: &Path) {
+fn assert_script_urls(dir: &Path) {
     std::fs::create_dir_all(dir).unwrap();
     std::fs::write(dir.join("package.json"), r#"{ "type": "commonjs" }"#).unwrap();
     std::fs::write(dir.join("probe.ts"), PROBE).unwrap();
@@ -73,10 +70,9 @@ fn assert_script_urls(dir: &Path, cache: &Path) {
     std::fs::write(dir.join("dep.mts"), "export const z: number = 3;\n").unwrap();
 
     for pass in ["cold", "warm"] {
-        let output = Command::new(nub_binary())
+        let output = scratch::nub()
             .arg("probe.ts")
             .current_dir(dir)
-            .env("XDG_CACHE_HOME", cache)
             .output()
             .expect("failed to spawn nub");
         assert!(
@@ -110,13 +106,14 @@ fn assert_script_urls(dir: &Path, cache: &Path) {
         // silently turn the warm pass into a second cold one, and the entry whose
         // sourceURL is baked in would go untested.
         if pass == "cold" {
-            let entries = std::fs::read_dir(cache.join("nub/transpile"))
+            let transpiled = scratch::home().join(".cache/nub/transpile");
+            let entries = std::fs::read_dir(&transpiled)
                 .map(|d| d.count())
                 .unwrap_or(0);
             assert!(
                 entries > 0,
                 "the cold pass must leave entries in {}, or the warm pass tests nothing",
-                cache.join("nub/transpile").display()
+                transpiled.display()
             );
         }
     }
@@ -139,8 +136,8 @@ fn transpiled_typescript_reports_its_file_url_to_the_inspector() {
     if !host_node_usable() {
         return;
     }
-    let temp = tempfile::tempdir().unwrap();
-    assert_script_urls(&temp.path().join("w[x]y^z~q"), &temp.path().join("cache"));
+    let temp = tempfile::tempdir_in(scratch::dir()).unwrap();
+    assert_script_urls(&temp.path().join("w[x]y^z~q"));
 }
 
 /// The characters Windows cannot put in a filename, so the test above can never
@@ -153,6 +150,6 @@ fn percent_encoded_path_matches_node() {
     if !host_node_usable() {
         return;
     }
-    let temp = tempfile::tempdir().unwrap();
-    assert_script_urls(&temp.path().join("a b%c#d?e|f"), &temp.path().join("cache"));
+    let temp = tempfile::tempdir_in(scratch::dir()).unwrap();
+    assert_script_urls(&temp.path().join("a b%c#d?e|f"));
 }

@@ -32,8 +32,8 @@ impl LifecycleScripts {
         in_project_script: false,
     };
 
-    /// For `rebuild`, which is itself the request to run them: pnpm's does
-    /// not read the setting.
+    /// For the packages that `rebuild` builds: it is itself the request to run
+    /// their scripts.
     pub(crate) const REQUESTED: Self = Self {
         ignored: false,
         flag: None,
@@ -99,6 +99,21 @@ impl LifecycleScripts {
     pub(crate) fn in_project_script(self) -> bool {
         self.in_project_script
     }
+}
+
+/// Whether an install run in `cwd` with `flag` runs no lifecycle scripts, for an
+/// embedder that hands the command to a release which reads only the flag. A
+/// global install takes no project's settings.
+pub fn lifecycle_scripts_off(cwd: &Path, global: bool, flag: Option<bool>) -> bool {
+    if global {
+        let files = FileSources::load_user(cwd);
+        let no_workspace = std::collections::BTreeMap::new();
+        let cli: Vec<_> = ignore_scripts_flag(flag).into_iter().collect();
+        let env = aube_settings::values::process_env();
+        return LifecycleScripts::resolve(&files.ctx(&no_workspace, env, &cli)).ignored();
+    }
+    let root = crate::dirs::find_install_root(cwd);
+    LifecycleScripts::for_cwd(root.as_deref().unwrap_or(cwd), flag).ignored()
 }
 
 /// `--ignore-scripts[=bool]` as an entry of the CLI bag settings resolve from.
@@ -173,6 +188,7 @@ pub(crate) fn configure_script_settings(
                 .or_else(aube_runtime::node_on_path),
             extra_env: crate::runtime::embedder_extra_env(),
             env_overlay: overlay.env_overlay.clone(),
+            dep_env: overlay.dep_env.clone(),
             path_prepends: overlay.path_prepends.clone(),
             command: command.map(str::to_string),
             // `npm_config_node_gyp` parity: hand every lifecycle script a

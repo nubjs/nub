@@ -229,9 +229,7 @@ fn flip_fuse(image: &mut [u8]) -> Result<()> {
 }
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
+    memchr::memmem::find(haystack, needle)
 }
 
 /// The ELF note postject reads: `n_name` is the resource name itself and the
@@ -268,22 +266,19 @@ fn elf_note(blob: &[u8]) -> Vec<u8> {
 /// names into different containers, and only this one flips a fuse. What they do
 /// share is the rule that every decision dispatches on the TARGET.
 ///
-/// The Mach-O leg keeps the input's `LC_CODE_SIGNATURE`, which is the one thing
-/// that makes darwin-x64 work at all. The template here is a RELEASE-SIGNED Node
-/// rather than nub's own unsigned launcher, and stripping that signature first —
-/// which is what libsui's x86_64 path does by default — makes the later `codesign`
-/// fail with `main executable failed strict validation` and puts the section
-/// somewhere the runtime cannot find it. Measured both ways on Node 26.7.0; the
-/// stripped one is caught by [`verify_artifact`] rather than shipped.
+/// The template here is a RELEASE-SIGNED Node, and a changed one needs a new signature. The
+/// Mach-O leg writes that in the place of the old one, without `codesign`: taking the old
+/// one off first makes `codesign` refuse the darwin-x64 file afterwards, with `main
+/// executable failed strict validation`.
 ///
 /// This is also the whole of why `node --build-sea` cannot produce a working
 /// darwin-x64 SEA and nub can. LIEF, which that tool and postject use, grows
 /// `__TEXT` by a page and shifts every later segment, including the three
 /// `__thread_*` sections — and dyld computes its thread-local span across those in
 /// load-command order, so the shifted binary blows a 4 GB sanity check and dies at
-/// exec before any code runs. Stock Intel `node` has 208 bytes of header slack and
-/// a one-section `LC_SEGMENT_64` needs 152, so libsui's writer fits into what is
-/// already there and moves only `__LINKEDIT`.
+/// exec before any code runs. libsui's writer fits a one-section `LC_SEGMENT_64`, 152
+/// bytes, into the slack the header already has, and moves only `__LINKEDIT`. [`has_room`]
+/// says whether there is enough.
 pub fn inject(
     target: &TargetPlatform,
     node_image: &[u8],
@@ -298,7 +293,7 @@ pub fn inject(
 
     let mut file = fs::File::create(out).with_context(|| format!("creating {}", out.display()))?;
     match target.format() {
-        ContainerFormat::MachO => libsui::Macho::from_keeping_signature(image)
+        ContainerFormat::MachO => libsui::Macho::from(image)
             .map_err(|e| anyhow!("parsing the target's Node as Mach-O: {e:?}"))?
             .write_section_in_segment(MACHO_SEGMENT, MACHO_SECTION, blob.to_vec())
             .map_err(|e| anyhow!("injecting the single-executable blob: {e:?}"))?
@@ -350,6 +345,19 @@ pub fn inject(
             file.write_all(&image)
                 .with_context(|| format!("writing {}", out.display()))
         }
+    }
+}
+
+/// Whether the target's Node can hold a blob at all.
+///
+/// Some releases for Intel Macs can't: 24.24.0 has 112 free bytes between its load commands
+/// and its code, and 25.x and 26.0.0 have still fewer. No list of them would know the next
+/// one, so the Node itself is asked.
+pub fn has_room(target: &TargetPlatform, node_image: &[u8]) -> Result<bool> {
+    match target.format() {
+        ContainerFormat::MachO => libsui::macho_has_room(node_image)
+            .map_err(|e| anyhow!("parsing the target's Node as Mach-O: {e:?}")),
+        ContainerFormat::Elf | ContainerFormat::Pe => Ok(true),
     }
 }
 
@@ -422,6 +430,8 @@ pub fn payload(
     let Some(bootstrap) = bootstrap else {
         bail!("the compiled payload carries no bootstrap, so it cannot become a single executable")
     };
+    // The loader replaces `fork` and its kind itself, the first time a program asks for one.
+    let bootstrap = bundle::strip_unused_bootstrap_regions(&bootstrap, false, true, true);
     let bootstrap =
         std::str::from_utf8(&bootstrap).context("the compile bootstrap is not utf-8")?;
     let bootstrap = neutralize_preload_arg(bootstrap)?;
@@ -527,10 +537,27 @@ fn main_source(
     Ok(out)
 }
 
+/// `runtime/node-options.cjs` as an expression, with the file it requires.
+fn node_options_grammar() -> Result<String> {
+    let mut files = String::new();
+    for name in ["primordials.cjs", "node-options.cjs"] {
+        let source = String::from_utf8(bundle::compile_runtime_file(name)?)?;
+        files.push_str(&format!(
+            "\"./{name}\"(module, require) {{\n{source}\n}},\n"
+        ));
+    }
+    Ok(format!(
+        "((files) => {{\n\
+         const load = (name) => {{ const module = {{}}; files[name](module, load); return module.exports; }};\n\
+         return load(\"./node-options.cjs\");\n\
+         }})({{\n{files}}})"
+    ))
+}
+
 /// The compile cache's per-artifact subdirectory, resolved against nub's cache
 /// root by the loader. Matches what the launcher passes as `NODE_COMPILE_CACHE`
-/// for the extracted shape, so the two containers do not each grow their own tree.
-fn compile_cache_key(app_sha: &str) -> String {
+/// for the extracted shape, so the containers do not each grow their own tree.
+pub(super) fn compile_cache_key(app_sha: &str) -> String {
     format!("compile-v8/{}", &app_sha[..16.min(app_sha.len())])
 }
 
@@ -562,6 +589,10 @@ fn neutralize_preload_arg(bootstrap: &str) -> Result<String> {
 /// license region does. The private `__NUB_COMPILED_LAUNCHER_MODE=licenses` channel
 /// prints it back out.
 pub(super) const LICENSE_ASSET: &str = "__nub_node_license";
+
+/// The payload name of [`node_options_grammar`], which the loader reads when `NODE_OPTIONS`
+/// may name a file to import.
+const NODE_OPTIONS_ASSET: &str = "__nub_node_options";
 
 /// Everything the blob is built from.
 pub struct Inputs<'a> {
@@ -604,6 +635,8 @@ pub fn build_blob(inputs: &Inputs<'_>) -> Result<Vec<u8>> {
     )?;
     let mut assets = payload.assets;
     assets.push((LICENSE_ASSET.to_string(), inputs.node_license.to_vec()));
+    let grammar = node_options_grammar()?;
+    assets.push((NODE_OPTIONS_ASSET.to_string(), grammar.into_bytes()));
 
     Blob {
         // Node's "this is experimental" line is for someone who built a SEA; a
@@ -756,12 +789,6 @@ pub fn verify_artifact(
     super::verify_windows_dressing(&image, version_info, hide_console)?;
 
     if !target.is_host() {
-        super::note(&format!(
-            "note: cross-compiled for {} — blob verified statically; the run-it \
-             self-check needs a {} host",
-            target.triple(),
-            target.triple()
-        ));
         return Ok(());
     }
 

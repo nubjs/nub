@@ -1,0 +1,74 @@
+{
+  "name": "app",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": {
+      "name": "app",
+      "version": "1.0.0",
+      "dependencies": {
+        "sa": "1.0.0",
+        "sz": "1.0.0"
+      }
+    },
+    "node_modules/sa": {
+      "version": "1.0.0",
+      "resolved": "https://registry.example.com/sa/-/sa-1.0.0.tgz",
+      "integrity": "sha512-ujVRUfnXlM3R7UbaRe9E+oDDsN2XmDlyoXVHSqd8dz4E+Voqxh2PKozj7Y8EZRb7NrmqSvGds0JR/N3Y4o7jGQ==",
+      "dependencies": {
+        "se": "1.0.0",
+        "sr": "1.0.0"
+      }
+    },
+    "node_modules/se": {
+      "version": "1.0.0",
+      "resolved": "https://registry.example.com/se/-/se-1.0.0.tgz",
+      "integrity": "sha512-a+TpHiBpiXvtxdxwVwrHJdKDSWahjifG4/VhkcnzIs3S/BiR8tAHjsOjpJ2EuiY4NV1oD1B1bbMzb52olHxjoA==",
+      "peerDependencies": {
+        "sg": "^1.0.0",
+        "sw": "^2.0.0"
+      }
+    },
+    "node_modules/sg": {
+      "version": "1.0.0",
+      "resolved": "https://registry.example.com/sg/-/sg-1.0.0.tgz",
+      "integrity": "sha512-U1/waKhlEjHlC0CaxVoMG6jv5LqhCJxoS+BuCCBLQ+s05xVTB+w5mGFxZQdUJXCTXtw/udmrzNwGkaN0EPaHUg==",
+      "peerDependencies": {
+        "se": "^1.0.0",
+        "sw": "^2.0.0"
+      }
+    },
+    "node_modules/sr": {
+      "version": "1.0.0",
+      "resolved": "https://registry.example.com/sr/-/sr-1.0.0.tgz",
+      "integrity": "sha512-ODQ9/I2x7ks2z7ibloPyI2ZO3a4dMPtWDlaDJEHirkPK7cVInzKzZQ6fumVTmx+bw/zI8qht2enxyK0JkMZRTw==",
+      "dependencies": {
+        "sg": "1.0.0",
+        "sw": "2.0.0"
+      },
+      "peerDependencies": {
+        "se": "^1.0.0"
+      }
+    },
+    "node_modules/sw": {
+      "version": "2.0.0",
+      "resolved": "https://registry.example.com/sw/-/sw-2.0.0.tgz",
+      "integrity": "sha512-Rvx6UpLe7Jxytp4RcQUANHQv9eH8vkRbov69vjdcYnSgusSVML6ohToUHOV7q0yRonLesk/2S63Wqa/CYe7ebA=="
+    },
+    "node_modules/sz": {
+      "version": "1.0.0",
+      "resolved": "https://registry.example.com/sz/-/sz-1.0.0.tgz",
+      "integrity": "sha512-y8qfHlOKVHiyyR/Mzk5qM2XFp4oSn2qvYcLMAVre8XIRmLhDfw12iRYTioPUCVMd/4VJSkkFtBhTyy3o22xy4Q==",
+      "peerDependencies": {
+        "sw": "^1.0.0"
+      }
+    },
+    "node_modules/sz/node_modules/sw": {
+      "version": "1.0.0",
+      "resolved": "https://registry.example.com/sw/-/sw-1.0.0.tgz",
+      "integrity": "sha512-gZoHVm67fbvGosbbbqjUr08/Hcc5c9d+811O1DSpsUSObIJDCKayfCEq8hDOPWU+8Ux39jcX9i5zm74aAqw5ng==",
+      "peer": true
+    }
+  }
+}

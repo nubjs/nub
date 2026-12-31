@@ -9,6 +9,8 @@
 
 #![cfg(windows)]
 
+mod scratch;
+
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -16,10 +18,12 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
-use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, GenerateConsoleCtrlEvent};
+use windows_sys::Win32::System::Console::{
+    AttachConsole, CTRL_BREAK_EVENT, FreeConsole, GenerateConsoleCtrlEvent, GetConsoleWindow,
+};
 use windows_sys::Win32::System::Threading::{
-    CREATE_NEW_PROCESS_GROUP, OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
-    TerminateProcess, WaitForSingleObject,
+    CREATE_NEW_CONSOLE, CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS, OpenProcess,
+    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
 };
 
 /// Reports its pid in `<name>.pid`. On Ctrl+Break it shuts down the way a server
@@ -52,12 +56,15 @@ const poll = setInterval(() => fs.existsSync("daemon.pid") && clearInterval(poll
 
 /// The `.cmd` nub writes for a dependency's bin.
 const CMD_SHIM: &str = "@SETLOCAL\r\n\
-    @IF EXIST \"%~dp0\\node.exe\" (\r\n\
-    \x20 \"%~dp0\\node.exe\" \"%~dp0\\..\\..\\server.js\" %*\r\n\
-    ) ELSE (\r\n\
-    \x20 @SET PATHEXT=%PATHEXT:;.JS;=;%\r\n\
-    \x20 node \"%~dp0\\..\\..\\server.js\" %*\r\n\
-    )\r\n";
+    @GOTO start\r\n\
+    :find_dp0\r\n\
+    @SET \"dp0=%~dp0\"\r\n\
+    @EXIT /B\r\n\
+    :start\r\n\
+    @CALL :find_dp0\r\n\
+    @IF EXIST \"%dp0%\\node.exe\" (SET _prog=\"%dp0%\\node.exe\") \
+    ELSE (SET _prog=node& SET PATHEXT=%PATHEXT:;.JS;=;%)\r\n\
+    @SET \"dp0=\" & SET \"_prog=\" & %_prog% \"%dp0%\\..\\..\\server.js\" %*\r\n";
 
 /// `STATUS_CONTROL_C_EXIT`, what Windows reports for a process Ctrl+C ended.
 const CTRL_C_EXIT: i32 = 0xC000013A_u32 as i32;
@@ -72,7 +79,7 @@ fn write(path: PathBuf, contents: &str) {
 }
 
 fn project(name: &str, scripts: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("nub-one-{name}-{}", std::process::id()));
+    let dir = scratch::dir().join(format!("nub-one-{name}"));
     let _ = std::fs::remove_dir_all(&dir);
     write(
         dir.join("package.json"),
@@ -85,15 +92,11 @@ fn project(name: &str, scripts: &str) -> PathBuf {
 }
 
 fn nub(exe: &Path, dir: &Path, args: &[&str]) -> Command {
-    let mut command = Command::new(exe);
+    let mut command = scratch::command(exe);
     command
         .args(args)
         .current_dir(dir)
-        .env_remove("NODE_OPTIONS")
-        .env_remove("NODE_COMPAT")
         .env("NUB_SELF_SHIM", "0")
-        .env("XDG_DATA_HOME", dir.join("xdg-data"))
-        .env("XDG_CACHE_HOME", dir.join("xdg-cache"))
         // Open and silent, as a terminal is, so a prompt nobody answers hangs.
         .stdin(Stdio::piped());
     command
@@ -122,8 +125,8 @@ fn launches(dir: &Path) -> Vec<(&'static str, Command)> {
     };
     let bin = dir.join(format!("node_modules/@nubjs/nub-win32-{arch}/bin"));
     std::fs::create_dir_all(&bin).unwrap();
-    std::fs::copy(env!("CARGO_BIN_EXE_nub"), bin.join("nub.exe")).unwrap();
-    let built = Command::new("rustc")
+    nub_core::test_support::copy_executable(&scratch::nub_binary(), &bin.join("nub.exe"));
+    let built = scratch::command("rustc")
         .args(["--edition", "2024", "-o"])
         .arg(bin.join("nubx.exe"))
         .arg(repo().join("crates/nub-alias/src/main.rs"))
@@ -131,7 +134,7 @@ fn launches(dir: &Path) -> Vec<(&'static str, Command)> {
         .expect("run rustc");
     assert!(built.success(), "the nubx.exe stub did not compile");
 
-    let exe = Path::new(env!("CARGO_BIN_EXE_nub"));
+    let exe = &scratch::nub_binary();
     let launcher = npm.join("bin/nub");
     vec![
         ("nub <file>", nub(exe, dir, &["server.js", "file"])),
@@ -272,7 +275,7 @@ fn an_interrupt_stops_a_recursive_run() {
         r#"{"name":"b","version":"1.0.0","dependencies":{"a":"workspace:*"},"scripts":{"go":"node -e \"fs.writeFileSync('ran','')\""}}"#,
     );
     let leader = nub(
-        Path::new(env!("CARGO_BIN_EXE_nub")),
+        &scratch::nub_binary(),
         &dir,
         &[
             "run",
@@ -298,11 +301,52 @@ fn an_interrupt_stops_a_recursive_run() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Under plain Node, `spawn` with `detached` opens no window for a console program.
+#[test]
+fn a_program_gets_no_console_window_when_nub_has_no_console() {
+    const PROBED: &str = "CONSOLE_WINDOW_OF";
+    if let Ok(pid) = std::env::var(PROBED) {
+        // SAFETY: plain calls. This process is only here to change consoles.
+        let window = unsafe {
+            FreeConsole();
+            AttachConsole(pid.parse().unwrap()) != 0 && !GetConsoleWindow().is_null()
+        };
+        std::process::exit(window.into());
+    }
+    let has_window = |pid_file: &str, dir: &Path| {
+        let _program = Program::reported_in(dir.join(pid_file));
+        let probe = scratch::command(std::env::current_exe().unwrap())
+            .args(["a_program_gets_no_console_window", "--nocapture"])
+            .env(PROBED, std::fs::read_to_string(dir.join(pid_file)).unwrap())
+            .status()
+            .unwrap();
+        probe.code() == Some(1)
+    };
+
+    let dir = project("console", r#"{"serve":"node server.js script"}"#);
+    for ((how, mut command), name) in launches(&dir).into_iter().zip(SERVERS) {
+        // Node starts nub there, and opens the window itself.
+        if name == "npm" {
+            continue;
+        }
+        let leader = command.creation_flags(DETACHED_PROCESS).spawn().unwrap();
+        assert!(!has_window(&format!("{name}.pid"), &dir), "{how}");
+        exit_code(leader, how);
+    }
+    let leader = nub(&scratch::nub_binary(), &dir, &["server.js", "seen"])
+        .creation_flags(CREATE_NEW_CONSOLE)
+        .spawn()
+        .unwrap();
+    assert!(has_window("seen.pid", &dir), "the probe sees no window");
+    exit_code(leader, "nub in a console of its own");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_program_left_in_the_background_outlives_nub() {
     let dir = project("daemon", r#"{"up":"node daemonize.js"}"#);
     write(dir.join("daemonize.js"), DAEMONIZE);
-    let leader = nub(Path::new(env!("CARGO_BIN_EXE_nub")), &dir, &["run", "up"])
+    let leader = nub(&scratch::nub_binary(), &dir, &["run", "up"])
         .spawn()
         .unwrap();
     let daemon = Program::reported_in(dir.join("daemon.pid"));

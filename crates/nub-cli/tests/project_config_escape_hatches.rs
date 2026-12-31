@@ -4,12 +4,10 @@
 //! that read no project config, nor the `--node` / `NODE_COMPAT` escape hatch
 //! whose whole contract is to run with augmentation off.
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
+mod scratch;
 
-fn nub_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
-}
+use std::path::Path;
+use std::process::Command;
 
 /// A directory holding a `nub.jsonc` that cannot be parsed, plus a probe script
 /// that records having run.
@@ -22,16 +20,15 @@ fn fixture(temp: &Path) {
     .unwrap();
 }
 
-fn nub_in(dir: &Path, cache: &Path) -> Command {
-    let mut cmd = Command::new(nub_binary());
-    cmd.current_dir(dir).env("XDG_CACHE_HOME", cache);
+fn nub_in(dir: &Path) -> Command {
+    let mut cmd = scratch::nub();
+    cmd.current_dir(dir);
     cmd
 }
 
 #[test]
 fn commands_that_read_no_project_config_survive_an_unloadable_one() {
-    let temp = tempfile::tempdir().unwrap();
-    let cache = temp.path().join("cache");
+    let temp = tempfile::tempdir_in(scratch::dir()).unwrap();
     fixture(temp.path());
 
     for args in [
@@ -46,7 +43,7 @@ fn commands_that_read_no_project_config_survive_an_unloadable_one() {
         vec!["node"],
         vec!["pm"],
     ] {
-        let output = nub_in(temp.path(), &cache)
+        let output = nub_in(temp.path())
             .args(&args)
             .output()
             .unwrap_or_else(|e| panic!("run nub {}: {e}", args.join(" ")));
@@ -66,11 +63,10 @@ fn forced_compat_degrades_an_unloadable_config_instead_of_aborting() {
     // both must survive: compat already decided augmentation is off, so nothing
     // in the file could change the outcome.
     for spelling in ["--node", "NODE_COMPAT"] {
-        let temp = tempfile::tempdir().unwrap();
-        let cache = temp.path().join("cache");
+        let temp = tempfile::tempdir_in(scratch::dir()).unwrap();
         fixture(temp.path());
 
-        let mut cmd = nub_in(temp.path(), &cache);
+        let mut cmd = nub_in(temp.path());
         if spelling == "--node" {
             cmd.args(["--node", "probe.js"]);
         } else {

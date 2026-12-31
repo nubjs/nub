@@ -41,7 +41,7 @@ A workflow that omits `node-version` keeps running on the runner's Node when the
 ## What the action does
 
 1. Installs `nub` from the release archive for the runner's platform, verified by Nub's own installer against the release's sha256 sidecar: about a second on Linux and macOS, a few seconds on Windows. If the archive path fails, `npm install -g @nubjs/nub`.
-2. Restores Nub's store and provisioned Node toolchains from the cache. The key is `nub-<os>-<arch>-<prefix>-<hash(pin files)>-<hash(lockfile)>`, with a restore-keys ladder so a changed lockfile still gets a warm store. `cache: false` or `package-manager-cache: false` disables it.
+2. Restores Nub's store and provisioned Node toolchains from the cache. The key is `nub-<os>-<arch>-<prefix>-<hash(pin files)>-<hash(lockfile)>-<number>`, with a restore-keys ladder so a changed lockfile still gets a warm store. The number goes up when Nub has to build your dependencies again. `cache: false` or `package-manager-cache: false` disables it.
 3. Writes a temporary user-level `.npmrc` for `registry-url`, wired to `NODE_AUTH_TOKEN` through `NPM_CONFIG_USERCONFIG`.
 4. Resolves Node: the input, else the project's pin. Nothing is downloaded when a Node on disk satisfies it.
 5. Puts the package-manager shims first on PATH.

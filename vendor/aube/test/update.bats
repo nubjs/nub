@@ -375,6 +375,31 @@ YAML
 	assert_success
 }
 
+@test "aube update --interactive says why there is nothing to pick" {
+	echo '{"name":"root","private":true,"dependencies":{"is-odd":"0.1.2"}}' >package.json
+	run script -qec 'aube update -i' /dev/null
+	assert_failure
+	assert_output --partial "No lockfile found"
+
+	run aube install
+	assert_success
+	run env npm_config_registry=http://127.0.0.1:1/ npm_config_fetch_retries=0 \
+		script -qec 'aube update -i' /dev/null
+	assert_failure
+	assert_output --partial "couldn't fetch is-odd from the registry"
+	echo '{"name":"root","private":true,"dependencies":{"is-negative":"1.0.0"}}' >package.json
+	run env npm_config_registry=http://127.0.0.1:1/ npm_config_fetch_retries=0 \
+		script -qec 'aube update -i' /dev/null
+	assert_success
+	assert_output --partial "Not in the lockfile yet: is-negative"
+	refute_output --partial "up to date"
+
+	for lockfile in *lock*; do echo '{' >"$lockfile"; done
+	run script -qec 'aube update -i' /dev/null
+	assert_failure
+	assert_output --partial "failed to parse lockfile"
+}
+
 @test "aube update --interactive offers what a catalog entry admits" {
 	# the entry in the catalog | what a row's middle cell installs
 	while IFS='|' read -r declared installed; do

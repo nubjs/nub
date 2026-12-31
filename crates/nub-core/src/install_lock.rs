@@ -16,6 +16,11 @@ use std::time::{Duration, Instant};
 const WAIT_LIMIT: Duration = Duration::from_secs(5 * 60);
 const POLL: Duration = Duration::from_millis(50);
 
+/// The same for what a program unpacks from its own file, which takes a second at most. The
+/// start that waits longer than this does the work itself.
+const UNPACK_WAIT_LIMIT: Duration = Duration::from_secs(10);
+const UNPACK_POLL: Duration = Duration::from_millis(5);
+
 /// Wait for this process's turn to install `version` into `store`, and return the
 /// lock to hold until the version is in place. The caller has to look for the
 /// version again afterwards, because the process it waited for has usually
@@ -37,6 +42,22 @@ pub fn install_turn(
     installed: impl Fn() -> bool,
     on_wait: impl FnOnce(),
 ) -> Option<File> {
+    turn(store, version, installed, on_wait, WAIT_LIMIT, POLL)
+}
+
+/// [`install_turn`] for what a compiled program unpacks into `store` under `key`.
+pub fn unpack_turn(store: &Path, key: &str, unpacked: impl Fn() -> bool) -> Option<File> {
+    turn(store, key, unpacked, || {}, UNPACK_WAIT_LIMIT, UNPACK_POLL)
+}
+
+fn turn(
+    store: &Path,
+    version: &str,
+    installed: impl Fn() -> bool,
+    on_wait: impl FnOnce(),
+    limit: Duration,
+    poll: Duration,
+) -> Option<File> {
     std::fs::create_dir_all(store).ok()?;
     let lock = OpenOptions::new()
         .create(true)
@@ -53,10 +74,10 @@ pub fn install_turn(
     on_wait();
     let started = Instant::now();
     while !installed()
-        && started.elapsed() < WAIT_LIMIT
+        && started.elapsed() < limit
         && matches!(lock.try_lock(), Err(TryLockError::WouldBlock))
     {
-        std::thread::sleep(POLL);
+        std::thread::sleep(poll);
     }
     None
 }

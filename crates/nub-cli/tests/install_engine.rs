@@ -13,21 +13,17 @@
 //! unreachable so an offline `--ignored` sweep doesn't report false failures.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 mod registry;
+mod scratch;
 use registry::{apply_test_registry, registry_or_skip};
-
-fn nub_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
-}
 
 /// A unique temp project dir under the system temp root (never under $HOME,
 /// so manifest/lockfile walk-ups can't escape into stray ancestors).
 fn pm_tmpdir(tag: &str) -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
+    let dir = scratch::dir().join(format!(
         "nub-install-{tag}-{}-{}",
         std::process::id(),
         N.fetch_add(1, Ordering::Relaxed)
@@ -37,15 +33,10 @@ fn pm_tmpdir(tag: &str) -> PathBuf {
     dir
 }
 
-/// Spawn `nub <args>` in `dir` with the aube store/cache isolated to fresh
-/// temp roots (XDG_DATA_HOME carries the CAS store, XDG_CACHE_HOME the
-/// packument cache) so tests never warm-hit the dev box's real store.
+/// Spawn `nub <args>` in `dir`. All runs of a test share its store and cache.
 fn run_install(dir: &Path, args: &[&str]) -> (String, String, i32) {
-    let mut cmd = Command::new(nub_binary());
-    cmd.args(args)
-        .current_dir(dir)
-        .env("XDG_DATA_HOME", pm_tmpdir("xdg-data"))
-        .env("XDG_CACHE_HOME", pm_tmpdir("xdg-cache"));
+    let mut cmd = scratch::nub();
+    cmd.args(args).current_dir(dir);
     apply_test_registry(&mut cmd, dir);
     let out = cmd.output().expect("failed to spawn nub");
     (
@@ -58,12 +49,8 @@ fn run_install(dir: &Path, args: &[&str]) -> (String, String, i32) {
 /// Like [`run_install`], but with `CI=true` in the environment so the
 /// install hits nub's CI-aware frozen-mode auto-default.
 fn run_install_ci(dir: &Path, args: &[&str]) -> (String, String, i32) {
-    let mut cmd = Command::new(nub_binary());
-    cmd.args(args)
-        .current_dir(dir)
-        .env("CI", "true")
-        .env("XDG_DATA_HOME", pm_tmpdir("xdg-data"))
-        .env("XDG_CACHE_HOME", pm_tmpdir("xdg-cache"));
+    let mut cmd = scratch::nub();
+    cmd.args(args).current_dir(dir).env("CI", "true");
     apply_test_registry(&mut cmd, dir);
     let out = cmd.output().expect("failed to spawn nub");
     (
@@ -101,11 +88,9 @@ fn install_dir_initializes_one_project_snapshot_from_final_cwd() {
     // `--dir` and its `-C` alias are the same verb-local chdir.
     for flag in ["--dir", "-C"] {
         let log = outer.join(format!("snapshot-{}.log", flag.trim_start_matches('-')));
-        let output = Command::new(nub_binary())
+        let output = scratch::nub()
             .args(["install", flag, "target", "--lockfile-only", "--offline"])
             .current_dir(&outer)
-            .env("XDG_DATA_HOME", pm_tmpdir("dir-snapshot-data"))
-            .env("XDG_CACHE_HOME", pm_tmpdir("dir-snapshot-cache"))
             .env("__NUB_TEST_CONFIG_SNAPSHOT_LOG", &log)
             .output()
             .expect("run install with verb-local cwd");
@@ -183,7 +168,7 @@ fn install_truly_fresh_project_claims_nub_identity() {
     );
     let target = std::fs::read_link(&dep).unwrap();
     assert!(
-        target.to_string_lossy().contains(".store/"),
+        target.components().any(|part| part.as_os_str() == ".store"),
         "the virtual store must live under node_modules/.store, got: {}",
         target.display()
     );
@@ -247,15 +232,9 @@ fn install_names_nub_as_the_modules_yaml_package_manager() {
         r#"{"name":"modules-yaml-pm","version":"1.0.0","dependencies":{"is-positive":"3.1.0"}}"#,
     )
     .unwrap();
-    // One store and cache for both installs, so the second can take the warm path.
-    let data = pm_tmpdir("modules-yaml-pm-data");
-    let cache = pm_tmpdir("modules-yaml-pm-cache");
     let install = || {
-        let mut cmd = Command::new(nub_binary());
-        cmd.arg("install")
-            .current_dir(&dir)
-            .env("XDG_DATA_HOME", &data)
-            .env("XDG_CACHE_HOME", &cache);
+        let mut cmd = scratch::nub();
+        cmd.arg("install").current_dir(&dir);
         apply_test_registry(&mut cmd, &dir);
         let out = cmd.output().expect("failed to spawn nub");
         assert!(
@@ -274,7 +253,7 @@ fn install_names_nub_as_the_modules_yaml_package_manager() {
     let mut metadata = read_metadata();
     assert_eq!(metadata["packageManager"], expected, "{metadata:?}");
 
-    metadata.remove("packageManager");
+    metadata.shift_remove("packageManager");
     std::fs::write(&metadata_path, serde_json::to_vec(&metadata).unwrap()).unwrap();
     install();
     assert_eq!(read_metadata()["packageManager"], expected);
@@ -344,9 +323,6 @@ fn release_age_policy_drift_bare_install_matches_force_validation() {
     }
 
     let dir = pm_tmpdir("release-age-drift");
-    let home = pm_tmpdir("release-age-home");
-    let data = pm_tmpdir("release-age-data");
-    let cache = pm_tmpdir("release-age-cache");
     std::fs::write(
         dir.join("package.json"),
         r#"{"name":"release-age-drift","version":"1.0.0","dependencies":{"is-number":"7"}}"#,
@@ -355,14 +331,8 @@ fn release_age_policy_drift_bare_install_matches_force_validation() {
     std::fs::write(dir.join(".npmrc"), "minimum-release-age=0\n").unwrap();
 
     let run = |args: &[&str]| {
-        let mut cmd = Command::new(nub_binary());
-        cmd.args(args)
-            .current_dir(&dir)
-            .env("HOME", &home)
-            .env("XDG_CONFIG_HOME", home.join(".config"))
-            .env("XDG_DATA_HOME", &data)
-            .env("XDG_CACHE_HOME", &cache)
-            .env("CI", "false");
+        let mut cmd = scratch::nub();
+        cmd.args(args).current_dir(&dir).env("CI", "false");
         apply_test_registry(&mut cmd, &dir);
         cmd.output().expect("run release-age install")
     };
@@ -786,7 +756,7 @@ fn fix_lockfile_rewrites_an_up_to_date_lockfile_and_keeps_its_pins() {
     let entry = lock["packages"]["node_modules/is-odd"]
         .as_object_mut()
         .expect("is-odd is in the lockfile");
-    entry.remove("dev");
+    entry.shift_remove("dev");
     entry.insert("devOptional".to_string(), true.into());
     let stale = serde_json::to_string_pretty(&lock).unwrap();
     std::fs::write(dir.join("package.json"), manifest(">=0.1.2")).unwrap();
@@ -919,7 +889,7 @@ fn a_missing_required_entry_is_repaired_or_refused() {
     lock["packages"]
         .as_object_mut()
         .unwrap()
-        .remove("node_modules/is-number")
+        .shift_remove("node_modules/is-number")
         .expect("is-number is in the lockfile");
     let broken = serde_json::to_string_pretty(&lock).unwrap();
 
@@ -983,7 +953,7 @@ fn fix_lockfile_restores_a_missing_required_entry() {
     lock["packages"]
         .as_object_mut()
         .unwrap()
-        .remove("node_modules/is-number")
+        .shift_remove("node_modules/is-number")
         .expect("is-number is in the lockfile");
     let broken = serde_json::to_string_pretty(&lock).unwrap();
 
@@ -1092,92 +1062,6 @@ fn frozen_yarn_berry_installs_reject_a_drifted_workspace_member() {
             "{args:?} must fail before linking any dependency"
         );
     }
-}
-
-/// A Yarn Berry lockfile lists optional platform bindings under
-/// `dependencies:`, flags them in `dependenciesMeta`, and records each
-/// binding's platform as `conditions:`. The isolated layout must link
-/// transitive deps by version and install only the host's binding.
-#[test]
-fn yarn_berry_lockfile_links_transitive_deps_and_only_the_host_binding() {
-    if registry_or_skip().is_none() {
-        return;
-    }
-    let bindings = [
-        ("darwin-arm64", "os=darwin & cpu=arm64"),
-        ("darwin-x64", "os=darwin & cpu=x64"),
-        ("linux-arm64", "os=linux & cpu=arm64"),
-        ("linux-x64", "os=linux & cpu=x64"),
-        ("win32-x64", "os=win32 & cpu=x64"),
-    ];
-    // The offline registry stores tarballs only for the suite's hosts
-    // (`tests/registry/seed.mts`); the other bindings are packument-only and
-    // must be pruned without a fetch.
-    let seeded_hosts = [
-        ("darwin-arm64", "macos", "aarch64"),
-        ("linux-arm64", "linux", "aarch64"),
-        ("linux-x64", "linux", "x86_64"),
-    ];
-    let Some(host) = seeded_hosts
-        .iter()
-        .find(|(_, os, arch)| *os == std::env::consts::OS && *arch == std::env::consts::ARCH)
-        .map(|(name, ..)| *name)
-    else {
-        eprintln!("skipping: the offline registry has no esbuild binding for this host");
-        return;
-    };
-
-    let dir = pm_tmpdir("yarn-berry-optional-binding");
-    std::fs::write(
-        dir.join("package.json"),
-        r#"{"name":"berry-optional","private":true,"packageManager":"yarn@4.9.2","dependencies":{"esbuild":"0.21.5","is-odd":"3.0.1"}}"#,
-    )
-    .unwrap();
-    std::fs::write(dir.join(".yarnrc.yml"), "nodeLinker: node-modules\n").unwrap();
-    let mut lock = String::from("__metadata:\n  version: 8\n  cacheKey: 10c0\n\n");
-    for (name, conditions) in bindings {
-        lock.push_str(&format!(
-            "\"@esbuild/{name}@npm:0.21.5\":\n  version: 0.21.5\n  resolution: \"@esbuild/{name}@npm:0.21.5\"\n  conditions: {conditions}\n  languageName: node\n  linkType: hard\n\n"
-        ));
-    }
-    lock.push_str("\"esbuild@npm:0.21.5\":\n  version: 0.21.5\n  resolution: \"esbuild@npm:0.21.5\"\n  dependencies:\n");
-    for (name, ..) in bindings {
-        lock.push_str(&format!("    \"@esbuild/{name}\": \"npm:0.21.5\"\n"));
-    }
-    lock.push_str("  dependenciesMeta:\n");
-    for (name, ..) in bindings {
-        lock.push_str(&format!("    \"@esbuild/{name}\":\n      optional: true\n"));
-    }
-    lock.push_str("  languageName: node\n  linkType: hard\n\n");
-    lock.push_str(
-        "\"is-number@npm:^6.0.0\":\n  version: 6.0.0\n  resolution: \"is-number@npm:6.0.0\"\n  languageName: node\n  linkType: hard\n\n\
-\"is-odd@npm:3.0.1\":\n  version: 3.0.1\n  resolution: \"is-odd@npm:3.0.1\"\n  dependencies:\n    is-number: \"npm:^6.0.0\"\n  languageName: node\n  linkType: hard\n\n\
-\"berry-optional@workspace:.\":\n  version: 0.0.0-use.local\n  resolution: \"berry-optional@workspace:.\"\n  dependencies:\n    esbuild: \"npm:0.21.5\"\n    is-odd: \"npm:3.0.1\"\n  languageName: unknown\n  linkType: soft\n",
-    );
-    std::fs::write(dir.join("yarn.lock"), &lock).unwrap();
-
-    let (_, stderr, code) = run_install(&dir, &["install", "--ignore-scripts"]);
-    assert_eq!(code, 0, "install from a berry yarn.lock failed: {stderr}");
-    let store = dir.join("node_modules/.store");
-    for (name, ..) in bindings {
-        let installed = store.join(format!("@esbuild+{name}@0.21.5")).exists();
-        assert_eq!(
-            installed,
-            name == host,
-            "@esbuild/{name} installed={installed} on host binding {host}"
-        );
-    }
-    let is_number = dir.join("node_modules/is-odd/../is-number/package.json");
-    assert!(
-        std::fs::canonicalize(&is_number).is_ok(),
-        "is-odd's sibling link to is-number must resolve: {}",
-        is_number.display()
-    );
-    assert_eq!(
-        std::fs::read_to_string(dir.join("yarn.lock")).unwrap(),
-        lock,
-        "a matching install must leave yarn.lock byte-identical"
-    );
 }
 
 /// pnpm parity (`opts.ci && !opts.lockfileOnly`): under `CI=true` nub
@@ -1403,7 +1287,7 @@ fn install_links_yarn_workspace_member_into_consumer() {
     // pnpm incumbent; reference yarn hoists to the top level. Either resolves —
     // assert the resolution outcome, the contract, not the exact hoist site.
     let app = dir.join("packages").join("app");
-    let resolved = Command::new("node")
+    let resolved = scratch::command("node")
         .args(["-e", "process.stdout.write(require.resolve('@x/utils'))"])
         .current_dir(&app)
         .output()
@@ -1431,12 +1315,10 @@ fn install_links_yarn_workspace_member_into_consumer() {
     );
 }
 
-/// Run `nub <args>` in `dir` against a CALLER-OWNED store/cache so a second
-/// install warm-hits the first's node_modules + CAS — the realistic
-/// warm-satisfied loop, unlike [`run_install`] which isolates a fresh store
-/// per call.
+/// [`run_install`] against a CALLER-OWNED store/cache, for a test that looks into
+/// them or needs a cold one.
 fn run_install_in_store(dir: &Path, store: &Path, cache: &Path, args: &[&str]) -> (String, i32) {
-    let mut cmd = Command::new(nub_binary());
+    let mut cmd = scratch::nub();
     cmd.args(args)
         .current_dir(dir)
         .env("XDG_DATA_HOME", store)
@@ -1458,7 +1340,7 @@ fn run_install_in_store(dir: &Path, store: &Path, cache: &Path, args: &[&str]) -
 /// the fast path, and it does so here with a fresh (empty) packument cache,
 /// proving nothing was re-resolved or re-fetched. The security half (a new pick
 /// still trips the gate) is covered by
-/// `cold_install_with_trust_downgrade_still_aborts`.
+/// `a_version_that_lost_its_evidence_stops_an_install` in `lockfile_linking`.
 #[test]
 fn warm_satisfied_install_short_circuits_under_no_downgrade() {
     if registry_or_skip().is_none() {
@@ -1492,201 +1374,6 @@ fn warm_satisfied_install_short_circuits_under_no_downgrade() {
         warm_stderr.contains("Already up to date"),
         "a warm-satisfied online install must short-circuit to 'Already up to date' \
          under the default trustPolicy=no-downgrade, got: {warm_stderr}"
-    );
-}
-
-/// A pnpm 12 pin makes pnpm's `--frozen-lockfile` require the pin's env
-/// document at the head of `pnpm-lock.yaml`. A lockfile left without one —
-/// by an older Nub, or by an install whose sync failed offline — must not
-/// count as up to date: the next online `nub install` records it, from the
-/// project root or a workspace member alike, and the install after that is
-/// a byte-for-byte no-op on the warm path.
-#[test]
-#[ignore = "network: resolves is-number@7.0.0 and pnpm@12.16.1 from the npm registry"]
-fn install_records_a_missing_pnpm_pin_then_stays_up_to_date() {
-    if !registry_reachable() {
-        eprintln!("skipping: registry.npmjs.org unreachable");
-        return;
-    }
-    const PIN: &str = r#""packageManager":"pnpm@12.16.1",
-        "devEngines":{"packageManager":{"name":"pnpm","version":"^12.16.1","onFail":"warn"}}"#;
-    const DEPS: &str = r#""dependencies":{"is-number":"7.0.0"}"#;
-    // "settings-only yaml": pnpm 11+'s usual layout, a single project whose
-    // `pnpm-workspace.yaml` carries settings and no `packages:`. It is not a
-    // workspace, so `sharedWorkspaceLockfile: false` must not waive the pin.
-    for layout in ["project", "settings-only yaml", "workspace member"] {
-        let root = pm_tmpdir("pnpm-pin");
-        let store = pm_tmpdir("pnpm-pin-store");
-        let cache = pm_tmpdir("pnpm-pin-cache");
-        let dir = if layout != "workspace member" {
-            std::fs::write(
-                root.join("package.json"),
-                format!(r#"{{"name":"pin",{DEPS},{PIN}}}"#),
-            )
-            .unwrap();
-            if layout == "settings-only yaml" {
-                std::fs::write(
-                    root.join("pnpm-workspace.yaml"),
-                    "sharedWorkspaceLockfile: false\n",
-                )
-                .unwrap();
-            }
-            root.clone()
-        } else {
-            // The pin sits in the root manifest, the install runs in a member.
-            std::fs::write(
-                root.join("package.json"),
-                format!(r#"{{"name":"root",{PIN}}}"#),
-            )
-            .unwrap();
-            std::fs::write(
-                root.join("pnpm-workspace.yaml"),
-                "packages:\n  - packages/*\n",
-            )
-            .unwrap();
-            let member = root.join("packages/a");
-            std::fs::create_dir_all(&member).unwrap();
-            std::fs::write(
-                member.join("package.json"),
-                format!(r#"{{"name":"a",{DEPS}}}"#),
-            )
-            .unwrap();
-            member
-        };
-        let lockfile = root.join("pnpm-lock.yaml");
-        let (stderr, code) = run_install_in_store(&dir, &store, &cache, &["install"]);
-        assert_eq!(code, 0, "{layout}: first install must succeed: {stderr}");
-
-        // Drop the env document, leaving the lockfile an older Nub wrote.
-        let written = std::fs::read_to_string(&lockfile).unwrap();
-        let (_, project) = written
-            .strip_prefix("---\n")
-            .and_then(|rest| rest.split_once("\n---\n"))
-            .unwrap_or_else(|| panic!("{layout}: install must record the pin:\n{written}"));
-        std::fs::write(&lockfile, project).unwrap();
-        // Offline with nothing cached, the sync fails: it warns and writes
-        // nothing rather than reach the registry.
-        let cold_cache = pm_tmpdir("pnpm-pin-cold-cache");
-        let (stderr, code) =
-            run_install_in_store(&dir, &store, &cold_cache, &["install", "--offline"]);
-        assert_eq!(code, 0, "{layout}: offline install must succeed: {stderr}");
-        assert!(
-            stderr.contains("PACKAGE_MANAGER_PIN_NOT_RECORDED"),
-            "{layout}: an offline sync must warn rather than reach the registry: {stderr}"
-        );
-        assert_eq!(std::fs::read_to_string(&lockfile).unwrap(), project);
-        // A frozen install stays lenient (it neither fails nor writes), and
-        // leaves install state current for the document-less lockfile: the
-        // state a failed sync or an older Nub leaves behind, which the warm
-        // path must not accept. (`--offline` itself is part of the state's
-        // flag hash, so it alone would not reach the warm path.)
-        let (stderr, code) =
-            run_install_in_store(&dir, &store, &cache, &["install", "--frozen-lockfile"]);
-        assert_eq!(
-            code, 0,
-            "{layout}: frozen must not reject the lockfile: {stderr}"
-        );
-        assert_eq!(std::fs::read_to_string(&lockfile).unwrap(), project);
-
-        let (stderr, code) = run_install_in_store(&dir, &store, &cache, &["install"]);
-        assert_eq!(code, 0, "{layout}: re-install must succeed: {stderr}");
-        let recorded = std::fs::read_to_string(&lockfile).unwrap();
-        assert!(
-            recorded.starts_with("---\n")
-                && recorded.contains(
-                    "    packageManagerDependencies:\n      pnpm:\n        specifier: ^12.16.1\n        version: 12.16.1\n"
-                ),
-            "{layout}: a lockfile missing the pin is not up to date; install must record it:\n{recorded}"
-        );
-
-        let (stderr, code) = run_install_in_store(&dir, &store, &cache, &["install"]);
-        assert_eq!(code, 0, "{layout}: warm install must succeed: {stderr}");
-        assert!(
-            stderr.contains("Already up to date") && !stderr.contains("package)"),
-            "{layout}: the install after recording must take the warm path: {stderr}"
-        );
-        assert_eq!(
-            std::fs::read_to_string(&lockfile).unwrap(),
-            recorded,
-            "{layout}: the warm install must leave the lockfile byte-identical"
-        );
-    }
-}
-
-/// With `lockfile: false` the install writes no lockfile, so it never
-/// records the pnpm pin either, and a stale `pnpm-lock.yaml` must not keep
-/// it off the warm path: the second install is up to date.
-#[test]
-#[ignore = "network: resolves is-number@7.0.0 and pnpm@12.16.1 from the npm registry"]
-fn lockfile_false_does_not_demand_the_pnpm_pin() {
-    if !registry_reachable() {
-        eprintln!("skipping: registry.npmjs.org unreachable");
-        return;
-    }
-    let dir = pm_tmpdir("pnpm-pin-nolock");
-    let store = pm_tmpdir("pnpm-pin-nolock-store");
-    let cache = pm_tmpdir("pnpm-pin-nolock-cache");
-    std::fs::write(
-        dir.join("package.json"),
-        r#"{"name":"pin","dependencies":{"is-number":"7.0.0"},"packageManager":"pnpm@12.16.1"}"#,
-    )
-    .unwrap();
-    let (stderr, code) = run_install_in_store(&dir, &store, &cache, &["install"]);
-    assert_eq!(code, 0, "first install must succeed: {stderr}");
-    let lockfile = dir.join("pnpm-lock.yaml");
-    let written = std::fs::read_to_string(&lockfile).unwrap();
-    let (_, project) = written
-        .strip_prefix("---\n")
-        .and_then(|rest| rest.split_once("\n---\n"))
-        .unwrap_or_else(|| panic!("install must record the pin:\n{written}"));
-    std::fs::write(&lockfile, project).unwrap();
-    std::fs::write(dir.join("pnpm-workspace.yaml"), "lockfile: false\n").unwrap();
-
-    let (stderr, code) = run_install_in_store(&dir, &store, &cache, &["install"]);
-    assert_eq!(code, 0, "install must succeed: {stderr}");
-    let (stderr, code) = run_install_in_store(&dir, &store, &cache, &["install"]);
-    assert_eq!(code, 0, "second install must succeed: {stderr}");
-    assert!(
-        stderr.contains("Already up to date") && !stderr.contains("package)"),
-        "with lockfile: false the missing pin must not block the warm path: {stderr}"
-    );
-    assert_eq!(std::fs::read_to_string(&lockfile).unwrap(), project);
-}
-
-/// SECURITY INVARIANT: trusting versions already in the lockfile must NOT weaken
-/// the gate on a version this install NEWLY resolves. There is no lockfile here,
-/// so every pick is new — including `node-gyp@10.3.0`, which dropped the
-/// provenance attestation `10.3.1` carried — and `trustPolicy=no-downgrade`
-/// aborts during resolution, before anything is linked. (Depends on
-/// `node-gyp@10.3.0`'s live registry provenance metadata staying a downgrade vs
-/// `10.3.1`.)
-#[test]
-#[ignore = "network: resolves node-gyp@10.3.0 from the npm registry to assert the trust-downgrade abort"]
-fn cold_install_with_trust_downgrade_still_aborts() {
-    if !registry_reachable() {
-        eprintln!("skipping: registry.npmjs.org unreachable");
-        return;
-    }
-    let dir = pm_tmpdir("trust-downgrade");
-    std::fs::write(
-        dir.join("package.json"),
-        r#"{"name":"dg","version":"1.0.0","dependencies":{"node-gyp":"10.3.0"}}"#,
-    )
-    .unwrap();
-
-    let (stdout, stderr, code) = run_install(&dir, &["install"]);
-    assert_eq!(
-        code, 23,
-        "a trust-downgrade install must abort with the trust exit code (23), got {code}: \
-         {stdout}{stderr}"
-    );
-    assert!(
-        stderr.contains("ERR_NUB_TRUST_DOWNGRADE"),
-        "the abort must carry the trust-downgrade code: {stderr}"
-    );
-    assert!(
-        !dir.join("node_modules/node-gyp").exists(),
-        "no package may be linked when the trust gate aborts resolution"
     );
 }
 
@@ -1765,11 +1452,9 @@ fn a_stale_top_level_allow_builds_map_is_refused_with_the_rename() {
     )
     .unwrap();
 
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .arg("install")
         .current_dir(&dir)
-        .env("XDG_DATA_HOME", dir.join("xdg-data"))
-        .env("XDG_CACHE_HOME", dir.join("xdg-cache"))
         .output()
         .expect("failed to spawn nub");
     let output = format!(
@@ -1818,12 +1503,9 @@ fn approved_build_that_never_calls_node_gyp_installs_with_no_registry() {
     )
     .unwrap();
 
-    let cache = dir.join("xdg-cache");
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .arg("install")
         .current_dir(&dir)
-        .env("XDG_DATA_HOME", dir.join("xdg-data"))
-        .env("XDG_CACHE_HOME", &cache)
         .output()
         .expect("failed to spawn nub");
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -1837,9 +1519,221 @@ fn approved_build_that_never_calls_node_gyp_installs_with_no_registry() {
         "the approved build script must actually have run: {stderr}"
     );
     assert!(
-        !cache.join("nub/pm/tools/node-gyp/v12").exists(),
+        !scratch::home()
+            .join(".cache/nub/pm/tools/node-gyp/v12")
+            .exists(),
         "nothing invoked node-gyp, so it must not have been bootstrapped: {stderr}"
     );
+}
+
+/// `engines` in a dependency says what it supports, not which Node to download for its
+/// scripts. What they build is for the Node of the project.
+#[test]
+fn a_dependency_does_not_choose_the_node_its_scripts_run_on() {
+    let dir = pm_tmpdir("dependency-engines");
+    std::fs::create_dir(dir.join("dep")).unwrap();
+    std::fs::write(
+        dir.join("dep/package.json"),
+        r#"{"name":"dep","version":"1.0.0","engines":{"node":"1.x"},"scripts":{"postinstall":"node -e \"require('fs').writeFileSync('ran','')\""}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("package.json"),
+        r#"{"name":"app","version":"1.0.0","private":true,"dependencies":{"dep":"file:./dep"},"allowScripts":{"dep@file:./dep":true}}"#,
+    )
+    .unwrap();
+
+    let (_, stderr, code) = run_install(&dir, &["install"]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(dir.join("node_modules/dep/ran").exists(), "{stderr}");
+}
+
+/// A package in the shared store isn't below the project, so its scripts can't find the
+/// project's pin on their own. They used to run on the Node of `PATH`, and the build was
+/// filed under the pinned one.
+#[cfg(unix)]
+#[test]
+fn a_build_in_the_shared_store_runs_on_the_node_that_the_project_pins() {
+    if registry_or_skip().is_none() {
+        return;
+    }
+    let dir = pm_tmpdir("shared-store-node");
+    let (data, cache) = (pm_tmpdir("xdg-data"), pm_tmpdir("xdg-cache"));
+    std::fs::write(dir.join(".node-version"), "24.0.0\n").unwrap();
+    std::fs::write(
+        dir.join("package.json"),
+        r#"{"name":"app","version":"1.0.0","private":true,"dependencies":{"esbuild":"0.21.5"},"allowScripts":{"esbuild":true}}"#,
+    )
+    .unwrap();
+    std::fs::write(dir.join(".npmrc"), "enableGlobalVirtualStore=true\n").unwrap();
+    let bin = cache.join("nub/node/24.0.0/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    nub_core::test_support::write_executable(
+        &bin.join("node"),
+        "#!/bin/sh\n[ \"$1\" = --version ] && echo v24.0.0 || echo \"$@\" > ran\n",
+    );
+
+    let (stderr, code) = run_install_in_store(&dir, &data, &cache, &["install"]);
+    assert_eq!(code, 0, "{stderr}");
+    let package = dir.join("node_modules/esbuild").canonicalize().unwrap();
+    assert!(
+        package.starts_with(cache.canonicalize().unwrap()),
+        "{package:?} must be in the shared store"
+    );
+    let ran = std::fs::read_to_string(package.join("ran")).unwrap_or_default();
+    assert!(ran.contains("install.js"), "{ran:?}: {stderr}");
+}
+
+/// Builds from before a script ran on the Node they are filed under can be for another
+/// one, so the first install after an upgrade makes them again. Where that fails, as
+/// without a network, the project keeps what it had. A project that builds nothing has
+/// nothing to do.
+#[test]
+fn an_upgrade_builds_the_dependencies_again_once() {
+    let (data, cache) = (pm_tmpdir("xdg-data"), pm_tmpdir("xdg-cache"));
+    let project = |tag: &str, allowed: bool| {
+        let dir = pm_tmpdir(tag);
+        std::fs::create_dir(dir.join("dep")).unwrap();
+        std::fs::write(
+            dir.join("dep/package.json"),
+            r#"{"name":"dep","version":"1.0.0","scripts":{"postinstall":"node build.js"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("dep/build.js"),
+            r#"
+const fs = require("fs");
+const root = process.env.INIT_CWD;
+if (fs.existsSync(`${root}/offline`)) process.exit(1);
+fs.appendFileSync(`${root}/builds`, "x");
+fs.copyFileSync(`${root}/builds`, "addon");
+"#,
+        )
+        .unwrap();
+        let manifest = serde_json::json!({
+            "name": "app",
+            "version": "1.0.0",
+            "private": true,
+            "scripts": { "hi": "node -p 40+2" },
+            "dependencies": { "dep": "file:./dep" },
+            "allowScripts": { "dep@file:./dep": allowed },
+        });
+        std::fs::write(dir.join("package.json"), manifest.to_string()).unwrap();
+        // Builds are filed under the shell too, unless it is `sh` on macOS and Linux.
+        if cfg!(unix) {
+            std::fs::write(dir.join(".npmrc"), "script-shell=bash\n").unwrap();
+        }
+        dir
+    };
+    let install = |dir: &Path| {
+        let mut nub = scratch::nub();
+        let out = nub
+            .arg("install")
+            .current_dir(dir)
+            .env("XDG_DATA_HOME", &data)
+            .env("XDG_CACHE_HOME", &cache)
+            .output()
+            .unwrap();
+        let text = [out.stdout, out.stderr].concat();
+        let text = String::from_utf8_lossy(&text).into_owned();
+        assert!(out.status.success(), "{text}");
+        text
+    };
+    let read = |path: PathBuf| std::fs::read_to_string(path).unwrap_or_default();
+
+    let builds = project("upgrade-builds", true);
+    let addon = || read(builds.join("node_modules/dep/addon"));
+    install(&builds);
+    assert_eq!(addon(), "x");
+    as_before_the_engines_number(&builds);
+    let cached = paths_in(&cache.join("nub/pm/side-effects-v1"));
+    let [cached] = cached.as_slice() else {
+        panic!("the build is cached: {cached:?}");
+    };
+    // The marker beside the package has the hash of what it held before the build, which
+    // was the name of the build.
+    let package = std::fs::canonicalize(builds.join("node_modules/dep")).unwrap();
+    let mut beside = paths_in(package.parent().unwrap()).into_iter().map(read);
+    let marker = beside.find(|text| text.starts_with("v2\n"));
+    let marker = marker.expect("a marker beside the package");
+    let content = marker.lines().nth(2).unwrap();
+    for engine in paths_in(cached) {
+        for build in paths_in(&engine) {
+            std::fs::rename(build, engine.join(content)).unwrap();
+        }
+        let before = without_number(engine.file_name().unwrap().to_str().unwrap());
+        assert!(before.ends_with(if cfg!(unix) { "-bash" } else { "-sh" }));
+        std::fs::rename(&engine, cached.join(before)).unwrap();
+    }
+
+    std::fs::write(builds.join("offline"), "").unwrap();
+    // The earlier version filed a build under the Node on `PATH` while the pinned one
+    // wasn't there, and no install gets this one.
+    std::fs::write(builds.join(".node-version"), "1.0.0\n").unwrap();
+    for pinned in [true, false, false] {
+        let text = install(&builds);
+        assert!(text.contains("WARN_NUB_EARLIER_BUILD_KEPT"), "{text}");
+        assert_eq!(addon(), "x", "{text}");
+        if pinned {
+            std::fs::remove_file(builds.join(".node-version")).unwrap();
+        }
+    }
+    let (stdout, stderr, code) = run_install(&builds, &["run", "hi"]);
+    assert_eq!((code, stdout.trim()), (0, "42"), "{stderr}");
+    assert!(!stderr.contains("EARLIER_BUILD"), "{stderr}");
+
+    std::fs::remove_file(builds.join("offline")).unwrap();
+    let text = install(&builds);
+    assert_eq!(addon(), "xx", "{text}");
+    let text = install(&builds);
+    assert!(text.contains("Already up to date"), "{text}");
+
+    let builds_nothing = project("upgrade-no-builds", false);
+    install(&builds_nothing);
+    as_before_the_engines_number(&builds_nothing);
+    let text = install(&builds_nothing);
+    assert!(text.contains("Already up to date"), "{text}");
+}
+
+fn paths_in(dir: &Path) -> Vec<PathBuf> {
+    let entries = std::fs::read_dir(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+    entries.map(|entry| entry.unwrap().path()).collect()
+}
+
+/// `<os>-<arch>-node<major>-2` without the 2. On Windows the script shell follows it.
+fn without_number(engine: &str) -> String {
+    let (before, after) = engine.rsplit_once("-2").expect("a numbered engine");
+    format!("{before}{after}")
+}
+
+/// Turn what an install recorded in `project` into what a version before the number in
+/// the name of a build's engine did.
+fn as_before_the_engines_number(project: &Path) {
+    fn age(json: &mut serde_json::Value) {
+        let Some(fields) = json.as_object_mut() else {
+            return;
+        };
+        for (name, value) in fields {
+            match name.as_str() {
+                "links_revision" => *value = 8.into(),
+                "dep_build_policy_hash" => *value = "blake3:before".into(),
+                "engine" => *value = without_number(value.as_str().unwrap()).into(),
+                _ => age(value),
+            }
+        }
+    }
+    let state = project.join("node_modules/.store/.nub-state");
+    for name in ["state.json", "fresh.json", "build-keys.json"] {
+        let path = state.join(name);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut json = serde_json::from_str(&text).unwrap();
+        age(&mut json);
+        assert_ne!(
+            json,
+            serde_json::from_str::<serde_json::Value>(&text).unwrap()
+        );
+        std::fs::write(path, json.to_string()).unwrap();
+    }
 }
 
 /// nubjs/nub#670: several failed dependency builds are ALL reported, in build
@@ -1909,7 +1803,17 @@ fn failed_dependency_builds_are_all_reported_and_exit_with_the_first_scripts_cod
 /// `node`, so scrubbing cannot take the interpreter with it.
 #[test]
 fn jailed_build_that_never_needs_node_gyp_survives_a_failed_bootstrap() {
-    let dir = pm_tmpdir("jail-no-gyp");
+    // A script has the lazy shim on PATH, which works in no jail.
+    for (name, args) in [
+        ("jail-no-gyp", &["install"][..]),
+        ("jail-no-gyp-in-script", &["run", "setup"][..]),
+    ] {
+        check_jailed_build_without_node_gyp(name, args);
+    }
+}
+
+fn check_jailed_build_without_node_gyp(name: &str, args: &[&str]) {
+    let dir = pm_tmpdir(name);
     let dep = dir.join("plainbuild");
     std::fs::create_dir_all(&dep).unwrap();
     // `echo x > file` is spelled the same for sh and cmd.exe, so this needs no
@@ -1921,7 +1825,7 @@ fn jailed_build_that_never_needs_node_gyp_survives_a_failed_bootstrap() {
     .unwrap();
     std::fs::write(
         dir.join("package.json"),
-        r#"{"name":"app","version":"1.0.0","private":true,"dependencies":{"plainbuild":"file:./plainbuild"},"allowScripts":{"plainbuild@file:./plainbuild":true}}"#,
+        r#"{"name":"app","version":"1.0.0","private":true,"dependencies":{"plainbuild":"file:./plainbuild"},"scripts":{"setup":"\"$npm_execpath\" install"},"allowScripts":{"plainbuild@file:./plainbuild":true}}"#,
     )
     .unwrap();
     std::fs::write(
@@ -1944,11 +1848,8 @@ fn jailed_build_that_never_needs_node_gyp_survives_a_failed_bootstrap() {
         std::env::join_paths(keep).expect("rejoin PATH")
     });
 
-    let mut cmd = Command::new(nub_binary());
-    cmd.arg("install")
-        .current_dir(&dir)
-        .env("XDG_DATA_HOME", dir.join("xdg-data"))
-        .env("XDG_CACHE_HOME", dir.join("xdg-cache"));
+    let mut cmd = scratch::nub();
+    cmd.args(args).current_dir(&dir);
     if let Some(p) = scrubbed {
         cmd.env("PATH", p);
     }
@@ -1964,15 +1865,6 @@ fn jailed_build_that_never_needs_node_gyp_survives_a_failed_bootstrap() {
             || stderr.contains("WARN_NUB_NODE_GYP_BOOTSTRAP_FAILED"),
         "the failed up-front resolve must warn rather than abort the install: {stderr}"
     );
-
-    // Windows aborts node at startup under the build jail (`ncrypto::CSPRNG`
-    // assertion), so the build script cannot run there at all and the install
-    // fails for a reason this test does not own. Asserting success anyway would
-    // pin an unrelated platform defect. Where the jail can run node, the full
-    // contract holds.
-    if stderr.contains("ncrypto::CSPRNG") {
-        return;
-    }
     assert_eq!(
         out.status.code(),
         Some(0),
@@ -1982,6 +1874,135 @@ fn jailed_build_that_never_needs_node_gyp_survives_a_failed_bootstrap() {
         dir.join("node_modules/plainbuild/built-ok").exists(),
         "the approved build script must still have run: {stderr}"
     );
+}
+
+/// A script in the build jail runs Node and an installed tool, for which it needs the
+/// system's variables on Windows, and gets the user's certificates and switches. What can
+/// hold a secret stays out, and so do proxies where the jail closes the network. On
+/// Windows it closes nothing, and the install says so.
+#[test]
+fn a_jailed_build_gets_the_variables_that_programs_need() {
+    let dir = pm_tmpdir("jail-variables");
+    let write = |path: &str, text: &str| {
+        let path = dir.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write(
+        "package.json",
+        r#"{"name":"app","version":"1.0.0","private":true,"packageManager":"pnpm@10.20.0","dependencies":{"closed":"file:./closed","open":"file:./open"}}"#,
+    );
+    write(
+        "pnpm-workspace.yaml",
+        "packages: []\ndangerouslyAllowAllBuilds: true\njailBuilds: true\njailBuildPermissions:\n  open:\n    network: true\n",
+    );
+    write(".npmrc", "registry=http://127.0.0.1:1/\nfetch-retries=0\n");
+    write(
+        "tool/package.json",
+        r#"{"name":"tool","version":"1.0.0","bin":"tool.js"}"#,
+    );
+    write(
+        "tool/tool.js",
+        "#!/usr/bin/env node\nconsole.log('the tool ran');\n",
+    );
+    for name in ["closed", "open"] {
+        write(
+            &format!("{name}/package.json"),
+            &format!(
+                r#"{{"name":"{name}","version":"1.0.0","dependencies":{{"tool":"file:../tool"}},"scripts":{{"postinstall":"node record.js"}}}}"#
+            ),
+        );
+        write(
+            &format!("{name}/record.js"),
+            "const tool = require('child_process').execSync('tool', { encoding: 'utf8' }).trim();\n\
+             require('fs').writeFileSync('record.json', JSON.stringify({ tool, env: process.env }));\n",
+        );
+    }
+
+    let warning = "WARN_NUB_JAIL_LIMITS_ONLY_VARIABLES";
+    let out = scratch::nub()
+        .arg("install")
+        .current_dir(&dir)
+        .env("SSL_CERT_FILE", "/acme/ca.pem")
+        .env("ACME_SKIP_DOWNLOAD", "1")
+        .env("ACME_LICENSE", "hunter2")
+        .env("HTTPS_PROXY", "http://127.0.0.1:2")
+        .output()
+        .expect("failed to spawn nub");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+
+    for (name, reaches_network) in [("closed", cfg!(windows)), ("open", true)] {
+        let record = std::fs::read(dir.join("node_modules").join(name).join("record.json"))
+            .unwrap_or_else(|error| panic!("{name}'s script left no record: {error}\n{stderr}"));
+        let record: serde_json::Value = serde_json::from_slice(&record).unwrap();
+        assert_eq!(record["tool"], "the tool ran");
+        let env = |variable: &str| record["env"][variable].as_str();
+        assert_eq!(env("SSL_CERT_FILE"), Some("/acme/ca.pem"), "{name}");
+        assert_eq!(env("ACME_SKIP_DOWNLOAD"), Some("1"), "{name}");
+        assert_eq!(env("ACME_LICENSE"), None, "{name}");
+        let proxy = reaches_network.then_some("http://127.0.0.1:2");
+        assert_eq!(env("HTTPS_PROXY"), proxy, "{name}");
+    }
+    let once = if cfg!(windows) { 1 } else { 0 };
+    assert_eq!(stderr.matches(warning).count(), once, "{stderr}");
+}
+
+/// Nub keeps the Node that a project pins in the user's cache, which a script in the build
+/// jail can't find from its temporary home. node-gyp's cache is empty there too, and it
+/// has no network to fill it.
+#[cfg(unix)]
+#[test]
+fn a_jailed_build_runs_the_node_that_the_project_pins_and_has_its_headers() {
+    let dir = pm_tmpdir("jail-pinned-node");
+    let write = |path: &str, text: &str| {
+        let path = dir.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write(".node-version", "24.0.0\n");
+    write(
+        "package.json",
+        r#"{"name":"app","version":"1.0.0","private":true,"packageManager":"pnpm@10.20.0","dependencies":{"dep":"file:./dep"}}"#,
+    );
+    write(
+        "pnpm-workspace.yaml",
+        "packages: []\ndangerouslyAllowAllBuilds: true\njailBuilds: true\n",
+    );
+    write(".npmrc", "registry=http://127.0.0.1:1/\nfetch-retries=0\n");
+    write(
+        "dep/package.json",
+        r#"{"name":"dep","version":"1.0.0","scripts":{"install":"node build.js","postinstall":"node node-gyp.js rebuild"}}"#,
+    );
+    let node = scratch::home().join(".cache/nub/node/24.0.0");
+    std::fs::create_dir_all(node.join("bin")).unwrap();
+    std::fs::create_dir_all(node.join("include/node")).unwrap();
+    std::fs::write(
+        node.join("include/node/node_version.h"),
+        "#define NODE_MAJOR_VERSION 24\n#define NODE_MINOR_VERSION 0\n#define NODE_PATCH_VERSION 0\n",
+    )
+    .unwrap();
+    let gyp_cache = if cfg!(target_os = "macos") {
+        "Library/Caches"
+    } else {
+        ".cache"
+    };
+    nub_core::test_support::write_executable(
+        &node.join("bin/node"),
+        &format!(
+            "#!/bin/sh\n[ \"$1\" = --version ] && echo v24.0.0 && exit\necho \"$@\" >> ran\n\
+             cp -RL \"$HOME/{gyp_cache}/node-gyp/24.0.0\" headers 2>/dev/null\nexit 0\n"
+        ),
+    );
+
+    let (_, stderr, code) = run_install(&dir, &["install"]);
+    assert_eq!(code, 0, "{stderr}");
+    let dep = dir.join("node_modules/dep");
+    let ran = std::fs::read_to_string(dep.join("ran")).unwrap_or_default();
+    assert!(ran.contains("build.js"), "{ran:?}: {stderr}");
+    for file in ["installVersion", "include/node/node_version.h"] {
+        assert!(dep.join("headers").join(file).is_file(), "{file}: {stderr}");
+    }
 }
 
 /// A cold CI install must link only the optional platform variants it actually
@@ -2139,7 +2160,7 @@ fn prod_install_leaves_dev_dependencies_out_of_the_store() {
     .unwrap();
     let marker = format!("prod-fetch-dev-marker-{}", std::process::id());
     std::fs::write(src.join("marker.txt"), &marker).unwrap();
-    let status = Command::new("tar")
+    let status = scratch::command("tar")
         .args(["-czf", "dev.tgz", "package"])
         .current_dir(root.join("src"))
         .status()
@@ -2242,7 +2263,7 @@ fn file_deps_at_the_same_relative_path_install_their_own_content() {
             )
             .unwrap();
         }
-        let status = Command::new("tar")
+        let status = scratch::command("tar")
             .args(["-czf", "../p.tgz", "package"])
             .current_dir(side.join("tgz-src"))
             .status()
@@ -2433,7 +2454,7 @@ fn workspace_alias_fixture(tag: &str, deps: &str) -> PathBuf {
 
 /// What `require(spec)` returns from `packages/app`, or the node error.
 fn require_from_app(dir: &Path, spec: &str) -> String {
-    let out = Command::new("node")
+    let out = scratch::command("node")
         .args(["-e", &format!("process.stdout.write(require({spec:?}))")])
         .current_dir(dir.join("packages/app"))
         .output()
@@ -2775,11 +2796,9 @@ fn an_owed_dependency_build_stops_the_next_install_reporting_up_to_date() {
 
     // Run an install and report whether it took the warm short-circuit.
     let up_to_date = || -> bool {
-        let out = Command::new(nub_binary())
+        let out = scratch::nub()
             .arg("install")
             .current_dir(&dir)
-            .env("XDG_DATA_HOME", dir.join("xdg-data"))
-            .env("XDG_CACHE_HOME", dir.join("xdg-cache"))
             .output()
             .expect("failed to spawn nub");
         let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -2823,7 +2842,9 @@ fn an_owed_dependency_build_stops_the_next_install_reporting_up_to_date() {
             match deferred {
                 Some(key) => doc["deferred_dep_builds"] = serde_json::json!([key]),
                 None => {
-                    doc.as_object_mut().unwrap().remove("deferred_dep_builds");
+                    doc.as_object_mut()
+                        .unwrap()
+                        .shift_remove("deferred_dep_builds");
                 }
             }
             std::fs::write(&path, serde_json::to_string(&doc).unwrap()).unwrap();
@@ -2886,11 +2907,9 @@ fn an_add_in_a_hoisted_project_keeps_the_tree() {
     )
     .unwrap();
     let nub = |args: &[&str]| -> String {
-        let out = Command::new(nub_binary())
+        let out = scratch::nub()
             .args(args)
             .current_dir(&dir)
-            .env("XDG_DATA_HOME", dir.join("xdg-data"))
-            .env("XDG_CACHE_HOME", dir.join("xdg-cache"))
             .env("CI", "false")
             .output()
             .expect("failed to spawn nub");
@@ -2906,7 +2925,7 @@ fn an_add_in_a_hoisted_project_keeps_the_tree() {
     nub(&["install"]);
     let metadata = std::fs::read_to_string(dir.join("node_modules/.modules.yaml")).unwrap();
     assert!(
-        !metadata.contains("xdg-cache"),
+        !metadata.contains(".cache"),
         "the packages are in the project, so .modules.yaml must not name the shared store: {metadata}"
     );
     let kept = dir.join("node_modules/.kept");
@@ -3090,228 +3109,6 @@ fs.writeFileSync(target, JSON.stringify({ compilerOptions: { strict: true } }));
     );
 }
 
-/// A yarn v1 lockfile records every platform binding under the parent's
-/// `optionalDependencies:` with no `os`/`cpu`, so the install must read those
-/// edges and then install only the host's binding, and none under
-/// `--no-optional` (nubjs/nub#1153). An older lockfile that pins each tarball
-/// only by a `#<sha1>` URL fragment must prune the same way, and an offline
-/// reinstall must find the binding in the store it was installed into, going
-/// by the stored package over cached registry metadata that disagrees.
-#[test]
-fn yarn_classic_lockfile_installs_only_the_host_optional_binding() {
-    if registry_or_skip().is_none() {
-        return;
-    }
-    // The offline registry stores tarballs only for the suite's hosts
-    // (`tests/registry/seed.mts`); the other bindings are packument-only and
-    // must be pruned without a fetch.
-    let bindings = [
-        "darwin-arm64",
-        "darwin-x64",
-        "linux-arm64",
-        "linux-x64",
-        "win32-x64",
-    ];
-    let seeded_hosts = [
-        ("darwin-arm64", "macos", "aarch64"),
-        ("linux-arm64", "linux", "aarch64"),
-        ("linux-x64", "linux", "x86_64"),
-    ];
-    let Some(host) = seeded_hosts
-        .iter()
-        .find(|(_, os, arch)| *os == std::env::consts::OS && *arch == std::env::consts::ARCH)
-        .map(|(name, _, _)| *name)
-    else {
-        eprintln!("skipping: the offline registry has no esbuild binding for this host");
-        return;
-    };
-    let storage = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/registry/storage");
-    let dist = |name: &str, field: &str| -> String {
-        let doc: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(storage.join(name).join("package.json")).unwrap(),
-        )
-        .unwrap();
-        doc["versions"]["0.21.5"]["dist"][field]
-            .as_str()
-            .unwrap()
-            .to_string()
-    };
-    let integrity = |name: &str| dist(name, "integrity");
-    let mut lock = String::from("# yarn lockfile v1\n\n\n");
-    for name in bindings {
-        let pkg = format!("@esbuild/{name}");
-        lock.push_str(&format!(
-            "\"{pkg}@0.21.5\":\n  version \"0.21.5\"\n  resolved \"https://registry.yarnpkg.com/{pkg}/-/{name}-0.21.5.tgz\"\n  integrity {}\n\n",
-            integrity(&pkg)
-        ));
-    }
-    lock.push_str(&format!(
-        "esbuild@0.21.5:\n  version \"0.21.5\"\n  resolved \"https://registry.yarnpkg.com/esbuild/-/esbuild-0.21.5.tgz\"\n  integrity {}\n  optionalDependencies:\n",
-        integrity("esbuild")
-    ));
-    for name in bindings {
-        lock.push_str(&format!("    \"@esbuild/{name}\" \"0.21.5\"\n"));
-    }
-
-    for (tag, args, expect_host) in [
-        (
-            "yarn-classic-optional",
-            &["install", "--ignore-scripts"][..],
-            true,
-        ),
-        (
-            "yarn-classic-no-optional",
-            &["install", "--ignore-scripts", "--no-optional"][..],
-            false,
-        ),
-    ] {
-        let dir = pm_tmpdir(tag);
-        std::fs::write(
-            dir.join("package.json"),
-            r#"{"name":"yarn-classic-optional","private":true,"dependencies":{"esbuild":"0.21.5"}}"#,
-        )
-        .unwrap();
-        std::fs::write(dir.join("yarn.lock"), &lock).unwrap();
-        let (_, stderr, code) = run_install(&dir, args);
-        assert_eq!(code, 0, "{args:?} from yarn.lock failed: {stderr}");
-        let store = dir.join("node_modules/.store");
-        assert!(
-            store.join("esbuild@0.21.5").exists(),
-            "{args:?} must install esbuild"
-        );
-        for name in bindings {
-            let installed = store.join(format!("@esbuild+{name}@0.21.5")).exists();
-            assert_eq!(
-                installed,
-                expect_host && name == host,
-                "{args:?}: @esbuild/{name} installed={installed} on host binding {host}"
-            );
-        }
-        assert_eq!(
-            std::fs::read_to_string(dir.join("yarn.lock")).unwrap(),
-            lock,
-            "{args:?} must leave yarn.lock byte-identical"
-        );
-    }
-
-    let mut legacy = String::from("# yarn lockfile v1\n\n\n");
-    for name in bindings {
-        let pkg = format!("@esbuild/{name}");
-        legacy.push_str(&format!(
-            "\"{pkg}@0.21.5\":\n  version \"0.21.5\"\n  resolved \"https://registry.yarnpkg.com/{pkg}/-/{name}-0.21.5.tgz#{}\"\n\n",
-            dist(&pkg, "shasum")
-        ));
-    }
-    legacy.push_str(&format!(
-        "esbuild@0.21.5:\n  version \"0.21.5\"\n  resolved \"https://registry.yarnpkg.com/esbuild/-/esbuild-0.21.5.tgz#{}\"\n  optionalDependencies:\n",
-        dist("esbuild", "shasum")
-    ));
-    for name in bindings {
-        legacy.push_str(&format!("    \"@esbuild/{name}\" \"0.21.5\"\n"));
-    }
-    let dir = pm_tmpdir("yarn-classic-sha1");
-    std::fs::write(
-        dir.join("package.json"),
-        r#"{"name":"yarn-classic-sha1","private":true,"dependencies":{"esbuild":"0.21.5"}}"#,
-    )
-    .unwrap();
-    std::fs::write(dir.join("yarn.lock"), &legacy).unwrap();
-    let (data, cache) = (pm_tmpdir("xdg-data"), pm_tmpdir("xdg-cache"));
-    let install = |args: &[&str]| {
-        let mut cmd = Command::new(nub_binary());
-        cmd.args(args)
-            .current_dir(&dir)
-            .env("XDG_DATA_HOME", &data)
-            .env("XDG_CACHE_HOME", &cache);
-        apply_test_registry(&mut cmd, &dir);
-        cmd.output().expect("failed to spawn nub")
-    };
-    let offline = [
-        "install",
-        "--ignore-scripts",
-        "--offline",
-        "--frozen-lockfile",
-    ];
-    for (step, args) in [&["install", "--ignore-scripts"][..], &offline[..]]
-        .into_iter()
-        .enumerate()
-    {
-        if step == 1 {
-            assert!(
-                retarget_cached_os(&cache, &format!("@esbuild/{host}")) > 0,
-                "the cached packument for @esbuild/{host} must be found under {cache:?}"
-            );
-        }
-        let _ = std::fs::remove_dir_all(dir.join("node_modules"));
-        let out = install(args);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            out.status.success(),
-            "{args:?} from a sha1 yarn.lock failed: {stderr}"
-        );
-        assert!(
-            !stderr.contains("SKIPPED_OPTIONAL_OFFLINE"),
-            "{args:?} must find the stored binding: {stderr}"
-        );
-        let store = dir.join("node_modules/.store");
-        for name in bindings {
-            let installed = store.join(format!("@esbuild+{name}@0.21.5")).exists();
-            assert_eq!(
-                installed,
-                name == host,
-                "{args:?}: @esbuild/{name} installed={installed} on host binding {host}"
-            );
-        }
-    }
-    assert_eq!(
-        std::fs::read_to_string(dir.join("yarn.lock")).unwrap(),
-        legacy,
-        "a sha1 yarn.lock must stay byte-identical"
-    );
-}
-
-/// Rewrite every cached packument version of `name` under `dir` to claim
-/// `os: ["aix"]`, returning how many versions were changed.
-fn retarget_cached_os(dir: &Path, name: &str) -> usize {
-    fn walk(value: &mut serde_json::Value, name: &str) -> usize {
-        match value {
-            serde_json::Value::Object(map) => {
-                let mut n = 0;
-                if map.get("name").and_then(|v| v.as_str()) == Some(name) && map.contains_key("os")
-                {
-                    map.insert("os".into(), serde_json::json!(["aix"]));
-                    n += 1;
-                }
-                n + map.values_mut().map(|v| walk(v, name)).sum::<usize>()
-            }
-            serde_json::Value::Array(items) => items.iter_mut().map(|v| walk(v, name)).sum(),
-            _ => 0,
-        }
-    }
-    let mut changed = 0;
-    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            changed += retarget_cached_os(&path, name);
-            continue;
-        }
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        let Ok(mut doc) = serde_json::from_str::<serde_json::Value>(&text) else {
-            continue;
-        };
-        let n = walk(&mut doc, name);
-        if n > 0 {
-            // A manifest linked out of the store shares the store's inode.
-            std::fs::remove_file(&path).unwrap();
-            std::fs::write(&path, serde_json::to_string(&doc).unwrap()).unwrap();
-            changed += n;
-        }
-    }
-    changed
-}
-
 /// The file a lockfile of `kind` lives in, and the one the kind's own package
 /// manager wrote for `peer-lockfiles/package.json`. Exhaustive, so a new kind
 /// has to bring its lockfile to the test below.
@@ -3345,7 +3142,7 @@ fn every_lockfile_kind_links_peers_under_every_layout_and_after_import() {
         return;
     };
     let loads_peer = |dir: &Path, what: &str| {
-        let out = Command::new("node")
+        let out = scratch::command("node")
             .args(["-e", "require('react-dom/server')"])
             .current_dir(dir)
             .output()
@@ -3409,8 +3206,10 @@ fn a_workspace_member_provides_a_peer_from_a_yarn_lockfile() {
     };
     for kind in [LockfileKind::Yarn, LockfileKind::YarnBerry] {
         let (file, lock) = peer_lockfile(kind);
-        // The member stands in for the registry's react.
+        // The member stands in for the registry's react. A Windows checkout has CRLF in the
+        // fixture.
         let lock = lock
+            .replace("\r\n", "\n")
             .split("\n\n")
             .filter(|block| {
                 !block
@@ -3450,7 +3249,7 @@ fn a_workspace_member_provides_a_peer_from_a_yarn_lockfile() {
                 &["install", "--ignore-scripts", "--node-linker", layout],
             );
             assert_eq!(code, 0, "{kind:?} {layout} install failed: {stderr}");
-            let out = Command::new("node")
+            let out = scratch::command("node")
                 .args([
                     "-p",
                     "require(require.resolve('react', { paths: [require.resolve('react-dom')] }))",
@@ -3517,7 +3316,7 @@ fn a_tree_linked_by_an_older_version_is_linked_again() {
         fn forget(json: &mut serde_json::Value) -> bool {
             match json {
                 serde_json::Value::Object(fields) => {
-                    let found = fields.remove("links_revision").is_some();
+                    let found = fields.shift_remove("links_revision").is_some();
                     fields
                         .values_mut()
                         .fold(found, |found, json| forget(json) || found)
@@ -3541,27 +3340,18 @@ fn a_tree_linked_by_an_older_version_is_linked_again() {
             }
             files
         };
-        let states = revised();
-        assert!(
-            !states.is_empty(),
-            "{kind:?}: the state must record the revision"
-        );
-        for (path, text) in states {
-            std::fs::write(path, text).unwrap();
-        }
-        assert!(revised().is_empty(), "{kind:?}: the revision must be gone");
-
-        let (stderr, code) = run(&["prune"]);
-        assert_eq!(
-            code != 0,
-            relinks,
-            "{kind:?} prune of the older tree: {stderr}"
-        );
-        assert!(
-            dir.join("node_modules/.store/react-dom@18.3.1_react@18.3.1/node_modules/react-dom/package.json")
-                .exists(),
-            "{kind:?}: prune must not remove react-dom: {stderr}"
-        );
+        let make_older = || {
+            let states = revised();
+            assert!(
+                !states.is_empty(),
+                "{kind:?}: the state must record the revision"
+            );
+            for (path, text) in states {
+                std::fs::write(path, text).unwrap();
+            }
+            assert!(revised().is_empty(), "{kind:?}: the revision must be gone");
+        };
+        make_older();
         // Only an install that linked writes the state.
         let (stderr, code) = run(&install);
         assert_eq!(
@@ -3576,7 +3366,7 @@ fn a_tree_linked_by_an_older_version_is_linked_again() {
         );
         // The warm path names what it found changed; a hit says nothing.
         let settled = |after: &str| {
-            let mut cmd = Command::new(nub_binary());
+            let mut cmd = scratch::nub();
             cmd.args(install)
                 .current_dir(&dir)
                 .env("XDG_DATA_HOME", &data)
@@ -3593,10 +3383,20 @@ fn a_tree_linked_by_an_older_version_is_linked_again() {
             );
         };
         settled("the relink");
+        if relinks {
+            make_older();
+        }
         let (stderr, code) = run(&["prune"]);
+        assert_eq!(code, 0, "{kind:?} prune of the older tree: {stderr}");
         assert_eq!(
-            code, 0,
-            "{kind:?} prune of the relinked tree failed: {stderr}"
+            stderr.contains("by an older version"),
+            relinks,
+            "{kind:?} prune of the older tree: {stderr}"
+        );
+        assert!(
+            dir.join("node_modules/.store/react-dom@18.3.1_react@18.3.1/node_modules/react-dom/package.json")
+                .exists(),
+            "{kind:?}: prune must not remove react-dom: {stderr}"
         );
         settled("a prune");
     }

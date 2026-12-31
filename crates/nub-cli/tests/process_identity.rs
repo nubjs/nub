@@ -22,12 +22,9 @@
 //! The cross-platform invariant — `process.execPath` is the absolute binary
 //! path, never `"node"` — is asserted everywhere.
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
+mod scratch;
 
-fn nub_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
-}
+use std::path::{Path, PathBuf};
 
 fn fixtures_dir() -> PathBuf {
     let manifest = std::env::var("CARGO_MANIFEST_DIR").unwrap();
@@ -37,7 +34,7 @@ fn fixtures_dir() -> PathBuf {
 /// Run `nub [extra_args] <fixture>` and parse the JSON the fixture emits.
 fn run_identity(extra_args: &[&str]) -> serde_json::Value {
     let fixture = fixtures_dir().join("process-identity/identity.js");
-    let output = Command::new(nub_binary())
+    let output = scratch::nub()
         .args(extra_args)
         .arg(&fixture)
         .current_dir(fixture.parent().unwrap())

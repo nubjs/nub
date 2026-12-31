@@ -1,0 +1,139 @@
+{
+  "name": "root",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": {
+      "name": "root",
+      "version": "1.0.0",
+      "workspaces": [
+        "packages/a",
+        "packages/t",
+        "packages/t/inner"
+      ]
+    },
+    "node_modules/a": {
+      "resolved": "packages/a",
+      "link": true
+    },
+    "node_modules/inner": {
+      "resolved": "packages/t/inner",
+      "link": true
+    },
+    "node_modules/p": {
+      "version": "2.0.0",
+      "resolved": "https://registry.example.com/p/-/p-2.0.0.tgz",
+      "integrity": "sha512-5nKICOH/OqbEHcwoBSoOC3OQYEhzmxyvTte2XK3jR7Otbqfb5q8kTtbU6R6ui7JWZ80lOGH/OB4g5qmR+l6yAg==",
+      "peer": true,
+      "dependencies": {
+        "s": "2.0.0"
+      }
+    },
+    "node_modules/p/node_modules/s": {
+      "version": "2.0.0",
+      "resolved": "https://registry.example.com/s/-/s-2.0.0.tgz",
+      "integrity": "sha512-+tpv3wVJAHAxY1vGTcfy8HaDXIxa/7Pg5Olj89Pu7nCFjGf8lAVTjeHne5+wtQ1/CfGuJFG+GFWBRZCKq7EhPQ==",
+      "peer": true,
+      "dependencies": {
+        "q": "2.0.0"
+      }
+    },
+    "node_modules/q": {
+      "version": "2.0.0",
+      "resolved": "https://registry.example.com/q/-/q-2.0.0.tgz",
+      "integrity": "sha512-ddhPTmwLsySSis+QHqSvJwL+18n03SpVPq/2JXMsuBdnatFOBkY2leIk4Ltf9dcvp7abwrrilgUTBaQuxqMjLg==",
+      "peer": true,
+      "dependencies": {
+        "r": "2.0.0"
+      },
+      "optionalDependencies": {
+        "s": "2.0.0"
+      }
+    },
+    "node_modules/q/node_modules/s": {
+      "version": "2.0.0",
+      "resolved": "https://registry.example.com/s/-/s-2.0.0.tgz",
+      "integrity": "sha512-+tpv3wVJAHAxY1vGTcfy8HaDXIxa/7Pg5Olj89Pu7nCFjGf8lAVTjeHne5+wtQ1/CfGuJFG+GFWBRZCKq7EhPQ==",
+      "optional": true,
+      "peer": true,
+      "dependencies": {
+        "q": "2.0.0"
+      }
+    },
+    "node_modules/r": {
+      "version": "2.0.0",
+      "resolved": "https://registry.example.com/r/-/r-2.0.0.tgz",
+      "integrity": "sha512-AZFF9xuLnmAASQyCWPu9mP69cfsfpSJZ8ESdX8Rq01xx1LST8DMLOLWR/9rWdPlwsNPqvy9CGuGKIvqHOWX+mQ==",
+      "peer": true
+    },
+    "node_modules/s": {
+      "version": "1.0.0",
+      "resolved": "https://registry.example.com/s/-/s-1.0.0.tgz",
+      "integrity": "sha512-teE5nmwkruU/SHWdpWSPu+4pe6GIy2iBQJEWSA+Ia7y6uYy3aFAmWurOqC2AVyfLmS+QyNSuqpB41iBjd/FesA==",
+      "dependencies": {
+        "t": "2.0.0"
+      },
+      "peerDependencies": {
+        "p": "^2.0.0"
+      }
+    },
+    "node_modules/s/node_modules/t": {
+      "version": "2.0.0",
+      "resolved": "https://registry.example.com/t/-/t-2.0.0.tgz",
+      "integrity": "sha512-3uBuuQdm3UTMwZh9eBwQPPIMR2SUN1zWImf5sCakFo6g6JzZq0+aLQDESpu/fR+EKCYMDC6YeIsMdzDlKEXu+Q=="
+    },
+    "node_modules/t": {
+      "resolved": "packages/t",
+      "link": true
+    },
+    "packages/a": {
+      "version": "1.0.0"
+    },
+    "packages/t": {
+      "version": "0.0.0",
+      "dependencies": {
+        "inner": "1.0.0",
+        "q": "3.0.0"
+      }
+    },
+    "packages/t/inner": {
+      "version": "1.0.0",
+      "dependencies": {
+        "q": "1.0.0",
+        "s": "1.0.0",
+        "t": "3.0.0"
+      }
+    },
+    "packages/t/inner/node_modules/q": {
+      "version": "1.0.0",
+      "resolved": "https://registry.example.com/q/-/q-1.0.0.tgz",
+      "integrity": "sha512-crj2QN+9u2Lh9dqO6ZE2gCqNgK1P/ek2jPuqQeLj+BA8wQUuB3UaDPF/gdsfSXZ3QEAIzRGvtpqBQEkGvL3aSw==",
+      "dependencies": {
+        "s": "1.0.0"
+      }
+    },
+    "packages/t/node_modules/q": {
+      "version": "3.0.0",
+      "resolved": "https://registry.example.com/q/-/q-3.0.0.tgz",
+      "integrity": "sha512-MMNEDnj2Yw1P+C+xEYhwGHmZVSDEf6Vg1hUObZhLGJbQjnMYiDJE+aiX4/yiRQJCxjvBy/JBufk2rPgH3xG4Ug==",
+      "peerDependencies": {
+        "r": "^2.0.0"
+      }
+    },
+    "packages/t/node_modules/t": {
+      "version": "3.0.0",
+      "resolved": "https://registry.example.com/t/-/t-3.0.0.tgz",
+      "integrity": "sha512-cliFY6+ZN7/Igk2ejZJoKH0Zw7v1Q8D+IvnAp5VlnQhh0e6dSNtFF9H9t0maFmsq5keao2CYplhidWFmPR0+Rw==",
+      "optionalDependencies": {
+        "r": "1.0.0"
+      }
+    },
+    "packages/t/node_modules/t/node_modules/r": {
+      "version": "1.0.0",
+      "resolved": "https://registry.example.com/r/-/r-1.0.0.tgz",
+      "integrity": "sha512-GNmwhxBMeGV608/2svo31oKeSJim2a8Nof5FiNScRFBHZn5Z9F+vFfAOHFoLzyvJGzUqm2/F3DsU74ZiAYXlVA==",
+      "optional": true
+    }
+  }
+}

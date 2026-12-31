@@ -113,22 +113,9 @@ fn seed_cached_registry_package(cache_dir: &std::path::Path, store_dir: &std::pa
     }))
     .unwrap();
     let client = aube_registry::client::RegistryClient::new("https://registry.npmjs.org/");
-    client.seed_packument_cache(
-        &RegistryPackage::configured("cached-only"),
-        &packument_cache_dir,
-        &packument,
-        None,
-        None,
-        true,
-    );
-    client.seed_full_packument_cache(
-        &RegistryPackage::configured("cached-only"),
-        &full_packument_cache_dir,
-        &packument,
-        None,
-        None,
-        true,
-    );
+    let cached_only = RegistryPackage::configured("cached-only");
+    client.replace_packument_cache(&cached_only, &packument_cache_dir, &packument);
+    client.replace_full_packument_cache(&cached_only, &full_packument_cache_dir, &packument);
     assert!(
         client
             .cached_packument_lookup(

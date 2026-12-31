@@ -4,6 +4,7 @@ use crate::{
 };
 use aube_util::NetworkMode;
 use aube_util::url::redact_url;
+use nub_given_files::output;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -97,10 +98,36 @@ pub(crate) fn cached_checkout_at(
             Some((dir, commit, None))
         })?
     };
-    dir.is_dir().then(|| CachedCheckout {
+    is_whole(&dir).then(|| CachedCheckout {
         tag,
         ..checkout_at(dir, commit)
     })
+}
+
+/// Whether the checkout at `dir` is there with what its files hold. A power cut soon after
+/// it was made leaves them empty, which no `package.json` ever is.
+fn is_whole(dir: &Path) -> bool {
+    let manifest = dir.join("package.json").metadata();
+    dir.is_dir() && !manifest.is_ok_and(|manifest| manifest.len() == 0)
+}
+
+/// Remove what [`cached_checkout`] finds, with the hash and without it, for a caller that
+/// wants the commit fetched again.
+pub fn forget_checkout(url: &str, commit: &str, integrity: Option<&str>) {
+    forget_checkout_at(&git_cache_dir(), url, commit, integrity);
+}
+
+pub(crate) fn forget_checkout_at(
+    git_root: &Path,
+    url: &str,
+    commit: &str,
+    integrity: Option<&str>,
+) {
+    for integrity in [integrity, None] {
+        while let Some(cached) = cached_checkout_at(git_root, url, commit, integrity)
+            && crate::copies::remove(&cached.dir)
+        {}
+    }
 }
 
 /// The checkout, its commit, and the annotated tag's id that it was asked for by.
@@ -213,7 +240,7 @@ fn entry_key(parts: &[&str]) -> String {
 /// Whether this machine has a git to clone with.
 pub fn git_is_installed() -> bool {
     static INSTALLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        let version = git_command().arg("--version").output();
+        let version = output(git_command().arg("--version"));
         version.is_ok_and(|out| out.status.success())
     });
     *INSTALLED
@@ -290,9 +317,7 @@ pub fn git_ls_remote(url: &str, network: NetworkMode) -> Result<String, Error> {
     // `--` terminates git's own option parsing so an attacker-supplied
     // url that slips a leading `-` past `validate_git_positional` (we
     // don't expect this, but defense in depth) can't land as an option.
-    let out = git_transport(network)
-        .args(["ls-remote", "--", url])
-        .output()
+    let out = output(git_transport(network).args(["ls-remote", "--", url]))
         .map_err(|e| Error::Git(format!("spawn git ls-remote {}: {e}", redact_url(url))))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -672,10 +697,8 @@ fn clone_into_cache(
     let noted = cached_checkout_at(git_root, url, commit, None).map(|cached| cached.dir);
     for dir in noted.into_iter().chain([target.clone()]) {
         if dir.join(".git").is_dir()
-            && let Ok(out) = git_command()
-                .args(["rev-parse", "HEAD"])
-                .current_dir(&dir)
-                .output()
+            && is_whole(&dir)
+            && let Ok(out) = output(git_command().args(["rev-parse", "HEAD"]).current_dir(&dir))
             && out.status.success()
         {
             let head = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -714,10 +737,7 @@ fn clone_into_cache(
         .keep();
 
     let run_in = |dir: &Path, args: &[&str]| -> Result<(), Error> {
-        let out = git_transport(network)
-            .args(args)
-            .current_dir(dir)
-            .output()
+        let out = output(git_transport(network).args(args).current_dir(dir))
             .map_err(|e| Error::Git(format!("spawn git {}: {e}", redact_args(args))))?;
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);
@@ -786,11 +806,12 @@ fn clone_into_cache(
         // stale reflog) could still leave HEAD on something else —
         // mirrors the defensive check the reuse path at line 1260
         // already performs.
-        let out = git_command()
-            .args(["rev-parse", "HEAD"])
-            .current_dir(&scratch)
-            .output()
-            .map_err(|e| Error::Git(format!("spawn git rev-parse: {e}")))?;
+        let out = output(
+            git_command()
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&scratch),
+        )
+        .map_err(|e| Error::Git(format!("spawn git rev-parse: {e}")))?;
         if !out.status.success() {
             return Err(Error::Git(format!(
                 "git rev-parse HEAD failed: {}",
@@ -826,10 +847,12 @@ fn clone_into_cache(
         )),
         Err(_) => {
             if target.join(".git").is_dir()
-                && let Ok(out) = git_command()
-                    .args(["rev-parse", "HEAD"])
-                    .current_dir(&target)
-                    .output()
+                && is_whole(&target)
+                && let Ok(out) = output(
+                    git_command()
+                        .args(["rev-parse", "HEAD"])
+                        .current_dir(&target),
+                )
                 && out.status.success()
             {
                 let head = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -906,11 +929,8 @@ pub(crate) fn tag_at<'a>(refs: &'a str, short: &str, commit: &str) -> Option<&'a
 /// The remote that served a checkout [`git_shallow_clone`] returned, which
 /// leaves `origin` on the one that had the commit.
 pub fn git_clone_remote(clone_dir: &Path) -> Option<String> {
-    let out = git_command()
-        .args(["config", "--local", "--get", "remote.origin.url"])
-        .current_dir(clone_dir)
-        .output()
-        .ok()?;
+    let config = ["config", "--local", "--get", "remote.origin.url"];
+    let out = output(git_command().args(config).current_dir(clone_dir)).ok()?;
     out.status
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
@@ -937,10 +957,13 @@ fn canonicalize_clone_dir(
     }
     let canonical = clone_cache_path(git_root, url, head_sha);
     if canonical.join(".git").is_dir() {
-        // Race: another caller already wrote the canonical entry.
-        // Drop our duplicate so disk doesn't bloat with two copies.
-        let _ = std::fs::remove_dir_all(target);
-        return canonical;
+        if is_whole(&canonical) {
+            // Race: another caller already wrote the canonical entry.
+            // Drop our duplicate so disk doesn't bloat with two copies.
+            let _ = std::fs::remove_dir_all(target);
+            return canonical;
+        }
+        crate::copies::remove(&canonical);
     }
     match aube_util::fs_atomic::rename_with_retry(target, &canonical) {
         Ok(()) => canonical,
@@ -1147,7 +1170,7 @@ fn extract_into_cache(
     // Reuse a prior successful extraction for this exact (url, commit).
     // The atomic-rename pattern below makes a populated `target` always
     // a complete tree — no half-extracted state to worry about.
-    if target.is_dir() {
+    if is_whole(&target) {
         return Ok((target, head_sha));
     }
 
@@ -1161,6 +1184,7 @@ fn extract_into_cache(
         .keep();
 
     let extract_into = |target: &Path| -> Result<(), Error> {
+        let target = &*aube_util::path::with_literal_names(target);
         let gz = flate2::read::GzDecoder::new(bytes);
         let capped = CappedReader::new(gz, MAX_TARBALL_DECOMPRESSED_BYTES);
         let buffered = std::io::BufReader::with_capacity(256 * 1024, capped);
@@ -1191,21 +1215,27 @@ fn extract_into_cache(
             // if at depth >= 1 lop off the first component.
             let mut comps = raw_path.components();
             let _wrapper = comps.next();
-            let rel: PathBuf = comps.collect();
-            if rel.as_os_str().is_empty() {
-                continue;
-            }
             // Reject any path that would escape the target (`..`,
             // absolute) — `tar::Entry::unpack` does this internally
             // but we're materializing manually so it's our job.
-            for c in rel.components() {
-                use std::path::Component;
-                if !matches!(c, Component::Normal(_)) {
+            let mut rel = PathBuf::new();
+            for c in comps {
+                let std::path::Component::Normal(name) = c else {
                     return Err(Error::Tar(format!(
                         "tarball entry has unsafe path component: {}",
                         raw_path.display()
                     )));
+                };
+                match name.to_str() {
+                    // Before it joins a path, where Windows takes `a:b.js` for a drive.
+                    Some(name) if cfg!(windows) => {
+                        rel.push(&*aube_util::path::windows_file_name(name));
+                    }
+                    _ => rel.push(name),
                 }
+            }
+            if rel.as_os_str().is_empty() {
+                continue;
             }
             let dest = target.join(&rel);
             if entry_type.is_dir() {
@@ -1272,7 +1302,7 @@ fn extract_into_cache(
             // Two concurrent extracts of the same (url, commit) — the
             // loser sees `target` already populated. Drop the loser's
             // scratch and reuse the winner's directory.
-            if target.is_dir() {
+            if is_whole(&target) {
                 let _ = std::fs::remove_dir_all(&scratch);
                 return Ok((target, head_sha));
             }
@@ -1316,11 +1346,7 @@ fn link_stays_inside(rel: &Path, target: &Path) -> bool {
 /// hex string as a ref name first.
 pub(crate) fn named_id(dir: &Path, requested: &str, head: &str) -> Option<String> {
     let rev_parse = |args: &[&str]| {
-        git_command()
-            .arg("rev-parse")
-            .args(args)
-            .current_dir(dir)
-            .output()
+        output(git_command().arg("rev-parse").args(args).current_dir(dir))
             .ok()
             .filter(|out| out.status.success())
             .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())

@@ -1,20 +1,18 @@
 //! `nub run` / `nub exec` behaviors driven through the binary against throwaway
 //! fixtures: a workspace bin that is not a Node script runs in each member's
-//! directory, a Windows batch file gets the arguments as they were typed, a
-//! concurrent multi-script run reports a script that could not start, and the
-//! global `--cwd` takes its `=` spelling before the verb.
+//! directory, a Windows batch file gets the arguments as they were typed, cmd
+//! starts an installed command by its quoted name, a concurrent multi-script run
+//! reports a script that could not start, and the global `--cwd` takes its `=`
+//! spelling before the verb.
+
+mod scratch;
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
-
-fn nub_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
-}
 
 fn tmp_dir(tag: &str) -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
+    let dir = scratch::dir().join(format!(
         "nub-run-exec-{tag}-{}-{}",
         std::process::id(),
         N.fetch_add(1, Ordering::Relaxed)
@@ -32,13 +30,9 @@ fn write(path: &Path, contents: &str) {
 }
 
 fn run_nub(dir: &Path, args: &[&str]) -> (String, String, i32) {
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .args(args)
         .current_dir(dir)
-        .env("XDG_DATA_HOME", tmp_dir("xdg-data"))
-        .env("XDG_CACHE_HOME", tmp_dir("xdg-cache"))
-        .env_remove("NODE_COMPAT")
-        .env_remove("npm_lifecycle_event")
         // The status-line assertions match the uncolored prefix.
         .env_remove("FORCE_COLOR")
         .output()
@@ -187,4 +181,46 @@ fn a_batch_file_gets_its_arguments_unchanged() {
     let seen: Vec<String> = serde_json::from_str(stdout.trim()).expect(&stdout);
     let _ = std::fs::remove_dir_all(root.parent().unwrap());
     assert_eq!(seen[seen.len() - typed.len()..], typed);
+}
+
+/// `npx` has cmd look a command up on `PATH` by its quoted name, and in a batch file
+/// started like that `%~dp0` is the current folder. The program also gets a `)` that
+/// was typed without quotes, none of the batch file's variables, and its exit code
+/// comes back.
+#[cfg(windows)]
+#[test]
+fn cmd_starts_an_installed_command_by_its_quoted_name() {
+    use std::os::windows::process::CommandExt;
+
+    let root = tmp_dir("quoted name").join("50% (x86) & co");
+    write(
+        &root.join("package.json"),
+        r#"{"name":"app","version":"1.0.0","dependencies":{"tool":"file:./tool"}}"#,
+    );
+    write(
+        &root.join("tool/package.json"),
+        r#"{"name":"tool","version":"1.0.0","bin":"cli.cjs"}"#,
+    );
+    write(
+        &root.join("tool/cli.cjs"),
+        "console.log(JSON.stringify([...process.argv.slice(2), String(process.env.dp0)]));\
+         process.exit(7);",
+    );
+    let (stdout, stderr, code) = run_nub(&root, &["install"]);
+    assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+
+    let bin = root.join("node_modules").join(".bin");
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path)));
+    let out = scratch::command("cmd")
+        .raw_arg(r#"/d /s /c ""tool" "a b" c)d""#)
+        .current_dir(root.parent().unwrap())
+        .env("PATH", path.unwrap())
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(stdout.trim(), r#"["a b","c)d","undefined"]"#, "{stderr}");
+    assert_eq!(out.status.code(), Some(7));
 }

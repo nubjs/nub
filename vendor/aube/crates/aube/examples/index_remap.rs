@@ -6,7 +6,9 @@ use aube_store::{PackageIndex, StoredFile};
 use std::{collections::BTreeMap, hint::black_box, time::Instant};
 
 fn main() {
-    let args: Vec<_> = std::env::args().collect();
+    let args: Vec<_> = std::env::args_os()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
     let files: usize = args.get(1).map_or(1024, |v| v.parse().unwrap());
     let iterations: usize = args.get(2).map_or(100, |v| v.parse().unwrap());
     let contexts: usize = args.get(3).map_or(1, |v| v.parse().unwrap());

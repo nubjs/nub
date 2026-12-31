@@ -3,6 +3,8 @@
 //! The loader halves are unix-only: the flags need a URL for an absolute Windows
 //! path, and none of this is platform-specific.
 
+mod scratch;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -12,23 +14,19 @@ fn write(root: &Path, rel: &str, body: &str) {
     std::fs::write(path, body).unwrap();
 }
 
-fn hermetic(mut command: Command, cwd: &Path, cache: &Path) -> Output {
+fn hermetic(mut command: Command, cwd: &Path) -> Output {
     command
         .current_dir(cwd)
-        .env("XDG_CACHE_HOME", cache)
-        .env_remove("NODE_COMPAT")
-        .env_remove("NODE_OPTIONS")
         .env_remove("__NUB_RUNTIME_CONFIG")
         .env_remove("__NUB_TSCONFIG_REPORTED")
-        .env_remove("npm_lifecycle_event")
         .output()
         .unwrap()
 }
 
-fn nub(cwd: &Path, cache: &Path, args: &[&str]) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_nub"));
+fn nub(cwd: &Path, args: &[&str]) -> Output {
+    let mut command = scratch::nub();
     command.args(args);
-    hermetic(command, cwd, cache)
+    hermetic(command, cwd)
 }
 
 fn runtime_dir() -> PathBuf {
@@ -37,15 +35,9 @@ fn runtime_dir() -> PathBuf {
 
 /// Plain `node` (from `node_dir`, else `PATH`) with the standalone loader preloaded.
 #[cfg(unix)]
-fn loader(
-    node_dir: Option<&Path>,
-    preload: &str,
-    cwd: &Path,
-    cache: &Path,
-    args: &[&str],
-) -> Output {
+fn loader(node_dir: Option<&Path>, preload: &str, cwd: &Path, args: &[&str]) -> Output {
     let program = node_dir.map_or(PathBuf::from("node"), |dir| dir.join("node"));
-    let mut command = Command::new(program);
+    let mut command = scratch::command(program);
     let flag = if preload.ends_with(".cjs") {
         "--require"
     } else {
@@ -54,7 +46,7 @@ fn loader(
     command
         .arg(format!("{flag}={}/{preload}", runtime_dir().display()))
         .args(args);
-    hermetic(command, cwd, cache)
+    hermetic(command, cwd)
 }
 
 fn stdout(output: &Output, what: &str) -> String {
@@ -72,7 +64,7 @@ fn stdout(output: &Output, what: &str) -> String {
 /// decide. A deep path the package does not export still loads the file it names.
 #[test]
 fn a_catch_all_paths_entry_resolves_packages_through_their_exports() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(scratch::dir()).unwrap();
     let root = dir.path();
     write(root, "package.json", r#"{"type":"module"}"#);
     write(
@@ -103,7 +95,7 @@ const require = createRequire(import.meta.url);
 console.log(which, require("dual").which, internal);
 "#,
     );
-    let out = nub(root, &root.join(".cache"), &["main.ts"]);
+    let out = nub(root, &["main.ts"]);
     assert_eq!(stdout(&out, "nub main.ts"), "import require internal");
 }
 
@@ -112,7 +104,7 @@ console.log(which, require("dual").which, internal);
 /// own file loads, as it did before targets went through `exports`.
 #[test]
 fn a_paths_target_named_like_a_builtin_loads_the_package() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(scratch::dir()).unwrap();
     let root = dir.path();
     write(root, "package.json", r#"{"type":"module"}"#);
     write(
@@ -138,7 +130,7 @@ import { createRequire } from "node:module";
 console.log(which, createRequire(import.meta.url)("@polyfill/events").which);
 "#,
     );
-    let out = nub(root, &root.join(".cache"), &["main.ts"]);
+    let out = nub(root, &["main.ts"]);
     assert_eq!(stdout(&out, "nub main.ts"), "polyfill polyfill");
 
     // `test` is a builtin only as `node:test`, so a package by that name keeps its
@@ -171,7 +163,7 @@ import { createRequire } from "node:module";
 console.log(which, createRequire(import.meta.url)("@fixtures/test").which);
 "#,
     );
-    let out = nub(root, &root.join(".cache"), &["main.ts"]);
+    let out = nub(root, &["main.ts"]);
     assert_eq!(stdout(&out, "nub main.ts, `test`"), "import require");
 }
 
@@ -185,7 +177,7 @@ fn a_paths_target_resolves_the_package_copy_it_names() {
         r#"{"type":"module"}"#,
         r#"{"name":"dual","type":"module","exports":"./self.js"}"#,
     ] {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in(scratch::dir()).unwrap();
         let root = dir.path();
         write(root, "package.json", project);
         write(root, "self.js", "export const which = 'self';\n");
@@ -227,7 +219,7 @@ const require = createRequire(import.meta.url);
 console.log([a, require("alias").which, b, require("second").which].join(", "));
 "#,
         );
-        let out = nub(root, &root.join(".cache"), &["src/main.ts"]);
+        let out = nub(root, &["src/main.ts"]);
         assert_eq!(
             stdout(&out, project),
             "root import, root require, second, second"
@@ -240,7 +232,7 @@ console.log([a, require("alias").which, b, require("second").which].join(", "));
 /// does.
 #[test]
 fn custom_conditions_come_from_the_entrys_tsconfig() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(scratch::dir()).unwrap();
     let root = dir.path();
     write(
         root,
@@ -277,12 +269,11 @@ import { createRequire } from "node:module";
 console.log(cond, createRequire(import.meta.url)("cond"));
 "#,
     );
-    let cache = root.join(".cache");
-    let from_root = nub(root, &cache, &["app/main.ts"]);
+    let from_root = nub(root, &["app/main.ts"]);
     assert_eq!(stdout(&from_root, "nub app/main.ts"), "app app");
-    let directory = nub(root, &cache, &["./app"]);
+    let directory = nub(root, &["./app"]);
     assert_eq!(stdout(&directory, "nub ./app"), "app app");
-    let from_app = nub(&root.join("app"), &cache, &["main.ts"]);
+    let from_app = nub(&root.join("app"), &["main.ts"]);
     assert_eq!(stdout(&from_app, "cd app && nub main.ts"), "app app");
 }
 
@@ -296,17 +287,11 @@ fn the_standalone_loader_stops_on_an_unreadable_tsconfig() {
         ("tsconfig.json", "main.ts"),
         ("app/tsconfig.json", "app/main.ts"),
     ] {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in(scratch::dir()).unwrap();
         let root = dir.path();
         write(root, config, r#"{"extends":"./missing.json"}"#);
         write(root, entry, "console.log('ran');\n");
-        let out = loader(
-            None,
-            "loader-register.mjs",
-            root,
-            &root.join(".cache"),
-            &[entry],
-        );
+        let out = loader(None, "loader-register.mjs", root, &[entry]);
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
             !out.status.success(),
@@ -324,21 +309,20 @@ fn the_standalone_loader_stops_on_an_unreadable_tsconfig() {
 
     // Under `-e`/`-p`, the path after the code is an argument to it, not an entry:
     // its directory's config is not one this run reads.
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(scratch::dir()).unwrap();
     let root = dir.path();
     write(root, "app/tsconfig.json", r#"{"extends":"./missing.json"}"#);
     write(root, "app/main.mjs", "console.log('entry');\n");
     let arg = root.join("app/main.mjs");
     let arg = arg.to_str().unwrap();
-    let cache = root.join(".cache");
     for args in [["-e", "console.log('ran')", arg], ["--print", "'ran'", arg]] {
-        let out = loader(None, "loader-register.mjs", root, &cache, &args);
+        let out = loader(None, "loader-register.mjs", root, &args);
         assert_eq!(stdout(&out, args[0]), "ran");
     }
     // These run the file after all: `-p` with no code, and `-i`, which forces the
     // REPL past the eval string.
     for args in [&["-p", "--", arg][..], &["-i", "-e", "0", arg]] {
-        let out = loader(None, "loader-register.mjs", root, &cache, args);
+        let out = loader(None, "loader-register.mjs", root, args);
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
             !out.status.success(),
@@ -363,7 +347,7 @@ const MISSING_TARGET: &str = "@acme/tsconfig/base.json";
 
 impl FreshClone {
     fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in(scratch::dir()).unwrap();
         let root = dir.path();
         write(
             root,
@@ -424,11 +408,7 @@ process.exit(spawnSync("node", args, { cwd, stdio: "inherit" }).status);
     }
 
     fn nub(&self, args: &[&str]) -> Output {
-        nub(
-            &self.dir.path().join("clone"),
-            &self.dir.path().join("cache"),
-            args,
-        )
+        nub(&self.dir.path().join("clone"), args)
     }
 
     /// `node <args>` in the clone, answered by nub's shim.
@@ -436,11 +416,7 @@ process.exit(spawnSync("node", args, { cwd, stdio: "inherit" }).status);
         let clone = self.dir.path().join("clone");
         let mut command = vec!["node_modules/steps/cli.js", clone.to_str().unwrap()];
         command.extend(args);
-        nub(
-            &self.dir.path().join("outer"),
-            &self.dir.path().join("cache"),
-            &command,
-        )
+        nub(&self.dir.path().join("outer"), &command)
     }
 
     /// `args` to Node in the clone by every route that augments it: the CLI, its `node`
@@ -454,8 +430,7 @@ process.exit(spawnSync("node", args, { cwd, stdio: "inherit" }).status);
         #[cfg(unix)]
         for preload in ["loader-register.mjs", "loader-register.cjs"] {
             let cwd = self.dir.path().join("clone");
-            let cache = self.dir.path().join("cache");
-            let out = loader(None, preload, &cwd, &cache, args);
+            let out = loader(None, preload, &cwd, args);
             outputs.push((format!("node {args:?}, {preload}"), out));
         }
         outputs
@@ -587,29 +562,28 @@ fn a_tool_that_loads_a_project_file_reports_the_tsconfig_it_cannot_read() {
 #[test]
 fn an_empty_tsconfig_reads_as_an_empty_object() {
     for body in ["", " \n\t\n", "// nothing yet\n"] {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in(scratch::dir()).unwrap();
         let root = dir.path();
         write(root, "tsconfig.json", body);
         write(root, "main.ts", "const n: number = 1;\nconsole.log(n);\n");
-        let cache = root.join(".cache");
         assert_eq!(
-            stdout(&nub(root, &cache, &["main.ts"]), &format!("nub, {body:?}")),
+            stdout(&nub(root, &["main.ts"]), &format!("nub, {body:?}")),
             "1"
         );
         #[cfg(unix)]
         assert_eq!(
             stdout(
-                &loader(None, "loader-register.mjs", root, &cache, &["main.ts"]),
+                &loader(None, "loader-register.mjs", root, &["main.ts"]),
                 &format!("loader, {body:?}")
             ),
             "1"
         );
     }
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(scratch::dir()).unwrap();
     let root = dir.path();
     write(root, "tsconfig.json", "null\n");
     write(root, "main.ts", "console.log(1);\n");
-    let out = nub(root, &root.join(".cache"), &["main.ts"]);
+    let out = nub(root, &["main.ts"]);
     assert!(
         !out.status.success(),
         "a `null` tsconfig must still stop the run"
@@ -627,7 +601,7 @@ fn esm_syntax_in_a_commonjs_package_fails_on_the_compat_tier_too() {
         eprintln!("skipping: TEST_NODE_BIN_22_13_0 is not set");
         return;
     };
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(scratch::dir()).unwrap();
     let root = dir.path();
     write(root, "package.json", r#"{"type":"commonjs"}"#);
     write(
@@ -635,14 +609,7 @@ fn esm_syntax_in_a_commonjs_package_fails_on_the_compat_tier_too() {
         "main.ts",
         "export const n: number = 1;\nconsole.log('ran');\n",
     );
-    let cache = root.join(".cache");
-    let out = loader(
-        Some(&node_dir),
-        "loader-register.cjs",
-        root,
-        &cache,
-        &["main.ts"],
-    );
+    let out = loader(Some(&node_dir), "loader-register.cjs", root, &["main.ts"]);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success(), "22.13 must refuse it: {stderr}");
     assert!(

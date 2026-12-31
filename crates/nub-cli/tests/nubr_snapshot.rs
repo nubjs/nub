@@ -7,19 +7,20 @@
 
 #![cfg(unix)]
 
+mod scratch;
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 fn nubr(dir: &Path) -> PathBuf {
     let link = dir.join("nubr");
-    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_nub"), &link).unwrap();
+    std::os::unix::fs::symlink(scratch::nub_binary(), &link).unwrap();
     link
 }
 
 fn run(cmd: &mut Command, stdin: &str) -> Output {
     let mut child = cmd
-        .env_remove("NODE_COMPAT")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -44,13 +45,13 @@ fn run(cmd: &mut Command, stdin: &str) -> Output {
 
 #[test]
 fn stdin_script_under_a_snapshot_without_main_keeps_the_loader() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(scratch::dir()).unwrap();
     let nubr = nubr(dir.path());
 
     // A blob only loads on the Node that built it, so build it with the Node
     // `nubr` resolves here.
     let node = run(
-        Command::new(&nubr)
+        scratch::command(&nubr)
             .args(["-p", "process.execPath"])
             .current_dir(dir.path()),
         "",
@@ -62,7 +63,7 @@ fn stdin_script_under_a_snapshot_without_main_keeps_the_loader() {
     )
     .unwrap();
     run(
-        Command::new(&node)
+        scratch::command(&node)
             .args([
                 "--snapshot-blob",
                 "app.blob",
@@ -78,7 +79,7 @@ fn stdin_script_under_a_snapshot_without_main_keeps_the_loader() {
                   import(pathToFileURL(process.cwd() + '/mod.ts').href)\n\
                   .then((m) => console.log(globalThis.fromSnapshot, m.E.A));\n";
     let out = run(
-        Command::new(&nubr)
+        scratch::command(&nubr)
             .args(["--snapshot-blob", "app.blob"])
             .current_dir(dir.path()),
         script,

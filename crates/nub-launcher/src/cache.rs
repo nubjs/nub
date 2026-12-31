@@ -48,6 +48,8 @@ enum Reject {
     ReadOnly,
     /// Mounted `noexec`: writable, but nothing under it can be exec'd.
     NoExec,
+    /// Has less room than the files take.
+    Full { free: u64, needed: u64 },
     /// Exists, owned by another uid.
     ForeignOwner,
     /// Exists with write bits for a principal other than the owner.
@@ -66,6 +68,12 @@ impl fmt::Display for Reject {
             #[cfg(any(unix, test))]
             Reject::ReadOnly => write!(f, "read-only filesystem"),
             Reject::NoExec => write!(f, "mounted noexec"),
+            Reject::Full { free, needed } => write!(
+                f,
+                "has {} MiB left, and the program takes {} MiB",
+                free >> 20,
+                needed.div_ceil(1 << 20)
+            ),
             Reject::ForeignOwner => write!(f, "owned by another user"),
             Reject::Shared => write!(f, "writable by other users"),
             Reject::Symlinked => write!(f, "is a symlink or reparse point"),
@@ -103,6 +111,8 @@ impl CacheUse {
 pub struct CacheError {
     attempts: Vec<(&'static str, Option<PathBuf>, Reject)>,
     use_: CacheUse,
+    /// Why Node can't start from memory instead.
+    pub not_from_memory: Option<String>,
 }
 
 impl fmt::Display for CacheError {
@@ -120,15 +130,23 @@ impl fmt::Display for CacheError {
                 None => writeln!(f, "    {label} — {why}")?,
             }
         }
+        if let Some(why) = &self.not_from_memory {
+            writeln!(f, "  Node can't start from memory either: {why}.")?;
+        }
         match self.use_ {
             CacheUse::Executable => write!(
                 f,
                 "  Any one of these fixes it:\n\
-                 \x20   - make one of the cache paths above writable and executable\n\
-                 \x20   - mount a writable exec volume (Docker: --tmpfs /tmp:exec; \
-                 Kubernetes: an emptyDir volume)\n\
-                 \x20   - pre-warm a cache path into the image at build time, so the runtime \
-                 hit is warm and writes nothing\n\
+                 \x20   - run the program once while building the image, so that nothing is \
+                 left to unpack:\n\
+                 \x20       ENV XDG_CACHE_HOME=/var/cache/app\n\
+                 \x20       RUN app --version && chmod -R go+rX /var/cache/app\n\
+                 \x20   - make one of the paths above writable and executable, or mount a \
+                 folder there that is\n\
+                 \x20     (Docker: -v app-cache:/tmp; Kubernetes: an emptyDir volume)\n\
+                 \x20   - mount one in memory (Docker: --tmpfs /tmp:exec), which counts as \
+                 memory that the\n\
+                 \x20     program uses\n\
                  \x20   - build with --smol against a Node already installed on the box, \
                  which extracts no runtime"
             ),
@@ -165,12 +183,29 @@ pub struct Resolution<T> {
 ///
 /// `warm` is the caller's because only it knows the payload: the launcher checks
 /// for the exact content-keyed artifacts its manifest names, so "warm" means
-/// genuinely nothing left to write rather than "the directory is there".
+/// genuinely nothing left to write rather than "the directory is there". `needed` is how
+/// many bytes are left to write in a directory that isn't warm.
 pub fn resolve<T>(
     use_: CacheUse,
+    needed: &dyn Fn(&Path) -> u64,
     warm: &dyn Fn(&Path) -> Option<T>,
 ) -> Result<Resolution<T>, CacheError> {
-    resolve_from(candidates(), use_, warm)
+    resolve_from(candidates(), use_, needed, warm)
+}
+
+/// Where a program's files can be if its Node doesn't have to be there too. Containers leave
+/// shared memory writable where everything else is read-only.
+#[cfg(target_os = "linux")]
+pub fn resolve_for_data<T>(
+    needed: u64,
+    warm: &dyn Fn(&Path) -> Option<T>,
+) -> Result<Resolution<T>, CacheError> {
+    let mut candidates = candidates();
+    candidates.push(Candidate {
+        label: "shared memory",
+        path: Some(Path::new("/dev/shm").join(temp_leaf())),
+    });
+    resolve_from(candidates, CacheUse::DataOnly, &|_| needed, warm)
 }
 
 /// Re-run the read-only namespace gate immediately before the launcher hands
@@ -211,6 +246,7 @@ pub(crate) fn create_shared_test_directory(path: &Path) -> io::Result<()> {
 fn resolve_from<T>(
     candidates: Vec<Candidate>,
     use_: CacheUse,
+    needed: &dyn Fn(&Path) -> u64,
     warm: &dyn Fn(&Path) -> Option<T>,
 ) -> Result<Resolution<T>, CacheError> {
     let mut attempts = Vec::new();
@@ -236,14 +272,18 @@ fn resolve_from<T>(
         let verdict = if warm.is_some() {
             probe_warm(&path, use_)
         } else {
-            probe(&path, use_)
+            probe(&path, use_).and_then(|()| room_for(&path, needed(&path)))
         };
         match verdict {
             Ok(()) => return Ok(Resolution { path, warm }),
             Err(why) => attempts.push((cand.label, Some(path), why)),
         }
     }
-    Err(CacheError { attempts, use_ })
+    Err(CacheError {
+        attempts,
+        use_,
+        not_from_memory: None,
+    })
 }
 
 /// Where a `--smol` probe verdict is remembered, and the stamp that makes it
@@ -440,7 +480,7 @@ fn candidates() -> Vec<Candidate> {
 /// binary shares one extracted-Node cache with the rest of the toolchain.
 #[cfg(unix)]
 fn home_cache() -> Option<PathBuf> {
-    non_empty_var("HOME").map(|h| PathBuf::from(h).join(".cache").join("nub"))
+    nub_core::home::shell_home().map(|home| home.join(".cache").join("nub"))
 }
 
 /// Windows has no single spelling of this: a normal profile keeps `~/.cache/nub`
@@ -501,6 +541,13 @@ fn probe_warm(path: &Path, use_: CacheUse) -> Result<(), Reject> {
     Ok(())
 }
 
+fn room_for(path: &Path, needed: u64) -> Result<(), Reject> {
+    match free_space(path) {
+        Some(free) if free < needed => Err(Reject::Full { free, needed }),
+        _ => Ok(()),
+    }
+}
+
 fn exec_gate(path: &Path) -> Result<(), Reject> {
     if mount_is_noexec(path) {
         return Err(Reject::NoExec);
@@ -512,9 +559,14 @@ fn exec_gate(path: &Path) -> Result<(), Reject> {
 ///
 /// The launcher exec's a binary out of this tree, so a directory another user can
 /// write is a code-execution handoff. [`nub_core::private_path`] holds the rule.
+///
+/// Root's own directory passes here and not in [`create`]: a program unpacked while an
+/// image is built, as root, then starts as another user, who only reads it.
 #[cfg(unix)]
 fn inspect_existing(path: &Path) -> Result<(), Reject> {
-    walk_unix_namespace(path, false)
+    nub_core::private_path::walk_to_read(path)
+        .map(drop)
+        .map_err(refused)
 }
 
 /// Windows uses its DACL rather than Unix mode bits. Every existing component is
@@ -550,14 +602,13 @@ fn has_windows_reparse_point(file_attributes: u32) -> bool {
 }
 
 #[cfg(unix)]
-fn walk_unix_namespace(path: &Path, create_missing: bool) -> Result<(), Reject> {
-    use nub_core::private_path::{Refusal, walk};
-    match walk(path, create_missing) {
-        Ok(_) => Ok(()),
-        Err(Refusal::Symlinked) => Err(Reject::Symlinked),
-        Err(Refusal::ForeignOwner) => Err(Reject::ForeignOwner),
-        Err(Refusal::Shared) => Err(Reject::Shared),
-        Err(Refusal::Io(error)) => Err(classify(error)),
+fn refused(refusal: nub_core::private_path::Refusal) -> Reject {
+    use nub_core::private_path::Refusal;
+    match refusal {
+        Refusal::Symlinked => Reject::Symlinked,
+        Refusal::ForeignOwner => Reject::ForeignOwner,
+        Refusal::Shared => Reject::Shared,
+        Refusal::Io(error) => classify(error),
     }
 }
 
@@ -616,7 +667,9 @@ fn walk_windows_namespace(path: &Path, create_missing: bool) -> Result<(), Rejec
 /// nothing about who can rename an otherwise-private final leaf.
 #[cfg(unix)]
 fn create(path: &Path) -> Result<(), Reject> {
-    walk_unix_namespace(path, true)
+    nub_core::private_path::walk(path, true)
+        .map(drop)
+        .map_err(refused)
 }
 
 #[cfg(windows)]
@@ -674,6 +727,19 @@ fn statvfs(dir: &Path) -> Option<libc::statvfs> {
     let c = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
     let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
     (unsafe { libc::statvfs(c.as_ptr(), &mut st) } == 0).then_some(st)
+}
+
+#[cfg(target_os = "linux")]
+fn free_space(dir: &Path) -> Option<u64> {
+    // A filesystem that can't tell says that it has no blocks at all.
+    let st = statvfs(dir).filter(|st| st.f_blocks > 0)?;
+    Some(st.f_bavail * st.f_frsize)
+}
+
+/// Containers get small folders, so only Linux looks. Elsewhere the write fails.
+#[cfg(not(target_os = "linux"))]
+fn free_space(_dir: &Path) -> Option<u64> {
+    None
 }
 
 #[cfg(target_os = "macos")]
@@ -929,6 +995,7 @@ mod tests {
                 path: Some(reparse.clone()),
             }],
             CacheUse::Executable,
+            &|_| 0,
             &|_: &Path| {
                 warm_calls.fetch_add(1, Ordering::SeqCst);
                 None::<()>
@@ -1030,6 +1097,7 @@ mod tests {
                 },
             ],
             CacheUse::Executable,
+            &|_| 0,
             &|_: &Path| None::<()>,
         )
         .unwrap();
@@ -1063,6 +1131,7 @@ mod tests {
                     path: Some(locked.clone()),
                 }],
                 CacheUse::Executable,
+                &|_| 0,
                 &|_: &Path| warm.then_some(()),
             )
         };
@@ -1089,6 +1158,7 @@ mod tests {
         let error = CacheError {
             use_: CacheUse::DataOnly,
             attempts: vec![("TMPDIR", Some(PathBuf::from("/tmp/nub-0")), Reject::NoExec)],
+            not_from_memory: None,
         };
         let message = error.to_string();
         assert!(message.contains("no writable cache directory"), "{message}");
@@ -1107,6 +1177,33 @@ mod tests {
                 "HOME",
                 "TMPDIR"
             ]
+        );
+    }
+
+    /// Root unpacks while an image is built, and the program then runs as another user.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_of_roots_is_read_and_never_written() {
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let resolve_with = |warm: bool| {
+            let path = Some(PathBuf::from("/usr"));
+            resolve_from(
+                vec![Candidate {
+                    label: "XDG_CACHE_HOME",
+                    path,
+                }],
+                CacheUse::Executable,
+                &|_| 0,
+                &|_: &Path| warm.then_some(()),
+            )
+        };
+        assert!(resolve_with(true).unwrap().warm.is_some());
+        let error = resolve_with(false).err().expect("nothing to read there");
+        assert!(
+            matches!(error.attempts[0].2, Reject::ForeignOwner),
+            "{error}"
         );
     }
 
@@ -1231,11 +1328,16 @@ mod tests {
                 ),
                 ("TMPDIR", Some(PathBuf::from("/tmp/nub-0")), Reject::NoExec),
             ],
+            not_from_memory: Some("that takes too much".into()),
         };
         let msg = err.to_string();
         assert!(msg.contains("/root/.cache/nub"), "{msg}");
         assert!(msg.contains("read-only filesystem"), "{msg}");
         assert!(msg.contains("mounted noexec"), "{msg}");
+        assert!(
+            msg.contains("from memory either: that takes too much."),
+            "{msg}"
+        );
         assert!(!msg.contains("NUB_COMPILE_CACHE_DIR"), "{msg}");
         assert!(msg.contains("--smol"), "{msg}");
     }

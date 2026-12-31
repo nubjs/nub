@@ -7,6 +7,7 @@
 //! the name its own subtree gave it.
 
 use super::bind::{Bound, Edge, Peer, Target, on_cycle};
+use super::copies::{self, ProjectCopies};
 use super::{
     PeerContextOptions, canonical_tail, effective_peer_suffix, join_peer_segments,
     link_path_to_peer_version,
@@ -14,13 +15,14 @@ use super::{
 use crate::{FxHashMap, FxHashSet};
 use aube_lockfile::patch_groups::patch_hashes;
 use aube_lockfile::{DirectDep, LocalSource, LockedPackage, LockfileGraph};
+use aube_util::named_registry::unaliased_version;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
 
 /// What a segment of a copy's suffix names.
 #[derive(Clone, PartialEq, Eq)]
-enum Provider {
+pub(super) enum Provider {
     Copy(usize),
     /// Written as it is, with nothing nested: a `link:` package's path, the manifest
     /// version of a `portal:` one, which pnpm lacks, or the tail of an edge whose
@@ -28,7 +30,7 @@ enum Provider {
     Version(Rc<str>),
 }
 
-type Segments = BTreeMap<Peer, Provider>;
+pub(super) type Segments = BTreeMap<Peer, Provider>;
 
 /// The importers and packages of a graph with its peers bound.
 pub(super) type Contextualized = (
@@ -40,6 +42,7 @@ pub(super) fn contextualize(
     mut bound: Bound<'_>,
     graph: &LockfileGraph,
     options: &PeerContextOptions,
+    copies: Option<&ProjectCopies<'_>>,
 ) -> Contextualized {
     let (segments, mixed) = segments(&bound);
     let named: Vec<Vec<usize>> = segments.iter().map(named_copies).collect();
@@ -76,11 +79,19 @@ pub(super) fn contextualize(
     }
     let stands_for: Vec<usize> = keys.iter().map(|key| standing[&**key]).collect();
     redirect(&mut bound, |node| stands_for[node]);
+    let linked = copies
+        .map(|copies| copies.same_as_linked(&bound, &graph.importers, &keys, &widened))
+        .unwrap_or_default();
+    for &(importer, at) in &linked {
+        bound.importers[importer][at] = Target::Absent("");
+    }
     if options.dedupe_peer_dependents {
         let copies = (0..keys.len()).filter(|node| stands_for[*node] == *node);
         merge_dependents(&mut bound, copies, &keys, &widened);
     }
-    emit(&bound, &graph.importers, &keys)
+    let (mut importers, mut packages) = emit(&bound, &graph.importers, &keys);
+    copies::link(&linked, &mut importers, &mut packages, graph);
+    (importers, packages)
 }
 
 /// How far below a project each copy first appears.
@@ -308,7 +319,7 @@ impl Keys<'_, '_> {
     /// The version of a package as its key in the lockfile has it.
     fn written_version<'p>(&self, locked: &'p LockedPackage) -> Cow<'p, str> {
         match self.names_registries {
-            true => locked.version_in_key(),
+            true => locked.registry_version(),
             false => locked.version.as_str().into(),
         }
     }
@@ -392,16 +403,20 @@ impl Keys<'_, '_> {
                     written: written_source(locked, name).unwrap_or(written).into(),
                 },
                 _ => Key {
-                    plain: format!("{name}@{}", locked.version_in_key()).into(),
+                    plain: locked.registry_key().into(),
                     written: written.into(),
                 },
             };
         }
-        self.key(node)
-            .map(|key| match key.strip_prefix(locked.name.as_str()) {
-                Some(version) if locked.alias_of.is_some() => format!("{name}{version}").into(),
+        self.key(node).map(|key| {
+            let version = key.strip_prefix(locked.name.as_str());
+            match version.and_then(|it| it.strip_prefix('@')) {
+                Some(version) if locked.alias_of.is_some() || locked.is_told_apart() => {
+                    format!("{name}@{}", unaliased_version(version)).into()
+                }
                 _ => key,
-            })
+            }
+        })
     }
 }
 
@@ -513,8 +528,9 @@ fn size(bound: &Bound, segments: &[Segments], node: usize) -> usize {
 /// same copy or as one that itself fits (pnpm's `isCompatibleAndHasMoreDeps`). That
 /// recursion lets a package whose dependency carries a peer absorb the copy whose
 /// dependency does not, while a dependency bound to another version of a peer keeps
-/// the two apart. A pair reached twice counts as fitting, which ends a cycle.
-fn fits(bound: &Bound, segments: &[Segments], smaller: usize, larger: usize) -> bool {
+/// the two apart. So does a peer that `larger` alone has, from a path of its own
+/// project. A pair reached twice counts as fitting, which ends a cycle.
+pub(super) fn fits(bound: &Bound, segments: &[Segments], smaller: usize, larger: usize) -> bool {
     let mut seen: FxHashSet<(usize, usize)> = FxHashSet::default();
     let mut pending = vec![(smaller, larger)];
     while let Some((smaller, larger)) = pending.pop() {
@@ -523,6 +539,15 @@ fn fits(bound: &Bound, segments: &[Segments], smaller: usize, larger: usize) -> 
                 .keys()
                 .any(|peer| !segments[larger].contains_key(peer))
         {
+            return false;
+        }
+        let is_new = |name: &str| bound.nodes[smaller].edges.iter().all(|it| it.name != name);
+        let is_own_path = |target: Target| {
+            let node = target.node().map(|node| &bound.nodes[node]);
+            node.is_some_and(|node| !bound.packages[node.package].is_shared)
+        };
+        let mut gained = bound.nodes[larger].edges.iter();
+        if gained.any(|edge| is_own_path(edge.target) && is_new(edge.name)) {
             return false;
         }
         for edge in &bound.nodes[smaller].edges {
@@ -617,7 +642,8 @@ fn emit(
 
 /// What an edge writes for the copy it leads to: the copy's key without the name.
 /// A git or tarball package can be keyed apart from the URL its dependents write,
-/// so an edge to a package whose key took no peers keeps its own.
+/// so an edge to a package whose key took no peers keeps its own, without any that the
+/// package came with: one with peers and one without can end up under the same key.
 fn tail(bound: &Bound, keys: &[Rc<str>], edge: &Edge) -> String {
     let Some(node) = edge.target.node() else {
         return edge.tail.to_string();
@@ -625,7 +651,11 @@ fn tail(bound: &Bound, keys: &[Rc<str>], edge: &Edge) -> String {
     let key = &keys[node];
     let unchanged = bound.packages[bound.nodes[node].package].key == &**key;
     if unchanged && !edge.tail.is_empty() {
-        return edge.tail.to_string();
+        let own = match key.contains('(') {
+            true => edge.tail,
+            false => canonical_tail(edge.tail),
+        };
+        return own.to_string();
     }
     key.strip_prefix(edge.name)
         .and_then(|rest| rest.strip_prefix('@'))

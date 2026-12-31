@@ -10,12 +10,9 @@
 //! The contract is parity with whatever `node` this host resolved, so these tests diff
 //! nub's report against the live node's rather than against a fixed expectation.
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
+mod scratch;
 
-fn nub_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
-}
+use std::path::{Path, PathBuf};
 
 fn runtime_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime")
@@ -23,7 +20,7 @@ fn runtime_dir() -> PathBuf {
 
 /// Whether the host node takes `flag` on argv.
 fn host_node_takes(flag: &str) -> bool {
-    Command::new("node")
+    scratch::command("node")
         .args([flag, "-e", ""])
         .output()
         .is_ok_and(|out| out.status.success())
@@ -38,7 +35,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = tempfile::tempdir_in(scratch::dir()).unwrap();
         let project = temp.path().join("project");
         std::fs::create_dir_all(project.join("node_modules/tool")).unwrap();
         let write = |path: &str, body: &str| std::fs::write(project.join(path), body).unwrap();
@@ -76,13 +73,9 @@ impl Fixture {
     /// The coverage section of the report that `binary args` writes.
     fn report(&self, binary: &Path, args: &[&str]) -> String {
         let _ = std::fs::remove_file(self.project.join(REPORT));
-        let output = Command::new(binary)
+        let output = scratch::command(binary)
             .args(args)
             .current_dir(&self.project)
-            .env("XDG_CONFIG_HOME", self._temp.path().join("config"))
-            .env("XDG_CACHE_HOME", self._temp.path().join("cache"))
-            .env_remove("NODE_OPTIONS")
-            .env_remove("NODE_V8_COVERAGE")
             .output()
             .unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -115,7 +108,7 @@ fn the_report_is_nodes_own_however_the_run_was_started() {
         &["node_modules/tool/run.js"],
     ] {
         assert_eq!(
-            fixture.report(&nub_binary(), args),
+            fixture.report(&scratch::nub_binary(), args),
             node,
             "nub {args:?} (left) and node (right) report different coverage"
         );
@@ -138,7 +131,7 @@ fn a_users_own_exclude_decides_alone() {
     assert!(node.contains("logic.test.js"), "control: {node}");
     for args in [&direct[..], &["node_modules/tool/run.js", exclude]] {
         assert_eq!(
-            fixture.report(&nub_binary(), args),
+            fixture.report(&scratch::nub_binary(), args),
             node,
             "nub {args:?} (left) and node (right) report different coverage"
         );

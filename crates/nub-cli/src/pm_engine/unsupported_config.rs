@@ -23,11 +23,10 @@
 //! (`minimumReleaseAge` from bunfig is wired in [`super::bun_config`] — it maps
 //! to a synthetic `.npmrc` entry the settings registry already reads.)
 //!
-//! **B) The scan** ([`scan_unsupported_config`]) — for the genuinely-hard set
-//! that nub does NOT implement, a curated FATAL/WARN sweep so the launch claim
-//! "nub aborts if unsupported config is detected" holds. FATAL fields abort
-//! with an `ERR_NUB_*` code + a remedy (no `--force`); WARN fields proceed with
-//! a dim line. NOT a blanket unknown-key warn — only a curated load-bearing set.
+//! **B) The scan** ([`scan_unsupported_config`]) — a dim line for each setting of
+//! a curated set that nub does NOT implement. NOT a blanket unknown-key warn.
+//! What an install can't go on without is refused where it matters:
+//! [`offline_mirror_fatal`] and `pnp_fatal_if_requested`.
 //!
 //! All readers are name-gated by the resolved [`Role`]: a field is only read
 //! from a config surface the active PM owns (an `.npmrc` `omit` is npm's; a
@@ -43,8 +42,8 @@ use super::config_scope::{IgnoredField, Role};
 
 /// Per-process, mtime-validated cache of raw config-file CONTENTS keyed by path.
 /// The unsupported-config readers each opened the same `.yarnrc.yml` / `.npmrc`
-/// file once PER KEY (immutable, scripts, network, hardened; omit, include,
-/// legacy-peer-deps) — several reads of one file per command.
+/// file once PER KEY (immutable, scripts, network, hardened; omit, include) —
+/// several reads of one file per command.
 /// This collapses them to a single read per `(path, mtime)`; the per-key parse
 /// then runs against the cached string. mtime validation keeps it stale-proof:
 /// any rewrite of the file bumps the mtime, the next lookup misses and re-reads.
@@ -248,79 +247,6 @@ fn manifest_has_injected(manifest_path: &Path) -> bool {
 
 // ───────────────────────── the scan ─────────────────────────
 
-/// One unsupported field the scan flagged FATAL: an `ERR_NUB_*` code, a
-/// one-line explanation of what nub does NOT support, and a remedy.
-struct FatalField {
-    code: &'static str,
-    field: &'static str,
-    detail: &'static str,
-    remedy: &'static str,
-}
-
-/// Result of the curated unsupported-config scan: a FATAL abort (the first
-/// load-bearing field nub can't honor) or a list of WARN fields to surface.
-pub(crate) enum ScanResult {
-    Fatal(anyhow::Error),
-    Warn(Vec<IgnoredField>),
-}
-
-/// Curated unsupported-config scan for one install. FATAL on the genuinely-hard
-/// load-bearing fields nub does not implement (returns the first hit so the
-/// abort names a concrete remedy); otherwise returns the WARN set.
-///
-/// The fatal set contains only fields whose silent omission changes resolution
-/// and which Nub cannot honor: npm `legacy-peer-deps` (a different peer graph).
-/// Branded layout fields are ignored and disclosed in the install header.
-/// Yarn `supportedArchitectures` is not here — the engine honors it via the
-/// arch-filter resolver. yarn `nodeLinker: pnp` is a plan-time FATAL handled
-/// separately in `pnp_fatal_if_requested` (it needs `.yarnrc.yml` reading, not
-/// the role-keyed scan here). `checksumBehavior`/`enableHardenedMode` are NOT here: aube verifies
-/// every tarball's SHA-512 by default (`verifyStoreIntegrity=true`), satisfying
-/// the `throw` posture.
-pub(crate) fn scan_unsupported_config(role: Role, root: &Path) -> ScanResult {
-    // FATAL — first hit aborts.
-    if let Some(fatal) = scan_fatal(role, root) {
-        return ScanResult::Fatal(anyhow::anyhow!(
-            "nub: {} ({}) is not supported — {}. {} [{}]",
-            fatal.field,
-            role.display(),
-            fatal.detail,
-            fatal.remedy,
-            fatal.code,
-        ));
-    }
-    // WARN — non-load-bearing but unsupported, surfaced as dim lines.
-    ScanResult::Warn(scan_warn(role, root))
-}
-
-fn scan_fatal(role: Role, root: &Path) -> Option<FatalField> {
-    match role {
-        Role::Npm => {
-            if npmrc_project_bool_set(root, "legacy-peer-deps") {
-                return Some(FatalField {
-                    code: "ERR_NUB_UNSUPPORTED_CONFIG",
-                    field: "`legacy-peer-deps`",
-                    detail: "nub always resolves peer dependencies; npm's legacy escape hatch \
-                             would produce a different peer graph",
-                    remedy: "remove `legacy-peer-deps` from .npmrc and fix the peer conflict — \
-                             pin the conflicting versions in `overrides`, or correct a \
-                             package's peer metadata (e.g. mark a peer optional) in \
-                             `packageExtensions`",
-                });
-            }
-            // `install-strategy` controls layout, so it follows the same policy
-            // as every other branded layout setting: ignore it and disclose the
-            // replacement source in the install header.
-            None
-        }
-        // yarn `supportedArchitectures` is HONORED, not fatal: the engine
-        // reads `.yarnrc.yml`'s `supportedArchitectures` and feeds it to
-        // the same arch-filter resolver the pnpm path uses (translated to
-        // the `supportedArchitectures` object setting in the yarnrc reader).
-        Role::Yarn | Role::Pnpm | Role::Bun | Role::Nub => None,
-    }
-}
-
 /// FATAL when offline mode is active AND a classic `.yarnrc` `yarn-offline-mirror`
 /// is configured: nub installs from its content-addressable store and the
 /// registry and cannot read a user-configured offline-mirror directory, so in
@@ -330,8 +256,7 @@ fn scan_fatal(role: Role, root: &Path) -> Option<FatalField> {
 /// that, since a mirror is moot when online).
 ///
 /// Gated by the active [`Role`] (only consulted for yarn) and called from the
-/// install path once the effective offline state is known — distinct from
-/// [`scan_unsupported_config`]'s unconditional fatals.
+/// install path once the effective offline state is known.
 pub(crate) fn offline_mirror_fatal(role: Role, root: &Path) -> Option<anyhow::Error> {
     if role != Role::Yarn || !yarn_offline_mirror_configured(root) {
         return None;
@@ -345,19 +270,42 @@ pub(crate) fn offline_mirror_fatal(role: Role, root: &Path) -> Option<anyhow::Er
     ))
 }
 
-fn scan_warn(role: Role, root: &Path) -> Vec<IgnoredField> {
-    let mut out = Vec::new();
-    // enableHardenedMode (yarn): aube verifies tarball SHA-512 by default, so
-    // the integrity core is covered, but Berry's extra registry-range
-    // re-verification is not — surface it as ignored.
-    if role == Role::Yarn && yarnrc_top_level_bool_str(root, "enableHardenedMode") == Some(true) {
-        out.push(IgnoredField {
-            field: "enableHardenedMode".into(),
-            fix: "nub verifies every tarball's checksum by default; the extra \
-                  registry-range re-verification is not applied"
-                .to_string(),
-        });
+/// A setting that the project's own package manager applies and nub doesn't have.
+/// ([`IgnoredField`] is for a field that the package manager ignores as well.)
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct MissingSetting {
+    pub(crate) field: &'static str,
+    /// What nub does without it, and what the user can do.
+    pub(crate) note: &'static str,
+}
+
+/// The settings to name on every install, because a project that has one relies
+/// on it: skipping a check it asked for must not look like having passed it.
+pub(crate) fn missing_settings(role: Role, root: &Path) -> Vec<MissingSetting> {
+    match role {
+        Role::Yarn if yarnrc_top_level_bool_str(root, "enableHardenedMode") == Some(true) => {
+            vec![MissingSetting {
+                field: "enableHardenedMode",
+                note: "Nub checks every tarball's checksum, but doesn't compare the lockfile \
+                       with the registry",
+            }]
+        }
+        Role::Bun if bunfig_security_scanner(root).is_some() => vec![MissingSetting {
+            field: "install.security.scanner",
+            note: "Nub doesn't run Bun's security scanner. Run `bun pm scan` to check `bun.lock`",
+        }],
+        _ => Vec::new(),
     }
+}
+
+/// What the active PM's config sets that nub reads and doesn't apply. Branded
+/// layout fields (npm's `install-strategy`) are disclosed in the install header
+/// instead. Yarn's `supportedArchitectures` is not here — the engine honors it via
+/// the arch-filter resolver — and neither is `checksumBehavior`: aube verifies
+/// every tarball's SHA-512 by default (`verifyStoreIntegrity=true`), satisfying
+/// the `throw` posture. `enableHardenedMode` is in [`missing_settings`].
+pub(crate) fn scan_unsupported_config(role: Role, root: &Path) -> Vec<IgnoredField> {
+    let mut out = Vec::new();
     // Brand-symmetry consistency warn: a `pnpm.overrides` block present under a
     // role that isn't pnpm is dropped silently by the scope filter. Surface it.
     if role != Role::Pnpm && manifest_has_pnpm_overrides(root) {
@@ -366,6 +314,26 @@ fn scan_warn(role: Role, root: &Path) -> Vec<IgnoredField> {
             fix: "nub mirrors this project's package manager and does not apply another PM's \
                   branded config; move the pins to `overrides` or `resolutions`"
                 .to_string(),
+        });
+    }
+    // Not one in `~/.npmrc`, which is there for the user's other projects.
+    let npmrc = [root.join(".npmrc")];
+    let leaves_peers_out = |key: &&str| {
+        let value = npmrc_value_in(&npmrc, key);
+        value.is_some_and(|value| aube_settings::parse_bool(&value) == Some(false))
+    };
+    if aube_settings::is_pnpm_only("autoInstallPeers")
+        && let Some(key) = ["auto-install-peers", "autoInstallPeers"]
+            .into_iter()
+            .find(leaves_peers_out)
+    {
+        out.push(IgnoredField {
+            field: key.into(),
+            fix: match role {
+                Role::Npm => "set `legacy-peer-deps=true` to leave missing peers out",
+                _ => "remove it from .npmrc",
+            }
+            .to_string(),
         });
     }
     out
@@ -400,18 +368,11 @@ fn npmrc_paths(root: &Path) -> Vec<PathBuf> {
     npmrc_paths_inner(root, true)
 }
 
-/// PROJECT-SCOPED `.npmrc` files only: the walk from `root` up to the filesystem
-/// root, EXCLUDING the user/global `~/.npmrc`. This is what the FATAL scan must
-/// read from — a personal global setting (`legacy-peer-deps=true` in `~/.npmrc`)
-/// must never abort an unrelated project's install.
-fn npmrc_project_paths(root: &Path) -> Vec<PathBuf> {
-    npmrc_paths_inner(root, false)
-}
-
 fn npmrc_paths_inner(root: &Path, include_global: bool) -> Vec<PathBuf> {
+    let global = super::npmrc_home(root).map(|home| home.join(".npmrc"));
     let mut paths = Vec::new();
-    if include_global && let Some(home) = dirs_next::home_dir() {
-        paths.push(home.join(".npmrc"));
+    if include_global {
+        paths.extend(global.clone());
     }
     // Walk-up: ancestors first (less specific) so the project's own .npmrc wins.
     let mut dirs: Vec<PathBuf> = Vec::new();
@@ -425,11 +386,10 @@ fn npmrc_paths_inner(root: &Path, include_global: bool) -> Vec<PathBuf> {
     dirs.reverse();
     paths.extend(dirs.into_iter().map(|d| d.join(".npmrc")));
     // Defensive: if the project walk-up reaches the home dir, that surfaces the
-    // user `~/.npmrc` even in project-scoped mode (e.g. a package.json directly
-    // in $HOME). The FATAL scan must not see the global file, so drop it.
-    if !include_global && let Some(home) = dirs_next::home_dir() {
-        let global = home.join(".npmrc");
-        paths.retain(|p| p != &global);
+    // user `~/.npmrc` even without `include_global` (e.g. a package.json directly
+    // in $HOME), so drop it.
+    if !include_global {
+        paths.retain(|p| Some(p) != global.as_ref());
     }
     paths
 }
@@ -472,20 +432,6 @@ pub(crate) fn pnpm_yaml_setting(dir: &Path, key: &str) -> Option<serde_json::Val
         })
 }
 
-fn npmrc_bool_set_in(paths: &[PathBuf], key: &str) -> bool {
-    npmrc_value_in(paths, key).is_some_and(|v| {
-        let v = v.trim();
-        v.is_empty() || v.eq_ignore_ascii_case("true")
-    })
-}
-
-/// Whether a boolean `.npmrc` key is set truthy (`key=true`, or bare `key`) in
-/// PROJECT-SCOPED `.npmrc` files only. Used by the FATAL scan — a global
-/// `~/.npmrc` setting must never trip a project's install.
-fn npmrc_project_bool_set(root: &Path, key: &str) -> bool {
-    npmrc_bool_set_in(&npmrc_project_paths(root), key)
-}
-
 /// The LAST value `content` gives `key`, decoded as npm decodes a line
 /// ([`aube_npmrc::entries`]: inline comments, quotes, a bare key meaning
 /// `true`). Key match is ASCII case-insensitive; the kebab and camel spellings
@@ -524,6 +470,17 @@ fn bunfig_install_bool(root: &Path, key: &str) -> Option<bool> {
         }
     }
     value
+}
+
+/// The project's `[install.security] scanner`. Bun runs none that only
+/// `~/.bunfig.toml` names (measured on 1.5.0).
+fn bunfig_security_scanner(root: &Path) -> Option<String> {
+    let parsed = read_config_text(&root.join("bunfig.toml"))?
+        .parse::<toml::Table>()
+        .ok()?;
+    let scanner = parsed.get("install")?.get("security")?.get("scanner")?;
+    let scanner = scanner.as_str()?;
+    (!scanner.is_empty()).then(|| scanner.to_string())
 }
 
 /// bunfig files in low-to-high precedence: global `~/.bunfig.toml` then the
@@ -638,14 +595,6 @@ mod tests {
     fn tmp() -> tempfile::TempDir {
         tempfile::tempdir().unwrap()
     }
-
-    /// Serializes the tests here that mutate the process-global `$HOME`. This lib
-    /// test binary runs MULTI-THREADED (nothing pins `--test-threads=1`), so the
-    /// set→use→restore window must be held under a lock or it races sibling
-    /// tests — every `scan_unsupported_config` call reads
-    /// `dirs_next::home_dir()`. Poison-recovering, matching the crate's other
-    /// process-global seams (`env_lock`, `CWD_LOCK`).
-    static HOME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// [`npm_omit_include`]'s read for `project`, with an empty temp dir as the
     /// user home: a developer's own `~/.npmrc` (`include=dev`, say) must not
@@ -814,151 +763,54 @@ mod tests {
     }
 
     #[test]
-    fn scan_fatal_on_legacy_peer_deps() {
-        // npm reads a trailing `# ...` as a comment, so the second line still
-        // turns the setting on.
-        for line in [
-            "legacy-peer-deps=true",
-            "legacy-peer-deps=true # peer conflicts",
-        ] {
+    fn a_check_the_project_asked_for_is_named_and_the_install_goes_on() {
+        let named = |role, file: &str, text: &str| {
             let d = tmp();
-            fs::write(d.path().join(".npmrc"), format!("{line}\n")).unwrap();
-            match scan_unsupported_config(Role::Npm, d.path()) {
-                ScanResult::Fatal(e) => {
-                    let msg = e.to_string();
-                    assert!(msg.contains("legacy-peer-deps"), "msg: {msg}");
-                    assert!(msg.contains("ERR_NUB_UNSUPPORTED_CONFIG"));
-                }
-                ScanResult::Warn(_) => panic!("{line} must be FATAL"),
-            }
-        }
-    }
+            fs::write(d.path().join(file), text).unwrap();
+            let missing = missing_settings(role, d.path());
+            missing.iter().map(|m| m.field).collect::<Vec<_>>()
+        };
+        let hardened = "enableHardenedMode: true\n";
+        assert_eq!(
+            named(Role::Yarn, ".yarnrc.yml", hardened),
+            ["enableHardenedMode"]
+        );
 
-    /// npm's layout knob is ignored like every other branded layout setting,
-    /// rather than aborting for one value and silently accepting the others.
-    #[test]
-    fn install_strategy_is_ignored_not_fatal() {
-        for value in ["nested", "hoisted", "shallow", "linked"] {
-            let d = tmp();
-            fs::write(
-                d.path().join(".npmrc"),
-                format!("install-strategy={value}\n"),
-            )
-            .unwrap();
-            assert!(
-                matches!(
-                    scan_unsupported_config(Role::Npm, d.path()),
-                    ScanResult::Warn(_)
-                ),
-                "install-strategy={value} is layout and must not abort"
+        let scanner = "[install.security]\nscanner = \"acme-scanner\"\n";
+        let inline = "[install]\nsecurity = { scanner = \"acme-scanner\" }\n";
+        for text in [scanner, inline] {
+            assert_eq!(
+                named(Role::Bun, "bunfig.toml", text),
+                ["install.security.scanner"]
             );
         }
-    }
-
-    /// `legacy-peer-deps` changes resolution rather than layout, so it remains
-    /// fatal after the layout carve-out.
-    #[test]
-    fn legacy_peer_deps_still_aborts_after_the_layout_carve_out() {
-        let d = tmp();
-        fs::write(d.path().join(".npmrc"), "legacy-peer-deps=true\n").unwrap();
-        assert!(matches!(
-            scan_unsupported_config(Role::Npm, d.path()),
-            ScanResult::Fatal(_)
-        ));
+        // No scanner is named, and another package manager doesn't read the file.
+        let empty = "[install.security]\nscanner = \"\"\n";
+        assert!(named(Role::Bun, "bunfig.toml", empty).is_empty());
+        assert!(named(Role::Bun, "bunfig.toml", "[install]\nexact = true\n").is_empty());
+        assert!(named(Role::Npm, "bunfig.toml", scanner).is_empty());
     }
 
     #[test]
-    fn supported_architectures_is_honored_not_fatal() {
-        // The arch-filter resolver honors yarn `supportedArchitectures`
-        // (the yarnrc reader translates it to the `supportedArchitectures`
-        // object setting), so it must no longer abort the install.
-        let d = tmp();
-        fs::write(
-            d.path().join(".yarnrc.yml"),
-            "supportedArchitectures:\n  os:\n    - linux\n",
-        )
-        .unwrap();
-        match scan_unsupported_config(Role::Yarn, d.path()) {
-            ScanResult::Warn(_) => {}
-            ScanResult::Fatal(e) => {
-                panic!("supportedArchitectures is honored and must not be fatal: {e}")
-            }
+    fn scan_is_silent_on_what_nub_applies_or_the_header_names() {
+        for (role, file, content) in [
+            (
+                Role::Npm,
+                ".npmrc",
+                "registry=https://registry.npmjs.org/\nsave-exact=true\nlegacy-peer-deps=true\n",
+            ),
+            (Role::Npm, ".npmrc", "install-strategy=nested\n"),
+            (
+                Role::Yarn,
+                ".yarnrc.yml",
+                "supportedArchitectures:\n  os:\n    - linux\n",
+            ),
+        ] {
+            let d = tmp();
+            fs::write(d.path().join(file), content).unwrap();
+            let ignored = scan_unsupported_config(role, d.path());
+            assert!(ignored.is_empty(), "{content} must not warn: {ignored:?}");
         }
-    }
-
-    #[test]
-    fn scan_warn_on_hardened_mode_not_fatal() {
-        let d = tmp();
-        fs::write(d.path().join(".yarnrc.yml"), "enableHardenedMode: true\n").unwrap();
-        match scan_unsupported_config(Role::Yarn, d.path()) {
-            ScanResult::Warn(w) => {
-                assert!(w.iter().any(|f| f.field == "enableHardenedMode"));
-            }
-            ScanResult::Fatal(_) => panic!("hardened mode is WARN (checksum core covered by CAS)"),
-        }
-    }
-
-    #[test]
-    fn supported_config_does_not_trip_scan() {
-        let d = tmp();
-        // A benign, fully-supported .npmrc — registry + save-exact.
-        fs::write(
-            d.path().join(".npmrc"),
-            "registry=https://registry.npmjs.org/\nsave-exact=true\n",
-        )
-        .unwrap();
-        match scan_unsupported_config(Role::Npm, d.path()) {
-            ScanResult::Warn(w) => assert!(w.is_empty(), "supported config must not warn: {w:?}"),
-            ScanResult::Fatal(e) => panic!("supported config tripped FATAL: {e}"),
-        }
-    }
-
-    /// PRIORITY-1 regression: a `legacy-peer-deps=true` in the user/global
-    /// `~/.npmrc` must NOT trip the FATAL scan for an unrelated project — a
-    /// personal global setting may not abort every install. The project's own
-    /// `.npmrc` setting MUST still be fatal.
-    ///
-    /// `dirs_next::home_dir()` reads `$HOME`; point it at a temp dir holding a
-    /// global `.npmrc`, and put the project under a SEPARATE temp dir so the
-    /// project walk-up never reaches the fake home.
-    #[test]
-    fn global_npmrc_legacy_peer_deps_does_not_trip_fatal() {
-        // Held for the whole set→use→restore window: the lib binary is
-        // multi-threaded, and HOME_LOCK serializes the HOME-mutating tests.
-        let _home_guard = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let home = tmp();
-        let project = tmp();
-        fs::write(home.path().join(".npmrc"), "legacy-peer-deps=true\n").unwrap();
-
-        let prev_home = std::env::var_os("HOME");
-        unsafe {
-            std::env::set_var("HOME", home.path());
-        }
-
-        let global_only = scan_unsupported_config(Role::Npm, project.path());
-        let global_is_fatal = matches!(global_only, ScanResult::Fatal(_));
-
-        // Now the SAME key in the PROJECT .npmrc — must be fatal.
-        fs::write(project.path().join(".npmrc"), "legacy-peer-deps=true\n").unwrap();
-        let project_set = scan_unsupported_config(Role::Npm, project.path());
-        let project_is_fatal = matches!(project_set, ScanResult::Fatal(_));
-
-        // Restore $HOME before asserting so a panic can't leak it.
-        unsafe {
-            match prev_home {
-                Some(v) => std::env::set_var("HOME", v),
-                None => std::env::remove_var("HOME"),
-            }
-        }
-
-        assert!(
-            !global_is_fatal,
-            "a global ~/.npmrc legacy-peer-deps must NOT abort an unrelated project"
-        );
-        assert!(
-            project_is_fatal,
-            "a project ./.npmrc legacy-peer-deps MUST be fatal"
-        );
     }
 
     #[test]
@@ -969,9 +821,7 @@ mod tests {
             r#"{"name":"x","pnpm":{"overrides":{"lodash":"4.17.21"}}}"#,
         )
         .unwrap();
-        match scan_unsupported_config(Role::Npm, d.path()) {
-            ScanResult::Warn(w) => assert!(w.iter().any(|f| f.field == "pnpm.overrides")),
-            ScanResult::Fatal(_) => panic!("pnpm.overrides is a WARN, not FATAL"),
-        }
+        let ignored = scan_unsupported_config(Role::Npm, d.path());
+        assert!(ignored.iter().any(|f| f.field == "pnpm.overrides"));
     }
 }

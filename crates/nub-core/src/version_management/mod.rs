@@ -27,6 +27,7 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
 
+use crate::kept;
 use crate::node::version::NodeVersion;
 
 /// Local cache commit marker binding the embedded Node executable and aggregate
@@ -259,10 +260,9 @@ fn resolve_mirror_base_in(host: &HostTarget, project_root: &std::path::Path) -> 
     }
 }
 
-/// True when a Node binary is present under a version dir (`bin/node` on unix,
-/// `node.exe` on Windows) — the cache-hit / install-complete signal.
+/// The cache-hit and install-complete signal.
 fn version_dir_has_node(version_dir: &Path) -> bool {
-    version_dir.join("bin").join("node").is_file() || version_dir.join("node.exe").is_file()
+    kept::node_in(version_dir).is_some()
 }
 
 /// Best-effort cleanup of the temp work dir on any return path.
@@ -1029,17 +1029,17 @@ pub fn provision_node_from(
         &NodeLicenseAttestation::from_verified(&art, &sha, &license, &node),
     )?;
 
-    // Atomic place. If a concurrent run already installed it, keep theirs.
-    if !version_dir_has_node(&final_dir) {
-        std::fs::create_dir_all(&node_store).ok();
-        if let Err(e) = std::fs::rename(&extracted, &final_dir) {
-            if !version_dir_has_node(&final_dir) {
-                return Err(e).with_context(|| {
-                    format!("installing Node {version} into {}", final_dir.display())
-                });
-            }
-        }
+    // All of the tree, and before it gets its name: `bin/node` alone would stand for a tree
+    // whose npm is empty. A CI runner loses its disk with its power, so it doesn't wait for it.
+    if !crate::is_ci()
+        && let Err(error) = kept::sync_tree(&extracted)
+    {
+        tracing::debug!("Node {version} may not be on the disk yet: {error:#}");
     }
+    kept::place(&extracted, &final_dir, &work, || {
+        version_dir_has_node(&final_dir)
+    })
+    .with_context(|| format!("installing Node {version} into {}", final_dir.display()))?;
 
     line.finish(format_args!(
         "Installed in {:.1}s",
@@ -1505,6 +1505,43 @@ mod tests {
         );
         assert_eq!(std::fs::read(dir.join("bin/node")).unwrap(), b"#!\n");
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let _ = std::fs::remove_dir_all(&store);
+    }
+
+    #[test]
+    fn a_version_without_its_node_is_downloaded_again() {
+        let h = host(NodeOs::Linux, NodeArch::X64, false);
+        let version = ver("99.99.93");
+        let name = "node-v99.99.93-linux-x64";
+        let (tarball, sha) = node_fixture_tar_xz(name);
+        let (base, hits) = serve_dist(
+            format!("{sha}  {name}.tar.xz\n"),
+            format!("{name}.tar.xz"),
+            tarball,
+        );
+        let store = std::env::temp_dir().join(format!("nub-node-again-{}", crate::rand_suffix()));
+        let dir = provision_node_from(&version, &h, &store, None, &base).unwrap();
+        let node = dir.join("bin/node");
+
+        for damage in [
+            &(|| std::fs::write(&node, "").unwrap()) as &dyn Fn(),
+            &|| std::fs::remove_file(&node).unwrap(),
+        ] {
+            damage();
+            std::fs::write(dir.join("README.md"), "").unwrap();
+            provision_node_from(&version, &h, &store, None, &base).unwrap();
+            assert_eq!(std::fs::read(&node).unwrap(), b"#!\n");
+            assert!(!dir.join("README.md").exists(), "the folder is a new one");
+        }
+
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 3);
+        let left = std::fs::read_dir(store.join("node")).unwrap();
+        let left = left.map(|entry| entry.unwrap().file_name().into_string().unwrap());
+        assert_eq!(
+            left.filter(|name| name.starts_with(".tmp-")).count(),
+            0,
+            "nothing of the old folders is left"
+        );
         let _ = std::fs::remove_dir_all(&store);
     }
 

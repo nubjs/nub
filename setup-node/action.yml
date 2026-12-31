@@ -324,10 +324,11 @@ runs:
         echo "enabled=$enabled" >> "$GITHUB_OUTPUT"
 
     # 2. Resolve the cache paths from nub itself (never hardcode XDG layout).
-    #    `nub store path` prints the resolved CAS store dir on stdout. The Node
+    #    `nub store path` prints the resolved CAS store dir on stdout, and
+    #    `nub cache path` the dir of the packuments and of the builds. The Node
     #    toolchain dir is <cache>/node; derive <cache> from XDG with the ~/.cache
-    #    fallback that nub uses. The PM packument cache is best-effort (small +
-    #    re-fetchable; a wrong path is a cheap miss, not breakage).
+    #    fallback that nub uses. actions/cache says nothing about a path that does
+    #    not exist, so a wrong one shows only as a cold job.
     - name: Resolve cache paths
       id: cachepaths
       if: steps.cacheflag.outputs.enabled == 'true'
@@ -345,11 +346,15 @@ runs:
           exit 0
         fi
         cache_root="${XDG_CACHE_HOME:-$HOME/.cache}/nub"
+        # Git Bash spells it /c/Users/..., where actions/cache finds nothing.
+        if [ "$RUNNER_OS" = Windows ]; then cache_root="$(cygpath -m "$cache_root")"; fi
+        # nub prints it since v0.9.0.
+        pm_cache="$(nub cache path 2>/dev/null || echo "$cache_root/pm")"
         {
           echo "enabled=true"
           echo "store=$store"
           echo "node-cache=$cache_root/node"
-          echo "pm-cache=$cache_root/pm"
+          echo "pm-cache=$pm_cache"
         } >> "$GITHUB_OUTPUT"
 
     # 3. Compute the cache key from the lockfile (cache-dependency-path overrides
@@ -364,6 +369,8 @@ runs:
         DEP_PATH: ${{ inputs.cache-dependency-path }}
         LOCKFILES: ${{ steps.cacheflag.outputs.lockfiles }}
         WORKDIR: ${{ inputs.working-directory }}
+        ASKED_VERSION: ${{ inputs.node-version }}
+        ASKED_FILE: ${{ inputs.node-version-file }}
       run: |
         set -euo pipefail
         dir="${WORKDIR:-.}"
@@ -411,20 +418,37 @@ runs:
         } >> "$GITHUB_OUTPUT"
 
         # package.json can hold the pin too, and changes for many other reasons,
-        # so only its Node fields go in the key. Empty when there are none.
+        # so only its Node fields go in the key. What the workflow asks for with
+        # node-version or node-version-file goes in too, since each job of a matrix can
+        # run on a Node of its own. Empty when there is none of these.
         manifest_pin="$(node -e '
-          const found = process.argv.slice(1).flatMap((dir) => {
+          const fs = require("fs");
+          const fields = (file) => {
             try {
-              const p = JSON.parse(require("fs").readFileSync(dir + "package.json", "utf8"));
+              const p = JSON.parse(fs.readFileSync(file, "utf8"));
               return [(p.devEngines || {}).runtime, (p.engines || {}).node].filter(Boolean);
             } catch { return []; }
-          });
+          };
+          const found = process.argv.slice(1).flatMap((dir) => fields(dir + "package.json"));
+          const { ASKED_VERSION, ASKED_FILE, WORKDIR } = process.env;
+          if (ASKED_VERSION) found.push(ASKED_VERSION.trim());
+          else if (ASKED_FILE) {
+            const file = require("path").resolve(WORKDIR || ".", ASKED_FILE);
+            found.push(...(file.endsWith(".json") ? fields(file) : [fs.readFileSync(file, "utf8")]));
+          }
           if (found.length) console.log(require("crypto").createHash("sha256").update(JSON.stringify(found)).digest("hex").slice(0, 16));
         ' "${dirs[@]}" 2>/dev/null | tr -d '\r' || true)"
         echo "manifest-pin=$manifest_pin" >> "$GITHUB_OUTPUT"
 
+        # Empty for a Nub from before this command, whose builds have no number.
+        revision="$(nub __cache-revision 2>/dev/null || true)"
+        echo "revision=${revision:+-$revision}" >> "$GITHUB_OUTPUT"
+
     # 4. Restore/save nub's store + Node toolchains. The restore-keys ladder gives
-    #    a partial warm hit even on a fresh lockfile (huge over cold).
+    #    a partial warm hit even on a fresh lockfile (huge over cold). An exact hit
+    #    saves nothing back, so the key ends in Nub's own number for its builds: when
+    #    that goes up, the first job builds the dependencies again and the next ones
+    #    find those builds.
     - name: Cache nub store
       id: cache
       if: steps.cachepaths.outputs.enabled == 'true'
@@ -434,8 +458,9 @@ runs:
           ${{ steps.cachepaths.outputs.store }}
           ${{ steps.cachepaths.outputs.node-cache }}
           ${{ steps.cachepaths.outputs.pm-cache }}
-        key: nub-${{ runner.os }}-${{ runner.arch }}-${{ inputs.cache-key-prefix }}-${{ hashFiles(steps.cachekey.outputs.pin-glob) }}${{ steps.cachekey.outputs.manifest-pin }}-${{ hashFiles(steps.cachekey.outputs.dep-glob) }}
+        key: nub-${{ runner.os }}-${{ runner.arch }}-${{ inputs.cache-key-prefix }}-${{ hashFiles(steps.cachekey.outputs.pin-glob) }}${{ steps.cachekey.outputs.manifest-pin }}-${{ hashFiles(steps.cachekey.outputs.dep-glob) }}${{ steps.cachekey.outputs.revision }}
         restore-keys: |
+          nub-${{ runner.os }}-${{ runner.arch }}-${{ inputs.cache-key-prefix }}-${{ hashFiles(steps.cachekey.outputs.pin-glob) }}${{ steps.cachekey.outputs.manifest-pin }}-${{ hashFiles(steps.cachekey.outputs.dep-glob) }}
           nub-${{ runner.os }}-${{ runner.arch }}-${{ inputs.cache-key-prefix }}-${{ hashFiles(steps.cachekey.outputs.pin-glob) }}${{ steps.cachekey.outputs.manifest-pin }}-
           nub-${{ runner.os }}-${{ runner.arch }}-${{ inputs.cache-key-prefix }}-
 

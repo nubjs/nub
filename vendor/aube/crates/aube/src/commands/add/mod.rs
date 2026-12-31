@@ -3,17 +3,20 @@ mod filtered;
 mod global;
 mod manifest;
 mod request;
-mod rollback;
+mod settled;
 mod spec;
 mod supply_chain;
 
-use super::install;
+use super::{install, rollback};
+use crate::diagnostic::IntoDiagnostic;
 use build_flags::{
     apply_allow_build_flags, apply_deny_build_flags, parse_allow_build_value,
     parse_deny_build_value, reject_conflicting_build_flags,
 };
 use manifest::{AddManifestOptions, ProjectPicks, flag_pair, update_manifest_for_add};
-use miette::{Context, IntoDiagnostic, miette};
+use miette::{Context, miette};
+pub use request::Placements;
+pub(crate) use settled::save_settled_ranges;
 
 /// Options for embedders that need npm-style `install(dir, { add })`
 /// semantics without routing through clap or process-global cwd state.
@@ -112,6 +115,8 @@ fn install_picks(
     let root = crate::dirs::find_workspace_root(project_dir);
     let root = root.as_deref().unwrap_or(project_dir);
     let importer = super::workspace_importer_path(root, project_dir)?;
+    opts.picks_anew |= picks.anew;
+    opts.placements.insert(importer.clone(), picks.placements);
     let all = &mut opts.picks;
     all.projects.insert(importer, picks.project);
     for (catalog, picks) in picks.catalogs {
@@ -176,6 +181,7 @@ pub(crate) async fn add_to_project_with_overrides(
                 let manifest_options = AddManifestOptions {
                     save_dev: options.save_dev,
                     save_exact: options.save_exact.then_some(true),
+                    save_prefix: None,
                     save_optional: options.save_optional,
                     save_peer: options.save_peer,
                     save_prod: false,
@@ -187,6 +193,7 @@ pub(crate) async fn add_to_project_with_overrides(
                     },
                     save_catalog: None,
                     workspace_protocol_override: None,
+                    from_workspace: false,
                     setting_overrides: setting_overrides.clone(),
                     convention: aube_util::engine_context().add_convention,
                 };
@@ -220,6 +227,7 @@ pub(crate) async fn add_to_project_with_overrides(
             install_options.set_ignore_scripts(options.ignore_scripts.then_some(true));
             install_options.run_dev_preinstall = true;
             install_options.script_command = "add";
+            install_options.peer_check = install::PeerCheck::Since12;
             install_options.force = options.force;
             install_options.dep_selection = options.dep_selection;
             install_options.osv_transitive_check = options.osv_transitive_check && !options.offline;
@@ -256,31 +264,32 @@ pub(crate) async fn add_to_project_with_overrides(
 
 #[derive(Debug, Clone, usage_rs::Args)]
 pub struct AddArgs {
-    /// Package(s) to add
+    /// Packages to add, such as `react`, `react@19`, or a tarball's URL.
+    #[usage(arg, name = "PACKAGE")]
     pub packages: Vec<String>,
-    /// Add as dev dependency.
+    /// Save to `devDependencies`.
     #[usage(short = 'D', long)]
     pub save_dev: bool,
-    /// Pin the exact resolved version (no `^` prefix).
+    /// Save the exact version, with no `^`.
     #[usage(short = 'E', long, overrides = "--no-save-exact")]
     pub save_exact: bool,
-    /// Install the package globally.
+    /// Install globally instead of in the project.
     ///
-    /// Installs into the aube/pnpm global directory and links its
-    /// binaries into the global bin directory. Mirrors `pnpm add -g`.
+    /// Installs into the global package directory and links its
+    /// binaries into the global bin directory.
     #[usage(short = 'g', long)]
     pub global: bool,
-    /// Add as optional dependency.
+    /// Save to `optionalDependencies`.
     #[usage(short = 'O', long)]
     pub save_optional: bool,
-    /// Add to `dependencies`.
+    /// Save to `dependencies`.
     ///
     /// That is where a new package goes anyway. A dependency the project
     /// already has stays in its section unless a flag names another one, so
     /// this moves one there from `devDependencies` or `optionalDependencies`.
     #[usage(short = 'P', long)]
     pub save_prod: bool,
-    /// Pre-approve a dependency's lifecycle scripts as part of the add.
+    /// Approve this package's build scripts.
     ///
     /// Writes `allowBuilds: { <pkg>: true }` into the workspace yaml
     /// (or `package.json#aube.allowBuilds`) before the install runs,
@@ -301,8 +310,7 @@ pub struct AddArgs {
         validate_error = "The --allow-build flag is missing a package name. Please specify the package name(s) that are allowed to run installation scripts."
     )]
     pub allow_build: Vec<String>,
-    /// Bypass the `lowDownloadThreshold`, similar-name, and new-name confirm
-    /// prompts / refusals for this invocation.
+    /// Skip the low-downloads, new-name, and similar-name checks for this run.
     ///
     /// `aube add` looks up each candidate's weekly download count and
     /// prompts (interactive) or fails (CI) when the count is below
@@ -313,7 +321,7 @@ pub struct AddArgs {
     /// malicious-package check, which remains a hard block.
     #[usage(long)]
     pub allow_low_downloads: bool,
-    /// Bypass the new-name confirm prompt / refusal for this invocation.
+    /// Allow a package whose name was first published recently.
     ///
     /// `aube add` prompts (interactive) or fails (CI) when a name was first
     /// published within `minimumPackageAge`. The similar-name and
@@ -321,7 +329,7 @@ pub struct AddArgs {
     /// `allowedUnpopularPackages` to keep it allowed.
     #[usage(long)]
     pub allow_new_name: bool,
-    /// Bypass the similar-name confirm prompt / refusal for this invocation.
+    /// Allow a package whose name resembles a popular one's.
     ///
     /// `aube add` prompts (interactive) or fails (CI) when a name closely
     /// resembles a top-100,000 npm package. The new-name and
@@ -329,13 +337,13 @@ pub struct AddArgs {
     /// `allowedUnpopularPackages` to keep it allowed.
     #[usage(long)]
     pub allow_similar_name: bool,
-    /// Allow every dependency's lifecycle scripts to run.
+    /// Run the build scripts of every dependency.
     ///
     /// Bypasses the `allowBuilds` allowlist for this invocation. Do not
     /// use in CI. Mirrors pnpm's `--dangerously-allow-all-builds`.
     #[usage(long, overrides = "--no-dangerously-allow-all-builds")]
     pub dangerously_allow_all_builds: bool,
-    /// Mark a dependency's lifecycle scripts as reviewed and denied.
+    /// Refuse this package's build scripts.
     ///
     /// Writes `allowBuilds: { <pkg>: false }` into the workspace yaml
     /// (or `package.json#aube.allowBuilds`) before the install runs,
@@ -356,7 +364,7 @@ pub struct AddArgs {
         validate_error = "The --deny-build flag is missing a package name. Please specify the package name(s) that are denied from running installation scripts."
     )]
     pub deny_build: Vec<String>,
-    /// Add a global pnpmfile that runs before the local one.
+    /// Use this pnpmfile before the project's.
     ///
     /// Mirrors pnpm's `--global-pnpmfile <path>`, which `pnpm add`
     /// documents alongside `install`. `add` chains an install, and it is
@@ -364,20 +372,13 @@ pub struct AddArgs {
     /// it rather than to do anything here.
     #[usage(long, value_name = "PATH")]
     pub global_pnpmfile: Option<std::path::PathBuf>,
-    /// Run no pnpmfile for this add, overriding `ignorePnpmfile`.
+    /// Use no pnpmfile.
     #[usage(long, value_name = "BOOL", require_equals, default_missing = "true")]
     pub ignore_pnpmfile: Option<bool>,
-    /// Skip root and approved dependency lifecycle scripts.
-    #[usage(
-        long,
-        hide,
-        value_name = "BOOL",
-        require_equals,
-        default_missing = "true"
-    )]
+    /// Skip lifecycle scripts, the project's own included.
+    #[usage(long, value_name = "BOOL", require_equals, default_missing = "true")]
     pub ignore_scripts: Option<bool>,
-    /// Resolve and write the lockfile (and `package.json`), but skip
-    /// linking `node_modules`.
+    /// Update `package.json` and the lockfile, and leave `node_modules` alone.
     ///
     /// The manifest still gains the new dependency and the lockfile is
     /// updated to match; only the on-disk `node_modules` link pass is
@@ -392,7 +393,7 @@ pub struct AddArgs {
     /// whatever `dangerouslyAllowAllBuilds` is set to.
     #[usage(long, hide, overrides = "--dangerously-allow-all-builds")]
     pub no_dangerously_allow_all_builds: bool,
-    /// Install without persisting the dependency to `package.json`.
+    /// Install without changing `package.json` or the lockfile.
     ///
     /// Snapshots `package.json` and the lockfile, links the named
     /// packages into `node_modules`, and then restores both files —
@@ -409,10 +410,10 @@ pub struct AddArgs {
     /// `save-exact` is set to.
     #[usage(long, hide, overrides = "--save-exact")]
     pub no_save_exact: bool,
-    /// Inverse of `--save-types`, for a project with `saveTypes` turned on.
+    /// Don't save the matching `@types/*` package.
     #[usage(long, overrides = "--save-types")]
     pub no_save_types: bool,
-    /// Inverse of `--save-workspace-protocol`.
+    /// Save a version range instead of `workspace:`.
     ///
     /// Forces the manifest specifier into a registry-style spec
     /// (`^<version>`) for this invocation, even when
@@ -422,14 +423,17 @@ pub struct AddArgs {
     /// `package.json`. Mirrors `pnpm add --no-save-workspace-protocol`.
     #[usage(long, overrides = "--save-workspace-protocol")]
     pub no_save_workspace_protocol: bool,
-    /// Run this pnpmfile instead of the project's own one.
+    /// Use this pnpmfile instead of the project's.
     ///
     /// Mirrors pnpm's `--pnpmfile <path>`; relative paths resolve
     /// against the project root. Like the two flags above it, this
     /// steers the install `add` chains rather than acting here.
     #[usage(long, value_name = "PATH")]
     pub pnpmfile: Option<std::path::PathBuf>,
-    /// Save the new dependency into the workspace's default catalog.
+    /// Leave `devDependencies` out of `node_modules`.
+    #[usage(long, long = "production")]
+    pub prod: bool,
+    /// Save the version to the workspace's default catalog.
     ///
     /// `package.json` gets `catalog:`, and a package the catalog doesn't
     /// list yet gets an entry with the range. An entry that has the package
@@ -441,21 +445,26 @@ pub struct AddArgs {
     /// Conflicts with `--no-save`.
     #[usage(long, conflicts("--save-catalog-name", "--no-save"))]
     pub save_catalog: bool,
-    /// Save the new dependency into a *named* catalog.
+    /// Save the version to this named catalog.
     ///
     /// Like `--save-catalog`, for the catalog `catalogs.<name>`:
     /// `package.json` gets `catalog:<name>`. Mirrors
     /// `pnpm add --save-catalog-name=<name>`.
     #[usage(long, value_name = "NAME", conflicts = "--no-save")]
     pub save_catalog_name: Option<String>,
-    /// Add as a peer dependency (written to `peerDependencies` in
-    /// package.json).
+    /// Save to `peerDependencies`, and to `devDependencies` too unless the project uses npm.
     ///
     /// By convention you usually pair this with `--save-dev` so the
     /// peer is also installed for local development; that's what pnpm
     /// does.
     #[usage(long, conflicts = "--save-optional")]
     pub save_peer: bool,
+    /// Save a new version with `^`, `~`, or `=` in front, or with nothing.
+    ///
+    /// Overrides the `save-prefix` setting. A range you type yourself or
+    /// already have in `package.json` keeps its own.
+    #[usage(long, value_name = "PREFIX", overrides = "--tilde")]
+    pub save_prefix: Option<String>,
     /// Also save the matching `@types/*` package to `devDependencies`.
     ///
     /// For each registry package that ships no TypeScript types, looks
@@ -467,9 +476,7 @@ pub struct AddArgs {
     /// package, or when the registry has no matching release.
     #[usage(long, conflicts = "--global", overrides = "--no-save-types")]
     pub save_types: bool,
-    /// Force the manifest specifier into `workspace:` form for this
-    /// invocation, overriding `saveWorkspaceProtocol` from the
-    /// workspace yaml / `.npmrc` / env.
+    /// Save a workspace package as `workspace:`.
     ///
     /// Only meaningful when `linkWorkspacePackages` (or a workspace
     /// sibling already exists for the named package). With this flag
@@ -478,15 +485,25 @@ pub struct AddArgs {
     /// `saveWorkspaceProtocol` value.
     #[usage(long, overrides = "--no-save-workspace-protocol")]
     pub save_workspace_protocol: bool,
-    /// Add the dependency to the workspace root's `package.json`.
+    /// Same as `--save-prefix=~`.
+    #[usage(long, overrides = "--save-prefix")]
+    pub tilde: bool,
+    /// Add only packages of the workspace.
+    ///
+    /// Each one is linked and saved as `workspace:*`, or with the operator
+    /// of the range given for it. A name that no project of the workspace
+    /// has is an error.
+    #[usage(long, conflicts = "--global")]
+    pub workspace: bool,
+    /// Add to the workspace root package.
     ///
     /// Applies regardless of the current working directory: walks up
     /// from cwd looking for `aube-workspace.yaml`, `pnpm-workspace.yaml`,
     /// or a `package.json` with a `workspaces` field and runs the add
     /// against that directory.
     #[usage(short = 'w', long, conflicts = "--global")]
-    pub workspace: bool,
-    /// Allow `add` to run in a workspace root.
+    pub workspace_root: bool,
+    /// Allow adding dependencies directly to the workspace root.
     ///
     /// By default aube refuses to add dependencies to the root
     /// `package.json` of a workspace (a directory containing
@@ -499,11 +516,19 @@ pub struct AddArgs {
     #[usage(flatten)]
     pub cache: crate::cli_args::OfflineArgs,
     #[usage(flatten)]
-    pub lockfile: crate::cli_args::LockfileArgs,
+    pub lockfile: crate::cli_args::HiddenLockfileArgs,
     #[usage(flatten)]
     pub network: crate::cli_args::NetworkArgs,
     #[usage(flatten)]
     pub virtual_store: crate::cli_args::VirtualStoreArgs,
+}
+
+impl AddArgs {
+    /// What `--save-prefix` or `--tilde` asks for.
+    fn prefix(&self) -> Option<String> {
+        let tilde = self.tilde.then(|| "~".to_string());
+        tilde.or_else(|| self.save_prefix.clone())
+    }
 }
 
 pub async fn run(
@@ -514,10 +539,11 @@ pub async fn run(
     args.network.install_overrides();
     args.lockfile.install_overrides();
     args.virtual_store.install_overrides();
-    if !filter.is_empty() && !args.global && !args.workspace {
+    if !filter.is_empty() && !args.global && !args.workspace_root {
         return filtered::run(args, &filter).await;
     }
 
+    let save_prefix = args.prefix();
     let AddArgs {
         packages,
         global,
@@ -526,12 +552,15 @@ pub async fn run(
         save_prod,
         save_exact,
         no_save_exact,
+        save_prefix: _,
+        tilde: _,
         save_peer,
         save_types,
         no_save_types,
         save_workspace_protocol,
         no_save_workspace_protocol,
         workspace,
+        workspace_root,
         global_pnpmfile,
         ignore_pnpmfile,
         pnpmfile,
@@ -539,6 +568,7 @@ pub async fn run(
         no_save,
         ignore_workspace_root_check,
         lockfile_only,
+        prod,
         save_catalog,
         save_catalog_name,
         allow_build,
@@ -626,15 +656,15 @@ pub async fn run(
         .await;
     }
 
-    // `--workspace` / `-w`: redirect the add at the workspace root
+    // `--workspace-root` / `-w`: redirect the add at the workspace root
     // (directory containing `aube-workspace.yaml` / `pnpm-workspace.yaml`)
     // before anything reads `dirs::cwd()`. We chdir into it so the
     // downstream install pipeline treats the root as the project.
-    if workspace {
+    if workspace_root {
         let start = std::env::current_dir()
             .into_diagnostic()
             .wrap_err("failed to read current dir")?;
-        let root = super::find_workspace_root(&start).wrap_err("--workspace")?;
+        let root = super::find_workspace_root(&start).wrap_err("--workspace-root")?;
         if root != start {
             std::env::set_current_dir(&root)
                 .into_diagnostic()
@@ -648,7 +678,7 @@ pub async fn run(
     // can bootstrap a project with a single command. Match that: if no
     // ancestor has a package.json (within the home boundary), write a
     // minimal `{}` in cwd before resolving the project root. The
-    // `--global`/`-g` path returned earlier; `--workspace` already
+    // `--global`/`-g` path returned earlier; `--workspace-root` already
     // redirected to a known root above.
     let initial_cwd = crate::dirs::cwd()?;
     if crate::dirs::find_project_root(&initial_cwd).is_none() {
@@ -662,13 +692,11 @@ pub async fn run(
     // Matches pnpm: deps added here are shared by every workspace
     // package and usually reflect a mistake. `-W` /
     // `--ignore-workspace-root-check` bypasses the check, and `-w` /
-    // `--workspace` implies the bypass since the user explicitly
-    // targeted the root. We trip on a *declared* package-pattern list,
-    // not on the materialized glob — an empty `packages/*` directory
-    // is still a workspace root the user should opt into. Bare
-    // catalog-only yaml is not a workspace root, and a `package.json`
-    // without a `workspaces` field isn't either.
-    if !ignore_workspace_root_check && !workspace {
+    // `--workspace-root` implies the bypass since the user explicitly
+    // targeted the root. pnpm goes by how many patterns the workspace
+    // declares, whatever they match: with a single one, `.` or
+    // `packages/*`, it adds.
+    if !ignore_workspace_root_check && !workspace_root {
         // `WorkspaceConfig::load` already returns an empty `packages`
         // list when no yaml exists, so propagating errors here only
         // surfaces genuine yaml problems (permission denied, malformed
@@ -677,17 +705,15 @@ pub async fn run(
         let ws = aube_manifest::WorkspaceConfig::load(&cwd)
             .map_err(miette::Report::new)
             .wrap_err("failed to read workspace config")?;
-        let yaml_has_packages = !ws.packages.is_empty();
         // `package.json` read errors fall through intentionally: the
         // install pipeline below re-reads and parses the same file and
         // surfaces a richer miette diagnostic pointing at the offending
         // byte. Duplicating that error here would double-report.
-        let pkg_json_has_workspaces =
-            aube_manifest::PackageJson::from_path(&cwd.join("package.json"))
-                .ok()
-                .and_then(|m| m.workspaces)
-                .is_some_and(|w| !w.patterns().is_empty());
-        if yaml_has_packages || pkg_json_has_workspaces {
+        let pkg_json_has_several = aube_manifest::PackageJson::from_path(&cwd.join("package.json"))
+            .ok()
+            .and_then(|m| m.workspaces)
+            .is_some_and(|w| w.patterns().len() > 1);
+        if ws.packages.len() > 1 || pkg_json_has_several {
             return Err(miette!(
                 "refusing to add dependencies to the workspace root. \
                  If this is intentional, pass --ignore-workspace-root-check (-W)."
@@ -729,6 +755,7 @@ pub async fn run(
         let manifest_opts = AddManifestOptions {
             save_dev,
             save_exact,
+            save_prefix,
             save_optional,
             save_peer,
             save_prod,
@@ -739,6 +766,7 @@ pub async fn run(
                 save_workspace_protocol,
                 no_save_workspace_protocol,
             ),
+            from_workspace: workspace,
             setting_overrides: Vec::new(),
             convention: aube_util::engine_context().add_convention,
         };
@@ -781,11 +809,13 @@ pub async fn run(
         install_opts.set_ignore_scripts(ignore_scripts);
         install_opts.run_dev_preinstall = true;
         install_opts.script_command = "add";
+        install_opts.peer_check = install::PeerCheck::Since12;
         apply_add_lifecycle(&mut install_opts, std::slice::from_ref(&cwd))?;
         install_opts.osv_transitive_check = true;
         // `--lockfile-only`: the resolver still runs and the lockfile +
         // manifest are written, but the linker never touches `node_modules`.
         install_opts.lockfile_only = lockfile_only;
+        install_opts.dep_selection = install::DepSelection::from_flags(prod, false, false);
         // The chained install is what actually runs the hooks, so `add`'s
         // pnpmfile flags only mean anything once they land here.
         install_opts.pnpmfile = pnpmfile;
@@ -805,20 +835,15 @@ pub async fn run(
     // fallout. With no pipeline error, surface the first restore
     // failure (subsequent ones are usually variants of the same
     // filesystem problem).
-    if no_save || pipeline_result.is_err() {
-        let restored = snapshot.restore();
-        if pipeline_result.is_err() {
-            rollback::warn_restore_failures(&restored.errors);
-            if restored.changed && restored.errors.is_empty() {
-                eprintln!("Install failed; restored package.json and lockfile");
-            }
-        } else if restored.errors.is_empty() {
-            eprintln!("Restored package.json and lockfile (--no-save)");
-        }
+    if pipeline_result.is_err() {
+        snapshot.restore_after_failure();
         pipeline_result?;
+    } else if no_save {
+        let restored = snapshot.restore();
         if let Some(first) = restored.errors.into_iter().next() {
             return Err(first);
         }
+        eprintln!("Restored package.json and lockfile (--no-save)");
     }
     ignored_builds.map_or(Ok(()), Err)
 }

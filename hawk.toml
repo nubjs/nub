@@ -142,6 +142,6 @@ reason = "read by crates/nub-phantom (separate workspace; invisible to hawk)"
 [[override]]
 lint = "hawk::unnecessary_public"
 crate = "nub_phantom_scan"
-item = "manifest::Manifest::parse"
+item = "manifest::Manifest::of_tree"
 level = "allow"
 reason = "called by crates/nub-phantom (separate workspace; invisible to hawk)"

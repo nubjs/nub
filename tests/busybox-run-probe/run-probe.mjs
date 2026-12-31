@@ -22,7 +22,7 @@ if (!process.argv[2]) {
   process.exit(2);
 }
 // The caller stages busybox.exe beside nub.exe (the production sidecar layout). The
-// relocated-layout case below sources its copy from there, so a missing one is a
+// second layout below takes its copy from there, so a missing one is a
 // harness setup error, not a nub defect — say so rather than throwing mid-run or
 // reporting a wall of failures that look like the binary's fault.
 const sidecarSrc = join(dirname(nubBin), "busybox.exe");
@@ -243,32 +243,19 @@ function check(id, cond, detail) {
 // .zip behind install.ps1, and `nub upgrade`'s ~/.nub/bin all lay it out.
 runMatrix(nubBin, "sidecar");
 
-// (2) RELOCATED layout — the #687 shape. The npm launcher hardlinks nub.exe into npm's
-// global bin dir for the PATHEXT fast path, which has no sibling busybox; the shell is
-// carried into a nub-owned `nub-sh/` subdir instead (launch.js healWindowsBinDir, and
-// cli.rs resolve_bundled_busybox's second candidate). Reproduce that exactly: the exe
-// alone in a fresh dir, the shell ONLY under nub-sh/. It gets `busybox.exe` alone, so on
-// x64 this also runs the matrix on the build an older Windows gets.
-//
-// The busybox source is the sidecar beside the real binary — the layout the caller
-// staged for (1) — so this needs no second copy of the vendored blob.
-const relocated = join(workRoot, "relocated");
-rmSync(relocated, { recursive: true, force: true });
-mkdirSync(join(relocated, "nub-sh"), { recursive: true });
-const relocatedExe = join(relocated, "nub.exe");
-copyFileSync(nubBin, relocatedExe);
-copyFileSync(sidecarSrc, join(relocated, "nub-sh", "busybox.exe"));
-check(
-  "relocated_layout_has_no_sibling_busybox",
-  !existsSync(join(relocated, "busybox.exe")),
-  "the relocated dir must NOT have a sibling busybox, or this proves nothing",
-);
-runMatrix(relocatedExe, "relocated");
+// (2) The same with `busybox.exe` alone, the build a Windows older than 10 1903 gets.
+const plain = join(workRoot, "plain");
+rmSync(plain, { recursive: true, force: true });
+mkdirSync(plain, { recursive: true });
+const plainExe = join(plain, "nub.exe");
+copyFileSync(nubBin, plainExe);
+copyFileSync(sidecarSrc, join(plain, "busybox.exe"));
+runMatrix(plainExe, "plain");
 
 // (3) NEGATIVE CONTROL. Without it (1) and (2) are unfalsifiable: if the binary ever
 // found a busybox some third way (one on PATH, a stale absolute default), every case
-// above would pass while the resolution under test did nothing. A nub.exe with NEITHER
-// candidate present must fail, and must fail with the specific shell-resolution error
+// above would pass while the resolution under test did nothing. A nub.exe without one
+// beside it must fail, and must fail with the specific shell-resolution error
 // rather than some unrelated non-zero exit.
 const bare = join(workRoot, "bare");
 rmSync(bare, { recursive: true, force: true });

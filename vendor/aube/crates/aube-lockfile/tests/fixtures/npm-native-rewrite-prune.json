@@ -1,0 +1,36 @@
+{
+  "name": "app",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": {
+      "name": "app",
+      "version": "1.0.0",
+      "dependencies": {
+        "fin": "1.0.0"
+      }
+    },
+    "node_modules/fin": {
+      "version": "1.0.0",
+      "resolved": "https://registry.example.com/fin/-/fin-1.0.0.tgz",
+      "integrity": "sha512-ak61CEME8R9n+7/bF40bg2kiZEYauDVvq7bjPQDlWHdJvLmemWybedV2qhABcq5/ybRDUbt+Co+8nCZGX1mjrw==",
+      "dependencies": {
+        "dbg": "1.0.0"
+      }
+    },
+    "node_modules/fin/node_modules/dbg": {
+      "version": "1.0.0",
+      "resolved": "https://registry.example.com/dbg/-/dbg-1.0.0.tgz",
+      "integrity": "sha512-mQ1kiZG7wN91qQ2K+R//96wsaFqQbbQQhRh4kTCbnnbydmAvX/7h0uJblUtZo4MfXk3welyoAkn1UNtxoGiPRQ==",
+      "dependencies": {
+        "m": "1.0.0"
+      }
+    },
+    "node_modules/fin/node_modules/m": {
+      "version": "1.0.0",
+      "resolved": "https://registry.example.com/m/-/m-1.0.0.tgz",
+      "integrity": "sha512-f+nun32gnrKHcU2VlA6/sDKhuTS03pAaDLu2q+M7f91FVN8/anEKE+fw8VT7mBLpQCUY09k3/YJlh6/lMKpY1w=="
+    }
+  }
+}

@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 fn main() {
-    let dir = std::env::args()
+    let dir = std::env::args_os()
         .nth(1)
         .expect("usage: scan-verdicts <node_modules-dir>");
     let mut out: Vec<(String, bool, String)> = Vec::new();

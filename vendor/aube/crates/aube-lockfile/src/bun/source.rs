@@ -191,7 +191,8 @@ pub(super) fn rebase_tarball(
             .then_some(ws_path),
         None => hoisted_tarball_member(key, path, workspaces),
     };
-    match member {
+    let name = scoped.map_or(key, |(_, name, _)| name);
+    match member.or_else(|| unnamed_tarball_member(name, path, workspaces, project_dir)) {
         Some(ws_path) => local.rebase(Path::new(ws_path), Path::new("")),
         None => local,
     }
@@ -221,6 +222,27 @@ fn hoisted_tarball_member<'a>(
     pick(&|ws| requires_tarball(ws, name, path))
         .or_else(|| pick(&|ws| peers_tarball(ws, name, path)))
         .filter(|ws_path| !ws_path.is_empty())
+}
+
+/// The member whose optional peer keeps an archive that no manifest names any more. Bun
+/// 1.3 reads the path from that member and Bun 1.5 from the root, so the archive decides.
+fn unnamed_tarball_member<'a>(
+    name: &str,
+    path: &Path,
+    workspaces: &'a BTreeMap<String, RawBunWorkspace>,
+    project_dir: &Path,
+) -> Option<&'a str> {
+    if project_dir.join(path).exists() {
+        return None;
+    }
+    let has_it = |ws_path: &str, ws: &RawBunWorkspace| {
+        let mut peers = ws.peers();
+        peers.any(|(peer, _, is_optional)| is_optional && peer == name)
+            && project_dir.join(ws_path).join(path).exists()
+    };
+    let mut members = workspaces.iter();
+    let member = members.find(|(ws_path, ws)| has_it(ws_path, ws));
+    member.map(|(ws_path, _)| ws_path.as_str())
 }
 
 fn requires_tarball(ws: &RawBunWorkspace, name: &str, path: &Path) -> bool {
@@ -332,6 +354,17 @@ pub(super) fn resolve_project_dep(
         .find(|key| contains(key))
 }
 
+/// `ident` with a name. bun 1.3 leaves it out where the manifest of a folder or an archive has
+/// none (`@file:vendor/x`), so it is the one the package is a dependency under.
+pub(super) fn with_name(key: &str, ident: &str) -> String {
+    let scope = ident.strip_prefix('@').and_then(|it| it.split('/').next());
+    let is_source = |it: &str| it.contains(':') || it.starts_with('.');
+    if scope.is_some_and(|it| is_source(it) || split_ident(ident).is_none()) {
+        return bun_key_to_alias_name(key) + ident;
+    }
+    ident.to_string()
+}
+
 /// Split a bun ident like `foo@1.2.3` or `@scope/pkg@1.2.3` into `(name, version)`.
 pub(super) fn split_ident(ident: &str) -> Option<(String, String)> {
     if let Some(rest) = ident.strip_prefix('@') {
@@ -345,4 +378,19 @@ pub(super) fn split_ident(ident: &str) -> Option<(String, String)> {
         let at = ident.find('@')?;
         Some((ident[..at].to_string(), ident[at + 1..].to_string()))
     }
+}
+
+/// The names of the packages on the path `key`, a scope's slash being part of one.
+pub(super) fn names_in(key: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for part in key.split('/') {
+        match names.last_mut() {
+            Some(scope) if scope.starts_with('@') && !scope.contains('/') => {
+                scope.push('/');
+                scope.push_str(part);
+            }
+            _ => names.push(part.to_string()),
+        }
+    }
+    names
 }

@@ -1,7 +1,7 @@
 //! In-place editor for `.npmrc` files.
 //!
 //! `aube login` / `aube logout` need to set or remove single keys in the
-//! user's `~/.npmrc` without disturbing the rest of the file. The registry
+//! user's `.npmrc` without disturbing the rest of the file. The registry
 //! crate already has a *reader* (`NpmConfig::load`) which collapses the
 //! file into a typed struct — that's lossy for rewriting (comments,
 //! ordering, env-var placeholders all get thrown away). This module keeps
@@ -10,8 +10,11 @@
 //! Lines are read and written through [`aube_npmrc`], the same grammar every
 //! reader applies, so a value that holds `#`, `;` or `=` reads back as set.
 
+use crate::diagnostic::IntoDiagnostic;
 use aube_registry::config::{NpmConfig, normalize_registry_url_pub, registry_uri_key_pub};
-use miette::{Context, IntoDiagnostic, miette};
+use aube_util::fs_atomic::{atomic_write, atomic_write_private};
+use miette::{Context, miette};
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 /// Re-export of [`registry_uri_key_pub`] under the name used elsewhere
@@ -144,8 +147,9 @@ impl NpmrcEdit {
     /// the final component when `path` is a symlink. Writes into a
     /// sibling temp file and `rename`s over the real target — on POSIX
     /// the rename is atomic, so a crash/OOM/disk-full mid-write leaves
-    /// the original `~/.npmrc` intact rather than truncated (which
-    /// would silently wipe every stored auth token).
+    /// the original file intact rather than truncated (which
+    /// would silently wipe every stored auth token). Only the file's
+    /// owner can read it, by [`write_npmrc`].
     pub fn save(&self, path: &Path) -> miette::Result<()> {
         // The user file holds settings and credentials for every project, so it
         // is a persistent user location the host guard sees; a project's own
@@ -155,28 +159,37 @@ impl NpmrcEdit {
                 .map_err(|refusal| miette!("{refusal}"))?;
         }
         let write_path = symlink_target_or_self(path).into_diagnostic()?;
-        aube_util::fs_atomic::atomic_write(&write_path, self.render().as_bytes())
-            .into_diagnostic()
-            .wrap_err_with(|| format!("failed to write {}", write_path.display()))?;
-        // .npmrc commonly holds _authToken values. Default umask
-        // leaves the file at 0644 after the rename, readable by every
-        // other user on a shared host. Force 0600 so only the owner
-        // can read the token back.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if let Err(e) =
-                std::fs::set_permissions(&write_path, std::fs::Permissions::from_mode(0o600))
-            {
-                tracing::warn!(
-                    code = aube_codes::warnings::WARN_AUBE_TOKEN_CHMOD_FAILED,
-                    "failed to chmod 0600 {}: {e}. File may be world-readable, check filesystem permissions",
-                    write_path.display()
-                );
-            }
-        }
+        write_npmrc(&write_path, &self.render())?;
+        aube_registry::config::reread_npmrc();
         Ok(())
     }
+}
+
+/// Write an `.npmrc` so that only its owner can read it. Where other users could read it all
+/// the same, it's written as npm does, with a warning if it holds a login.
+pub(super) fn write_npmrc(path: &Path, content: &str) -> miette::Result<()> {
+    let written = match atomic_write_private(path, content.as_bytes()) {
+        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
+            let entries = aube_npmrc::entries(content);
+            if entries.iter().any(|(key, value)| is_login(key, value)) {
+                tracing::warn!(
+                    code = aube_codes::warnings::WARN_AUBE_TOKEN_CHMOD_FAILED,
+                    "{} holds a login, but {e}",
+                    path.display()
+                );
+            }
+            atomic_write(path, content.as_bytes())
+        }
+        written => written,
+    };
+    // The reason goes into the message, as `nub config set` shows only that.
+    written.map_err(|e| miette!("failed to write {}: {e}", path.display()))
+}
+
+/// Whether an entry holds a login: under a key of its own, or in an address.
+fn is_login(key: &str, value: &str) -> bool {
+    super::config::is_protected_key(key)
+        || matches!(aube_util::url::without_login(value), Cow::Owned(_))
 }
 
 pub(crate) fn symlink_target_or_self(path: &Path) -> std::io::Result<PathBuf> {
@@ -211,32 +224,12 @@ pub fn resolve_registry(flag: Option<&str>, scope: Option<&str>) -> miette::Resu
     Ok(config.registry)
 }
 
-/// `~/.npmrc`, or an error if we can't locate the user's home directory.
-///
-/// Reads HOME first (every Unix, and POSIX-compat Windows toolchains
-/// that set it). Falls back to USERPROFILE on Windows since vanilla
-/// Windows does not set HOME. Old code was HOME-only, so `aube login`
-/// on a native Windows shell errored out with "$HOME is not set"
-/// instead of using C:\Users\<user>\.npmrc. Same issue would make
-/// `aube logout` fail and `aube config` never find the user file.
+/// The user's `.npmrc`, which is the one that the reader takes, or an error if we can't
+/// locate the user's home directory.
 pub fn user_npmrc_path() -> miette::Result<PathBuf> {
-    let home = read_home_env().ok_or_else(|| {
+    aube_registry::config::user_npmrc_path().ok_or_else(|| {
         miette!("could not locate home directory. set HOME or USERPROFILE to point at ~/.npmrc")
-    })?;
-    Ok(home.join(".npmrc"))
-}
-
-fn read_home_env() -> Option<PathBuf> {
-    if let Some(h) = std::env::var_os("HOME") {
-        return Some(PathBuf::from(h));
-    }
-    #[cfg(windows)]
-    {
-        if let Some(p) = std::env::var_os("USERPROFILE") {
-            return Some(PathBuf::from(p));
-        }
-    }
-    None
+    })
 }
 
 #[cfg(test)]
@@ -379,6 +372,67 @@ mod tests {
         let after = std::fs::read_to_string(&path).unwrap();
         assert!(after.contains("registry=https://r.example.com/"));
         assert!(!after.contains("_authToken"));
+    }
+
+    /// Saves until another thread has seen the file that a save writes first.
+    #[cfg(unix)]
+    #[test]
+    fn nobody_else_can_open_a_login_while_it_is_saved() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".npmrc");
+        std::fs::write(&path, format!("# {}\n", "-".repeat(8 << 20))).unwrap();
+        let mut edit = NpmrcEdit::load(&path).unwrap();
+        edit.set("//r.example.com/:_authToken", "tok");
+
+        let is_over = AtomicBool::new(false);
+        let mode_seen = || {
+            while !is_over.load(Relaxed) {
+                let files = std::fs::read_dir(dir.path()).unwrap().flatten();
+                let staged = files.filter(|it| it.file_name() != ".npmrc");
+                if let Some(meta) = staged.filter_map(|it| it.metadata().ok()).next() {
+                    return Some(meta.permissions().mode() & 0o777);
+                }
+            }
+            None
+        };
+        let seen = std::thread::scope(|scope| {
+            let watcher = scope.spawn(mode_seen);
+            let mut saved = Ok(());
+            while saved.is_ok() && !watcher.is_finished() {
+                saved = edit.save(&path);
+            }
+            is_over.store(true, Relaxed);
+            saved.unwrap();
+            watcher.join().unwrap()
+        });
+        assert_eq!(seen, Some(0o600));
+    }
+
+    /// `nub config set` shows the message alone, without the errors behind it.
+    #[test]
+    fn a_refused_save_says_why_in_its_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        let path = file.join(".npmrc");
+        let message = write_npmrc(&path, "a=b\n").unwrap_err().to_string();
+        let reason = message.strip_prefix(&format!("failed to write {}: ", path.display()));
+        assert!(reason.is_some_and(|it| !it.is_empty()), "{message}");
+    }
+
+    #[test]
+    fn a_login_is_an_auth_key_or_an_address_with_one() {
+        for (key, value, expected) in [
+            ("//r.example.com/:_authToken", "tok", true),
+            ("_auth", "dXNlcjpwYXNz", true),
+            ("registry", "https://user:pass@r.example.com/", true),
+            ("registry", "https://r.example.com/", false),
+            ("minimum-release-age-exclude", "@acme/*", false),
+        ] {
+            assert_eq!(is_login(key, value), expected, "{key}={value}");
+        }
     }
 
     #[cfg(unix)]

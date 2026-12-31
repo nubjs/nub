@@ -30,6 +30,8 @@ Code is loaded from the cache, so nobody but the user and root may be able to re
 
 It checks every directory from the root down, because whoever can write a parent can swap the directory below it. A directory that fails is passed over, and the next candidate is the per-user directory under the system's temporary one.
 
+The last directory has to be the user's own where Nub writes. A compiled program may also read from one that root owns, because an image is built as root and its program then often runs as another user. It takes everything it needs from there or nothing: if a file is missing, it unpacks into the next candidate.
+
 A mode of 775 passes only if the group is the user's own and holds nobody else. Debian and Ubuntu create such a group for every account and set a umask of 002, so there `~/.cache` has that mode whenever an ordinary tool makes it first. The group is looked up in `/etc/passwd` and `/etc/group`: it has to be the user's primary group, carry the user's name, list no other member, and be nobody else's primary group. A file that can't be read, an account missing from it, a NIS line, or an access list on the directory all mean no. macOS puts every account in one group, so the case doesn't arise there.
 
 ## The payload goes in a section, not on the end
@@ -53,7 +55,7 @@ Startup cost is dominated by file count, not file size. Measured on synthetic tr
 
 The extra cost of a package is its `package.json` open and parse. The relationship is linear out to a thousand files, and per-byte cost is roughly 18 ns — so splitting a bundle into more files is close to byte-neutral and costs only in file count.
 
-Hence the rule: every module that can be bundled is bundled. A package that cannot be ships **exactly as it sits on disk**, under `node_modules/` beside the bundle, at the path it already occupied.
+Hence the rule: every module that can be bundled is bundled. A package that cannot be ships **exactly as it sits on disk**, under the `node_modules/` at the top of the program's files, at the path it already occupied there. The bundle finds it from any folder it is in, and so does a file that `--include` ships from another one.
 
 The question is asked of **every package in the ejected package's dependency closure, one at a time**. It used to be asked once, at the root, and the rest of the closure inherited the answer — an inheritance nothing justified. `pdfkit` has to ship as files because it reads its fonts through `__dirname`; `fontkit` never did, and `@swc/helpers` was shipping 438 files so that two of them could be loaded. On a `pdfkit` program the payload goes from **1204 files to 249**, and on `geoip-lite` from **166 to 27**, with byte-identical output.
 
@@ -62,7 +64,15 @@ The packages that come back clean are bundled into chunks written where Node wil
 - A package that **computes** a specifier gets its closure shipped verbatim. A stub answers the specifiers a static scan found; it cannot answer one it never saw, and the failure would be a clean build that dies on the user's machine.
 - A specifier naming something a JavaScript chunk cannot be — a stylesheet, or JSON reached through `import`, which Node validates by the resolved file's extension — does the same.
 
+The scan reads every file the package ships, except in a directory named for tests, documentation or types. [[crates/nub-cli/src/compile/unbundlable.rs#loadable_code|A file in one of those counts]] once the rest of the package loads it: joi keeps half of its code in `lib/types/`. A specifier for a file that the other package doesn't have gets no answer, as it gets none under Node.
+
+A stub answers an importer with what Node would give it. An ES module that imports CommonJS sees `module.exports` as the default and only the names Node's scan of the file finds, and a bundler learns those names only by running the module. So the build runs that same scan, `cjs-module-lexer`, over each CommonJS file an unbundled package imports and the files its re-exports reach, and writes the names into the chunk. This is why a build with such an import needs a Node to run, whichever platform it targets: the one on `PATH`, else the one the project selects, from the store or downloaded. A build that finds none stops. A name missing from the chunk ends the importing package when it is linked, on the machine the program was sent to.
+
 Where two closures share a helper, it moves into a shared chunk at the payload root, and there the file **extension is the only thing that says how to read it**. It must therefore be `.cjs` or `.mjs`, never `.js`: `.js` is the one extension that does not decide, so Node resolves it against the nearest `package.json` — and the payload has none, so the answer comes from whatever directory happens to sit above the extraction cache. Point the cache inside a `"type": "module"` project and every shared chunk is read as ESM, so the first `require` in it throws and the binary dies after a build that reported success.
+
+A file is loaded from one place. Node loads each file once, and programs rely on it: an error class has to be the same class where it is thrown and where it is caught, and a setting made in one package has to be there when another reads it. The bundle, each closure's chunks and the shipped files are separate places, each with its own copy of whatever it holds. So once everything is bundled, Nub looks for [[crates/nub-cli/src/compile/native.rs#NativeAddons#loaded_twice|an installed package that would load from two of them]], and ships that package as files for everyone. In a Nest application whose `@nestjs/core` ships unbundled, `@nestjs/common` does too, and an exception the application throws is one the framework knows.
+
+The question is asked of the modules that shipped, not of the manifests, because two packages can use different files of a third. A package with one file for `import` and another for `require` still has two copies when it is loaded both ways, as it does under Node.
 
 An application using express, helmet, morgan, winston, axios, lodash, uuid, ws, jsonwebtoken and bcryptjs installs 122 packages and compiles to **six files, with nothing ejected** — about 330 KB more than a program that only parses a schema. Dependency count is not what a compiled artifact pays for.
 
@@ -74,6 +84,17 @@ Nothing is relocated, flattened, or rewritten for a package that stays. That is 
 
 Node's ordinary resolution does the rest.
 
+### What travels with a package that ships as files
+
+Its code looks for other packages when it runs, by the names it holds, so whatever it can load has to be in the binary too. [[crates/nub-cli/src/compile/native.rs#NativeAddons#walk_closure|The walk]] takes a package along when it is installed and one of these names it:
+
+- The manifest, in `dependencies`, `optionalDependencies`, `peerDependencies` or `peerDependenciesMeta`. knex and sequelize list their database drivers only in the last one.
+- The code an import can reach, in an `import`, a `require` or a `require.resolve` with a literal name. `@prisma/client` loads the client it generated into `node_modules/.prisma/client` that way, and no manifest mentions it.
+
+A bundled package needs neither, because the bundler follows its imports. The exception is one that is told which package to load: sequelize calls `require(moduleName)` with the driver of the chosen database. When its own code holds the name of an optional peer that is installed and nowhere in the binary, [[crates/nub-cli/src/compile/native.rs#NativeAddons#picked_by_name|the peer ships as files]]. The list alone doesn't count: typeorm lists `ts-node`, which a project installs for its build, and never loads it. Ordinary dependencies are not counted there: one that no code names is mostly one the package stopped using, and Express, which also has such a `require`, would lose its single-file executable over it.
+
+The program's own dependencies are looked at the same way when a bundled package, or the program itself, has such a `require`: one that is imported nowhere and [[crates/nub-cli/src/compile/native.rs#NativeAddons#named_by_the_program|named in the program's source]] ships as files. Express finds the engine of `app.set("view engine", "hbs")` like that. The name may be there for another reason, and then the binary holds a package that nothing loads. The program behaves no differently, and the build goes on without the package when it can't ship.
+
 ### Two install shapes, one of which cannot be copied verbatim
 
 That holds exactly as written for a flat `node_modules`, where every package already sits somewhere its dependents reach by walking up.
@@ -84,7 +105,7 @@ A payload cannot reproduce that. It carries files, not symlinks — the launcher
 
 So a dependency is placed where its dependent can actually reach it. A flat install already satisfies that and its packages keep the exact paths they occupy on disk. Under an isolated install a dependency nests directly under the package that declared it, which resolves from wherever that package lands.
 
-Something two packages both depend on is placed once, not under each of them. That needs the walk to go breadth-first — a shallower placement is on more dependents' lookup paths, so putting it down first is what lets the deeper one be dropped — and it needs packages identified by their real directory, since a store reaches one package through several symlinks. For sharp this is 18 MB of libvips that no longer lands on disk twice.
+Something two packages both depend on is placed once, not under each of them. That needs the walk to go breadth-first — a shallower placement is on more dependents' lookup paths, so putting it down first is what lets the deeper one be dropped — and it needs packages identified by their real directory, since a store reaches one package through several symlinks. For sharp this is 18 MB of libvips that no longer lands on disk twice. Two dependents deep in separate branches share no such path below the top, so a package the program has a single install of goes to the top `node_modules` when nesting would copy it.
 
 The distinction is easy to miss because a flat tree hides it: npm hoists transitive dependencies to the top level, which is exactly where a lookup through the symlink would search. A resolver reading the wrong path therefore works on every npm-installed fixture and ships a package with none of its dependencies from an isolated one — a binary that builds clean and fails at run time with `Cannot find module`.
 
@@ -104,7 +125,7 @@ Nub asks a cheaper question. A package that calls one of those resolvers **decla
 
 | signal | what it means |
 | --- | --- |
-| depends on `node-gyp-build`, `bindings`, `node-pre-gyp`, `@mapbox/node-pre-gyp`, `prebuild-install`, `node-addon-api`, or `nan` | the package locates or compiles native code |
+| depends on `node-gyp-build`, `bindings`, `node-pre-gyp`, `@mapbox/node-pre-gyp`, `prebuild-install`, `require-addon`, `node-addon-api`, or `nan` | the package locates or compiles native code |
 | two or more optional dependencies named after itself plus a platform | a napi-rs package with per-platform binaries |
 | `gypfile`, a `binary` block, or an install-phase script | the package builds a native artifact on install |
 
@@ -140,28 +161,28 @@ The list matches exact names. A prefix or substring match would quietly unbundle
 
 ### Files a package reads beside its own source
 
-A package that ships a data file next to its source — a lookup table, a WebAssembly module, a font — declares nothing unusual, so it is bundled. Whether that works depends on how it names the file, not on what the file is:
+A package can look for a file it ships: a lookup table, a stylesheet it serves, the script of a worker it starts. It declares none of that. Whether it can be bundled depends on how it names the file, not on what the file is:
 
 | in the package's source | outcome |
 | --- | --- |
 | `new URL('./table.txt', import.meta.url)` | the file is emitted into the payload and the reference rewritten |
-| `path.join(__dirname, 'table.txt')` | bundled, and `__dirname` is now the payload root — the read fails |
+| `path.join(__dirname, 'table.txt')`, and there is a `table.txt` | the package ships as files |
+| `path.join(__dirname, name)` | the package ships as files when it has a file that is not code |
 
-The first form is a static reference the bundler resolves; the second is a path computed at run time, the same thing that defeats detection for native addons. Verified with the identical text file in both forms, and a WebAssembly module through the first.
+The first form is a static reference the bundler resolves. The others are paths the package puts together when it runs, from where its module is. In a bundle that is the bundle's own folder, and the file isn't there. Shipped as files, the package keeps its installed layout and the path leads where its author expected.
 
-The failure is at run time, on a clean build:
+[[crates/nub-cli/src/compile/own_files.rs#looks|The second rule]] works the path out from the source, through `join`, `resolve`, `dirname`, `fileURLToPath`, `new URL` and the variables that hold a part of it. A file or folder has to be there, in the package and outside any `node_modules`, because a path that leads nowhere is mostly a file the package writes. When the source tells only the start of the path, as in `path.join(__dirname, 'locales', name)`, something has to be there that starts the same. What kind of file it is makes no difference. shelljs starts `exec-child.js` from such a path, and `swagger-ui-dist` tells the application which folder to serve. Two paths don't count:
 
-```
-Error: ENOENT: no such file or directory, open '.../compile-app/64119dd9/table.txt'
-```
+- One that is only the module's own folder, or a folder around it, unless the package lists what is in there. It is mostly there to be printed or compared.
+- The package's own `package.json`, read inside a `try`. That is a version number the package can do without.
 
-Bun has the same limitation and fails less usefully: its `__dirname` still points at the build machine's `node_modules`, so the artifact works where it was built and fails everywhere else.
+[[crates/nub-cli/src/compile/unbundlable.rs#computed_asset_read|The third rule]] has no file to check, so it needs two facts together: the package builds a path at run time, AND it ships a file that is not code. Either alone is ordinary — plenty of packages mention `__dirname` without reading anything, and every package ships a README — so neither is a signal by itself.
 
-`--unbundled` is the remedy — the package ships in its installed layout with its files beside it, and `__dirname` points where its author expected.
+Only files an import of the package can load count as evidence. [[crates/nub-cli/src/compile/unbundlable.rs#reached|The reach]] starts at the manifest's entry points and follows every relative specifier the package writes, so a release script, an unpublished-source copy or an integration test under the package root convicts nobody. A computed specifier reaches everything it could name, and where the entry points cannot be read every file stays in.
 
-This form IS detected, and it is the one case where reading the package tree earns its cost. The rule convicts on two facts together: the package builds a path at run time, AND it ships a file that is not code. Either alone is ordinary — plenty of packages mention `__dirname` without reading anything, and every package ships a README — so neither is a signal by itself.
+A package without `exports` has more ways in than its manifest names: a dependent can import any file it ships. When an unbundled package does that, [[crates/nub-cli/src/compile/unbundlable.rs#subpath_reads_an_asset|the reach starts again]] at the file it names, and a read behind it ships the whole closure as files.
 
-Requiring both to meet is what keeps it precise. Measured: `openai` (2710 files, 1210 of them not code) and `rxjs` (2277 / 1022) are bundled untouched, and a three-way control confirms the discrimination — a package that only mentions `__dirname` is left alone, a package that only ships a data file is left alone, and only the one doing both is ejected.
+Requiring both facts to meet is what keeps the third rule precise. Measured: `openai` (2710 files, 1210 of them not code) and `rxjs` (2277 / 1022) are bundled untouched, and a three-way control confirms the discrimination — a package that only mentions `__dirname` is left alone, a package that only ships a data file is left alone, and only the one doing both is ejected.
 
 It costs nothing when it is not needed. The manifest rules run first because they are free; the tree is read only for a package no declaration has already settled. The diagnostic names both halves, so a wrong verdict says what convinced it: ``index.js`` builds a path at run time and it ships ``table.dat``, which is not code.
 
@@ -175,7 +196,47 @@ The one false positive was `fontkit`, and closing it is what the scan's reachabi
 
 Three narrowings each removed a package that works fine, and all three are load-bearing. The base expression must be handed to something that BUILDS a path, or `ejs` ejects on the `__filename` token it concatenates into template source it is compiling. A dependency's own `bin/` and `scripts/` are skipped, or `ejs` and `mathjs` eject on a CLI reading its `usage.txt` — which an importing application never loads. And license and notice files are not payload, or one `ThirdPartyNotices.txt` ejects a package that reads nothing.
 
-What it still cannot see is the other half of the list: a package that names a module by a string it computes. `keyv` picking a backend from a connection string, `config` requiring a dependency it never declares, `thread-stream` starting a worker from a path it is handed — none reads a shipped file, so no amount of asset detection reaches them. Those stay curated.
+What it still cannot see is the other half of the list: a package that names another module by a string it computes. `keyv` picking a backend from a connection string, `config` requiring a dependency it never declares, `thread-stream` starting a worker from a path it is handed — none reads a shipped file, so no amount of asset detection reaches them. Those stay curated.
+
+### Modules a package loads by a name it builds
+
+`require("./rules/" + name)` looks beside the module that asks, where a bundle has nothing. A name whose folder is fixed is settled at build time: every file it can load is bundled, and the call becomes a lookup among them (see [[commands/compile-architecture]]).
+
+What is left ships the package as files. That is a name with too little fixed text to tell which files it means, such as `require("./" + name)`, and `require.resolve("./loader")`, which asks for a path rather than for the module. A UMD file is a third: it gives a function its `require`, and a `require("./part")` in there is a plain call to the bundler. [[crates/nub-cli/src/compile/own_files.rs#looks|The rule]] needs both of these:
+
+- The name starts with `./` or `../`, in the call itself, in the variable the call uses, or in what the module gives a function that passes it to `require`.
+- It leads to something the package ships, outside any `node_modules`.
+
+An `import()` of a name the package works out ships it whatever the name starts with. The bundler can't follow the call, and in a bundle it would be right from no folder (see [[commands/compile-architecture]]).
+
+For a `require`, a name that starts any other way says nothing about whose file it is. Express calls `require(mod)` with the extension of a view, to find an engine the application chose, and nearly every program that uses Express never gets there. One that does names the engine: see [[design/compiled-executables#Compiled executables#Bundle everything possible, and no more#What travels with a package that ships as files]]. The build stays silent about such a call, because a line about it would appear for programs that work.
+
+The question is asked of the modules that reached the output. A command-line tool that a package ships and the program never imports doesn't count.
+
+### A package that is asked for by path
+
+`require.resolve("font/files/a.woff")` and `import.meta.resolve` give a path. The bundle holds the package and no folder for it, so the lookup fails. What the build does depends on who asks:
+
+- A package that asks while it loads, outside a `try`, ships as files with everything it depends on.
+- When a module of the program asks, outside a `try`, the package it asks for ships.
+- `try { require.resolve("dep"); … }` only wants to know whether the package is there. When the same module loads that package by its name, the bundle has it, and the lookup succeeds.
+
+Every other lookup of an installed package finds nothing. That is right for a package that then falls back, and for one that never gets there, so the package stays in the bundle and the build names the place, with the `--unbundled` that ships it. [[crates/nub-cli/src/compile/own_files.rs#Ask]] is what is kept of a lookup.
+
+### A tool compiled from `node_modules`
+
+`nub compile node_modules/tool/bin/cli.js` makes an executable of an installed tool. The tool is bundled like any program, and has to work as one: it reads the version from its own `package.json`, or asks whether it was the file that was started.
+
+When a rule here says that its package has to ship as files, the bundle holds nothing but the start. [[crates/nub-cli/src/compile/bundle.rs#compile_start_source]] sets `process.argv[1]` to the tool's file in the payload and hands over to `Module.runMain()`, so `require.main`, `__dirname` and the manifest beside the file are what they are under Node.
+
+Two more things ship a package that holds the entry. They would say too little about any other:
+
+- A file lies beside one of its modules, and that module holds the file's name and asks where it is itself. TypeScript picks the libraries it loads from a table that way.
+- It uses a package that works out what it imports. That one can look for the tool, from the file that was started.
+
+A tool with a TypeScript entry is bundled in any case, since Node takes no types off in `node_modules`.
+
+An `import()` can be kept from every compiler: `new Function("name", "return import(name)")`. A call of such a function counts as a `require` of a file of the package's own, and a package with one ships with everything it depends on.
 
 ### A dynamic import carrying import attributes
 
@@ -200,6 +261,8 @@ nub compile app.ts --unbundled some-package   # ship it, but do not bundle it
 nub compile app.ts --bundled some-package     # bundle it after all
 ```
 
+Both name a package, and cover every subpath of it: `--unbundled p` leaves `p/bin/run.js` out of the bundle too. A data file reached by a subpath, such as `p/package.json`, is still inlined.
+
 Use `--unbundled` for a package that loads a file by a path it builds at run time and is not yet recognised. Use `--bundled` for the reverse — a package needlessly ejected, which costs startup and size while failing nothing.
 
 Neither is `--external`, which leaves a package out of the binary entirely, to be resolved on the machine that runs it.
@@ -209,7 +272,7 @@ Neither is `--external`, which leaves a package out of the binary entirely, to b
 Building for another platform is bounded by one fact: **an installed dependency tree holds the build machine's binaries.**
 
 - A package shipping prebuilt addons for several platforms contributes the one matching the target; the rest are dropped from the artifact.
-- A package with no addon for the target fails the build, naming the platform found, the platform wanted, and the `supportedArchitectures` settings that install a foreign tree.
+- A package with no addon for the target fails the build, naming the platform found, the platform wanted, and the install that puts the target's package beside this machine's.
 
 Both halves matter. Rejecting every foreign addon fails ordinary packages, since a package carrying a Windows prebuild beside a macOS one is perfectly healthy. Skipping every foreign addon ships a package with nothing loadable and defers the failure to the user's machine.
 
@@ -217,11 +280,13 @@ The rule is about the whole dependency closure, not one package. Where `better-s
 
 A sidecar that rules the target out is dropped whole rather than merely stripped of its addon, because most of one is the shared library beside the addon. `os`, `cpu` and `libc` are the same fields npm and pnpm read to decide whether to install an optional dependency, so the package states the answer itself: `@img/sharp-darwin-arm64` declares `os: ["darwin"]`, and the musl build adds `libc: ["musl"]`. Absent fields mean it runs anywhere. For sharp this is the difference between 52 MB and 38 MB.
 
-Where pnpm or yarn is the incumbent, its `supportedArchitectures` setting installs a foreign dependency tree. Other projects can select the target for one install:
+Where pnpm or yarn is the incumbent, its `supportedArchitectures` setting installs a foreign dependency tree. Other projects can name the platforms for one install:
 
 ```bash
-nub install --os linux --cpu arm64 --libc musl
+nub install --os current,linux --cpu current,arm64 --libc current,musl
 ```
+
+`current` keeps this machine's own packages. An install removes the platforms it isn't told of, and the next build for this machine would then be the one that fails.
 
 If no prebuilt exists for the target, install on that platform, usually in a container.
 
@@ -235,13 +300,32 @@ The binary carries its own Node, but Node and native addons link a few system li
 
 | target | typically needed |
 | --- | --- |
-| Debian, Ubuntu | `libatomic1` |
-| Fedora, RHEL, Amazon Linux | `libatomic` |
+| Debian, Ubuntu | `libatomic1` for a `--smol` program, from Node 25 on |
+| Fedora, RHEL, Amazon Linux | `libatomic` for a `--smol` program, from Node 25 on |
 | Alpine | `libgcc`, `libstdc++` |
+
+Node's glibc builds link `libatomic.so.1` since 25.0.0 for one function, `__atomic_compare_exchange`. Compilers ship that library, base images don't. So a program that carries such a Node also carries the function, and starts on a stock Debian, Ubuntu, Fedora or Amazon Linux image:
+
+- **The library.** The launcher has one with that function in it, written from the function's description (`crates/nub-launcher/src/libatomic.c`). [[crates/nub-launcher/src/libatomic.rs#for_node]] puts it beside the Node it unpacks, only where the system's loader finds no `libatomic.so.1`. A native addon can need functions that this one lacks, so a system's own library always goes first. Every start asks the loader again, and a Node with the library beside it has a cache folder of its own.
+- **The place to look.** The build gives Node [[crates/nub-cli/src/compile/libatomic.rs#prepare|its own folder as a search path]]: one entry in a table of the file and one string in unused space. The file keeps its length and its code. A variable such as `LD_LIBRARY_PATH` would do the same, and every program started from this one would inherit it.
+- **The check.** The build reads which functions Node takes from the library. If a later Node takes another one, Nub changes nothing in it, and the build says what the target needs.
+
+So such a program has a launcher. A single executable is Node itself, and the loader ends it for the missing library before any of its code runs.
+
+Two kinds of program still need the library from the system, and the build says so:
+
+- **One that gives up root's rights.** After `process.setuid()` it can't read what root unpacked, so it could load no further chunk and start no worker or fork. [[crates/nub-cli/src/compile/inline.rs#gives_up_rights|The build looks for such a call]] in the bundled code and then keeps the program a single executable, a file that every user can read.
+- **One with a native addon that links `libatomic.so.1` itself.** It can need any function of the library.
+
+A child that a root program forks with a `uid` of its own isn't seen by the build. It can't start the Node that root unpacked, and the program gets `EACCES`. It can in [[compile-architecture#Runtime path#Where no folder can hold Node|an image that holds the unpacked files]] where every user can read them, and with `--target 24`, which keeps the program a single executable.
 
 Nub's own files ask for less than Node does. On both architectures they link only glibc's own libraries and `libgcc_s`, and start on glibc 2.18, where Node's builds need 2.28. The release builds them in a container with an old glibc, because a build on a newer system asks for that system's symbol versions. `scripts/elf-needs.mts` reads both facts out of every glibc file: in the release before anything is published, and for x64 in `compile-native.yml` on a pull request.
 
-When Node itself cannot start for this reason, Nub names the missing library and the package that provides it rather than passing the loader's message through. An addon that fails the same way is reported by Node, which names the library but not the package to install — the failure happens inside a process Nub has already handed control to.
+On Windows, Nub's own files need nothing that a stock system lacks. Rust loads the Visual C++ runtime from `VCRUNTIME140.dll` by default, and a fresh Windows Server doesn't have it, so every Windows build links that runtime in (`.cargo/config.toml`). The native addon still takes its C library, and with it the heap, from Windows, because it runs inside Node beside other addons. `scripts/pe-imports.mts` reads the DLLs out of every Windows file: in the release before anything is published, and on a pull request.
+
+When the Node a launcher starts cannot run because a library is missing, Nub names the library and the package that provides it rather than passing the loader's message through. [[crates/nub-cli/src/compile/mod.rs#libatomic_warning|The build says it]] where it knows that the target needs `libatomic`, with the command per distribution and the newest Node line that does without. The list is the one the runtime uses for the same question ([[research/node-version-discovery]]), so it ends in one place when Node carries the library itself.
+
+An addon that lacks another library is reported by Node, which names the library but not the package to install — the failure happens inside a process Nub has already handed control to.
 
 ## Verification
 
@@ -278,7 +362,7 @@ Between releases, `compile-native.yml` covers five of the eight on every push �
 | win32-x64 | native on CI, including a renamed host binary, an ejected addon and an ejected data file |
 | win32-arm64 | native on a Windows-on-ARM runner |
 
-Two of these cannot be reached from a macOS development host, which is why they are on CI rather than in the local loop. A Windows-on-ARM launcher needs a toolchain that host does not have, and the Intel macOS artifact is signed by shelling out to `codesign`, which only exists on macOS.
+One of these cannot be reached from a macOS development host, which is why it is on CI rather than in the local loop: a Windows-on-ARM launcher needs a toolchain that host does not have.
 
 The arm64 Windows job asserts the architecture it landed on before it does anything else. A runner labelled for one architecture and provisioned as another would otherwise report a pass for a target that was never exercised, which is the failure this whole section exists to rule out.
 
@@ -394,7 +478,7 @@ Anyone who genuinely needs the answer already has it, and the correct form is an
 const standalone = process.env.__NUB_COMPILED_EXEC_PATH === process.execPath;
 ```
 
-Presence alone is wrong because the variable is inherited: a `child_process.fork` child sees the parent's value while its own `execPath` is the extracted Node, so it would claim to be a standalone executable. Comparing the two is `true` only in the binary's own process. The variable stays underscore-prefixed and undocumented on purpose — it is the launcher's private identity channel, carrying semantics beyond a boolean (an empty string means explicitly-not-compiled, and a `Worker` recovers it from cloned state instead), and publishing it would freeze all of that as a compatibility contract to serve a need nobody has yet reported.
+Presence alone is wrong because the variable is inherited: a `child_process.fork` child of a launcher artifact sees the parent's value while its own `execPath` is the extracted Node, so it would claim to be a standalone executable. Comparing the two is `true` only in a process that runs from the binary's own file. A child of a single executable is one, whatever script it runs. The variable stays underscore-prefixed and undocumented on purpose — it is the launcher's private identity channel, carrying semantics beyond a boolean (an empty string means explicitly-not-compiled, and a `Worker` recovers it from cloned state instead), and publishing it would freeze all of that as a compatibility contract to serve a need nobody has yet reported.
 
 ### Strict compilation
 
@@ -425,20 +509,28 @@ That overhead is close to fixed, so hello-world is the worst case for it. The 12
 
 ### Build time
 
-Compressing the embedded Node dominates a build — around twenty seconds for a ~113 MB Node. The input does not change for a given Node version and target, so the first build pays it and later ones do not.
+Compressing the embedded Node dominates a build. It is done in parts, side by side, and takes about eight seconds for a ~113 MB Node on eight CPUs. Only the first build for a Node version and target pays it.
 
 The compressed bytes are cached under the hash already computed for them, and a cached build produces a byte-identical artifact.
 
 Lowering the compression level is the obvious alternative and is not taken. It would compress several times faster for about a tenth more artifact, and decompression is level-independent so it would cost nothing at run time — but artifact size is what this design is best at, and caching wins the build time without spending any of it.
 
+No cache helps with the program's own files, which change from build to build. They get zstd 18, or Brotli 9 when a `--smol` program runs from memory. zstd 19 takes up to a third longer and makes an executable at most 0.6% smaller. zstd 17 makes a `--smol` one with large addons or data files 2% to 14% larger. Brotli 11 makes one at most 1.5% smaller and takes 15 times as long, which for a program with a few large packages was most of the build. A file over 16 MB, such as a large native addon, is compressed in 8 MB parts side by side, as Node is.
+
+Preparing the Node costs over a second more: it is hashed, stripped, and started to see that it still works. The result is the same each time, so [[crates/nub-cli/src/compile/kept_node.rs#dir|a build keeps it for the next one]], under a name that covers the version, the target, the kept languages, the installed Node, the strip tool, and the version of Nub. A build checks its hash before using it, and prepares the Node again if it doesn't match.
+
+A package that has to ship as files is sometimes found only once the bundler knows which modules the program uses, and then the bundle is made again without it. [[crates/nub-cli/src/compile/native.rs#Early|That question is asked]] before the bundler minifies its output, so the first bundle is never finished. When the answer is that nothing has to leave, the packages beside the bundle are placed while the bundler minifies it.
+
 ### The first run is the expensive one
 
-Those figures are warm — the cache is already populated. The first run of an **embed** artifact also decompresses its Node, writes it to disk, and then executes that freshly written file for the first time.
+Those figures are warm — the cache is already populated. The first run of an **embed** artifact also decompresses its Node and then executes that freshly written file for the first time.
 
-On Linux the whole first run costs a few hundred milliseconds; on macOS it is closer to a second, because the system validates a newly written executable before running it. `--smol` carries no Node, so its first run is close to its warm one.
+On Linux the whole first run costs between one and three hundred milliseconds, depending on the number of CPUs; on macOS it is closer to a second, because the system validates a newly written executable before running it. `--smol` carries no Node, so its first run is close to its warm one.
 
 That matters wherever the cache is not reused. A developer pays it once; continuous integration, containers and short-lived serverless instances start from an empty cache every time and pay it on every run. `--smol` is the shape for those, provided a compatible Node is present or can be provisioned.
 
-Decompressing and writing the Node accounts for about 150 ms of it. The rest is the first execution of that file, which is paid by whichever code runs it first — so moving work around inside the launcher does not reduce it.
+So in a container the first start is the one that counts. With Node 26, a one-line program takes 115 ms there on eight CPUs and 260 on one, and an Express server 170 and 330. Later starts take 30 and 70 to 85. An image whose build ran the program once [[compile-architecture#Runtime path#Where no folder can hold Node|holds the unpacked files]], and its containers have only later starts.
+
+Decompressing the Node takes between 60 and 200 ms of it, because [[compile-architecture#Runtime path#Unpacking Node|up to four CPUs share the work]]. No start [[compile-architecture#Runtime path#Files that never reached the disk|waits for the disk]]. The rest is the first execution of that file, which is paid by whichever code runs it first — so moving work around inside the launcher does not reduce it.
 
 V8 startup snapshots do not help. An empty snapshot measured slower than no snapshot, because Node already applies its own built-in snapshot and the extra blob is another large file to read.

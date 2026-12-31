@@ -6,27 +6,24 @@ use miette::miette;
 
 #[derive(Debug, usage_rs::Args)]
 pub struct ListArgs {
-    /// Also list settings that have no value set.
+    /// Also list settings that have no value.
     ///
-    /// Renders one row per setting in `settings.toml`, with the
-    /// default and description shown for unset entries.
-    ///
-    /// Not valid with `--local` or `--global`, since a single-file view cannot
-    /// distinguish "not set anywhere" from "set in the other file".
+    /// Each row shows the setting's default and description. Not valid with
+    /// `--local` or `--global`.
     #[usage(long)]
     pub all: bool,
 
-    /// List only the user configuration.
+    /// List only your user settings.
     #[usage(short = 'g', long, conflicts("--local", "--all"))]
     pub global: bool,
 
-    /// Emit all entries as a JSON object keyed by setting name.
+    /// Print JSON.
     ///
     /// Matches `pnpm config list --json`. Honors the selected scope.
     #[usage(long)]
     pub json: bool,
 
-    /// List only the project configuration.
+    /// List only the project's settings.
     #[usage(long, conflicts("--global", "--all"))]
     pub local: bool,
 }
@@ -61,7 +58,7 @@ pub fn run(args: ListArgs, host: super::HostSettings) -> miette::Result<()> {
     if args.all && !matches!(location, ListLocation::Merged) {
         return Err(miette!("--all cannot be combined with --local or --global"));
     }
-    let cwd = crate::dirs::project_root_or_cwd()?;
+    let cwd = super::project_dir(&crate::dirs::cwd()?);
     let entries: Vec<(String, String)> = match location {
         ListLocation::Merged => read_merged(&cwd)?,
         ListLocation::User => read_user_entries(&cwd)?,

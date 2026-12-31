@@ -1,8 +1,9 @@
 //! The preload's hooks keep working after user code has altered the intrinsics
 //! they might lean on.
 
+mod scratch;
+
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 fn repo_file(rel: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -13,7 +14,7 @@ fn repo_file(rel: &str) -> PathBuf {
 }
 
 fn node_version() -> String {
-    let out = Command::new("node")
+    let out = scratch::command("node")
         .args(["-p", "process.versions.node"])
         .output()
         .expect("failed to spawn node");
@@ -32,7 +33,7 @@ fn node_version() -> String {
 #[test]
 fn load_hook_survives_a_deleted_array_iterator() {
     let f = repo_file("tests/fixtures/runtime-startup/delete-array-iterator.js");
-    let output = Command::new("node")
+    let output = scratch::command("node")
         .arg("--require")
         .arg(repo_file("runtime/preload.cjs"))
         .arg(&f)
@@ -66,14 +67,14 @@ fn preloads_compile_typescript_without_require_esm() {
         eprintln!("skipping: Node {major} predates --no-experimental-require-module");
         return;
     }
-    let sync_hooks = Command::new("node")
+    let sync_hooks = scratch::command("node")
         .args(["-p", "typeof require('node:module').registerHooks"])
         .output()
         .expect("failed to spawn node");
     let sync_hooks = String::from_utf8_lossy(&sync_hooks.stdout).trim() == "function";
     let entry = repo_file("tests/fixtures/runtime-startup/enum.ts");
     for preload in ["runtime/preload.cjs", "runtime/loader-register.cjs"] {
-        let mut command = Command::new("node");
+        let mut command = scratch::command("node");
         command.arg("--no-experimental-require-module");
         if sync_hooks {
             command.arg("--require").arg(repo_file(
@@ -85,7 +86,6 @@ fn preloads_compile_typescript_without_require_esm() {
             .arg(repo_file(preload))
             .arg(&entry)
             .current_dir(entry.parent().unwrap())
-            .env_remove("NODE_OPTIONS")
             .output()
             .expect("failed to spawn node");
         let stderr = String::from_utf8_lossy(&output.stderr);

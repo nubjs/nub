@@ -12,23 +12,24 @@ pub fn record_use(dir: &Path) -> std::io::Result<()> {
     let used = std::fs::metadata(dir)?.modified()?;
     let now = SystemTime::now();
     if now.duration_since(used).is_ok_and(|age| age > A_DAY) {
-        let _ = set_dir_date(dir, now);
+        let _ = set_date(dir, now);
     }
     Ok(())
 }
 
-pub fn set_dir_date(dir: &Path, date: SystemTime) -> std::io::Result<()> {
+/// Give the file or folder at `path` this date.
+pub fn set_date(path: &Path, date: SystemTime) -> std::io::Result<()> {
     let mut options = std::fs::OpenOptions::new();
     #[cfg(not(windows))]
     options.read(true);
-    // Windows opens a directory only with `FILE_FLAG_BACKUP_SEMANTICS`, and setting its
+    // Windows opens a directory only with `FILE_FLAG_BACKUP_SEMANTICS`, and setting a
     // date needs `FILE_WRITE_ATTRIBUTES`.
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
         options.access_mode(0x100).custom_flags(0x0200_0000);
     }
-    options.open(dir)?.set_modified(date)
+    options.open(path)?.set_modified(date)
 }
 
 /// True when `path` is a plain directory — NOT a Unix symlink, and NOT
@@ -161,7 +162,7 @@ mod tests {
         };
         for (hours, left) in [(40 * 24, 0), (2, 2)] {
             let date = SystemTime::now() - Duration::from_secs(hours * 3600 + 60);
-            set_dir_date(entry.path(), date).unwrap();
+            set_date(entry.path(), date).unwrap();
             record_use(entry.path()).unwrap();
             assert_eq!(age(), left, "last used {hours} hours ago");
         }

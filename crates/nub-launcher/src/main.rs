@@ -5,7 +5,8 @@
 //! re-signs it. At runtime the launcher:
 //!   1. reads its own payload section,
 //!   2. acquires Node — `embed` shape decompresses the bundled Node into nub's
-//!      shared cache once (skipping when a compatible Node is already cached);
+//!      shared cache once (skipping when a compatible Node is already cached), or on
+//!      Linux into memory where no folder can hold it;
 //!      `smol` shape discovers an existing Node, else downloads one via
 //!      curl/wget and extracts it through nub-core's capped archive reader,
 //!   3. extracts the bundled app into the cache,
@@ -14,9 +15,9 @@
 //!      path for the preamble to bootstrap from (`configure_compiled_bootstrap`),
 //!   5. runs Node on the app entry: on Unix by `exec`ing it in place of this
 //!      process; on Windows as a child, forwarding signals + the exit code
-//!      (nub-core's `status_forwarding_signals`, the same machinery as `nub run`).
+//!      (nub-core's `run_in_place`, with the machinery of `nub run`).
 //!
-//! Node itself is bit-exact official Node — never patched. The compile preamble
+//! Node's code is the official build's — never patched. The compile preamble
 //! restores `process.execPath` to this outer compiled launcher, matching the
 //! process identity exposed by other compiled executable runtimes.
 
@@ -26,16 +27,25 @@
 
 mod cache;
 mod hidden;
+#[cfg(target_os = "linux")]
+mod in_memory;
+mod libatomic;
+mod on_disk;
 mod ui;
 
 use std::borrow::Cow;
+use std::ffi::OsString;
 use std::fs;
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex};
 
 use anyhow::{Context, Result, anyhow, bail};
 use nub_core::compile::{self, AppFile, Manifest, PayloadView, Shape, is_safe_relative_name};
+use nub_core::install_lock;
+use nub_core::kept;
 use nub_core::node::{
     discovery, flags, spawn,
     startup::StartFailure,
@@ -68,7 +78,7 @@ enum InternalMode {
     Licenses,
 }
 
-fn internal_mode(args: &[String], mode: Option<&str>) -> Option<InternalMode> {
+fn internal_mode(args: &[OsString], mode: Option<&str>) -> Option<InternalMode> {
     match mode {
         // The verifier supplies no application arguments. A user running an app
         // with an empty argv never has this internal environment value.
@@ -83,6 +93,9 @@ fn internal_mode(args: &[String], mode: Option<&str>) -> Option<InternalMode> {
 }
 
 fn main() {
+    // Elsewhere Node takes the place of this process, and has its files.
+    #[cfg(windows)]
+    spawn::remember_given_files();
     std::process::exit(run());
 }
 
@@ -123,7 +136,7 @@ fn phase_with(f: impl FnOnce() -> String) {
 fn run() -> i32 {
     LAUNCH_T0.get_or_init(std::time::Instant::now);
     phase("process entry");
-    let args: Vec<String> = std::env::args().collect();
+    let args: Vec<OsString> = std::env::args_os().collect();
     match internal_mode(&args, std::env::var(INTERNAL_MODE_ENV).ok().as_deref()) {
         Some(InternalMode::Probe) => {
             // Compile-time self-check: `nub compile` runs this on the produced
@@ -191,10 +204,12 @@ fn launch(view: &PayloadView<'_>, launcher_path: &Path) -> Result<ExitStatus> {
     // noexec volume. Cache-owned Nodes and every provisioning path still require
     // an executable cache. The discovery result is threaded into acquisition so
     // PATH's `node --version` is never spawned twice.
-    let external_smol = match view.manifest.shape {
+    let external_node = match view.manifest.shape {
         Shape::Smol => discover_external_smol_node(&view.manifest)?,
         Shape::Embed => None,
     };
+    #[cfg(target_os = "linux")]
+    let mut node_in_memory = None;
 
     // An INLINE payload materializes no app files at all — the bootstrap arrives as
     // `-e` and every chunk is served to `import()` straight out of this executable
@@ -203,28 +218,24 @@ fn launch(view: &PayloadView<'_>, launcher_path: &Path) -> Result<ExitStatus> {
     // distroless image, a `noexec` mount, a read-only `HOME`, where resolving a
     // cache is itself the failure. Every other combination still resolves one,
     // because the Node has to be unpacked or provisioned into it.
-    let inline_discovered = match (view.manifest.inline_app, &external_smol) {
+    let inline_discovered = match (view.manifest.inline_app, &external_node) {
         (true, Some(found)) => Some(found.clone()),
         _ => None,
     };
     // What this program runs from, kept from other programs' cleanups until it ends.
     let mut in_use = Vec::new();
     let ((node_path, version, origin), base, app_dir) = match inline_discovered {
-        Some((node_path, node_version)) => {
+        Some(found) => {
             phase("ARM: inline payload + discovered Node — no cache resolved");
             // No first-run notice: nothing is being unpacked or downloaded. The
             // notice exists to explain a multi-second silent startup, and this path
             // has none.
-            (
-                (node_path, node_version, NodeOrigin::Discovered),
-                None,
-                None,
-            )
+            (found, None, None)
         }
         None => {
             let cache_use = cache_use_for(
                 &view.manifest.shape,
-                external_smol.is_some(),
+                external_node.is_some(),
                 view.has_executable_file(),
             );
 
@@ -233,29 +244,41 @@ fn launch(view: &PayloadView<'_>, launcher_path: &Path) -> Result<ExitStatus> {
             // (a mkdir plus a zero-byte file) is not repeated per payload. A
             // candidate already holding this payload's artifacts skips the write
             // half of that probe.
-            let resolved = cache::resolve(cache_use, &|dir: &Path| {
-                if external_smol.is_some() {
-                    app_cache_is_ready(&view.manifest, &app_cache_dir(dir, &view.manifest))
-                        .then_some(CacheWarm::AppOnly)
+            let app_only = |dir: &Path| {
+                app_is_usable(view, &app_cache_dir(dir, &view.manifest))
+                    .then_some(CacheWarm::AppOnly)
+            };
+            let needed = |dir: &Path| left_to_unpack(view, dir);
+            let resolved = cache::resolve(cache_use, &needed, &|dir: &Path| {
+                if external_node.is_some() {
+                    app_only(dir)
                 } else {
                     verify_warm_cache(view, dir).map(CacheWarm::Managed)
                 }
-            })?;
+            });
+            #[cfg(target_os = "linux")]
+            let (resolved, external_node) = match resolved {
+                Err(no_folder) if view.manifest.shape == Shape::Embed => {
+                    let (resolved, node) = in_memory::unpack(view, no_folder, &app_only)?;
+                    let version = view.manifest.node_version.parse()?;
+                    let found = (node.path(), version, NodeOrigin::Managed);
+                    node_in_memory = Some(node);
+                    (Ok(resolved), Some(found))
+                }
+                resolved => (resolved, external_node),
+            };
+            let resolved = resolved?;
             phase("cache::resolve (incl. warm verify)");
             let base = resolved.path;
             clean_cache(&base, &view.manifest);
             phase("cache cleanup");
             let notice = FirstRun::new(view.manifest.install_message.as_deref());
 
-            let (mut node, mut app_dir) = match (external_smol, resolved.warm) {
-                (Some((node_path, version)), Some(CacheWarm::AppOnly)) => (
-                    (node_path, version, NodeOrigin::Discovered),
-                    Some(app_cache_dir(&base, &view.manifest)),
-                ),
-                (Some((node_path, version)), None) => (
-                    (node_path, version, NodeOrigin::Discovered),
-                    ensure_app_unless_inline(view, &base)?,
-                ),
+            let (mut node, mut app_dir) = match (external_node, resolved.warm) {
+                (Some(found), Some(CacheWarm::AppOnly)) => {
+                    (found, Some(app_cache_dir(&base, &view.manifest)))
+                }
+                (Some(found), None) => (found, ensure_app_unless_inline(view, &base)?),
                 (None, Some(CacheWarm::Managed(warm))) => {
                     phase("ARM: warm managed (fast path)");
                     let version = view
@@ -276,20 +299,24 @@ fn launch(view: &PayloadView<'_>, launcher_path: &Path) -> Result<ExitStatus> {
                     phase("  ensure_app done");
                     (n, a)
                 }
-                // The warm callback ties its variant to `external_smol`; retaining
+                // The warm callback ties its variant to `external_node`; retaining
                 // this arm makes a future callback refactor fail closed rather than
                 // executing a cache Node from a data-only cache.
                 _ => bail!("cache warm state did not match the selected Node source"),
             };
             // Held before the last look at them. Another program's cleanup that was
-            // already removing one leaves it missing here, and it is unpacked again.
+            // already removing one leaves it missing here, and it is unpacked again. A
+            // cleanup takes a whole directory in one step, so its marker tells.
             in_use = hold_unpacked(&base, &node.0, app_dir.as_deref());
-            if !node.0.is_file()
+            let node_is_gone = !node.0.is_file();
+            if node_is_gone
                 || app_dir
                     .as_deref()
-                    .is_some_and(|dir| !app_cache_is_ready(&view.manifest, dir))
+                    .is_some_and(|dir| !completion_marker_is_ready(dir))
             {
-                node = acquire_node(view, &base, &notice)?;
+                if node_is_gone {
+                    node = acquire_node(view, &base, &notice)?;
+                }
                 app_dir = ensure_app_unless_inline(view, &base)?;
                 in_use = hold_unpacked(&base, &node.0, app_dir.as_deref());
             }
@@ -319,7 +346,7 @@ fn launch(view: &PayloadView<'_>, launcher_path: &Path) -> Result<ExitStatus> {
         )
     });
 
-    let user_args: Vec<String> = std::env::args().skip(1).collect();
+    let user_args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let node_options = std::env::var("NODE_OPTIONS").ok();
     // A DISCOVERED Node is intersected with what the binary actually accepts; a
     // MANAGED one takes the version band alone. The probe is what stops an
@@ -331,7 +358,9 @@ fn launch(view: &PayloadView<'_>, launcher_path: &Path) -> Result<ExitStatus> {
     // (path, version, mtime), so even the discovered path pays the probe once.
     let accepted = match origin {
         NodeOrigin::Managed => None,
-        NodeOrigin::Discovered => discovery::accepted_env_flags(&node_path, &version),
+        NodeOrigin::Discovered | NodeOrigin::Shim => {
+            discovery::accepted_env_flags(&node_path, &version)
+        }
     };
     phase("  flags: accepted_env_flags");
     let mut inject = flags::compute_inject_flags(
@@ -373,7 +402,7 @@ fn launch(view: &PayloadView<'_>, launcher_path: &Path) -> Result<ExitStatus> {
     } else {
         let argv_probe_path = match origin {
             NodeOrigin::Managed => None,
-            NodeOrigin::Discovered => Some(node_path.as_path()),
+            NodeOrigin::Discovered | NodeOrigin::Shim => Some(node_path.as_path()),
         };
         (
             flags::argv_inject_flags(argv_probe_path, &version, &[]),
@@ -387,13 +416,12 @@ fn launch(view: &PayloadView<'_>, launcher_path: &Path) -> Result<ExitStatus> {
     if let Some((_, bootstrap)) = &extracted {
         configure_compiled_bootstrap(&mut cmd, &view.manifest, bootstrap);
     }
-    // argv0 fidelity: process.argv0 / process.title report "node", matching
-    // nub-core's spawn path. The compile preamble separately restores execPath
-    // to this outer artifact.
+    // `process.argv0` and `process.title`, which no script can set back: the compile
+    // preamble restores `execPath` and `argv[0]`. Windows has no such channel.
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        cmd.arg0("node");
+        cmd.arg0(name_for_node(origin, std::env::args_os().next()));
     }
     // The flags a compiled artifact was always going to run with, kept in one list
     // so the inline shape can publish them: under `-e` Node fills `process.execArgv`
@@ -432,7 +460,9 @@ fn launch(view: &PayloadView<'_>, launcher_path: &Path) -> Result<ExitStatus> {
             // a program argument that looks like a flag (`--port 3000`) aborts
             // startup with `node: bad option`.
             cmd.arg("-e").arg(inline_bootstrap_source(view)?);
-            cmd.arg("--");
+            // First what a script would find there, its own path. Node also looks: it makes
+            // a cluster worker only of a process that has one.
+            cmd.arg("--").arg(launcher_path);
             cmd.args(&user_args);
             cmd.env(COMPILED_EXEC_ARGV_ENV, serde_execargv(&execargv));
         }
@@ -513,15 +543,32 @@ fn launch(view: &PayloadView<'_>, launcher_path: &Path) -> Result<ExitStatus> {
         // Node marks the files it inherits as not for its own children, so these stay
         // with this program.
         in_use.iter().for_each(unpacked::keep_across_exec);
+        #[cfg(target_os = "linux")]
+        if loses_capabilities() {
+            let line = nub_core::node::startup::libatomic_requirement().other_line;
+            let or_build = match view.manifest.unpacks_for_node {
+                true => format!(", or build with --target {line}"),
+                false => String::new(),
+            };
+            eprintln!(
+                "nub: the rights that setcap gave this file don't reach the program, whose Node \
+                 is another file. Give them to its service instead (AmbientCapabilities= in \
+                 systemd){or_build}."
+            );
+        }
         // Returns only on failure; success never comes back.
         let error = cmd.exec();
+        #[cfg(target_os = "linux")]
+        if let Some(node) = node_in_memory {
+            return Err(node.did_not_start(view, &error));
+        }
         Err(node_spawn_error(&node_path, base.as_deref(), error))
     }
     // Windows has no exec(2): CreateProcess always makes a child, so the faithful
     // spawn — job-object grouping, signal relay, status forwarding — stays.
     #[cfg(not(unix))]
     {
-        let status = spawn::status_forwarding_signals(&mut cmd, spawn::Reach::Child)
+        let status = spawn::run_in_place(&mut cmd, spawn::Reach::Child)
             .map_err(|error| node_spawn_error(&node_path, base.as_deref(), error));
         phase("node exited");
         drop(in_use);
@@ -532,8 +579,8 @@ fn launch(view: &PayloadView<'_>, launcher_path: &Path) -> Result<ExitStatus> {
 /// The `-e` script for an inline payload: the compiled bootstrap plus the loader
 /// `nub compile` appended to it, stored UNCOMPRESSED in the payload for exactly
 /// this reason — the launcher would otherwise need a brotli decoder, and it is a
-/// deliberately minimal binary. Roughly 13 KB, against a `getconf ARG_MAX` of 1 MB
-/// on macOS and Windows' 32,767-character command line.
+/// deliberately minimal binary. `nub compile` leaves the comments out, which keeps it
+/// inside Windows' 32,767-character command line.
 fn inline_bootstrap_source(view: &PayloadView<'_>) -> Result<String> {
     let file = view
         .app_files
@@ -710,6 +757,8 @@ fn configure_compiled_process_identity(cmd: &mut Command, launcher_path: &Path) 
     // reasoning as the identity var above: a private channel is set by its owner,
     // never inherited from whatever launched us.
     cmd.env_remove(INTERNAL_MODE_ENV);
+    // What a program without a launcher tells a process that stands in for Node.
+    cmd.env_remove("__NUB_COMPILED_NODE");
 }
 
 /// The compiled launcher gives Node its entry before every user argument, so
@@ -799,8 +848,7 @@ struct VerifiedWarmCache {
 ///
 /// The two conditions mirror the early returns in `acquire_embedded_node` and
 /// `ensure_app` — via the same path helpers, so a warm verdict and extraction
-/// cannot disagree. A published app needs no tree walk; the marker and launch-file
-/// checks below are independent of the number of extracted files.
+/// cannot disagree.
 ///
 /// An already provisioned official Node needs no compile-cache marker because
 /// its own store is the complete artifact and `acquire_embedded_node` returns it
@@ -814,34 +862,69 @@ fn verify_warm_cache(view: &PayloadView<'_>, dir: &Path) -> Option<VerifiedWarmC
     }
     // An inline payload has no app directory to verify — its chunks never leave the
     // executable — so the embedded Node is the whole warm check.
-    if !m.inline_app && !app_cache_is_ready(m, &app_dir) {
+    if !m.inline_app && !app_is_usable(view, &app_dir) {
         return None;
     }
 
-    let node_dir = node_cache_dir(dir, m);
-    let node_path = if embedded_node_cache_is_ready(m, &node_dir) {
-        phase("  warm: node cache READY");
-        node_dir.join(node_exe_name())
-    } else if path_entry_exists(&node_dir) {
-        phase("  warm: FAIL — node dir exists but is not ready");
-        return None;
-    } else {
-        phase("  warm: node dir absent, trying official store");
-        match official_node_for_manifest(dir, m) {
-            Some(p) => p,
-            None => {
-                phase("  warm: FAIL — no official node either");
-                return None;
-            }
-        }
-    };
+    let node_path = cached_node(m, dir)?;
     phase("  warm: VERIFIED");
     Some(VerifiedWarmCache { node_path, app_dir })
 }
 
+/// Whether this process has capabilities that end when it becomes Node. Handing them on would
+/// give them to every program that this one starts, too.
+#[cfg(target_os = "linux")]
+fn loses_capabilities() -> bool {
+    // Set where a start gains rights. Any other one doesn't read the list.
+    // SAFETY: both only return a number.
+    if unsafe { libc::getauxval(libc::AT_SECURE) == 0 || libc::geteuid() == 0 } {
+        return false;
+    }
+    let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let set = |name| {
+        let line = status.lines().find_map(|line| line.strip_prefix(name))?;
+        u64::from_str_radix(line.trim(), 16).ok()
+    };
+    set("CapPrm:").unwrap_or(0) & !set("CapAmb:").unwrap_or(0) != 0
+}
+
+fn cached_node(m: &Manifest, dir: &Path) -> Option<PathBuf> {
+    let node_dir = node_cache_dir(dir, m);
+    if embedded_node_is_usable(m, &node_dir) {
+        phase("  warm: node cache READY");
+        return Some(node_dir.join(node_exe_name()));
+    }
+    if path_entry_exists(&node_dir) {
+        phase("  warm: FAIL — node dir exists but is not ready");
+        return None;
+    }
+    phase("  warm: node dir absent, trying official store");
+    let official = official_node_for_manifest(dir, m);
+    if official.is_none() {
+        phase("  warm: FAIL — no official node either");
+    }
+    official
+}
+
+/// How many bytes are left to write in `dir`, where the program isn't unpacked yet.
+fn left_to_unpack(view: &PayloadView<'_>, dir: &Path) -> u64 {
+    let m = &view.manifest;
+    let has_node = m.shape == Shape::Smol || cached_node(m, dir).is_some();
+    unpacked_app_size(view) + if has_node { 0 } else { m.node_size }
+}
+
+fn unpacked_app_size(view: &PayloadView<'_>) -> u64 {
+    if view.manifest.inline_app {
+        return 0;
+    }
+    view.app_files
+        .iter()
+        .filter_map(|file| file.plain_size)
+        .sum()
+}
+
 /// Publication seals and validates the staged tree before atomically moving it
-/// to its final key. A marker there allows later runs to reuse the app without
-/// inspecting every extracted file again.
+/// to its final key. The marker there says that the tree was whole once.
 const CACHE_COMPLETE_MARKER: &str = ".nub-complete";
 
 fn completion_marker_is_ready(cache_dir: &Path) -> bool {
@@ -851,9 +934,9 @@ fn completion_marker_is_ready(cache_dir: &Path) -> bool {
     })
 }
 
-/// A completed embedded-Node cache is exactly one trusted regular executable plus
-/// the empty completion marker. Current payloads check its expected length; a
-/// payload predating `node_size` falls back to its content digest.
+/// A completed embedded-Node cache is exactly one trusted regular executable, the library
+/// it needs on this machine, if any, and the empty completion marker. Current payloads check
+/// its expected length; a payload predating `node_size` falls back to its content digest.
 fn embedded_node_cache_is_ready(manifest: &Manifest, cache_dir: &Path) -> bool {
     if !cache_artifact_directory_is_trusted(cache_dir) || !completion_marker_is_ready(cache_dir) {
         return false;
@@ -861,8 +944,10 @@ fn embedded_node_cache_is_ready(manifest: &Manifest, cache_dir: &Path) -> bool {
 
     let expected_node = std::ffi::OsStr::new(node_exe_name());
     let marker = std::ffi::OsStr::new(CACHE_COMPLETE_MARKER);
+    let library = libatomic::for_node(manifest);
     let mut saw_node = false;
     let mut saw_marker = false;
+    let mut saw_library = library.is_none();
     let Ok(entries) = fs::read_dir(cache_dir) else {
         return false;
     };
@@ -882,11 +967,60 @@ fn embedded_node_cache_is_ready(manifest: &Manifest, cache_dir: &Path) -> bool {
                 return false;
             }
             saw_node = true;
+        } else if name.as_os_str() == libatomic::NAME {
+            if saw_library
+                || !library.is_some_and(|it| regular_file_matches_bytes(&entry.path(), it))
+            {
+                return false;
+            }
+            saw_library = true;
         } else {
             return false;
         }
     }
-    saw_node && saw_marker
+    saw_node && saw_marker && saw_library
+}
+
+/// [`embedded_node_cache_is_ready`], and no power cut damaged it.
+fn embedded_node_is_usable(manifest: &Manifest, cache_dir: &Path) -> bool {
+    embedded_node_cache_is_ready(manifest, cache_dir)
+        && has_survived(cache_dir, || {
+            let mut hasher = blake3::Hasher::new();
+            let whole = fs::File::open(cache_dir.join(node_exe_name()))
+                .and_then(|node| hasher.update_reader(node).map(drop))
+                .is_ok_and(|()| hasher.finalize().to_hex().as_str() == manifest.node_blake3);
+            if !whole {
+                let _ = fs::remove_file(cache_dir.join(CACHE_COMPLETE_MARKER));
+            }
+            whole
+        })
+}
+
+/// [`app_cache_is_ready`], and no power cut damaged it.
+fn app_is_usable(view: &PayloadView<'_>, cache_dir: &Path) -> bool {
+    app_cache_is_ready(view, cache_dir)
+        && has_survived(cache_dir, || {
+            damaged_app_files(view, cache_dir, true).is_some_and(|files| files.is_empty())
+        })
+}
+
+/// Whether the files in `cache_dir`, which look right without being read, also have their
+/// content. `is_whole` reads them, and is asked only if they may never have reached the disk.
+fn has_survived(cache_dir: &Path, is_whole: impl Fn() -> bool) -> bool {
+    if !on_disk::is_doubtful(cache_dir) {
+        return true;
+    }
+    // One start reads them, and those that wait for it need not.
+    let _lock = lock_cache_publication(cache_dir).ok();
+    if !on_disk::is_doubtful(cache_dir) {
+        return true;
+    }
+    let whole = is_whole();
+    phase_with(|| format!("  read again after a restart: whole = {whole}"));
+    if whole {
+        on_disk::settle(cache_dir);
+    }
+    whole
 }
 
 /// What a staged app file is validated against before publication. Recorded
@@ -898,41 +1032,134 @@ enum Extracted<'a> {
     Bytes(Cow<'a, [u8]>),
 }
 
-/// Reuse a published extraction without enumerating its contents. Publication
-/// already validated the tree, and the content-keyed private directory prevents
-/// other principals from changing it. Same-user changes within a completed tree
-/// are not proactively repaired; removing its marker requests re-extraction.
-fn app_cache_is_ready(manifest: &Manifest, cache_dir: &Path) -> bool {
-    if !cache_artifact_directory_is_trusted(cache_dir) {
-        phase("  app_cache: NOT READY (directory not trusted)");
-        return false;
+/// Whether a program can start from the app at `cache_dir`, by what a look at each file
+/// tells without reading it.
+///
+/// Files in a cache can go one by one, since a tool that cleans up takes the old ones and
+/// leaves the rest. The payload has the length of every file, so nothing else has to be
+/// kept to compare with. A date would tell more, but a cache that was copied into an image
+/// has other dates.
+fn app_cache_is_ready(view: &PayloadView<'_>, cache_dir: &Path) -> bool {
+    let dirs = &view.manifest.app_dirs;
+    let ready = damaged_app_files(view, cache_dir, false).is_some_and(|files| files.is_empty())
+        && dirs.iter().all(|dir| cache_dir.join(dir).is_dir());
+    if !ready {
+        phase("  app_cache: NOT READY");
     }
-    if !completion_marker_is_ready(cache_dir) {
-        phase("  app_cache: NOT READY (completion marker)");
-        return false;
-    }
+    ready
+}
 
-    // Check both paths handed to Node, regardless of how many other files the
-    // payload holds. The bootstrap is also needed by standalone preambles.
-    if !is_safe_relative_name(&manifest.entry) || manifest.entry == CACHE_COMPLETE_MARKER {
-        return false;
+/// The files of the app at `cache_dir` that have to be written again, going by their
+/// content too if `read` says so. `None` where the directory can't be trusted or was never
+/// complete.
+fn damaged_app_files<'v, 'p>(
+    view: &'v PayloadView<'p>,
+    cache_dir: &Path,
+    read: bool,
+) -> Option<Vec<&'v AppFile<&'p [u8]>>> {
+    if !cache_artifact_directory_is_trusted(cache_dir) || !completion_marker_is_ready(cache_dir) {
+        return None;
     }
-    [manifest.entry.as_str(), compile::COMPILE_BOOTSTRAP_NAME]
-        .iter()
-        .all(|name| {
-            let path = cache_dir.join(name);
-            fs::symlink_metadata(&path)
+    // Node gets the paths of these two. The bootstrap is also needed by standalone
+    // preambles.
+    let launched = [
+        view.manifest.entry.as_str(),
+        compile::COMPILE_BOOTSTRAP_NAME,
+    ];
+    if !view.app_files.iter().any(|file| file.name == launched[0]) {
+        return None;
+    }
+    let is_untrusted = |file: &AppFile<&[u8]>| {
+        launched.contains(&file.name.as_str()) && {
+            let path = cache_dir.join(&file.name);
+            !fs::symlink_metadata(&path)
                 .is_ok_and(|metadata| metadata_is_trusted_regular_file(&path, &metadata))
+        }
+    };
+
+    let mut decoder = match read {
+        true => new_app_decoder(&view.manifest).ok()?,
+        false => None,
+    };
+    let unpacked_at = on_disk::unpacked_at(cache_dir);
+    let mut has_other_content = |file: &AppFile<&[u8]>| {
+        let path = cache_dir.join(&file.name);
+        // A data file that its program wrote to since has content of its own.
+        let is_own = || !app_file_is_code(file) && on_disk::changed_at(&path) > unpacked_at;
+        !app_bytes(&view.manifest, file, decoder.as_mut())
+            .is_ok_and(|bytes| regular_file_matches_bytes(&path, &bytes))
+            && !is_own()
+    };
+
+    let fits = app_files_fit(&view.app_files, cache_dir)?;
+    let damaged =
+        view.app_files.iter().zip(fits).filter(|(file, fits)| {
+            !fits || is_untrusted(file) || (read && has_other_content(file))
+        });
+    Some(damaged.map(|(file, _)| file).collect())
+}
+
+/// Whether `file` is code. Anything else is data that a program may write to.
+fn app_file_is_code(file: &AppFile<&[u8]>) -> bool {
+    let extension = Path::new(&file.name)
+        .extension()
+        .and_then(|ext| ext.to_str());
+    file.executable || matches!(extension, Some("js" | "cjs" | "mjs" | "node" | "wasm"))
+}
+
+/// For each file whether it can be the payload's still. Code has the length it was unpacked
+/// with. Data only has to be there.
+fn app_files_fit(files: &[AppFile<&[u8]>], cache_dir: &Path) -> Option<Vec<bool>> {
+    let fits = |file: &AppFile<&[u8]>, is_file, is_executable, len: u64| {
+        !app_file_is_code(file)
+            || (is_file
+                && (!file.executable || is_executable)
+                && file.plain_size.is_none_or(|size| len == size))
+    };
+
+    // From the directory itself: a walk from the root costs as much again for each file.
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+
+        let dir = fs::File::open(cache_dir).ok()?;
+        in_parallel(files, |file| {
+            let name = std::ffi::CString::new(file.name.as_str()).ok()?;
+            let mut found = std::mem::MaybeUninit::<libc::stat>::uninit();
+            // SAFETY: a NUL-terminated name, an open directory and room for one `stat`,
+            // which is read only after the call filled it.
+            let found = unsafe {
+                (libc::fstatat(
+                    dir.as_raw_fd(),
+                    name.as_ptr(),
+                    found.as_mut_ptr(),
+                    libc::AT_SYMLINK_NOFOLLOW,
+                ) == 0)
+                    .then(|| found.assume_init())
+            };
+            Some(found.is_some_and(|found| {
+                let is_file = found.st_mode & libc::S_IFMT == libc::S_IFREG;
+                fits(
+                    file,
+                    is_file,
+                    found.st_mode & 0o111 != 0,
+                    found.st_size as u64,
+                )
+            }))
         })
+    }
+    #[cfg(not(unix))]
+    {
+        in_parallel(files, |file| {
+            let found = fs::symlink_metadata(cache_dir.join(&file.name));
+            Some(found.is_ok_and(|found| fits(file, found.is_file(), true, found.len())))
+        })
+    }
 }
 
 /// Validate the staged app against the payload before publication: exact names,
 /// lengths and executable bits, with no symlinks, special files or extra inputs.
 fn app_cache_matches_payload(view: &PayloadView<'_>, cache_dir: &Path) -> bool {
-    if !app_cache_is_ready(&view.manifest, cache_dir) {
-        return false;
-    }
-
     let mut expected = std::collections::BTreeMap::new();
     for file in &view.app_files {
         if !is_safe_relative_name(&file.name) || file.name == CACHE_COMPLETE_MARKER {
@@ -959,7 +1186,11 @@ fn app_cache_matches_payload(view: &PayloadView<'_>, cache_dir: &Path) -> bool {
         return false;
     }
     phase("  app_cache: expected map built");
-    let matched = app_cache_tree_matches(cache_dir, cache_dir, &mut expected);
+    let dirs = &view.manifest.app_dirs;
+    let matched = app_cache_tree_matches(cache_dir, cache_dir, &mut expected, dirs)
+        && dirs
+            .iter()
+            .all(|dir| is_real_directory(&cache_dir.join(dir)));
     if !matched {
         phase("  app_cache: NOT READY (tree mismatch)");
     } else if !expected.is_empty() {
@@ -1009,6 +1240,7 @@ fn collect_tree_paths(
     root: &Path,
     dir: &Path,
     expected: &std::collections::BTreeMap<PathBuf, (Extracted<'_>, bool)>,
+    dirs: &[String],
     out: &mut Vec<PathBuf>,
 ) -> bool {
     let Ok(entries) = fs::read_dir(dir) else {
@@ -1024,12 +1256,14 @@ fn collect_tree_paths(
             return false;
         };
         if file_type.is_dir() {
-            if !any_expected_under(expected, relative) {
+            if !any_expected_under(expected, relative)
+                && !dirs.iter().any(|dir| Path::new(dir).starts_with(relative))
+            {
                 phase_with(|| format!("    MISMATCH: unexpected directory {relative:?}"));
                 return false;
             }
             out.push(path.clone());
-            if !collect_tree_paths(root, &path, expected, out) {
+            if !collect_tree_paths(root, &path, expected, dirs, out) {
                 return false;
             }
         } else {
@@ -1039,57 +1273,65 @@ fn collect_tree_paths(
     true
 }
 
-/// `symlink_metadata` for every collected path, fanned out across threads.
+/// `look` for every item, fanned out across threads, or nothing where one answers nothing.
 ///
-/// Publication validation is syscall-bound here and the calls are independent.
-/// Each thread owns a disjoint slice and returns its own results, so nothing is shared mutably:
-/// there is no lock to contend and no ordering to get wrong. Below the
-/// threshold the threads cost more than the stats they would save.
-fn stat_paths(paths: &[PathBuf]) -> Option<Vec<fs::Metadata>> {
+/// Each look is a system call or two and independent of the others. Each thread owns a
+/// disjoint slice and returns its own results, so nothing is shared mutably: there is no
+/// lock to contend and no ordering to get wrong. Below the threshold the threads cost
+/// more than the looks they would save.
+fn in_parallel<T: Sync, R: Send>(
+    items: &[T],
+    look: impl Fn(&T) -> Option<R> + Sync,
+) -> Option<Vec<R>> {
     const SERIAL_BELOW: usize = 256;
 
-    let threads = if paths.len() < SERIAL_BELOW {
+    let threads = if items.len() < SERIAL_BELOW {
         1
     } else {
         std::thread::available_parallelism().map_or(1, |n| n.get().min(8))
     };
     if threads <= 1 {
-        return paths
-            .iter()
-            .map(|path| fs::symlink_metadata(path).ok())
-            .collect();
+        return items.iter().map(look).collect();
     }
 
-    let parts: Vec<Vec<Option<fs::Metadata>>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = paths
-            .chunks(paths.len().div_ceil(threads))
+    let look = &look;
+    let parts: Vec<Option<Vec<R>>> = std::thread::scope(|scope| {
+        let started: Vec<_> = items
+            .chunks(items.len().div_ceil(threads))
             .map(|slice| {
-                scope.spawn(move || {
-                    slice
-                        .iter()
-                        .map(|path| fs::symlink_metadata(path).ok())
-                        .collect::<Vec<_>>()
-                })
+                let part = move || slice.iter().map(look).collect::<Option<Vec<R>>>();
+                // A container can be out of threads.
+                std::thread::Builder::new()
+                    .spawn_scoped(scope, part)
+                    .map_err(|_| part)
             })
             .collect();
-        handles
+        started
             .into_iter()
-            .map(|handle| handle.join().ok())
-            .collect::<Option<Vec<_>>>()
-    })?;
-    parts.into_iter().flatten().collect()
+            .map(|part| match part {
+                Ok(handle) => handle.join().ok().flatten(),
+                Err(part) => part(),
+            })
+            .collect()
+    });
+    let mut all = Vec::with_capacity(items.len());
+    for part in parts {
+        all.append(&mut part?);
+    }
+    Some(all)
 }
 
 fn app_cache_tree_matches(
     root: &Path,
     dir: &Path,
     expected: &mut std::collections::BTreeMap<PathBuf, (Extracted<'_>, bool)>,
+    dirs: &[String],
 ) -> bool {
     let mut paths = Vec::new();
-    if !collect_tree_paths(root, dir, expected, &mut paths) {
+    if !collect_tree_paths(root, dir, expected, dirs, &mut paths) {
         return false;
     }
-    let Some(all_metadata) = stat_paths(&paths) else {
+    let Some(all_metadata) = in_parallel(&paths, |path| fs::symlink_metadata(path).ok()) else {
         return false;
     };
 
@@ -1277,12 +1519,18 @@ fn embedded_node_file_is_ready(path: &Path, manifest: &Manifest) -> bool {
 
 /// Where this payload's embedded Node extracts to, keyed by content so two
 /// binaries carrying the same Node share one extraction.
+///
+/// A library beside it is part of that content. Machines can share a cache, and an image can
+/// get the library later: the Node beside ours is never started where the system has one.
 fn node_cache_dir(base: &Path, m: &Manifest) -> PathBuf {
-    base.join(unpacked::COMPILED_NODES).join(format!(
-        "{}-{}",
-        m.node_version,
-        short_key(&m.node_sha256)
-    ))
+    let key = match libatomic::for_node(m) {
+        Some(library) => blake3::hash(&[m.node_sha256.as_bytes(), library].concat())
+            .to_hex()
+            .to_string(),
+        None => m.node_sha256.clone(),
+    };
+    base.join(unpacked::COMPILED_NODES)
+        .join(format!("{}-{}", m.node_version, short_key(&key)))
 }
 
 /// Where this payload's app files extract to, keyed the same way.
@@ -1383,6 +1631,18 @@ enum NodeOrigin {
     /// directory name or a `--version` call, and which experimental flags it still
     /// accepts is not predictable from that version.
     Discovered,
+    /// As above, where the path found is a version manager's shim that starts the Node.
+    Shim,
+}
+
+/// The name Node is started by: the one this program was `called` by, as for any
+/// executable. A program with several names asks for it, and `ps` shows it. A shim reads
+/// its own name to know which tool it stands for.
+#[cfg(unix)]
+fn name_for_node(origin: NodeOrigin, called: Option<OsString>) -> OsString {
+    called
+        .filter(|_| origin != NodeOrigin::Shim)
+        .unwrap_or_else(|| "node".into())
 }
 
 /// The exact payload state cache resolution verified. An external smol Node only
@@ -1431,9 +1691,8 @@ fn acquire_embedded_node(
     let node_cache = node_cache_dir(base, m);
     let node_bin = node_cache.join(node_exe_name());
 
-    // Warm: this exact embedded Node was fully extracted, published, and still
-    // hashes to the immutable manifest value.
-    if embedded_node_cache_is_ready(m, &node_cache) {
+    // Warm: this exact embedded Node was fully extracted and published.
+    if embedded_node_is_usable(m, &node_cache) {
         return Ok(node_bin);
     }
 
@@ -1448,67 +1707,61 @@ fn acquire_embedded_node(
         }
     }
 
-    // Cold: decompress the embedded blob into the cache, then publish a fully
-    // synced staging tree behind a completion marker.
+    // Cold: decompress the embedded blob into the cache, then publish the staging
+    // tree behind a completion marker.
     if view.node_blob.is_empty() {
         bail!("embed-shape payload is missing its Node blob");
     }
     notice.announce();
-    let tmp = base.join(unpacked::staging_name(unpacked::COMPILED_NODES));
-    let _ = fs::remove_dir_all(&tmp);
-    create_staging_dir(&tmp)?;
+    let _turn = turn_to_unpack(&node_cache, || embedded_node_cache_is_ready(m, &node_cache))?;
+    if embedded_node_is_usable(m, &node_cache) {
+        return Ok(node_bin);
+    }
+    let (tmp, held) = new_staging_dir(base, unpacked::COMPILED_NODES)?;
     let tmp_bin = tmp.join(node_exe_name());
     // Sub-phases, because acquiring the Node is ~90% of a cold start and this was
     // one opaque span — which is what stopped an investigation into where that
     // second goes. Free unless __NUB_LAUNCHER_TIMING is set.
     phase("      node: staging ready");
     // A failure here is most often a full disk, so the partial ~100 MB Node goes
-    // now rather than waiting out the orphan sweep's age limit.
+    // now rather than with the next cleanup.
     let discard = |_: &anyhow::Error| {
         let _ = fs::remove_dir_all(&tmp);
     };
-    decompress_to_file(view.node_blob, &tmp_bin)
+    node_frames(view)
+        .and_then(|frames| unpack_frames(&frames, &tmp_bin))
         .context("decompressing the embedded Node")
         .inspect_err(discard)?;
     phase("      node: decompressed + written");
     set_executable(&tmp_bin).inspect_err(discard)?;
-    sync_file(&tmp_bin).inspect_err(discard)?;
-    phase("      node: chmod + fsync");
+    if let Some(library) = libatomic::for_node(m) {
+        fs::write(tmp.join(libatomic::NAME), library)
+            .context("writing the library that the embedded Node needs")
+            .inspect_err(discard)?;
+    }
+    // Before others find it, because they would start it without a look.
+    if cfg!(target_os = "linux") {
+        explain_if_node_cannot_start(&tmp_bin).inspect_err(discard)?;
+    }
 
-    publish_cache_dir(&tmp, &node_cache, |dir| {
+    // Windows doesn't rename a directory that is open.
+    drop(held);
+    publish_cache_dir(&tmp, &node_cache, Flush::Noted, |dir| {
         embedded_node_cache_is_ready(m, dir)
     })?;
     phase("      node: published");
-    explain_if_node_cannot_start(&node_bin)?;
     Ok(node_bin)
 }
 
-/// Turn a dynamic-linker failure into something the reader can act on.
+/// Turn a failure of the system's loader into something the reader can act on.
 ///
-/// The artifact carries its own Node, so nothing about it needs installing —
-/// except that Node itself links a handful of system libraries, and a minimal
-/// container image can lack one. On Linux the usual absentee is `libatomic`, and
-/// what the user sees without this is the linker's own line, which names a
-/// filename and says nothing about nub, the binary they ran, or the fix.
+/// The program brings its own Node, so nothing about it needs installing, except that Node
+/// links a few libraries of the system and a small image can lack one. The loader's line
+/// names a file and says nothing about what to do.
 ///
-/// Only on the COLD path. It cannot be done on the warm path at all: the launcher
-/// execs Node with inherited stdio, so the child's failure text goes straight to
-/// the terminal and is never seen here.
-///
-/// This spawn is the LARGEST single phase of a cold embed start — measured at
-/// 1059-1276 ms on macOS, four to seven times the decompression above — and it is
-/// still nearly free, for a reason worth writing down because the raw number says
-/// the opposite. What it pays for is the FIRST execution of a newly written,
-/// ad-hoc-signed ~107 MB Mach-O, which macOS validates once and then caches: a
-/// standalone control on a freshly copied and re-signed 145 MB `node` measured
-/// 1.52 s on the first exec and 0.02 s on each of the next three. The launcher's
-/// own exec follows immediately and would pay that validation itself if this
-/// did not. So the net cost here is the second spawn, ~20 ms — not the second
-/// that a phase trace attributes to it.
-///
-/// An earlier version of this comment claimed the decompression dominates and the
-/// spawn "is not measurable". Both halves are false on macOS, and the sentence
-/// sent one investigation looking for a regression that was never here.
+/// Only before a Node is unpacked for good. Every other start turns into that Node, and what
+/// the loader says then is never seen here. So a Node that fails this isn't kept, and each
+/// start of the program gives the same answer.
 fn explain_if_node_cannot_start(node_bin: &Path) -> Result<()> {
     let mut probe = Command::new(node_bin);
     probe.arg("--version");
@@ -1564,9 +1817,9 @@ fn acquire_smol_node(
             return Ok((path, ver, NodeOrigin::Discovered));
         }
         for (path, _) in candidates {
-            if let Some(actual) = probe_node_version(&probes, &path) {
+            if let Some((actual, origin)) = probe_node_version(&probes, &path) {
                 if smol_candidate_matches(&actual, &target) {
-                    return Ok((path, actual, NodeOrigin::Discovered));
+                    return Ok((path, actual, origin));
                 }
             }
         }
@@ -1698,7 +1951,7 @@ fn smol_target(m: &Manifest) -> Result<SmolTarget> {
 ///
 /// A dishonestly-named directory therefore costs one extra probe and is skipped, as
 /// before — it can never be accepted unverified, which is the property that matters.
-fn discover_external_smol_node(m: &Manifest) -> Result<Option<(PathBuf, NodeVersion)>> {
+fn discover_external_smol_node(m: &Manifest) -> Result<Option<(PathBuf, NodeVersion, NodeOrigin)>> {
     let target = smol_target(m)?;
     let mut ranked: Vec<(PathBuf, NodeVersion)> = Vec::new();
     let roots = version_manager_dirs();
@@ -1719,10 +1972,10 @@ fn discover_external_smol_node(m: &Manifest) -> Result<Option<(PathBuf, NodeVers
     let probes = cache::ProbeStore::resolve();
     phase("  smol: probe store resolved");
     let verified = ranked.into_iter().find_map(|(path, _)| {
-        let actual = probe_node_version(&probes, &path)?;
-        smol_candidate_matches(&actual, &target).then_some((path, actual))
+        let (actual, origin) = probe_node_version(&probes, &path)?;
+        smol_candidate_matches(&actual, &target).then_some((path, actual, origin))
     });
-    Ok(verified.or_else(|| probe_path_node(&probes, &target)))
+    Ok(verified.or_else(|| probe_path_node(&probes, &target, std::env::var_os("PATH").as_deref())))
 }
 
 /// Node stores to READ, nearest first: the probed cache base, then the location
@@ -1747,6 +2000,10 @@ fn official_node_for_manifest(base: &Path, manifest: &Manifest) -> Option<PathBu
     // ICU the MACHINE happened to have, so a trimmed payload never dedups: it is
     // the one case where the embedded bytes are the point.
     if !manifest.node_icu.is_empty() {
+        return None;
+    }
+    // An official Node looks for its libraries only where the system has them.
+    if libatomic::for_node(manifest).is_some() {
         return None;
     }
     node_stores(base).into_iter().find_map(|store| {
@@ -1820,7 +2077,7 @@ fn version_manager_dirs() -> Vec<NodeDir> {
             .filter(|p| p.is_absolute())
     };
     #[cfg(not(windows))]
-    let home = dirs_next::home_dir();
+    let home = nub_core::home::user_home();
     #[cfg(not(windows))]
     let under_home = |rel: &'static str| home.as_ref().map(|h| h.join(rel));
 
@@ -2014,41 +2271,35 @@ fn best_node_in(dir: &NodeDir, target: &SmolTarget, triple: &str) -> NodeDirScan
     (None, candidates)
 }
 
-/// A half-extracted or permission-stripped `bin/node` in a tree nub does not own
+/// A half-extracted, empty, or permission-stripped `bin/node` in a tree nub does not own
 /// must lose to the next candidate rather than be selected and fail at spawn — the
 /// `noexec` remedy only covers paths under the launcher's own cache base, so a
 /// version manager's would surface as a bare "Permission denied".
 #[cfg(unix)]
 fn is_executable_file(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
-    fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    kept::has_content(path) && fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
 }
 #[cfg(not(unix))]
 fn is_executable_file(path: &Path) -> bool {
-    path.is_file()
+    kept::has_content(path)
 }
 
-/// Return a PATH candidate only when it meets the same policy as store scans.
-fn select_path_node(
-    candidate: (PathBuf, NodeVersion),
-    target: &SmolTarget,
-) -> Option<(PathBuf, NodeVersion)> {
-    smol_candidate_matches(&candidate.1, target).then_some(candidate)
-}
-
-/// Resolve `node` on PATH to its path + version, or `None` if absent, unparseable,
-/// or unsuitable for this payload.
+/// The first `node` on `path` that runs and that the payload accepts. A folder may hold
+/// one that is too old, in front of the one the user installed since.
 fn probe_path_node(
     probes: &cache::ProbeStore,
     target: &SmolTarget,
-) -> Option<(PathBuf, NodeVersion)> {
-    let path = which_on_path(node_exe_name())?;
-    let ver = probe_node_version(probes, &path)?;
-    select_path_node((path, ver), target)
+    path: Option<&std::ffi::OsStr>,
+) -> Option<(PathBuf, NodeVersion, NodeOrigin)> {
+    nub_core::all_on_path_in(path?, node_exe_name()).find_map(|node| {
+        let (version, origin) = probe_node_version(probes, &node)?;
+        smol_candidate_matches(&version, target).then_some((node, version, origin))
+    })
 }
 
-/// The version of the Node at `path`, from a remembered verdict when one applies
-/// and an exec otherwise. Logs which of the two happened under
+/// The version of the Node at `path` and whether that path is a shim, from a remembered
+/// verdict when one applies and an exec otherwise. Logs which of the two happened under
 /// `__NUB_LAUNCHER_TIMING`; an exec is a full `node` process spawn (~28 ms), so on a
 /// COLD probe cache the exec count is the whole story for smol start-up.
 ///
@@ -2068,24 +2319,37 @@ fn probe_path_node(
 ///
 /// A stale or untrusted entry simply means another exec, so every failure path here
 /// is the slow answer rather than a wrong one.
-fn probe_node_version(probes: &cache::ProbeStore, path: &Path) -> Option<NodeVersion> {
+fn probe_node_version(
+    probes: &cache::ProbeStore,
+    path: &Path,
+) -> Option<(NodeVersion, NodeOrigin)> {
     let stamp = node_binary_stamp(path);
     if let Some(stamp) = &stamp {
         if let Some(version) = probes.read_node_version(path, stamp) {
             if let Ok(parsed) = version.parse() {
                 phase_with(|| format!("  probe cache HIT: {}", path.display()));
-                return Some(parsed);
+                return Some((parsed, NodeOrigin::Discovered));
             }
         }
     }
     phase_with(|| format!("  PROBE EXEC: {}", path.display()));
-    let (version, direct) = probe_node_version_inner(path)?;
+    let ProbedNode {
+        version,
+        direct,
+        env_flags,
+    } = probe_node_version_inner(path)?;
+    discovery::remember_accepted_env_flags(path, &version, &env_flags);
     // A version manager's shim is one path serving whichever Node the directory
     // selects, so only a path that IS the binary that answered may be remembered.
     if let Some(stamp) = stamp.as_ref().filter(|_| direct) {
         cache::write_node_version(path, stamp, &version.to_string());
     }
-    Some(version)
+    let origin = if direct {
+        NodeOrigin::Discovered
+    } else {
+        NodeOrigin::Shim
+    };
+    Some((version, origin))
 }
 
 /// Identity of the binary this verdict describes, so a replaced Node is re-probed.
@@ -2107,23 +2371,43 @@ fn node_binary_stamp(path: &Path) -> Option<String> {
     Some(format!("{mtime}:{}", metadata.len()))
 }
 
-/// The version of the Node at `path`, and whether `path` is that Node itself rather
-/// than a shim that ran it, from `process.execPath`. A binary that cannot answer the
-/// `-e` probe still reports `--version`, counted as not itself since nothing about
-/// its identity was learned.
-fn probe_node_version_inner(path: &Path) -> Option<(NodeVersion, bool)> {
+/// What a Node said about itself.
+#[derive(Debug, PartialEq)]
+struct ProbedNode {
+    version: NodeVersion,
+    /// Whether the path that was started is that Node rather than a shim that ran it.
+    direct: bool,
+    /// The flags it accepts, asked for with the rest because `discovery::accepted_env_flags`
+    /// would start it once more for them. Empty when it didn't say.
+    env_flags: String,
+}
+
+/// Start the Node at `path` and ask it. A binary that cannot answer the `-e` probe still
+/// reports `--version`, counted as not direct since nothing about its identity was learned.
+fn probe_node_version_inner(path: &Path) -> Option<ProbedNode> {
     let mut probe = Command::new(path);
     probe
         .arg("-e")
-        .arg("process.stdout.write(process.version + \"\\n\" + process.execPath)")
+        .arg(
+            "process.stdout.write([process.version, process.execPath, \
+             ...process.allowedNodeEnvironmentFlags].join(\"\\n\"))",
+        )
         .env_remove("NODE_OPTIONS");
     hidden::apply(&mut probe);
     if let Ok(out) = probe.output()
         && out.status.success()
-        && let Some((version, exec_path)) = String::from_utf8_lossy(&out.stdout).split_once('\n')
-        && let Ok(version) = version.trim().parse()
     {
-        return Some((version, same_file(path, Path::new(exec_path.trim()))));
+        let answer = String::from_utf8_lossy(&out.stdout);
+        let mut lines = answer.splitn(3, '\n');
+        if let (Some(version), Some(exec_path)) = (lines.next(), lines.next())
+            && let Ok(version) = version.trim().parse()
+        {
+            return Some(ProbedNode {
+                version,
+                direct: same_file(path, Path::new(exec_path.trim())),
+                env_flags: lines.next().unwrap_or_default().to_string(),
+            });
+        }
     }
     let mut probe = Command::new(path);
     probe.arg("--version");
@@ -2132,10 +2416,11 @@ fn probe_node_version_inner(path: &Path) -> Option<(NodeVersion, bool)> {
     if !out.status.success() {
         return None;
     }
-    Some((
-        String::from_utf8_lossy(&out.stdout).trim().parse().ok()?,
-        false,
-    ))
+    Some(ProbedNode {
+        version: String::from_utf8_lossy(&out.stdout).trim().parse().ok()?,
+        direct: false,
+        env_flags: String::new(),
+    })
 }
 
 /// Whether two paths name one file, hard links included where the platform says.
@@ -2228,7 +2513,13 @@ fn provision_smol_node(version: &NodeVersion, base: &Path, notice: &FirstRun) ->
             extracted.display()
         );
     }
-    publish_cache_dir(&extracted, &final_dir, smol_node_cache_is_ready).inspect_err(|_| {
+    publish_cache_dir(
+        &extracted,
+        &final_dir,
+        Flush::First,
+        smol_node_cache_is_ready,
+    )
+    .inspect_err(|_| {
         let _ = fs::remove_dir_all(&work);
     })?;
     let _ = fs::remove_dir_all(&work);
@@ -2401,28 +2692,120 @@ fn smol_mirror_base() -> String {
 // ---- app extraction -----------------------------------------------------------
 
 /// Extract the bundled app files into `<cache>/compile-app/<app-key>/`. A warm
-/// run accepts only a completed extraction; an older or interrupted directory is
-/// repaired through the same staged publication as the embedded Node.
+/// run accepts only a completed extraction. A damaged file in one is written again, and
+/// an interrupted one is replaced through the same staged publication as the embedded Node.
 fn ensure_app(view: &PayloadView<'_>, base: &Path) -> Result<PathBuf> {
     let app_dir = app_cache_dir(base, &view.manifest);
-    if app_cache_is_ready(&view.manifest, &app_dir) {
+    if app_is_usable(view, &app_dir) {
+        return Ok(app_dir);
+    }
+    let _turn = turn_to_unpack(&app_dir, || app_cache_is_ready(view, &app_dir))?;
+    if app_is_usable(view, &app_dir) || restore_app_files(view, base, &app_dir)? {
         return Ok(app_dir);
     }
 
-    let tmp = base.join(unpacked::staging_name(unpacked::COMPILED_APPS));
-    let _ = fs::remove_dir_all(&tmp);
-    create_staging_dir(&tmp)?;
-    // A partial tree goes now rather than waiting out the orphan sweep's age
-    // limit; `publish_cache_dir` owns the staging directory from here on.
-    extract_app_files(view, &tmp).inspect_err(|_| {
-        let _ = fs::remove_dir_all(&tmp);
+    let (tmp, held) = new_staging_dir(base, unpacked::COMPILED_APPS)?;
+    // A partial tree goes now rather than with the next cleanup; `publish_cache_dir`
+    // owns the staging directory from here on.
+    extract_app_files(view, &view.app_files, &tmp)
+        .and_then(|()| match app_cache_matches_payload(view, &tmp) {
+            true => Ok(()),
+            false => Err(failed_validation(&tmp)),
+        })
+        .inspect_err(|_| {
+            let _ = fs::remove_dir_all(&tmp);
+        })?;
+    drop(held);
+    publish_cache_dir(&tmp, &app_dir, Flush::Noted, |dir| {
+        app_cache_is_ready(view, dir)
     })?;
-    publish_cache_dir(&tmp, &app_dir, |dir| app_cache_matches_payload(view, dir))?;
     Ok(app_dir)
 }
 
-/// Write every payload file into the staging directory `tmp`.
-fn extract_app_files(view: &PayloadView<'_>, tmp: &Path) -> Result<()> {
+/// Write the damaged files of the app at `app_dir` again and leave everything else there
+/// alone, since what its program saved has no other copy. The directory is named by what is
+/// in the payload, so files from two unpackings fit together. False where only a new
+/// directory helps.
+fn restore_app_files(view: &PayloadView<'_>, base: &Path, app_dir: &Path) -> Result<bool> {
+    // A first start has nothing to restore, and needs no lock.
+    if !completion_marker_is_ready(app_dir) {
+        return Ok(false);
+    }
+    let _lock = lock_cache_publication(app_dir)?;
+    let is_doubtful = on_disk::is_doubtful(app_dir);
+    let Some(damaged) = damaged_app_files(view, app_dir, is_doubtful) else {
+        return Ok(false);
+    };
+    phase_with(|| format!("  writing {} files again", damaged.len()));
+
+    let (tmp, _held) = new_staging_dir(base, unpacked::COMPILED_APPS)?;
+    // They are written out first. A note with a new date would also cover what the program
+    // wrote before now.
+    let restored = extract_app_files(view, damaged.iter().copied(), &tmp)
+        .inspect(|()| take_quarantine_off(&tmp))
+        .and_then(|()| kept::sync_tree(&tmp))
+        .and_then(|()| move_app_files(view, &damaged, &tmp, app_dir));
+    let _ = fs::remove_dir_all(&tmp);
+    if is_doubtful && matches!(restored, Ok(true)) {
+        on_disk::settle(app_dir);
+    }
+    restored
+}
+
+/// Move `files` from `tmp` to their places in the app at `app_dir`. False if something else
+/// is in the way, such as a link where a directory belongs.
+fn move_app_files(
+    view: &PayloadView<'_>,
+    files: &[&AppFile<&[u8]>],
+    tmp: &Path,
+    app_dir: &Path,
+) -> Result<bool> {
+    let dests: Vec<_> = files.iter().map(|file| app_dir.join(&file.name)).collect();
+    let empty_dirs = view.manifest.app_dirs.iter().map(|dir| app_dir.join(dir));
+    let parents = dests.iter().filter_map(|dest| dest.parent());
+    let mut dirs = empty_dirs.chain(parents.map(Path::to_path_buf));
+    if dests.iter().any(|dest| is_real_directory(dest))
+        || !dirs.all(|dir| create_staging_subdirs(app_dir, &dir).is_ok())
+    {
+        return Ok(false);
+    }
+    for (file, dest) in files.iter().zip(&dests) {
+        fs::rename(tmp.join(&file.name), dest).map_err(|error| {
+            match cache_path_is_in_use(&error, dest) {
+                true => cache_is_in_use(dest),
+                false => anyhow!(error).context(format!("writing {} again", dest.display())),
+            }
+        })?;
+    }
+    Ok(true)
+}
+
+/// A new directory in the cache to unpack into. While the handle is open, no cleanup takes it
+/// for what an interrupted start left behind.
+fn new_staging_dir(base: &Path, owner: &str) -> Result<(PathBuf, Option<fs::File>)> {
+    let tmp = base.join(unpacked::staging_name(owner));
+    create_staging_dir(&tmp)?;
+    let held = unpacked::hold(&tmp);
+    Ok((tmp, held))
+}
+
+/// Wait while another start unpacks what belongs at `cache_dir`. A machine that starts a
+/// program many times at once needs it unpacked only once.
+fn turn_to_unpack(cache_dir: &Path, unpacked: impl Fn() -> bool) -> Result<Option<fs::File>> {
+    let (Some(parent), Some(key)) = (cache_dir.parent(), cache_dir.file_name()) else {
+        bail!("cache path has no parent: {}", cache_dir.display());
+    };
+    ensure_trusted_cache_parent(parent)?;
+    let key = key.to_string_lossy();
+    Ok(install_lock::unpack_turn(parent, &key, unpacked))
+}
+
+/// Write `files` of the payload into the staging directory `tmp`.
+fn extract_app_files<'v, 'p: 'v>(
+    view: &PayloadView<'_>,
+    files: impl IntoIterator<Item = &'v AppFile<&'p [u8]>>,
+    tmp: &Path,
+) -> Result<()> {
     let mut split = ExtractSplit::default();
     // One decompressor for the whole payload, and one pass per DIRECTORY rather
     // than per file. Both exist because this loop runs per file and a payload is
@@ -2431,7 +2814,15 @@ fn extract_app_files(view: &PayloadView<'_>, tmp: &Path) -> Result<()> {
     // redundant `create_dir` calls and built a fresh zstd context 2700 times.
     let mut dirs = std::collections::HashSet::new();
     let mut decoder = new_app_decoder(&view.manifest)?;
-    for file in &view.app_files {
+    for name in &view.manifest.app_dirs {
+        if !is_safe_relative_name(name) {
+            bail!("compiled payload has an unsafe directory name: {name:?}");
+        }
+        create_staging_subdirs(tmp, &tmp.join(name))?;
+    }
+    let mut count = 0;
+    for file in files {
+        count += 1;
         let name = &file.name;
         // Refuse a payload file name that could escape the extraction dir — a
         // corrupted/hostile section must not write outside `tmp` via `..`, an
@@ -2461,14 +2852,10 @@ fn extract_app_files(view: &PayloadView<'_>, tmp: &Path) -> Result<()> {
         write_file(&dest, &bytes)?;
         split.lap(mark, |s| &mut s.write);
         if file.executable {
-            // Mode only. `seal_cache_dir`'s sweep covers this file's data AND its
-            // metadata before the publish rename, so syncing here would put the
-            // write-time fsync back on exactly the payload this change exists for:
-            // a native island or an `--include`d tree, where the executables are.
             set_app_file_executable(&dest)?;
         }
     }
-    split.report(view.app_files.len());
+    split.report(count);
     Ok(())
 }
 
@@ -2587,24 +2974,12 @@ fn new_app_decoder(manifest: &Manifest) -> Result<Option<zstd::bulk::Decompresso
         .context("creating the payload decompressor")
 }
 
-/// Write one extracted file. Durability is `seal_cache_dir`'s job, not this one's:
-/// fsyncing here forces a flush while the write is still hot, which serializes
-/// every file against the disk and dominates a many-file payload — a `--include`d
-/// directory or a native island. The end-of-tree sweep gives the same guarantee
-/// for practically nothing, because the OS has already flushed by then.
+/// Write one extracted file. When it has to reach the disk is `publish_cache_dir`'s to say.
 fn write_file(dest: &Path, data: &[u8]) -> Result<()> {
     let mut file =
         create_private_file(dest).with_context(|| format!("creating {}", dest.display()))?;
     file.write_all(data)
         .with_context(|| format!("writing {}", dest.display()))
-}
-
-fn sync_file(path: &Path) -> Result<()> {
-    fs::OpenOptions::new()
-        .write(true)
-        .open(path)
-        .and_then(|file| file.sync_all())
-        .with_context(|| format!("flushing {} to disk", path.display()))
 }
 
 fn create_staging_dir(path: &Path) -> Result<()> {
@@ -2692,124 +3067,49 @@ fn create_private_file(path: &Path) -> std::io::Result<fs::File> {
     Ok(file)
 }
 
-/// Write the completion marker LAST, then sync every staged file and directory
-/// before the tree becomes visible at its final cache key. This is the durability
-/// barrier, and it is where the syncing belongs: by the time it runs the OS has
-/// already flushed the data, so each fsync finds nothing dirty and the whole sweep
-/// costs about as much as no fsync at all. Syncing at WRITE time instead forces a
-/// flush while the write is hot and serializes every file against the disk.
+/// Take macOS's download mark off the files of the staged tree `dir`.
+///
+/// Some apps have every file marked that a program writes which was started in them, such as
+/// a Git client with a terminal. Gatekeeper then stops the Node this program brought along,
+/// and its native packages, however the program itself is signed, and it stops them in every
+/// other terminal too, because the cache is shared. The files need no second check: they
+/// were part of the program, or matched the checksum of the Node release.
+fn take_quarantine_off(dir: &Path) {
+    /// False once a file had no mark, or one that this process may not take off. The others
+    /// were written by the same process, so they are no different.
+    fn clear(dir: &Path) -> bool {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return true;
+        };
+        entries.flatten().all(|entry| match entry.file_type() {
+            Ok(kind) if kind.is_dir() => clear(&entry.path()),
+            Ok(kind) if kind.is_file() => {
+                nub_core::quarantine::clear(&entry.path()).unwrap_or(false)
+            }
+            _ => true,
+        })
+    }
+    if cfg!(target_os = "macos") {
+        clear(dir);
+    }
+}
+
+/// Write the completion marker, once everything else is in the staged tree.
 fn seal_cache_dir(tmp: &Path) -> Result<()> {
     let marker = tmp.join(CACHE_COMPLETE_MARKER);
     create_private_file(&marker)
-        .and_then(|file| file.sync_all())
-        .with_context(|| format!("recording completion at {}", marker.display()))?;
-    phase("    seal: marker written");
-    let out = sync_cache_tree(tmp);
-    phase("    seal: tree synced");
-    out
+        .map(drop)
+        .with_context(|| format!("recording completion at {}", marker.display()))
 }
 
-/// Flush every file in a staged tree, then every directory in it.
-///
-/// The files go out CONCURRENTLY, and that is the whole point of this function's
-/// shape. `File::sync_all` is `fcntl(F_FULLFSYNC)` on macOS — a full device cache
-/// flush, not the `fsync(2)` it is on Linux — and this runs immediately after the
-/// extraction wrote the payload, so every one of those barriers waits on real
-/// dirty data. Serially, over a 2683-file payload, that measured **2661 ms**, and
-/// it was 64% of a cold start on an idle machine and 99% of one on a loaded one.
-/// Across eight threads the same barriers cost **161 ms**, because the device
-/// coalesces flushes that are in flight together.
-///
-/// Concurrency does not weaken anything: each thread opens its own handle on a
-/// distinct path, and every barrier still completes before the function returns.
-/// Dropping to plain `fsync(2)` would be faster still (46 ms) but would make macOS
-/// durability weaker than the code asks for, which is not a trade to make silently
-/// in a cache that a power loss should not be able to tear.
-///
-/// Directories are synced afterwards, on this thread and depth-first, so a child's
-/// entries are durable before the parent that names them.
-fn sync_cache_tree(dir: &Path) -> Result<()> {
-    let mut files = Vec::new();
-    let mut dirs = Vec::new();
-    collect_cache_tree(dir, &mut files, &mut dirs)?;
-
-    let workers = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .clamp(1, 8)
-        .min(files.len().max(1));
-    if workers > 1 {
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let files = &files;
-        let next = &next;
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = (0..workers)
-                .map(|_| {
-                    scope.spawn(move || -> Result<()> {
-                        loop {
-                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            let Some(path) = files.get(i) else {
-                                return Ok(());
-                            };
-                            sync_file(path)?;
-                        }
-                    })
-                })
-                .collect();
-            for handle in handles {
-                // A panicking sync thread is not something to swallow: the tree
-                // would publish unflushed, which is exactly what this guards.
-                match handle.join() {
-                    Ok(result) => result?,
-                    Err(_) => bail!("a cache sync thread panicked"),
-                }
-            }
-            Ok::<(), anyhow::Error>(())
-        })?;
-    } else {
-        for path in &files {
-            sync_file(path)?;
-        }
-    }
-
-    for path in dirs.iter().rev() {
-        sync_directory(path)?;
-    }
-    Ok(())
-}
-
-/// Every file and directory under `dir`, deepest directory last, so the caller can
-/// walk `dirs` in reverse and reach a child before its parent.
-fn collect_cache_tree(dir: &Path, files: &mut Vec<PathBuf>, dirs: &mut Vec<PathBuf>) -> Result<()> {
-    dirs.push(dir.to_path_buf());
-    for entry in fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
-        let entry = entry.with_context(|| format!("reading {}", dir.display()))?;
-        let path = entry.path();
-        let ty = entry
-            .file_type()
-            .with_context(|| format!("reading {}", path.display()))?;
-        if ty.is_dir() {
-            collect_cache_tree(&path, files, dirs)?;
-        } else if ty.is_file() {
-            files.push(path);
-        }
-    }
-    Ok(())
-}
-
-/// `File::open` can sync directories on Unix. Windows needs a directory handle
-/// opened with `FILE_FLAG_BACKUP_SEMANTICS`, which std does not expose; all files
-/// still flush there before the rename.
-#[cfg(unix)]
-fn sync_directory(dir: &Path) -> Result<()> {
-    fs::File::open(dir)
-        .and_then(|file| file.sync_all())
-        .with_context(|| format!("flushing directory {}", dir.display()))
-}
-
-#[cfg(not(unix))]
-fn sync_directory(_dir: &Path) -> Result<()> {
-    Ok(())
+/// How a published tree is kept from being trusted after a power cut that damaged it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Flush {
+    /// It is written out before it gets its name, because others start from it who know
+    /// nothing of a note.
+    First,
+    /// Nobody waits for the disk. A note says when to look again (see [`on_disk`]).
+    Noted,
 }
 
 /// Seal, content-validate, and atomically publish a staged cache tree. A valid
@@ -2823,20 +3123,27 @@ fn sync_directory(_dir: &Path) -> Result<()> {
 /// loser could recursively delete that complete winner. Advisory file locks are
 /// released by the OS if a launcher crashes, so they serialize publication
 /// without leaving a stale lock behind.
-fn publish_cache_dir<F>(tmp: &Path, dest: &Path, is_complete: F) -> Result<()>
+fn publish_cache_dir<F>(tmp: &Path, dest: &Path, flush: Flush, is_complete: F) -> Result<()>
 where
     F: Fn(&Path) -> bool,
 {
-    seal_cache_dir(tmp).inspect_err(|_| {
-        let _ = fs::remove_dir_all(tmp);
-    })?;
+    let boot = match flush {
+        Flush::Noted if !on_disk::memory_is_short() => on_disk::current_boot(),
+        _ => None,
+    };
+    take_quarantine_off(tmp);
+    seal_cache_dir(tmp)
+        .and_then(|()| match boot {
+            Some(_) => Ok(()),
+            None => kept::sync_tree(tmp),
+        })
+        .inspect_err(|_| {
+            let _ = fs::remove_dir_all(tmp);
+        })?;
     phase("   publish: sealed");
     if !is_complete(tmp) {
         let _ = fs::remove_dir_all(tmp);
-        bail!(
-            "staged cache failed integrity validation at {}",
-            tmp.display()
-        );
+        return Err(failed_validation(tmp));
     }
     let parent = dest
         .parent()
@@ -2857,6 +3164,14 @@ where
     if is_complete(dest) {
         let _ = fs::remove_dir_all(tmp);
         return Ok(());
+    }
+
+    if let Some(boot) = &boot
+        && on_disk::note(dest, boot).is_err()
+    {
+        kept::sync_tree(tmp).inspect_err(|_| {
+            let _ = fs::remove_dir_all(tmp);
+        })?;
     }
 
     let install = |e: std::io::Error| {
@@ -2910,8 +3225,17 @@ where
     // cannot make an unmarked tree look ready. Best effort keeps the launcher
     // portable while making the normal Unix crash-consistency path durable.
     #[cfg(unix)]
-    let _ = sync_directory(parent);
+    if boot.is_none() {
+        let _ = kept::sync_folder(parent);
+    }
     Ok(())
+}
+
+fn failed_validation(staged: &Path) -> anyhow::Error {
+    anyhow!(
+        "staged cache failed integrity validation at {}",
+        staged.display()
+    )
 }
 
 fn ensure_trusted_cache_parent(path: &Path) -> Result<()> {
@@ -3053,10 +3377,7 @@ where
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             Ok(ExistingCachePath::Missing)
         }
-        Err(error) if cache_path_is_in_use(&error, path) => bail!(
-            "cannot repair cache at {} because it is in use by another process; close the running compiled application and retry (the existing tree was left untouched)",
-            path.display()
-        ),
+        Err(error) if cache_path_is_in_use(&error, path) => Err(cache_is_in_use(path)),
         Err(error) => Err(anyhow::Error::new(error))
             .with_context(|| format!("moving incomplete cache path aside from {}", path.display())),
     }
@@ -3073,6 +3394,13 @@ fn cache_path_is_in_use(error: &std::io::Error, path: &Path) -> bool {
 #[cfg(not(windows))]
 fn cache_path_is_in_use(_error: &std::io::Error, _path: &Path) -> bool {
     false
+}
+
+fn cache_is_in_use(path: &Path) -> anyhow::Error {
+    anyhow!(
+        "cannot repair cache at {} because it is in use by another process; close the running compiled application and retry",
+        path.display()
+    )
 }
 
 /// A moved old target can theoretically be a regular file from a corrupted
@@ -3115,23 +3443,105 @@ fn hold_unpacked(base: &Path, node: &Path, app_dir: Option<&Path>) -> Vec<fs::Fi
         .collect()
 }
 
-/// Stream the decoder into the file rather than materializing the whole ~94 MB
-/// Node in a `Vec` first. Same wall time (the decode dominates; the write is
-/// ~60 ms of it) at roughly half the peak RSS — which is what decides the run on
-/// a memory-capped host whose writable filesystem is tmpfs charged against that
-/// same limit.
-fn decompress_to_file(compressed: &[u8], dest: &Path) -> Result<()> {
-    let mut decoder =
-        zstd::stream::Decoder::new(compressed).map_err(|e| anyhow!("zstd init: {e}"))?;
-    let file = fs::File::create(dest).with_context(|| format!("creating {}", dest.display()))?;
-    let mut out = std::io::BufWriter::with_capacity(1 << 20, file);
-    std::io::copy(&mut decoder, &mut out)
-        .with_context(|| format!("decompressing Node into {}", dest.display()))?;
-    out.flush()
-        .with_context(|| format!("writing {}", dest.display()))?;
-    out.get_ref()
-        .sync_all()
-        .with_context(|| format!("flushing {} to disk", dest.display()))?;
+/// The zstd frames of the embedded Node, each a part of the file.
+fn node_frames<'a>(view: &PayloadView<'a>) -> Result<Vec<&'a [u8]>> {
+    if view.manifest.node_frames.is_empty() {
+        return Ok(vec![view.node_blob]);
+    }
+    let mut rest = view.node_blob;
+    let frames = view
+        .manifest
+        .node_frames
+        .iter()
+        .map(|&length| {
+            let (frame, after) = rest.split_at_checked(usize::try_from(length).ok()?)?;
+            rest = after;
+            Some(frame)
+        })
+        .collect::<Option<Vec<_>>>();
+    frames
+        .filter(|_| rest.is_empty())
+        .context("the payload's Node does not have the length it says")
+}
+
+/// Write what `frames` hold to the file `dest`, one after the other, unpacking several at
+/// a time.
+///
+/// Each thread keeps one part in memory, so their number has a limit: a program in a small
+/// container must not need more memory to unpack than to run. The parts are written in
+/// their order, because Windows fills the space before a later one with zeros first, and
+/// Linux lets only one thread at a time write to a file.
+fn unpack_frames(frames: &[&[u8]], dest: &Path) -> Result<()> {
+    const MAX_THREADS: usize = 4;
+
+    let mut file =
+        fs::File::create(dest).with_context(|| format!("creating {}", dest.display()))?;
+    let memory_is_short = on_disk::memory_is_short();
+    let next = AtomicUsize::new(0);
+    // The file and whose part it waits for, or nobody's once one of them failed.
+    let out = Mutex::new((&mut file, Some(0)));
+    let written = Condvar::new();
+    let work = || -> Result<()> {
+        let mut decoder = zstd::bulk::Decompressor::new().context("creating the decompressor")?;
+        let mut part = Vec::new();
+        loop {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            let Some(frame) = frames.get(index) else {
+                return Ok(());
+            };
+            let unpacked = unpack_frame(&mut decoder, frame, &mut part);
+            let mut out = written
+                .wait_while(out.lock().unwrap(), |(_, turn)| {
+                    turn.is_some_and(|turn| turn != index)
+                })
+                .unwrap();
+            let (file, turn) = &mut *out;
+            if turn.is_none() {
+                return Ok(());
+            }
+            let result = unpacked.and_then(|()| {
+                file.write_all(&part)
+                    .and_then(|()| match memory_is_short {
+                        true => file.sync_data(),
+                        false => Ok(()),
+                    })
+                    .with_context(|| format!("writing {}", dest.display()))
+            });
+            *turn = result.is_ok().then_some(index + 1);
+            written.notify_all();
+            result?;
+        }
+    };
+    let threads = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(MAX_THREADS)
+        .min(frames.len());
+    std::thread::scope(|scope| {
+        // Where the system allows no more threads, those there are do it all.
+        let others: Vec<_> = (1..threads)
+            .map_while(|_| std::thread::Builder::new().spawn_scoped(scope, work).ok())
+            .collect();
+        let own = work();
+        others
+            .into_iter()
+            .map(|other| other.join().unwrap())
+            .fold(own, Result::and)
+    })
+}
+
+/// Unpack `frame` into `part`, in place of what it held.
+fn unpack_frame(
+    decoder: &mut zstd::bulk::Decompressor<'_>,
+    frame: &[u8],
+    part: &mut Vec<u8>,
+) -> Result<()> {
+    let length = zstd::zstd_safe::get_frame_content_size(frame)
+        .ok()
+        .flatten()
+        .context("a part of the payload does not say how long it is")?;
+    part.clear();
+    part.reserve(usize::try_from(length)?);
+    decoder.decompress_to_buffer(frame, part)?;
     Ok(())
 }
 
@@ -3509,7 +3919,7 @@ mod tests {
         let (owned, candidates) = best_node_in(dir, target, triple);
         owned.or_else(|| {
             candidates.into_iter().find_map(|(path, _)| {
-                let actual = probe_node_version(&cache::ProbeStore::resolve(), &path)?;
+                let (actual, _) = probe_node_version(&cache::ProbeStore::resolve(), &path)?;
                 smol_candidate_matches(&actual, target).then_some((path, actual))
             })
         })
@@ -3561,9 +3971,13 @@ mod tests {
             node_sha256: format!("{:x}", Sha256::digest(b"node")),
             node_blake3: String::new(),
             node_size: b"node".len() as u64,
+            node_frames: Vec::new(),
             node_icu: String::new(),
+            node_brings_libatomic: false,
+            unpacks_for_node: false,
             app_compressed: false,
             app_sha256: "app-cache-key".to_string(),
+            app_dirs: Vec::new(),
             minify: false,
             install_message: None,
             node_flags: Vec::new(),
@@ -3832,14 +4246,10 @@ mod tests {
 
     #[test]
     fn internal_modes_require_the_launcher_control_channel() {
-        let probe = vec!["compiled-app".to_string()];
-        let two_args = vec![
-            "compiled-app".to_string(),
-            "123".to_string(),
-            "3".to_string(),
-        ];
-        let app_args = vec!["compiled-app".to_string(), "__probe".to_string()];
-        let no_args = vec!["compiled-app".to_string()];
+        let probe = ["compiled-app"].map(OsString::from);
+        let two_args = ["compiled-app", "123", "3"].map(OsString::from);
+        let app_args = ["compiled-app", "__probe"].map(OsString::from);
+        let no_args = ["compiled-app"].map(OsString::from);
 
         assert_eq!(internal_mode(&probe, None), None);
         assert_eq!(internal_mode(&two_args, None), None);
@@ -3864,14 +4274,10 @@ mod tests {
     /// embedded notice through the private control channel instead.
     #[test]
     fn licenses_is_never_reserved_as_an_application_argument() {
-        let sole = vec!["compiled-app".to_string(), "--licenses".to_string()];
-        let with_more = vec![
-            "compiled-app".to_string(),
-            "--licenses".to_string(),
-            "extra".to_string(),
-        ];
+        let sole = ["compiled-app", "--licenses"].map(OsString::from);
+        let with_more = ["compiled-app", "--licenses", "extra"].map(OsString::from);
 
-        for argv in [&sole, &with_more] {
+        for argv in [&sole[..], &with_more] {
             for channel in [None, Some("licenses"), Some("probe")] {
                 assert_eq!(
                     internal_mode(argv, channel),
@@ -4034,61 +4440,10 @@ mod tests {
             file.bytes = &b"not a zstd frame"[..];
         }
         assert!(
-            app_cache_is_ready(&view.manifest, &app_dir),
+            app_cache_is_ready(&view, &app_dir),
             "warm readiness must not read or decompress the payload's file bodies"
         );
         let _ = fs::remove_dir_all(&base);
-    }
-
-    /// `sync_cache_tree` hands its files to a pool of threads, so the thing that
-    /// can now be wrong is coverage: a file skipped by an off-by-one in the work
-    /// queue would publish unflushed and nothing else would notice. Drive it over
-    /// a nested tree with more files than workers and assert every one was
-    /// reachable, plus that it still succeeds when there is nothing to do.
-    #[test]
-    fn syncing_a_staged_tree_reaches_every_file() {
-        let base = fresh_cache_dir("sync-tree");
-        let mut expected: Vec<PathBuf> = Vec::new();
-        for dir in ["", "a", "a/b", "a/b/c", "d"] {
-            let at = if dir.is_empty() {
-                base.clone()
-            } else {
-                let at = base.join(dir);
-                create_staging_subdirs(&base, &at).unwrap();
-                at
-            };
-            for i in 0..7 {
-                let file = at.join(format!("f{i}"));
-                fs::write(&file, format!("{dir}/{i}").as_bytes()).unwrap();
-                expected.push(file);
-            }
-        }
-        // The walk is what decides coverage: whatever it misses is never handed to
-        // a worker and publishes unflushed, silently. Assert on the collected set
-        // rather than on the files still existing, which syncing could not change.
-        let mut files = Vec::new();
-        let mut dirs = Vec::new();
-        collect_cache_tree(&base, &mut files, &mut dirs).expect("the tree walks");
-        files.sort();
-        expected.sort();
-        assert_eq!(files, expected, "every staged file must reach a worker");
-        assert_eq!(
-            dirs.len(),
-            5,
-            "every directory must be synced, got {dirs:?}"
-        );
-        assert_eq!(
-            dirs[0], base,
-            "the root must come first so reversing reaches a child before its parent"
-        );
-
-        sync_cache_tree(&base).expect("a staged tree syncs");
-
-        let empty = fresh_cache_dir("sync-tree-empty");
-        sync_cache_tree(&empty).expect("a tree with no files still syncs its directory");
-
-        let _ = fs::remove_dir_all(&base);
-        let _ = fs::remove_dir_all(&empty);
     }
 
     #[cfg(unix)]
@@ -4104,7 +4459,7 @@ mod tests {
         std::os::unix::fs::symlink(&attacker, &entry).unwrap();
 
         assert!(
-            !app_cache_is_ready(&view.manifest, &app_dir),
+            !app_cache_is_ready(&view, &app_dir),
             "matching names reached through symlinks are not payload files"
         );
 
@@ -4152,7 +4507,7 @@ mod tests {
     fn a_program_unpacks_into_every_base_the_directory_check_accepts() {
         use std::os::unix::fs::PermissionsExt;
 
-        let node_blob = zstd::encode_all(&b"node"[..], 1).unwrap();
+        let node_blob = zstd::bulk::compress(b"node", 1).unwrap();
         for mode in [0o700, 0o755, 0o775] {
             let base = fresh_cache_dir("accepted-base");
             fs::set_permissions(&base, fs::Permissions::from_mode(mode)).unwrap();
@@ -4176,14 +4531,14 @@ mod tests {
         let mut view = test_view();
         let app_dir = materialize_test_app(&view, &base);
         let marker = app_dir.join(CACHE_COMPLETE_MARKER);
-        assert!(app_cache_is_ready(&view.manifest, &app_dir));
+        assert!(app_cache_is_ready(&view, &app_dir));
 
         fs::write(&marker, b"incomplete").unwrap();
-        assert!(!app_cache_is_ready(&view.manifest, &app_dir));
+        assert!(!app_cache_is_ready(&view, &app_dir));
         fs::remove_file(&marker).unwrap();
-        assert!(!app_cache_is_ready(&view.manifest, &app_dir));
+        assert!(!app_cache_is_ready(&view, &app_dir));
         fs::create_dir(&marker).unwrap();
-        assert!(!app_cache_is_ready(&view.manifest, &app_dir));
+        assert!(!app_cache_is_ready(&view, &app_dir));
         fs::remove_dir(&marker).unwrap();
         write_file(&marker, b"").unwrap();
 
@@ -4193,19 +4548,19 @@ mod tests {
         ] {
             let path = app_dir.join(name);
             fs::remove_file(&path).unwrap();
-            assert!(!app_cache_is_ready(&view.manifest, &app_dir), "{name}");
+            assert!(!app_cache_is_ready(&view, &app_dir), "{name}");
             assert_eq!(ensure_app(&view, &base).unwrap(), app_dir);
             assert!(app_cache_matches_payload(&view, &app_dir));
             fs::remove_file(&path).unwrap();
             fs::create_dir(&path).unwrap();
-            assert!(!app_cache_is_ready(&view.manifest, &app_dir), "{name}");
+            assert!(!app_cache_is_ready(&view, &app_dir), "{name}");
             assert_eq!(ensure_app(&view, &base).unwrap(), app_dir);
             assert!(app_cache_matches_payload(&view, &app_dir));
         }
 
         for name in ["../outside.js", "/outside.js", CACHE_COMPLETE_MARKER] {
             view.manifest.entry = name.to_string();
-            assert!(!app_cache_is_ready(&view.manifest, &app_dir), "{name}");
+            assert!(!app_cache_is_ready(&view, &app_dir), "{name}");
         }
         let _ = fs::remove_dir_all(&base);
     }
@@ -4227,9 +4582,9 @@ mod tests {
         ] {
             let permissions = fs::metadata(&path).unwrap().permissions();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o777)).unwrap();
-            assert!(!app_cache_is_ready(&view.manifest, &app_dir), "{path:?}");
+            assert!(!app_cache_is_ready(&view, &app_dir), "{path:?}");
             fs::set_permissions(&path, permissions).unwrap();
-            assert!(app_cache_is_ready(&view.manifest, &app_dir));
+            assert!(app_cache_is_ready(&view, &app_dir));
         }
         for name in [
             CACHE_COMPLETE_MARKER,
@@ -4240,15 +4595,24 @@ mod tests {
             let moved = base.join("moved");
             fs::rename(&path, &moved).unwrap();
             symlink(&moved, &path).unwrap();
-            assert!(!app_cache_is_ready(&view.manifest, &app_dir), "{name}");
+            assert!(!app_cache_is_ready(&view, &app_dir), "{name}");
             fs::remove_file(&path).unwrap();
             fs::rename(&moved, &path).unwrap();
         }
+
+        // Nothing is written through a link that is in the way.
+        let (nested, elsewhere) = (app_dir.join("nested"), base.join("elsewhere"));
+        fs::rename(&nested, &elsewhere).unwrap();
+        fs::remove_file(elsewhere.join("data.json")).unwrap();
+        symlink(&elsewhere, &nested).unwrap();
+        ensure_app(&view, &base).unwrap();
+        assert!(!elsewhere.join("data.json").exists());
+        assert!(app_cache_matches_payload(&view, &app_dir));
         let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
-    fn app_publication_validates_the_whole_tree_even_when_the_entry_is_ready() {
+    fn an_app_that_misses_a_file_is_never_published() {
         let base = fresh_cache_dir("app-incomplete-stage");
         let view = test_view();
         let staged = base.join("staged");
@@ -4257,10 +4621,9 @@ mod tests {
         write_file(&staged.join(&view.manifest.entry), b"app").unwrap();
         write_file(&staged.join(compile::COMPILE_BOOTSTRAP_NAME), b"bootstrap").unwrap();
 
-        let error = publish_cache_dir(&staged, &dest, |dir| {
-            // The entry and marker exist, but nested/data.json is absent.
-            assert!(app_cache_is_ready(&view.manifest, dir));
-            app_cache_matches_payload(&view, dir)
+        // The entry exists, but nested/data.json doesn't.
+        let error = publish_cache_dir(&staged, &dest, Flush::Noted, |dir| {
+            app_cache_is_ready(&view, dir)
         })
         .unwrap_err();
         assert!(error.to_string().contains("staged cache failed integrity"));
@@ -4269,38 +4632,226 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    /// What its program writes to its own folder has no other copy, so nothing but the
+    /// damaged file is written again.
     #[test]
-    fn ensure_app_reuses_a_completed_tree_until_its_marker_is_removed() {
+    fn a_damaged_file_is_unpacked_again_and_what_the_program_wrote_stays() {
         let base = fresh_cache_dir("app-repair");
         let view = test_view();
-        let app_dir = materialize_test_app(&view, &base);
-        fs::write(
-            app_dir.join(&view.manifest.entry),
-            b"attacker-controlled JavaScript",
-        )
-        .unwrap();
-        write_file(&app_dir.join("package.json"), br#"{"type":"commonjs"}"#).unwrap();
-        fs::remove_file(app_dir.join("nested/data.json")).unwrap();
+        let app_dir = ensure_app(&view, &base).unwrap();
+        let (data, log) = (app_dir.join("nested/data.json"), app_dir.join("log.txt"));
+        fs::write(&data, b"").unwrap();
+        fs::write(&log, b"started").unwrap();
 
-        assert_eq!(ensure_app(&view, &base).unwrap(), app_dir);
-        assert_eq!(
-            fs::read(app_dir.join(&view.manifest.entry)).unwrap(),
-            b"attacker-controlled JavaScript",
-            "reuse must not silently rewrite a completed extraction"
-        );
-        assert!(app_dir.join("package.json").exists());
-        assert!(!app_dir.join("nested/data.json").exists());
-        assert!(app_cache_is_ready(&view.manifest, &app_dir));
-        assert!(!app_cache_matches_payload(&view, &app_dir));
-        fs::remove_file(app_dir.join(CACHE_COMPLETE_MARKER)).unwrap();
+        for (name, damaged) in [
+            ("main.js", Some("")),
+            ("main.js", Some("longer than it was")),
+            (compile::COMPILE_BOOTSTRAP_NAME, Some("boot")),
+            (compile::COMPILE_BOOTSTRAP_NAME, None),
+        ] {
+            let path = app_dir.join(name);
+            let whole = fs::read(&path).unwrap();
+            match damaged {
+                Some(content) => fs::write(&path, content).unwrap(),
+                None => fs::remove_file(&path).unwrap(),
+            }
+            assert!(!app_cache_is_ready(&view, &app_dir), "{name}: {damaged:?}");
+            assert_eq!(ensure_app(&view, &base).unwrap(), app_dir);
+            assert_eq!(fs::read(&path).unwrap(), whole, "{name}: {damaged:?}");
+            assert_eq!(fs::read(&data).unwrap(), b"", "it is the program's own");
+            assert!(log.exists());
+        }
 
-        assert_eq!(ensure_app(&view, &base).unwrap(), app_dir);
-        assert_eq!(
-            fs::read(app_dir.join(&view.manifest.entry)).unwrap(),
-            b"app"
-        );
-        assert!(!app_dir.join("package.json").exists());
+        fs::remove_dir_all(app_dir.join("nested")).unwrap();
+        ensure_app(&view, &base).unwrap();
+        assert_eq!(fs::read(&data).unwrap(), br#"{"ok":true}"#);
+        assert!(log.exists());
+        assert!(app_cache_is_ready(&view, &app_dir));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_node_in_parts_is_put_together_in_order() {
+        let base = fresh_cache_dir("node-parts");
+        let dest = base.join("node");
+        // Each an eighth of the one before, so that later ones are ready first.
+        let parts: Vec<Vec<u8>> = (0..8u8).map(|n| vec![n; (32 << 20) >> (n * 3)]).collect();
+        let frames: Vec<Vec<u8>> = parts
+            .iter()
+            .map(|part| zstd::bulk::compress(part, 1).unwrap())
+            .collect();
+        let blob = frames.concat();
+        let mut view = PayloadView {
+            node_blob: &blob,
+            ..test_view()
+        };
+        view.manifest.node_frames = frames.iter().map(|frame| frame.len() as u64).collect();
+        unpack_frames(&node_frames(&view).unwrap(), &dest).unwrap();
+        assert!(fs::read(&dest).unwrap() == parts.concat());
+
+        let mut damaged = node_frames(&view).unwrap();
+        damaged[5] = b"not a frame";
+        assert!(unpack_frames(&damaged, &dest).is_err());
+        view.manifest.node_frames.pop();
+        assert!(node_frames(&view).is_err());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// No start waits for the disk, so the first one after a restart reads everything once.
+    #[test]
+    fn a_restart_has_what_was_unpacked_read_once() {
+        let base = fresh_cache_dir("restart");
+        let node_blob = zstd::bulk::compress(b"node", 1).unwrap();
+        let mut view = PayloadView {
+            node_blob: &node_blob,
+            ..test_view()
+        };
+        view.manifest.node_version = "99.99.99".to_string();
+        view.manifest.node_blake3 = blake3::hash(b"node").to_hex().to_string();
+        let app = app_cache_dir(&base, &view.manifest);
+        let node = node_cache_dir(&base, &view.manifest);
+        let unpack = || {
+            acquire_embedded_node(&view, &base, &FirstRun::new(None)).unwrap();
+            ensure_app(&view, &base).unwrap();
+        };
+        let (data, log) = (app.join("nested/data.json"), app.join("log.txt"));
+        let assert_whole = |label: &Path| {
+            assert_eq!(fs::read(app.join("main.js")).unwrap(), b"app", "{label:?}");
+            let node = fs::read(node.join(node_exe_name())).unwrap();
+            assert_eq!(node, b"node", "{label:?}");
+            // What the program wrote is not compared with what was unpacked.
+            assert_eq!(fs::read(&data).unwrap(), b"[]", "{label:?}");
+            assert!(log.exists(), "{label:?}");
+        };
+        let restart = || {
+            for dir in [&app, &node] {
+                let _ = fs::remove_dir_all(dir);
+            }
+            unpack();
+            // The clock that dates files stands still for some milliseconds.
+            std::thread::sleep(Duration::from_millis(20));
+            fs::write(&data, b"[]").unwrap();
+            fs::write(&log, b"started").unwrap();
+            assert!(verify_warm_cache(&view, &base).is_some());
+            for dir in [&app, &node] {
+                on_disk::restart(dir);
+            }
+        };
+
+        for damaged in [app.join("main.js"), node.join(node_exe_name())] {
+            restart();
+            let length = fs::metadata(&damaged).unwrap().len() as usize;
+            fs::write(&damaged, vec![0; length]).unwrap();
+            assert!(verify_warm_cache(&view, &base).is_none(), "{damaged:?}");
+            unpack();
+            assert_whole(&damaged);
+        }
+
+        restart();
+        assert!(verify_warm_cache(&view, &base).is_some());
+        assert_whole(&app);
+        for dir in [&app, &node] {
+            assert!(on_disk::unpacked_at(dir).is_none(), "it is on the disk now");
+        }
+
+        // One that nobody wrote to since is.
+        restart();
+        let note = unpacked::note_path(&app);
+        let note = fs::File::options().write(true).open(note).unwrap();
+        note.set_modified(std::time::SystemTime::now() + Duration::from_secs(1))
+            .unwrap();
+        unpack();
+        assert_eq!(fs::read(&data).unwrap(), br#"{"ok":true}"#);
+        assert!(log.exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// An image is built on one computer and started on others, often without a writable
+    /// disk. Its files were copied, so there is nothing to look for in them.
+    #[cfg(unix)]
+    #[test]
+    fn a_copied_cache_is_not_read_again_and_a_read_only_one_still_starts() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = fresh_cache_dir("copied");
+        let view = test_view();
+        let app = ensure_app(&view, &base).unwrap();
+        let parent = app.parent().unwrap();
+        let note = unpacked::note_path(&app);
+
+        on_disk::restart(&app);
+        assert!(on_disk::is_doubtful(&app));
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o555)).unwrap();
+        assert!(app_is_usable(&view, &app));
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o755)).unwrap();
+
+        ensure_app(&view, &base).unwrap();
+        fs::remove_dir_all(&app).unwrap();
+        ensure_app(&view, &base).unwrap();
+        on_disk::restart(&app);
+        let copy = note.with_extension("copy");
+        fs::copy(&note, &copy).unwrap();
+        fs::rename(&copy, &note).unwrap();
+        assert!(!on_disk::is_doubtful(&app));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_start_waits_for_the_one_that_is_unpacking() {
+        let base = fresh_cache_dir("unpack-turn");
+        let view = test_view();
+        let app = app_cache_dir(&base, &view.manifest);
+        let turn = turn_to_unpack(&app, || false).unwrap();
+        assert!(turn.is_some());
+        std::thread::scope(|scope| {
+            let start = scope.spawn(|| ensure_app(&view, &base).unwrap());
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(!app.exists(), "it waits");
+            materialize_test_app(&view, &base);
+            write_file(&app.join("first"), b"").unwrap();
+            start.join().unwrap();
+        });
+        drop(turn);
+        assert!(app.join("first").exists(), "it unpacked its own");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_folder_is_a_leftover_once_nobody_unpacks_into_it() {
+        let base = fresh_cache_dir("leftover");
+        let (tmp, held) = new_staging_dir(&base, unpacked::COMPILED_NODES).unwrap();
+        for (held, stays) in [(held, true), (None, false)] {
+            unpacked::set_age(&tmp, Duration::from_secs(60 * 60));
+            unpacked::clean_compiled(&base, &[]);
+            assert_eq!(tmp.exists(), stays);
+            held.into_iter().for_each(unpacked::release);
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A directory no file creates is part of the published tree: extraction makes
+    /// it, validation accepts it, and a staged tree without it is refused. One the
+    /// payload does not name is still refused.
+    #[test]
+    fn a_named_directory_is_extracted_and_validated_without_a_file_in_it() {
+        let base = fresh_cache_dir("app-dirs");
+        let mut view = test_view();
+        view.manifest.app_dirs = vec!["src/shapes".into()];
+
+        let app_dir = ensure_app(&view, &base).unwrap();
+        assert!(is_real_directory(&app_dir.join("src/shapes")));
         assert!(app_cache_matches_payload(&view, &app_dir));
+
+        fs::create_dir(app_dir.join("src/other")).unwrap();
+        assert!(!app_cache_matches_payload(&view, &app_dir));
+        fs::remove_dir(app_dir.join("src/other")).unwrap();
+        fs::remove_dir(app_dir.join("src/shapes")).unwrap();
+        assert!(!app_cache_matches_payload(&view, &app_dir));
+
+        view.manifest.app_dirs = vec!["../escape".into()];
+        fs::remove_file(app_dir.join(CACHE_COMPLETE_MARKER)).unwrap();
+        assert!(ensure_app(&view, &base).is_err());
+        assert!(!base.join("escape").exists());
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -4359,16 +4910,13 @@ mod tests {
         assert_eq!(mode("nested/data.json"), 0o600);
         assert!(app_cache_matches_payload(&view, &app_dir));
 
-        // Publication rejects a missing executable bit. Once published, changing
-        // a helper's mode does not trigger a scan; remove the marker to repair it.
+        // A helper that lost the bit can't be started, so it is unpacked again.
         fs::set_permissions(
             app_dir.join("bin/helper"),
             fs::Permissions::from_mode(0o600),
         )
         .unwrap();
         assert!(!app_cache_matches_payload(&view, &app_dir));
-        assert!(app_cache_is_ready(&view.manifest, &app_dir));
-        fs::remove_file(app_dir.join(CACHE_COMPLETE_MARKER)).unwrap();
         assert_eq!(ensure_app(&view, &base).unwrap(), app_dir);
         assert_eq!(mode("bin/helper"), 0o700);
         let _ = fs::remove_dir_all(&base);
@@ -4380,7 +4928,7 @@ mod tests {
         let test = test_view();
         let mut manifest = test.manifest;
         manifest.node_version = "99.99.99".to_string();
-        let node_blob = zstd::encode_all(&b"node"[..], 1).unwrap();
+        let node_blob = zstd::bulk::compress(b"node", 1).unwrap();
         let view = PayloadView {
             manifest,
             app_files: test.app_files,
@@ -4414,7 +4962,7 @@ mod tests {
         let test = test_view();
         let mut manifest = test.manifest;
         manifest.node_version = "98.98.98".to_string();
-        let node_blob = zstd::encode_all(&b"different native bytes"[..], 1).unwrap();
+        let node_blob = zstd::bulk::compress(b"different native bytes", 1).unwrap();
         let view = PayloadView {
             manifest,
             app_files: test.app_files,
@@ -4558,7 +5106,7 @@ mod tests {
             assert!(!gone.exists(), "unused: {}", gone.display());
         }
         assert!(
-            app_cache_is_ready(&running.manifest, &app(&running)) && running_node.is_dir(),
+            app_cache_is_ready(&running, &app(&running)) && running_node.is_dir(),
             "a running program keeps its files, however long ago it started"
         );
         assert!(
@@ -4651,12 +5199,54 @@ mod tests {
         create_staging_dir(&dest).unwrap();
         write_file(&dest.join("node"), b"interrupted").unwrap();
 
-        publish_cache_dir(&tmp, &dest, |dir| {
+        publish_cache_dir(&tmp, &dest, Flush::Noted, |dir| {
             marked_test_artifact_is_ready(dir, &dir.join("node"))
         })
         .unwrap();
         assert_eq!(fs::read(dest.join("node")).unwrap(), b"complete");
         assert!(dest.join(CACHE_COMPLETE_MARKER).is_file());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn what_is_unpacked_carries_no_download_mark() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let base = fresh_cache_dir("quarantine");
+        let tmp = base.join("tmp");
+        let dest = base.join("dest");
+        create_staging_dir(&tmp).unwrap();
+        create_staging_subdirs(&tmp, &tmp.join("node_modules/addon")).unwrap();
+        let files = ["node", "node_modules/addon/addon.node"];
+        for file in files {
+            let path = tmp.join(file);
+            write_file(&path, b"code").unwrap();
+            // As the system does with every file that a program in such an app writes.
+            let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+            let mark = b"0081;00000000;Example;";
+            // SAFETY: both strings end with a NUL and outlive the call.
+            let marked = unsafe {
+                libc::setxattr(
+                    path.as_ptr(),
+                    c"com.apple.quarantine".as_ptr(),
+                    mark.as_ptr().cast(),
+                    mark.len(),
+                    0,
+                    0,
+                )
+            };
+            assert_eq!(marked, 0);
+        }
+
+        publish_cache_dir(&tmp, &dest, Flush::Noted, |dir| {
+            marked_test_artifact_is_ready(dir, &dir.join("node"))
+        })
+        .unwrap();
+        for file in files {
+            let was_marked = nub_core::quarantine::clear(&dest.join(file)).unwrap();
+            assert!(!was_marked, "{file} still had the mark");
+        }
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -4671,7 +5261,7 @@ mod tests {
         write_file(&dest.join("node"), b"winner").unwrap();
         seal_cache_dir(&dest).unwrap();
 
-        publish_cache_dir(&tmp, &dest, |dir| {
+        publish_cache_dir(&tmp, &dest, Flush::Noted, |dir| {
             marked_test_artifact_is_ready(dir, &dir.join("node"))
         })
         .unwrap();
@@ -4711,7 +5301,7 @@ mod tests {
             let start = Arc::clone(&start);
             std::thread::spawn(move || {
                 start.wait();
-                publish_cache_dir(&tmp, &dest, |dir| {
+                publish_cache_dir(&tmp, &dest, Flush::Noted, |dir| {
                     marked_test_artifact_is_ready(dir, &dir.join("node"))
                 })
             })
@@ -4781,9 +5371,11 @@ mod tests {
         set_executable(&staged_node).unwrap();
         let dest = store.join("22.15.0");
 
-        publish_cache_dir(&staged, &dest, smol_node_cache_is_ready).unwrap();
+        publish_cache_dir(&staged, &dest, Flush::First, smol_node_cache_is_ready).unwrap();
         assert!(completion_marker_is_ready(&dest));
         assert!(smol_node_cache_is_ready(&dest));
+        fs::write(node_in_version_dir(&dest), b"").unwrap();
+        assert!(!smol_node_cache_is_ready(&dest), "an empty Node is none");
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -4808,7 +5400,7 @@ mod tests {
         std::thread::scope(|scope| {
             let launch = scope.spawn(|| provision_smol_node(&version, &base, &FirstRun::new(None)));
             std::thread::sleep(Duration::from_millis(500));
-            publish_cache_dir(&staged, &dest, smol_node_cache_is_ready).unwrap();
+            publish_cache_dir(&staged, &dest, Flush::First, smol_node_cache_is_ready).unwrap();
             drop(turn);
             let node = launch.join().unwrap().expect("the waited-for install");
             assert_eq!(node, node_in_version_dir(&dest));
@@ -4866,7 +5458,7 @@ mod tests {
         cache::create_shared_test_directory(&parent).unwrap();
         let dest = parent.join("dest");
 
-        let error = publish_cache_dir(&tmp, &dest, |dir| {
+        let error = publish_cache_dir(&tmp, &dest, Flush::Noted, |dir| {
             marked_test_artifact_is_ready(dir, &dir.join("node"))
         })
         .unwrap_err();
@@ -4892,7 +5484,7 @@ mod tests {
         let dest = base.join("dest");
         write_everyone_writable_test_file(&base.join("dest.nub-publish.lock"), b"");
 
-        let error = publish_cache_dir(&tmp, &dest, |dir| {
+        let error = publish_cache_dir(&tmp, &dest, Flush::Noted, |dir| {
             marked_test_artifact_is_ready(dir, &dir.join("node"))
         })
         .unwrap_err();
@@ -4920,11 +5512,6 @@ mod tests {
         assert!(!smol_candidate_matches(&newer, &exact));
         assert!(smol_candidate_matches(&newer, &legacy_floor));
 
-        // PATH probing shells out only to identify `node --version`; selection is
-        // pure so this exercises the shared policy without launching a process.
-        assert!(select_path_node((PathBuf::from("node"), floor), &exact).is_some());
-        assert!(select_path_node((PathBuf::from("node"), newer), &exact).is_none());
-
         let range = SmolTarget {
             floor: NodeVersion::new(22, 0, 0),
             exact: false,
@@ -4935,10 +5522,6 @@ mod tests {
         assert!(!smol_candidate_matches(&NodeVersion::new(21, 7, 3), &range));
         assert!(!smol_candidate_matches(&NodeVersion::new(23, 0, 0), &range));
         assert!(!smol_candidate_matches(&NodeVersion::new(26, 5, 0), &range));
-        assert!(
-            select_path_node((PathBuf::from("node"), NodeVersion::new(26, 5, 0)), &range).is_none(),
-            "PATH must apply the range ceiling too"
-        );
     }
 
     /// A payload carrying a `registerHooks` shim must refuse a discovered Node that
@@ -5086,7 +5669,7 @@ mod tests {
         let node = fake_version_manager_node(
             &base,
             "24.14.0",
-            "#!/bin/sh\nprintf 'v24.14.0\\n%s' \"$0\"\n",
+            "#!/bin/sh\nprintf 'v24.14.0\\n%s\\n--one\\n--two' \"$0\"\n",
         );
         let shim = base.join("shim-node");
         nub_core::test_support::write_executable(
@@ -5094,13 +5677,65 @@ mod tests {
             &format!("#!/bin/sh\nexec '{}' \"$@\"\n", node.display()),
         );
 
-        let version = NodeVersion::new(24, 14, 0);
-        assert_eq!(
-            probe_node_version_inner(&node),
-            Some((version.clone(), true))
-        );
-        assert_eq!(probe_node_version_inner(&shim), Some((version, false)));
+        let answered = |direct| ProbedNode {
+            version: NodeVersion::new(24, 14, 0),
+            direct,
+            env_flags: "--one\n--two".to_string(),
+        };
+        assert_eq!(probe_node_version_inner(&node), Some(answered(true)));
+        assert_eq!(probe_node_version_inner(&shim), Some(answered(false)));
         let _ = fs::remove_dir_all(&base);
+    }
+
+    /// 23.2 is inside the range and lacks the API the program needs, 26 is above it, and
+    /// one doesn't start.
+    #[cfg(unix)]
+    #[test]
+    fn a_later_node_on_path_is_used_when_the_first_ones_are_not_accepted() {
+        let base = fresh_cache_dir("smol-path-order");
+        let node = |folder: &str, script: &str| {
+            let node = base.join(folder).join("node");
+            fs::create_dir_all(node.parent().unwrap()).unwrap();
+            nub_core::test_support::write_executable(&node, script);
+            node
+        };
+        node("a", "#!/bin/sh\nprintf 'v23.2.0\\n'\n");
+        node("b", "#!/definitely/not/a/real/interpreter\n");
+        node("d", "#!/bin/sh\nprintf 'v26.0.0\\n'\n");
+        let good = node("e", "#!/bin/sh\nprintf 'v24.14.0\\n'\n");
+        node("f", "#!/bin/sh\nprintf 'v25.0.0\\n'\n");
+        let target = SmolTarget {
+            floor: NodeVersion::new(22, 15, 0),
+            exact: false,
+            range: Some(parse_target_spec(">=22.15 <26").unwrap()),
+            requires_augmentation: true,
+        };
+
+        let path = std::env::join_paths(["a", "b", "c", "d", "e", "f"].map(|dir| base.join(dir)));
+        let found = probe_path_node(
+            &cache::ProbeStore::resolve(),
+            &target,
+            Some(path.unwrap().as_os_str()),
+        );
+        assert_eq!(
+            found.map(|(node, version, _)| (node, version)),
+            Some((good, NodeVersion::new(24, 14, 0)))
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn node_gets_the_programs_name_and_a_shim_its_own() {
+        let called = || Some(OsString::from("./tool"));
+        for (origin, called, want) in [
+            (NodeOrigin::Managed, called(), "./tool"),
+            (NodeOrigin::Discovered, called(), "./tool"),
+            (NodeOrigin::Shim, called(), "node"),
+            (NodeOrigin::Managed, None, "node"),
+        ] {
+            assert_eq!(name_for_node(origin, called), want, "{origin:?}");
+        }
     }
 
     #[cfg(unix)]

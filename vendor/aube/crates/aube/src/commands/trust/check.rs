@@ -1,8 +1,9 @@
 //! Inspect npm publishing evidence for one exact package version.
 
 use crate::commands::{make_client, packument_full_cache_dir, split_name_spec};
+use crate::diagnostic::IntoDiagnostic;
 use aube_registry::RegistryPackage;
-use miette::{IntoDiagnostic, WrapErr, miette};
+use miette::{WrapErr, miette};
 use serde::Serialize;
 
 pub(super) const AFTER_LONG_HELP: &str = "\

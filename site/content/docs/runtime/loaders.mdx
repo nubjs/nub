@@ -4,10 +4,10 @@ description: Import JSON, JSONC, JSON5, TOML, YAML, and plain-text files as defa
 ---
 
 <TypesSetup>
-The features on this page (the `.toml` / `.yaml` loaders) require Nub's global type-declaration package to avoid TypeScript compiler errors.
+The loaders on this page need Nub's global types package, or TypeScript reports errors.
 </TypesSetup>
 
-Import a config or data file directly.
+Import a config or data file directly:
 
 ```ts
 import config from "./config.yaml";  // parsed object
@@ -19,7 +19,7 @@ import prompt from "./prompt.txt";   // string
 
 ## Extensions
 
-Nub picks the loader by file extension. Plain `.json` is not in the set, because Node imports JSON natively.
+Nub picks the loader by file extension. Plain `.json` isn't in the set, because Node imports JSON natively.
 
 | Extension | Imports as |
 | --- | --- |
@@ -31,7 +31,7 @@ Nub picks the loader by file extension. Plain `.json` is not in the set, because
 
 ## Content mappers
 
-TypeScript 7.1's [content mappers](https://github.com/microsoft/typescript-go/pull/4712) type-check other file types, but TypeScript never runs them. The runtime half is the package's `./register` export, which Nub preloads for every package your tsconfig lists.
+TypeScript 7.1's [content mappers](https://github.com/microsoft/typescript-go/pull/4712) type-check other file types, but TypeScript never runs them. The runtime half is the package's `./register` export. Nub preloads it for every package your tsconfig lists:
 
 ```jsonc title="tsconfig.json"
 {
@@ -52,15 +52,15 @@ nub main.ts
 
 There is no `--import` to pass and nothing to add to `nub.jsonc`. A mapper takes precedence over Nub's own loaders.
 
-- **Which tsconfig:** the nearest to the entry file, or to the package for `nub run`. `extends` and `references` are followed, and each `package` resolves from the config that declares it.
+- **Which tsconfig:** the nearest to the entry file, or to the package for `nub run`. Nub follows `extends` and `references`, and resolves each `package` from the config that declares it.
 - **Order:** the longest extension answers first, as in TypeScript, so `.schema.jsonc` wins over `.jsonc`. A [`preload`](/docs/config#preload) entry answers before any mapper.
-- **No runtime:** a package that is not installed, has no `./register` export, or whose register needs a newer Node is skipped. Importing one of its extensions fails, and the error names the package.
+- **No runtime:** Nub skips a package that isn't installed, has no `./register` export, or whose register needs a newer Node. Importing one of its extensions then fails with an error that names the package, unless Nub has its own loader for it.
 
-`--node` and `NODE_COMPAT` load no registers.
+Under `--node` and `NODE_COMPAT`, no registers load.
 
 ### Options
 
-An entry's `options` reach its register as JSON in the `CONTENT_MAPPER_OPTIONS` environment variable.
+An entry's `options` reach its register as JSON in the `CONTENT_MAPPER_OPTIONS` environment variable:
 
 ```jsonc title="tsconfig.json"
 {
@@ -78,7 +78,7 @@ The variable is set only while that register's module evaluates, so it never rea
 
 ### Package authors
 
-A package takes part by exporting `./register` beside its content mapper. Importing that module registers the runtime hooks, and it reads its options at the top level.
+Export `./register` beside your content mapper. Importing that module registers the runtime hooks, and it reads its options at the top level:
 
 ```json title="package.json"
 {
@@ -113,7 +113,7 @@ CONTENT_MAPPER_OPTIONS='{"dialect":"postgres"}' \
 
 ## Default export
 
-A data module has a single default export, the parsed value, like Node's own JSON modules. There are no named exports, so destructure the default to pull out top-level keys.
+A data module has a single default export, the parsed value, like Node's own JSON modules. There are no named exports, so destructure the default to pull out top-level keys:
 
 ```yaml title="config.yaml"
 host: localhost
@@ -125,11 +125,15 @@ import config from "./config.yaml"; // { host: "localhost", port: 5432 }
 const { host, port } = config;      // "localhost", 5432
 ```
 
-The object formats are typed `Record<string, unknown>`, so narrow or cast destructured keys where you use them. A file whose top-level value is an array or scalar imports as that value; cast it, since the type assumes an object.
+The object formats are typed `Record<string, unknown>`, so narrow or cast destructured keys where you use them. A file whose top-level value is an array or a scalar imports as that value. Cast it, since the type assumes an object.
 
 ## Values
 
-YAML follows the YAML 1.2 core schema, as the `yaml` package does. `.nan` and `.inf` are numbers, an unquoted `nan`, `yes` or `2001-12-14` is a string, and an integer past `Number.MAX_SAFE_INTEGER` rounds to the nearest number.
+YAML follows the YAML 1.2 core schema, as the `yaml` package does:
+
+- `.nan` and `.inf` are numbers.
+- An unquoted `nan`, `yes`, or `2001-12-14` is a string.
+- An integer past `Number.MAX_SAFE_INTEGER` rounds to the nearest number.
 
 TOML values that JSON has no form for keep their type:
 
@@ -146,7 +150,7 @@ JSON5's `NaN` and `Infinity` are numbers too.
 
 ## Text imports
 
-Add the `with { type: "text" }` import attribute to read any file's raw contents as a string. The attribute wins over parsing, so a `.yaml` or `.json` file read this way is the raw text.
+Add the `with { type: "text" }` import attribute to read any file as a string. The attribute wins over parsing, so a `.yaml` or `.json` file comes back as raw text:
 
 ```ts
 import readme from "./README.md" with { type: "text" };  // string
@@ -169,7 +173,7 @@ declare module "*" with { type: "text" } {
 
 ## Custom extensions
 
-Map an extension of your own onto one of Nub's loaders in a [nub.jsonc](/docs/config#loader).
+Map an extension of your own onto one of Nub's loaders in a [nub.jsonc](/docs/config#loader):
 
 ```jsonc title="nub.jsonc"
 {

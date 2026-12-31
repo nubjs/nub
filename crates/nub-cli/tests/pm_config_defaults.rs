@@ -18,27 +18,23 @@
 //! code path, so `pm_publish_store_config`'s per-spawn `assert_brand_clean`
 //! could never have caught it: that harness only ever spawned other commands.
 
+mod scratch;
+
 use std::path::PathBuf;
 use std::process::Command;
 
-fn nub_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
-}
-
-/// Run a `config` subcommand in a throwaway project with every config root
-/// pinned to the fixture, so no host `.npmrc` can supply a value where a
-/// default is expected — or absorb a write that was supposed to be refused.
+/// Run a `config` subcommand in a throwaway project with a home of its own.
 /// Returns stdout, stderr, the exit code, and the project dir.
 fn spawn(tag: &str, args: &[&str]) -> (String, String, i32, PathBuf) {
     spawn_in(&fixture(tag), args)
 }
 
-/// A fresh throwaway project with a sibling `home` the env pinning points at.
+/// A fresh throwaway project with a sibling `home`.
 /// Unique per call, so rows running in parallel cannot see each other's writes.
 fn fixture(tag: &str) -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
-    let root = std::env::temp_dir().join(format!(
+    let root = scratch::dir().join(format!(
         "nub-cfg-defaults-{tag}-{}-{}",
         std::process::id(),
         N.fetch_add(1, Ordering::Relaxed)
@@ -56,8 +52,7 @@ fn fixture(tag: &str) -> PathBuf {
 }
 
 /// [`spawn`] against a project fixture that already exists, for the rows that
-/// run two commands against one `.npmrc`. The home roots are derived from the
-/// project path rather than passed, so both entry points pin the same set.
+/// run two commands against one `.npmrc`.
 fn spawn_in(project: &std::path::Path, args: &[&str]) -> (String, String, i32, PathBuf) {
     let out = command(project, args)
         .output()
@@ -76,26 +71,12 @@ fn command(project: &std::path::Path, args: &[&str]) -> Command {
         .parent()
         .expect("fixture project has a root")
         .join("home");
-    let mut cmd = Command::new(nub_binary());
+    let mut cmd = scratch::nub();
     cmd.arg("config")
         .args(args)
         .current_dir(project)
-        .env("NUB_SELF_SHIM", "0")
-        .env("HOME", &home)
-        .env("USERPROFILE", &home)
-        .env("XDG_CONFIG_HOME", home.join("xdg-config"))
-        .env("XDG_DATA_HOME", home.join("xdg-data"))
-        .env("XDG_CACHE_HOME", home.join("xdg-cache"));
-    for key in [
-        "npm_config_cache_dir",
-        "NPM_CONFIG_CACHE_DIR",
-        "NUB_CACHE_DIR",
-        // Would take the place of the `.npmrc` in `home`.
-        "npm_config_userconfig",
-        "NPM_CONFIG_USERCONFIG",
-    ] {
-        cmd.env_remove(key);
-    }
+        .envs(scratch::home_env(&home))
+        .env("NUB_SELF_SHIM", "0");
     cmd
 }
 
@@ -287,9 +268,8 @@ fn the_listing_never_offers_a_setting_nub_does_not_consume() {
     );
 }
 
-/// `config set` writes a setting nub consumes under the `.npmrc` key it reads.
-/// The settings without such a key are refused instead, and none are left
-/// (`a_setting_with_no_npmrc_alias_is_refused_on_the_npmrc_route`).
+/// `config set` writes a setting nub consumes under the `.npmrc` key it reads
+/// (`what_config_set_writes_is_read_back` goes through all of them).
 #[test]
 fn config_set_still_writes_a_setting_nub_does_consume() {
     let (stdout, stderr, code, project) = config(&["set", "auto-install-peers", "false"]);
@@ -376,6 +356,32 @@ fn config_set_refuses_a_setting_nub_jsonc_already_supplies() {
     );
 }
 
+/// The user's own `nub.jsonc` answers in each project without a field of its own, so
+/// `--global` says so. It writes all the same, and a project's field isn't its concern.
+#[test]
+fn config_set_global_names_the_field_of_the_users_nub_jsonc() {
+    let project = fixture("shadowed-user");
+    let set = ["set", "--global", "minimum-release-age", "60"];
+    std::fs::write(
+        project.join("nub.jsonc"),
+        r#"{ "install": { "minimumReleaseAge": "2d" } }"#,
+    )
+    .unwrap();
+    let (_out, err, code, _) = spawn_in(&project, &set);
+    assert_eq!((code, err.lines().count()), (0, 1), "{err}");
+
+    let field = ["set", "--global", "install.minimumReleaseAge", "3d"];
+    let (_out, err, code, _) = spawn_in(&project, &field);
+    assert_eq!(code, 0, "{err}");
+    let (_out, err, code, _) = spawn_in(&project, &set);
+    let (_, note) = err.split_once('\n').unwrap();
+    let expected = "\
+nub: your nub.jsonc sets `install.minimumReleaseAge`, which outranks .npmrc
+  nub config set --global install.minimumReleaseAge <value>
+";
+    assert_eq!((code, note), (0, expected));
+}
+
 /// A transient overlay is not a `nub.jsonc` field, so it must not trigger the
 /// shadow refusal.
 ///
@@ -388,16 +394,7 @@ fn config_set_refuses_a_setting_nub_jsonc_already_supplies() {
 #[test]
 fn an_env_overlay_does_not_count_as_a_nub_jsonc_field() {
     let project = fixture("env-overlay");
-    let home = project.parent().unwrap().join("home");
-    let out = Command::new(nub_binary())
-        .args(["config", "set", "verifyDepsBeforeRun", "error"])
-        .current_dir(&project)
-        .env("NUB_SELF_SHIM", "0")
-        .env("HOME", &home)
-        .env("USERPROFILE", &home)
-        .env("XDG_CONFIG_HOME", home.join("xdg-config"))
-        .env("XDG_DATA_HOME", home.join("xdg-data"))
-        .env("XDG_CACHE_HOME", home.join("xdg-cache"))
+    let out = command(&project, &["set", "verifyDepsBeforeRun", "error"])
         .env("NUB_VERIFY_DEPS", "error")
         .output()
         .expect("nub config set must run");
@@ -466,7 +463,7 @@ fn a_proxys_login_is_never_shown() {
         ("home/.npmrc", "https-proxy=${PROXY_ADDRESS}\n"),
         ("project/pnpm-workspace.yaml", &yaml),
         (
-            "home/xdg-config/pnpm/config.yaml",
+            "home/.config/pnpm/config.yaml",
             "httpsProxy: ${PROXY_ADDRESS}\n",
         ),
         ("npm_config_https_proxy", ""),

@@ -6,7 +6,8 @@
 //! the resolved version lands in the lockfile. `list` shows what the
 //! current project resolves to and which versions are installed.
 
-use miette::{Context, IntoDiagnostic, miette};
+use crate::diagnostic::IntoDiagnostic;
+use miette::{Context, miette};
 
 use super::install;
 
@@ -103,7 +104,7 @@ async fn run_set(args: RuntimeSetArgs) -> miette::Result<()> {
     };
 
     if args.global {
-        return run_set_global(&settings, &resolved).await;
+        return run_set_global(&settings, &pin.version).await;
     }
 
     let project_dir = crate::dirs::find_project_root(&cwd).ok_or_else(|| {
@@ -153,7 +154,7 @@ async fn run_set(args: RuntimeSetArgs) -> miette::Result<()> {
 /// dir; shell activation is the opt-in path for command shims.
 async fn run_set_global(
     settings: &crate::runtime::RuntimeSettings,
-    resolved: &str,
+    resolved: &node_semver::Version,
 ) -> miette::Result<()> {
     let use_mise = match settings.installer {
         aube_runtime::InstallerMode::Aube => false,
@@ -186,7 +187,6 @@ async fn run_set_global(
 
     // aube-managed global install: fetch into the runtime dir and tell
     // the user how to reach it directly or through opt-in activation.
-    let version: node_semver::Version = resolved.parse().into_diagnostic()?;
     let cfg = aube_runtime::RuntimeConfig {
         installer: aube_runtime::InstallerMode::Aube,
         mirror: settings.mirror.clone(),
@@ -194,7 +194,7 @@ async fn run_set_global(
         retries: 2,
     };
     let request = aube_runtime::NodeRequest {
-        spec: aube_runtime::NodeSpec::Exact(version),
+        spec: aube_runtime::NodeSpec::Exact(resolved.clone()),
         raw: resolved.to_string(),
         on_fail: aube_manifest::OnFail::Download,
         source: aube_runtime::RequestSource::DevEngines,

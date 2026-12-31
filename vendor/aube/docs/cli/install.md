@@ -27,9 +27,6 @@ Install all dependencies
   Mirrors pnpm's `--global-pnpmfile <path>`. Relative paths resolve against the project root. The global hook runs first and the local hook (if any) runs second, so local mutations win on conflicts — matching pnpm's composition order.
 - **`--ignore-pnpmfile`** — Skip running `.pnpmfile.mjs` / `.pnpmfile.cjs` hooks for this install.
 - **`--ignore-scripts`** — Skip lifecycle scripts (no-op; aube already skips by default).
-- **`--lockfile-dir <PATH>`** — Read and write the lockfile in the given directory.
-
-  Instead of placing the lockfile alongside `package.json`, the project becomes an importer keyed by its relative path from the lockfile directory. Mirrors pnpm's `--lockfile-dir`.
 - **`--lockfile-only`** — Resolve dependencies and write the lockfile, but don't link `node_modules`.
 
   Useful for CI workflows that only update the lockfile.

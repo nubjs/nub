@@ -5,6 +5,7 @@ use base64::Engine as _;
 use toml::Value;
 
 const DEFAULT_REGISTRY: &str = "https://registry.npmjs.org/";
+const LINK_WORKSPACE_PACKAGES: &str = "linkWorkspacePackages";
 
 #[derive(Debug, Default)]
 pub(crate) struct BunfigNpmrcEntries {
@@ -18,8 +19,8 @@ pub(crate) struct BunfigNpmrcEntries {
 ///
 /// `project_root` is the project the install acts on, `named_at` the directory that
 /// makes it Bun's, and `around` the workspace that doesn't list it. A `bunfig.toml` in
-/// those stays in force beneath the project's own files: everything read here is a
-/// registry, its login, its certificates or the release age.
+/// those stays in force beneath the project's own files for a registry, its login, its
+/// certificates and the release age.
 pub(crate) fn load_bunfig_npmrc_entries(
     project_root: &Path,
     named_at: &Path,
@@ -38,6 +39,7 @@ pub(crate) fn load_bunfig_npmrc_entries(
         let mut there = load_bunfig_file(&dir.join("bunfig.toml"));
         if dir != project_root {
             there = aube_registry::config::beneath_own_npmrc(there, project_root);
+            there.retain(|(key, _)| key != LINK_WORKSPACE_PACKAGES);
             for (key, value) in &mut there {
                 // Written from the file it stands in.
                 if key == "cafile" {
@@ -54,12 +56,33 @@ pub(super) fn global_bunfig_path() -> Option<PathBuf> {
     std::env::var_os("XDG_CONFIG_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-        })
+        .or_else(nub_core::home::bun_home)
         .map(|dir| dir.join(".bunfig.toml"))
+}
+
+/// Bun's `minimumReleaseAge` in the engine's minutes, rounded up so that a short one never
+/// turns the gate off. Bun counts in seconds, or since 1.4.4 in the unit that a text names
+/// (`"3d"`, `"12 hours"`), and stops at any other value.
+fn release_age(value: &Value) -> Option<u64> {
+    let seconds = match value {
+        Value::Integer(seconds) => return Some(u64::try_from(*seconds).ok()?.div_ceil(60)),
+        Value::Float(seconds) => *seconds,
+        Value::String(text) => text.parse().ok().or_else(|| {
+            let digits = text.find(|c: char| !c.is_ascii_digit() && c != '.')?;
+            let (number, unit) = text.split_at(digits);
+            let seconds = match unit.trim_start() {
+                "s" | "sec" | "secs" | "second" | "seconds" => 1.0,
+                "m" | "min" | "mins" | "minute" | "minutes" => 60.0,
+                "h" | "hr" | "hrs" | "hour" | "hours" => 3_600.0,
+                "d" | "day" | "days" => 86_400.0,
+                "w" | "week" | "weeks" => 604_800.0,
+                _ => return None,
+            };
+            Some(number.parse::<f64>().ok()? * seconds)
+        })?,
+        _ => return None,
+    };
+    (seconds.is_finite() && seconds >= 0.0).then(|| (seconds / 60.0).ceil() as u64)
 }
 
 fn load_bunfig_file(path: &Path) -> Vec<(String, String)> {
@@ -136,24 +159,8 @@ fn entries_from_bunfig(root: &Value) -> Vec<(String, String)> {
     // neutral `.npmrc` key or CLI flag instead. Every other key below is
     // resolution or network config that the compat layer mirrors.
     //
-    // Bun's supply-chain age gate: `[install].minimumReleaseAge` → the engine's
-    // `minimumReleaseAge` setting (same gate nub reads from `.npmrc`/pnpm
-    // config). Without this a bun user's in-bunfig hardening is silently
-    // dropped. UNITS DIFFER: bunfig is in SECONDS (bun's
-    // `bunfig.zig`: `minimum_release_age_ms = seconds * ms_per_s`; the error
-    // is "Expected number of seconds"), while the engine setting is in MINUTES
-    // (settings.toml `[minimumReleaseAge]` "(minutes)"; resolver error "older
-    // than N minute(s)"). Convert seconds → minutes (÷60), rounding UP so a
-    // small non-zero bunfig value never collapses to 0 and silently disables
-    // the gate. `minimumReleaseAgeExcludes` (bun's spelling) maps to the
-    // engine's `minimumReleaseAgeExclude`.
-    if let Some(seconds) = install
-        .get("minimumReleaseAge")
-        .and_then(Value::as_integer)
-        .and_then(|n| u64::try_from(n).ok())
-    {
-        // Ceiling division: a 30s gate maps to 1 minute, not 0 (and 0s → 0).
-        let minutes = seconds.div_ceil(60);
+    // Bun's supply-chain age gate, the one nub reads from `.npmrc` and pnpm config too.
+    if let Some(minutes) = install.get("minimumReleaseAge").and_then(release_age) {
         out.push(("minimumReleaseAge".to_string(), minutes.to_string()));
     }
     if let Some(excludes) = install
@@ -171,6 +178,12 @@ fn entries_from_bunfig(root: &Value) -> Vec<(String, String)> {
         }
     }
     push_tls_entries(&mut out, install);
+    if let Some(links) = install
+        .get(LINK_WORKSPACE_PACKAGES)
+        .and_then(Value::as_bool)
+    {
+        out.push((LINK_WORKSPACE_PACKAGES.to_string(), links.to_string()));
+    }
     out
 }
 
@@ -428,6 +441,26 @@ mod tests {
         assert!(zero.contains(&("minimumReleaseAge".to_string(), "0".to_string())));
     }
 
+    #[test]
+    fn minimum_release_age_takes_a_unit_as_bun_does() {
+        for (written, minutes) in [
+            (r#""3d""#, Some("4320")),
+            (r#""12 hours""#, Some("720")),
+            (r#""90m""#, Some("90")),
+            (r#""1.5 days""#, Some("2160")),
+            (r#""259200""#, Some("4320")),
+            ("90.5", Some("2")),
+            // Bun stops at these.
+            (r#""3 fortnights""#, None),
+            (r#""-3d""#, None),
+            ("inf", None),
+        ] {
+            let entries = parsed(&format!("[install]\nminimumReleaseAge = {written}\n"));
+            let entry = entries.iter().find(|(key, _)| key == "minimumReleaseAge");
+            assert_eq!(entry.map(|(_, age)| age.as_str()), minutes, "{written}");
+        }
+    }
+
     /// The largest value TOML can hold still converts: rounding up must not
     /// overflow into a panic or a negative minute count.
     #[test]
@@ -477,6 +510,20 @@ mod tests {
         );
         assert!(ca_entries.iter().any(|(_, v)| v.contains("AAAA")));
         assert!(ca_entries.iter().any(|(_, v)| v.contains("BBBB")));
+    }
+
+    /// Bun ignores a string here.
+    #[test]
+    fn reads_whether_a_range_links_a_workspace() {
+        for (value, entry) in [
+            ("false", Some("false")),
+            ("true", Some("true")),
+            ("\"false\"", None),
+        ] {
+            let entries = parsed(&format!("[install]\nlinkWorkspacePackages = {value}\n"));
+            let entry = entry.map(|links| (LINK_WORKSPACE_PACKAGES.into(), links.into()));
+            assert_eq!(entries, Vec::from_iter(entry), "{value}");
+        }
     }
 
     #[test]

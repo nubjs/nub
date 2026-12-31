@@ -17,8 +17,10 @@ pub(crate) fn apply_by_lower_bound<'a>(
         let req = rule.target.version_req.as_deref();
         rule.block.is_empty()
             && rule.parents.is_empty()
+            && rule.section.is_none()
+            && !rule.converges()
             && rule.replacement.is_some()
-            && rule.target.name == name
+            && rule.target.names(name)
             && if catalog_reference {
                 rule.target.claims_range(spec)
             } else {

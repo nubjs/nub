@@ -17,7 +17,7 @@ COPY --chown=node:node . .
 CMD ["nub", "run", "start"]
 ```
 
-Change `package-lock.json` to the lockfile the project already uses. Render runs the Dockerfile's `CMD` unless the **Docker Command** setting overrides it.
+Change `package-lock.json` to the lockfile the project already uses. Render runs the Dockerfile's `CMD`, unless the **Docker Command** setting overrides it.
 
 ## HTTP endpoint
 
@@ -96,7 +96,7 @@ Read the [full docs](https://render.com/docs/blueprint-spec) on render.com.
 
 ## Prebuilt images
 
-Select **Existing Image** to deploy an image published to GHCR instead of building on Render. A private image needs a registry credential in the Render workspace. An image-backed service does not redeploy on source commits, so trigger a redeploy after GitHub Actions publishes a new image.
+To deploy an image published to GHCR instead of building on Render, select **Existing Image**. A private image needs a registry credential in the Render workspace. An image-backed service doesn't redeploy on source commits, so trigger a redeploy after GitHub Actions publishes a new image.
 
 From the CLI, create the service from the image instead of the repository:
 

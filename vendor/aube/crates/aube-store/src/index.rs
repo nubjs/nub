@@ -1,7 +1,8 @@
 use crate::{
-    Error, Store, cas_file_matches_len, integrity_to_hex, validate_and_encode_name,
-    validate_version,
+    Error, Store, cas_file_matches_len, cas_file_matches_name, integrity_to_hex,
+    validate_and_encode_name, validate_version,
 };
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -147,18 +148,33 @@ pub fn index_content_fingerprint(index: &PackageIndex) -> String {
     hasher.finalize().to_hex().to_string()
 }
 
-fn index_files_match_metadata(index: &PackageIndex, verify_all: bool) -> bool {
-    let mut files = index.values();
-    if verify_all {
-        return files.all(stored_file_matches_metadata);
-    }
-    // Hot install path: one metadata check catches the common crash
-    // residue class (zero-byte/missing CAS files) without turning every
-    // warm lockfile install into a full store walk.
-    files.next().is_none_or(stored_file_matches_metadata)
+/// How closely the files of a package are looked at when its index is read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Look {
+    /// The size of one file. That tells a store that lost its files, or that a
+    /// power cut left full of empty ones, and reads nothing else.
+    FirstSize,
+    EverySize,
+    Contents,
 }
 
-fn stored_file_matches_metadata(file: &StoredFile) -> bool {
+impl Look {
+    fn finds_whole(self, index: &PackageIndex) -> bool {
+        let mut files = index.values();
+        match self {
+            Self::FirstSize => files.next().is_none_or(has_its_size),
+            Self::EverySize => files.all(has_its_size),
+            Self::Contents => {
+                let files: Vec<_> = files.collect();
+                files
+                    .into_par_iter()
+                    .all(|file| has_its_size(file) && cas_file_matches_name(&file.store_path))
+            }
+        }
+    }
+}
+
+fn has_its_size(file: &StoredFile) -> bool {
     file.size
         .map(|size| cas_file_matches_len(&file.store_path, size))
         .unwrap_or_else(|| file.store_path.exists())
@@ -181,13 +197,16 @@ impl Store {
     /// fetched through a registry proxy that strips `dist.integrity`
     /// can still warm-install — an integrity-less setup is already a
     /// degraded mode the user opted into via `strict-store-integrity=false`.
+    ///
+    /// This looks at one of the package's files, and once at all of them
+    /// (see [`Self::outlived_a_start`]).
     pub fn load_index(
         &self,
         name: &str,
         version: &str,
         integrity: Option<&str>,
     ) -> Option<PackageIndex> {
-        self.load_index_inner(name, version, integrity, false)
+        self.load_index_inner(name, version, integrity, Look::FirstSize)
     }
 
     /// Load a package index, optionally verifying that all store files still exist.
@@ -198,7 +217,17 @@ impl Store {
         version: &str,
         integrity: Option<&str>,
     ) -> Option<PackageIndex> {
-        self.load_index_inner(name, version, integrity, true)
+        self.load_index_inner(name, version, integrity, Look::EverySize)
+    }
+
+    /// [`Self::load_index`] that reads every file and compares it with its hash.
+    pub fn load_index_with_contents(
+        &self,
+        name: &str,
+        version: &str,
+        integrity: Option<&str>,
+    ) -> Option<PackageIndex> {
+        self.load_index_inner(name, version, integrity, Look::Contents)
     }
 
     /// Read a cached package index as written, without checking its
@@ -225,21 +254,32 @@ impl Store {
         name: &str,
         version: &str,
         integrity: Option<&str>,
-        verify_files: bool,
+        look: Look,
     ) -> Option<PackageIndex> {
         let index_path = self.index_path(name, version, integrity)?;
         let buf = xx::file::read(&index_path).ok()?;
-        let index: PackageIndex = sonic_rs::from_slice(&buf).ok()?;
-        if !index_files_match_metadata(&index, verify_files) {
+        // The index of a store that is only read from isn't this one's to change.
+        let is_own = index_path.starts_with(self.index_dir());
+        let is_whole = |index: &PackageIndex| {
+            let stored = index.values().map(|file| (&file.store_path, file));
+            look.finds_whole(index)
+                && (look != Look::FirstSize
+                    || !is_own
+                    || self.outlived_a_start(&index_path, || stored.collect()))
+        };
+        // One that says nothing goes too: while it's there, the package counts
+        // as one that the store has.
+        let index: Option<PackageIndex> = sonic_rs::from_slice(&buf).ok();
+        let Some(index) = index.filter(is_whole) else {
             trace!("cache stale: {name}@{version}");
             // A stale entry served by the read fallback is not ours to
             // delete; the re-fetch this miss triggers saves a fresh index
             // into this store, which then shadows it.
-            if index_path.starts_with(self.index_dir()) && self.prepare_for_write().is_ok() {
+            if is_own && self.prepare_for_write().is_ok() {
                 let _ = xx::file::remove_file(&index_path);
             }
             return None;
-        }
+        };
         trace!("cache hit: {name}@{version}");
         Some(index)
     }
@@ -272,7 +312,9 @@ impl Store {
         }
     }
 
-    /// Save a package index to the cache.
+    /// Save a package index to the cache. A package that had none was fetched
+    /// because the store has never had it, or no longer had it whole. Copies
+    /// that were made of it before are replaced then.
     ///
     /// See [`load_index`](Self::load_index) for the semantics of
     /// `integrity` and the integrity-less fallback.
@@ -290,6 +332,7 @@ impl Store {
             ))
         })?;
         let json = sonic_rs::to_vec(index).map_err(|e| Error::Tar(format!("serialize: {e}")))?;
+        self.replace_copies_on_import(name, version, || index_path.exists());
         xx::file::write(&index_path, json).map_err(|e| Error::Xx(e.to_string()))?;
         trace!("cached index: {name}@{version}");
         Ok(())
@@ -321,7 +364,7 @@ impl Store {
     }
 
     /// The archive [`save_checkout_index`](Self::save_checkout_index) kept
-    /// beside the index: `None` when it held no link.
+    /// beside the index: `None` when it held no link, or no longer has that hash.
     pub fn load_checkout_archive(
         &self,
         name: &str,
@@ -329,7 +372,11 @@ impl Store {
         integrity: &str,
     ) -> Option<Vec<u8>> {
         let index_path = self.index_path(name, version, Some(integrity))?;
-        std::fs::read(index_path.with_extension(CHECKOUT_ARCHIVE_EXTENSION)).ok()
+        let archive = index_path.with_extension(CHECKOUT_ARCHIVE_EXTENSION);
+        let archive = std::fs::read(archive).ok()?;
+        crate::verify_integrity(&archive, integrity)
+            .is_ok()
+            .then_some(archive)
     }
 
     /// Build the on-disk path for a cached index.

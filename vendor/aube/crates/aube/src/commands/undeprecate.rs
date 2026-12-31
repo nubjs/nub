@@ -6,17 +6,17 @@ use crate::commands::{deprecate, split_name_spec};
 
 #[derive(Debug, usage_rs::Args)]
 pub struct UndeprecateArgs {
-    /// Package spec: `name`, `name@version`, or `name@<range>`.
+    /// Package to restore, such as `pkg`, `pkg@1.2.3`, or `pkg@<2`.
     ///
     /// Omitting the version clears the deprecation on every published
     /// version.
     pub package: String,
 
-    /// Don't PUT anything — print which versions would be touched and exit.
+    /// Print the matching versions without changing them.
     #[usage(long)]
     pub dry_run: bool,
 
-    /// One-time password from a 2FA authenticator; sent as `npm-otp`.
+    /// One-time password for two-factor authentication.
     #[usage(long, value_name = "CODE")]
     pub otp: Option<String>,
     #[usage(flatten)]

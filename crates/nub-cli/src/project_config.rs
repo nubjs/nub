@@ -885,7 +885,7 @@ impl EffectiveConfig {
 
     fn resolve_path(&self, key: ConfigKey, raw: &str) -> PathBuf {
         if let Some(rest) = raw.strip_prefix("~/")
-            && let Some(home) = dirs_next::home_dir()
+            && let Some(home) = nub_core::home::user_home()
         {
             return home.join(rest);
         }

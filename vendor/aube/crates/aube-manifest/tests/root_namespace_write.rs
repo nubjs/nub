@@ -14,9 +14,11 @@
 
 use aube_manifest::{
     AllowBuildRaw, PackageJson,
-    workspace::{edit_setting_map, extend_pnpm_setting, load_both, set_allow_builds},
+    workspace::{
+        WorkspaceConfig, edit_setting_map, extend_pnpm_setting, load_both, set_allow_builds,
+    },
 };
-use aube_util::{Embedder, PnpmSettings};
+use aube_util::Embedder;
 
 static ROOT_TOOL: Embedder = Embedder {
     name: "roottool",
@@ -47,7 +49,6 @@ static ROOT_TOOL: Embedder = Embedder {
     read_branded_settings_env: true,
     gvs_incompatible_warning: true,
     gvs_over_default_hoist: false,
-    primer_ttl: None,
     cpu_budget: None,
     run_child: None,
     tty_progress: false,
@@ -196,8 +197,7 @@ fn root_embedder_reads_neutral_top_level_allow_scripts_on_every_surface() {
     );
 
     // Pnpm/fresh mode reads the pnpm-branded config; the neutral top-level key
-    // is also read (it's the embedder's own un-branded key), merged with
-    // later-wins so a top-level entry can override a pnpm one on key conflict.
+    // is also read (it's the embedder's own un-branded key).
     aube_util::update_engine_context(|ctx| {
         ctx.read_branded_pnpm_config = true;
         ctx.read_manifest_root_config = false;
@@ -228,6 +228,83 @@ fn root_embedder_reads_neutral_top_level_allow_scripts_on_every_surface() {
         Some(AllowBuildRaw::Bool(false))
     ));
     assert!(!root.contains_key("left-pad"));
+}
+
+/// npm reads `name`, `name@` and `name@*` in `allowScripts` as one name, and a `false` for it
+/// wins. It also wins over the other field of the same manifest.
+#[test]
+fn a_denied_build_stays_denied_beside_an_approval_of_the_same_package() {
+    let _surface = SurfaceGuard::acquire();
+    aube_util::set_embedder(&ROOT_TOOL);
+    aube_util::update_engine_context(|ctx| ctx.read_branded_pnpm_config = true);
+
+    for (fields, name, answer) in [
+        (
+            r#""allowScripts": {"sharp": false, "sharp@*": true}"#,
+            "sharp",
+            false,
+        ),
+        (
+            r#""allowScripts": {"sharp@*": true, "sharp": false}"#,
+            "sharp",
+            false,
+        ),
+        (
+            r#""allowScripts": {"sharp@*": false, "sharp": true}"#,
+            "sharp",
+            false,
+        ),
+        (
+            r#""allowScripts": {"@acme/a@": false, "@acme/a@*": true}"#,
+            "@acme/a",
+            false,
+        ),
+        (
+            r#""allowScripts": {"sharp": true, "sharp@*": true}"#,
+            "sharp",
+            true,
+        ),
+        (
+            r#""pnpm": {"allowBuilds": {"sharp": false}}, "allowScripts": {"sharp@*": true}"#,
+            "sharp",
+            false,
+        ),
+        (
+            r#""pnpm": {"allowBuilds": {"sharp": true}}, "allowScripts": {"sharp": false}"#,
+            "sharp",
+            false,
+        ),
+    ] {
+        let path = std::path::Path::new("package.json");
+        let manifest = PackageJson::parse(path, format!("{{{fields}}}")).unwrap();
+        let builds = manifest.pnpm_allow_builds();
+        let expected = [(name.to_string(), AllowBuildRaw::Bool(answer))];
+        assert!(builds.into_iter().eq(expected), "{fields}");
+    }
+
+    // pnpm's placeholder waits for a decision, so it isn't an approval, and no denial either.
+    let undecided = AllowBuildRaw::Other("set this to true or false".into());
+    for (first, second, answer) in [
+        (AllowBuildRaw::Bool(true), undecided.clone(), &undecided),
+        (undecided.clone(), AllowBuildRaw::Bool(true), &undecided),
+        (
+            undecided.clone(),
+            AllowBuildRaw::Bool(false),
+            &AllowBuildRaw::Bool(false),
+        ),
+        (
+            AllowBuildRaw::Bool(false),
+            undecided.clone(),
+            &AllowBuildRaw::Bool(false),
+        ),
+    ] {
+        let case = format!("{first:?}, {second:?}");
+        let mut builds = std::collections::BTreeMap::new();
+        for entry in [first, second] {
+            aube_manifest::add_build_answer(&mut builds, "sharp".into(), entry);
+        }
+        assert_eq!(builds.get("sharp"), Some(answer), "{case}");
+    }
 }
 
 /// The approve-builds heal path (pnpm-compat/fresh surface, no workspace
@@ -329,6 +406,94 @@ fn set_allow_builds_appends_existing_yaml_on_pnpm_surface() {
     );
 }
 
+/// pnpm 10 read approvals from the list alone until 10.26, and from the yaml since 10.5.
+#[test]
+fn an_approval_goes_where_the_projects_pnpm_10_reads_it() {
+    let _surface = SurfaceGuard::acquire();
+    aube_util::set_embedder(&ROOT_TOOL);
+    let packages = "packages:\n  - 'pkg/*'\n";
+    let map = "allowBuilds:\n  core-js: true\n";
+    let list = "onlyBuiltDependencies:\n  - core-js\n";
+    let listed = "onlyBuiltDependencies:\n  - esbuild\n";
+    let both = "onlyBuiltDependencies:\n  - esbuild\n  - core-js\n";
+    let in_manifest = r#"{"pnpm":{"onlyBuiltDependencies":["esbuild"]}}"#;
+    for (pnpm, manifest, yaml, new_yaml, new_list) in [
+        ("9.15.9", "{}", "", map, None),
+        ("10.4.1", "{}", "", "", Some(vec!["core-js"])),
+        ("10.5.0", "{}", "", list, None),
+        ("10.25.0", "{}", listed, both, None),
+        (
+            "10.25.0",
+            in_manifest,
+            "",
+            "",
+            Some(vec!["esbuild", "core-js"]),
+        ),
+        ("10.26.0", "{}", "", map, None),
+        ("^10.0.0", "{}", "", map, None),
+    ] {
+        aube_util::update_engine_context(|ctx| {
+            ctx.read_branded_pnpm_config = true;
+            ctx.read_manifest_root_config = false;
+            ctx.declared_pnpm = aube_semver::Range::parse(pnpm);
+        });
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("pnpm-workspace.yaml");
+        std::fs::write(tmp.path().join("package.json"), manifest).unwrap();
+        std::fs::write(&workspace, format!("{packages}{yaml}")).unwrap();
+        // Nub goes by the map's `false` and this pnpm by the list, so each decision
+        // takes back the one before.
+        for allow in [true, true, false, true] {
+            set_allow_builds(tmp.path(), &["core-js".to_string()], allow).unwrap();
+            let yaml = std::fs::read_to_string(&workspace).unwrap();
+            let approved = &read_manifest(tmp.path())["pnpm"]["onlyBuiltDependencies"];
+            if allow {
+                assert_eq!(yaml, format!("{packages}{new_yaml}"), "pnpm {pnpm}");
+                assert_eq!(*approved, serde_json::json!(new_list), "pnpm {pnpm}");
+            } else {
+                assert!(yaml.contains("  core-js: false\n"), "pnpm {pnpm}: {yaml}");
+                let listed = format!("{yaml}{approved}").matches("core-js").count();
+                assert_eq!(listed, 1, "pnpm {pnpm}: {yaml}{approved}");
+            }
+        }
+        set_allow_builds(tmp.path(), &["sharp".to_string()], false).unwrap();
+        let denied = WorkspaceConfig::load(tmp.path()).unwrap();
+        let denied = denied.allow_builds_raw();
+        let refusal = denied.get("sharp");
+        assert!(
+            matches!(refusal, Some(AllowBuildRaw::Bool(false))),
+            "pnpm {pnpm}: {denied:?}"
+        );
+    }
+}
+
+#[test]
+fn a_denial_takes_each_approved_version_off_the_list() {
+    let _surface = SurfaceGuard::acquire();
+    aube_util::set_embedder(&ROOT_TOOL);
+    aube_util::update_engine_context(|ctx| {
+        ctx.read_branded_pnpm_config = true;
+        ctx.read_manifest_root_config = false;
+        ctx.declared_pnpm = aube_semver::Range::parse("10.25.0");
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let list = r#"{"pnpm":{"onlyBuiltDependencies":["core-js@3.38.0","core-js-pure"]}}"#;
+    std::fs::write(tmp.path().join("package.json"), list).unwrap();
+    let workspace = tmp.path().join("pnpm-workspace.yaml");
+    std::fs::write(
+        &workspace,
+        "onlyBuiltDependencies:\n  - core-js@3.38.0 || 3.39.0\n",
+    )
+    .unwrap();
+
+    set_allow_builds(tmp.path(), &["core-js".to_string()], false).unwrap();
+
+    let approved = &read_manifest(tmp.path())["pnpm"]["onlyBuiltDependencies"];
+    assert_eq!(*approved, serde_json::json!(["core-js-pure"]));
+    let yaml = std::fs::read_to_string(&workspace).unwrap();
+    assert_eq!(yaml, "allowBuilds:\n  core-js: false\n");
+}
+
 /// A denial (`allow=false`) on the pnpm-compat surface with no yaml lands in
 /// the nested `pnpm.allowBuilds` map (the array allowlist can't carry a
 /// `false`), again without creating a workspace yaml.
@@ -381,7 +546,7 @@ fn a_pnpm_that_ignores_package_json_gets_the_workspace_yaml() {
     aube_util::update_engine_context(|ctx| {
         ctx.read_branded_pnpm_config = true;
         ctx.read_manifest_root_config = false;
-        ctx.pnpm_settings = PnpmSettings::Workspace;
+        ctx.pnpm_reads_manifest = false;
     });
 
     let tmp = tempfile::tempdir().unwrap();
@@ -410,18 +575,20 @@ fn a_pnpm_that_ignores_package_json_gets_the_workspace_yaml() {
 
 /// Before 11 pnpm reads settings from `package.json`, and from 10.5 on from the
 /// workspace yaml too, where a setting `package.json` gives is replaced as a
-/// whole. A new entry goes where that pnpm finds it.
+/// whole. A new entry goes where that pnpm finds it. The lists of builds count in
+/// both files under every pnpm, and so does a setting that no pnpm has in the yaml.
 #[test]
 fn a_setting_is_read_and_written_where_the_pnpm_looks() {
     let _surface = SurfaceGuard::acquire();
     aube_util::set_embedder(&ROOT_TOOL);
-    let yaml = "packages: ['.']\noverrides:\n  a: 1.0.0\npatchedDependencies:\n  a: a.patch\nonlyBuiltDependencies: [a]\n";
+    let yaml = "packages: ['.']\noverrides:\n  a: 1.0.0\npatchedDependencies:\n  a: a.patch\nonlyBuiltDependencies: [a]\nlinkConcurrency: 4\n";
     let given = r#"{"pnpm":{"overrides":{"b":"1.0.0"},"onlyBuiltDependencies":["b"]}}"#;
-    let project = |settings, manifest: &str| {
+    let project = |pnpm: Option<&str>, manifest: &str| {
         aube_util::update_engine_context(|ctx| {
             ctx.read_branded_pnpm_config = true;
             ctx.read_manifest_root_config = false;
-            ctx.pnpm_settings = settings;
+            ctx.declared_pnpm = pnpm.and_then(aube_semver::Range::parse);
+            ctx.pnpm_reads_manifest = pnpm != Some("11.0.0");
         });
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("package.json"), manifest).unwrap();
@@ -429,79 +596,65 @@ fn a_setting_is_read_and_written_where_the_pnpm_looks() {
         dir
     };
 
-    for (settings, manifest, overrides) in [
-        (PnpmSettings::Manifest, given, false),
-        (PnpmSettings::ManifestFirst, given, false),
-        (
-            PnpmSettings::ManifestFirst,
-            r#"{"resolutions":{"b":"1.0.0"}}"#,
-            false,
-        ),
-        (
-            PnpmSettings::ManifestFirst,
-            r#"{"pnpm":{"overrides":{}}}"#,
-            true,
-        ),
-        (PnpmSettings::Workspace, given, true),
+    for (pnpm, manifest, overrides, patches) in [
+        (Some("9.15.9"), "{}", false, false),
+        (Some("10.5.0"), "{}", false, true),
+        (Some("10.5.1"), "{}", true, true),
+        (Some("^9.0.0"), "{}", false, false),
+        (Some("^10.0.0"), "{}", true, true),
+        (None, "{}", true, true),
+        (None, given, false, true),
+        (None, r#"{"resolutions":{"b":"1.0.0"}}"#, false, true),
+        (None, r#"{"pnpm":{"overrides":{}}}"#, true, true),
+        (Some("11.0.0"), given, true, true),
     ] {
-        let dir = project(settings, manifest);
+        let dir = project(pnpm, manifest);
+        let alone = WorkspaceConfig::load(dir.path()).unwrap();
         let (typed, raw) = load_both(dir.path()).unwrap();
-        assert_eq!(
-            !typed.overrides.is_empty(),
-            overrides,
-            "{settings:?} {manifest}"
-        );
-        assert_eq!(
-            raw.contains_key("overrides"),
-            overrides,
-            "{settings:?} {manifest}"
-        );
-        assert_eq!(typed.patched_dependencies["a"], "a.patch");
+        for read in [
+            (
+                !typed.overrides.is_empty(),
+                typed.patched_dependencies.len(),
+            ),
+            (
+                !alone.overrides.is_empty(),
+                alone.patched_dependencies.len(),
+            ),
+            (
+                raw.contains_key("overrides"),
+                raw.contains_key("patchedDependencies").into(),
+            ),
+        ] {
+            assert_eq!(read, (overrides, patches.into()), "{pnpm:?} {manifest}");
+        }
         assert!(raw.contains_key("onlyBuiltDependencies"));
+        assert!(raw.contains_key("linkConcurrency"));
+        assert_eq!(typed.packages, ["."]);
     }
 
     let entry = || [("c", "1.0.0".into())];
-    for (settings, manifest, name, field) in [
-        (
-            PnpmSettings::Manifest,
-            "{}",
-            "peerDependencyRules",
-            "pnpm.peerDependencyRules",
-        ),
-        (PnpmSettings::Manifest, "{}", "overrides", "pnpm.overrides"),
-        (
-            PnpmSettings::ManifestOverrides,
-            "{}",
-            "peerDependencyRules",
-            "peerDependencyRules",
-        ),
-        (
-            PnpmSettings::ManifestOverrides,
-            "{}",
-            "overrides",
-            "pnpm.overrides",
-        ),
-        (PnpmSettings::ManifestFirst, "{}", "overrides", "overrides"),
-        (
-            PnpmSettings::ManifestFirst,
-            given,
-            "overrides",
-            "pnpm.overrides",
-        ),
-        (PnpmSettings::Workspace, given, "overrides", "overrides"),
+    let rules = "peerDependencyRules";
+    for (pnpm, manifest, name, field) in [
+        (Some("9.15.9"), "{}", rules, "pnpm.peerDependencyRules"),
+        (Some("9.15.9"), "{}", "overrides", "pnpm.overrides"),
+        (Some("10.5.0"), "{}", rules, rules),
+        (Some("10.5.0"), "{}", "overrides", "pnpm.overrides"),
+        (None, "{}", "overrides", "overrides"),
+        (None, given, "overrides", "pnpm.overrides"),
+        (Some("11.0.0"), given, "overrides", "overrides"),
     ] {
-        let dir = project(settings, manifest);
+        let dir = project(pnpm, manifest);
         let (_, written) = extend_pnpm_setting(dir.path(), name, entry()).unwrap();
-        assert_eq!(written, field, "{settings:?} {manifest} {name}");
+        assert_eq!(written, field, "{pnpm:?} {manifest} {name}");
     }
 
     // A workspace root can do without a `package.json`.
-    let dir = project(PnpmSettings::Manifest, given);
+    let dir = project(None, given);
     std::fs::remove_file(dir.path().join("package.json")).unwrap();
-    let (_, written) = extend_pnpm_setting(dir.path(), "peerDependencyRules", entry()).unwrap();
-    assert_eq!(written, "peerDependencyRules");
+    let (_, written) = extend_pnpm_setting(dir.path(), rules, entry()).unwrap();
+    assert_eq!(written, rules);
 
-    let dir = project(PnpmSettings::ManifestFirst, given);
+    let dir = project(None, given);
     std::fs::remove_file(dir.path().join("pnpm-workspace.yaml")).unwrap();
     extend_pnpm_setting(dir.path(), "overrides", entry()).unwrap();
     let manifest = read_manifest(dir.path());

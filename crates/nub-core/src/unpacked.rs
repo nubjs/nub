@@ -39,6 +39,11 @@ pub const UNUSED_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// the work of a process that is still at it.
 pub const LEFTOVER_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// How long the same stays where a run holds it while it works, so that nobody holding it
+/// says that the run has ended. One that just began may not hold it yet, and the launchers
+/// of earlier versions never do.
+const UNHELD_AGE: Duration = Duration::from_secs(10 * 60);
+
 /// How old a directory's date may get before a start renews it.
 const RENEW_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -89,6 +94,8 @@ pub enum Entry {
     Unpacked,
     /// What an interrupted run left behind.
     Leftover,
+    /// The same, from a run that [`hold`]s it while it works.
+    HeldLeftover,
 }
 
 /// Remove the entries of `parent` that are no longer needed. `entry` recognizes a name,
@@ -110,7 +117,12 @@ pub fn clean(parent: &Path, current: &[PathBuf], entry: impl Fn(&str) -> Option<
             continue;
         }
         match kind {
-            Entry::Leftover if older_than(&path, LEFTOVER_AGE) => {
+            Entry::Leftover | Entry::HeldLeftover if older_than(&path, LEFTOVER_AGE) => {
+                let _ = fs::remove_dir_all(&path);
+            }
+            Entry::HeldLeftover
+                if older_than(&path, UNHELD_AGE) && open_exclusively(&path).is_some() =>
+            {
                 let _ = fs::remove_dir_all(&path);
             }
             Entry::Unpacked if older_than(&path, UNUSED_AGE) => remove_unless_held(&path),
@@ -125,8 +137,11 @@ pub const COMPILED_APPS: &str = "compile-app";
 pub const COMPILED_NODES: &str = "compile-node";
 pub const COMPILED_CODE: &str = "compile-v8";
 
-/// [`clean`] everything that programs built by `nub compile` unpack into the cache at
-/// `base`.
+/// Where `nub compile` keeps each Node that it stripped for an executable.
+pub const KEPT_NODES: &str = "compile-node-ready";
+
+/// [`clean`] everything that `nub compile` keeps in the cache at `base` and that the programs
+/// it built unpack there.
 pub fn clean_compiled(base: &Path, current: &[PathBuf]) {
     let hash = |name: &str| name.len() == 16 && name.bytes().all(|b| b.is_ascii_hexdigit());
     let node = |name: &str| {
@@ -139,10 +154,12 @@ pub fn clean_compiled(base: &Path, current: &[PathBuf]) {
     };
 
     clean(base, current, |name| {
-        matches!(leftover_of(name), Some(COMPILED_APPS | COMPILED_NODES)).then_some(Entry::Leftover)
+        matches!(leftover_of(name), Some(COMPILED_APPS | COMPILED_NODES))
+            .then_some(Entry::HeldLeftover)
     });
     clean(&base.join(COMPILED_APPS), current, |n| entry(hash(n), n));
     clean(&base.join(COMPILED_NODES), current, |n| entry(node(n), n));
+    clean(&base.join(KEPT_NODES), current, |n| entry(node(n), n));
     // A single-executable program unpacks nothing and has only this one, so it goes by
     // its own date. Nobody holds it, because Node starts just as well without it.
     clean(&base.join(COMPILED_CODE), current, |n| entry(hash(n), n));
@@ -182,6 +199,14 @@ pub fn leftover_of(name: &str) -> Option<&str> {
     (!owner.is_empty()).then_some(owner)
 }
 
+/// Where a compiled program notes that a power cut may still damage what it unpacked into
+/// `dir`.
+pub fn note_path(dir: &Path) -> PathBuf {
+    let mut name = dir.file_name().unwrap_or_default().to_os_string();
+    name.push(".nub-unwritten");
+    dir.with_file_name(name)
+}
+
 /// Remove an unused directory unless a process holds it.
 ///
 /// It leaves its name in one step, before anything in it is deleted, so a program that
@@ -207,6 +232,7 @@ fn remove_unless_held(dir: &Path) {
     // The starts that wait for it need not wait for the deletion.
     drop(claim);
     if moved {
+        let _ = fs::remove_file(note_path(dir));
         let _ = fs::remove_dir_all(&aside);
     }
 }
@@ -375,6 +401,16 @@ pub fn set_age(dir: &Path, age: Duration) {
     open_directory(dir).unwrap().set_modified(date).unwrap();
 }
 
+/// End a [`hold`] as the end of its program does. A drop alone can leave the lock for a
+/// moment: a program that another test starts has a copy of the handle until its `exec`.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn release(held: File) {
+    #[cfg(unix)]
+    held.unlock().unwrap();
+    drop(held);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -424,23 +460,30 @@ mod tests {
         let cache = Cache::new("rule");
         let current = cache.entry("v-current", 40 * DAY);
         let running = cache.entry("v-running", 40 * DAY);
-        cache.entry("v-recent", 20 * DAY);
-        cache.entry("v-unused", 40 * DAY);
+        let recent = cache.entry("v-recent", 20 * DAY);
+        let unused = cache.entry("v-unused", 40 * DAY);
         cache.entry("other", 40 * DAY);
+        for dir in [&recent, &unused] {
+            fs::write(note_path(dir), "").unwrap();
+        }
 
         let held = hold(&running).expect("a directory can be held");
         // As after 40 days without another start.
         cache.entry("v-running", 40 * DAY);
         clean(&cache.0, std::slice::from_ref(&current), versions);
-        assert_eq!(
-            names(&cache.0),
-            ["other", "v-current", "v-recent", "v-running"]
-        );
+        let left = [
+            "other",
+            "v-current",
+            "v-recent",
+            "v-recent.nub-unwritten",
+            "v-running",
+        ];
+        assert_eq!(names(&cache.0), left);
         assert!(running.join("lib").join("file").is_file());
 
-        drop(held);
+        release(held);
         clean(&cache.0, std::slice::from_ref(&current), versions);
-        assert_eq!(names(&cache.0), ["other", "v-current", "v-recent"]);
+        assert_eq!(names(&cache.0), left[..4]);
     }
 
     #[test]
@@ -462,10 +505,10 @@ mod tests {
         let first = hold(&dir).unwrap();
         let second = hold(&dir).expect("a second program starts from it");
         cache.entry("v-shared", 40 * DAY);
-        drop(first);
+        release(first);
         clean(&cache.0, &[], versions);
         assert!(dir.is_dir(), "the second program still runs");
-        drop(second);
+        release(second);
         clean(&cache.0, &[], versions);
         assert!(!dir.exists());
     }
@@ -504,18 +547,22 @@ mod tests {
     }
 
     #[test]
-    fn leftovers_of_compiled_programs_go_after_a_day() {
+    fn leftovers_of_compiled_programs_go() {
         let cache = Cache::new("compiled");
         let base = &cache.0;
         let app = "0f1e2d3c4b5a6978";
         let kept = [
             // Work that another process may still be at.
-            ".compile-app.7.1.tmp",
-            "node/.smol.22.15.0.7.2.tmp",
+            (".compile-app.7.1.tmp", Duration::from_secs(60)),
+            (".compile-node.7.11.tmp", DAY / 2),
+            ("node/.smol.22.15.0.7.2.tmp", DAY / 2),
         ];
-        for name in kept {
-            cache.entry(name, Duration::from_secs(60));
+        for (name, age) in kept {
+            cache.entry(name, age);
         }
+        let at_work = hold(&base.join(kept[1].0)).unwrap();
+        cache.entry(kept[1].0, kept[1].1);
+        cache.entry(".compile-app.7.10.tmp", DAY / 2);
         let unrecognized = [
             ".compile-app.not-ours.tmp",
             ".other-cache.7.3.tmp",
@@ -540,6 +587,7 @@ mod tests {
         for name in [
             format!("compile-app/{app}"),
             format!("compile-node/22.15.0-{app}"),
+            format!("compile-node-ready/22.15.0-{app}"),
             format!("compile-v8/{app}"),
         ] {
             cache.entry(&name, 40 * DAY);
@@ -548,7 +596,13 @@ mod tests {
         clean_compiled(base, &[]);
 
         let mut left = Vec::new();
-        for parent in ["compile-app", "compile-node", "compile-v8", "node"] {
+        for parent in [
+            "compile-app",
+            "compile-node",
+            "compile-node-ready",
+            "compile-v8",
+            "node",
+        ] {
             left.extend(
                 names(&base.join(parent))
                     .iter()
@@ -557,9 +611,11 @@ mod tests {
         }
         left.extend(names(base).into_iter().filter(|name| name.starts_with('.')));
         left.sort();
+        let kept = kept.map(|(name, _)| name);
         let mut expected: Vec<&str> = kept.into_iter().chain(unrecognized).collect();
         expected.sort();
         assert_eq!(left, expected);
+        release(at_work);
     }
 
     #[test]

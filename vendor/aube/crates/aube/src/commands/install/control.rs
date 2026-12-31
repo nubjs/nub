@@ -444,7 +444,7 @@ mod tests {
         state
             .as_object_mut()
             .unwrap()
-            .remove("package_content_hashes");
+            .shift_remove("package_content_hashes");
         std::fs::write(&state_path, serde_json::to_vec(&state).unwrap()).unwrap();
 
         let cancelling_reporter = Arc::new(RecordingReporter::default());

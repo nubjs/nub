@@ -17,12 +17,18 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 const ASSET = new URL('../crates/nub-cli/assets/bundled-package-extensions.json', import.meta.url);
-const spec = process.argv[2] ?? '@nubjs/extensions@latest';
+const version = (process.argv[2] ?? 'latest').replace(/^@nubjs\/extensions@/, '');
 
+// Fetched rather than packed: no package manager runs, and the tarball holds only data.
+const get = async (url) => {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`${url}: ${res.status}`);
+  return res;
+};
+const { dist } = await (await get(`https://registry.npmjs.org/@nubjs/extensions/${version}`)).json();
 const dir = mkdtempSync(join(tmpdir(), 'nub-pkgext-'));
-execFileSync('npm', ['pack', spec, '--silent'], { cwd: dir, stdio: ['ignore', 'ignore', 'inherit'] });
-const tgz = execFileSync('sh', ['-c', 'ls *.tgz'], { cwd: dir, encoding: 'utf8' }).trim();
-execFileSync('tar', ['xzf', tgz], { cwd: dir });
+writeFileSync(join(dir, 'extensions.tgz'), Buffer.from(await (await get(dist.tarball)).arrayBuffer()));
+execFileSync('tar', ['xzf', 'extensions.tgz'], { cwd: dir });
 
 const pkg = JSON.parse(readFileSync(join(dir, 'package/package.json'), 'utf8'));
 const data = JSON.parse(readFileSync(join(dir, 'package/package-extensions.json'), 'utf8'));

@@ -874,9 +874,8 @@ YAML
 	# prerelease wins because it's numerically newer.
 	#
 	# pnpm also runs `update -r --latest` against the same single-project
-	# fixture. aube's `-r` requires a workspace root, so the recursive
-	# half is covered by the workspace ports below (728, 807) rather
-	# than re-running it here.
+	# fixture. The recursive half is covered by the workspace ports below
+	# (728, 807) rather than re-running it here.
 	_require_registry
 
 	add_dist_tag '@pnpm.e2e/has-prerelease' latest 2.0.0

@@ -358,7 +358,7 @@ const downloads = (events) =>
   events.some((event) => typeof event !== "string" && DOWNLOADERS.has(name(unwrap(event.words)[0] ?? "")));
 
 // The Makefile's targets that run Nub's tests, benchmarks included.
-const TEST_TARGET = /^(bench|test|verify)(-|$)/;
+const TEST_TARGET = /^(bench|cli-reference|test|verify)(-|$)/;
 
 const PACKAGES = "installs or runs packages";
 const HARNESS = "runs a script from tests/";

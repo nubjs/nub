@@ -13,9 +13,11 @@
 //! only in the main thread, so Nub registers its hook-thread hooks beneath the user's
 //! first `register()` there.
 
+mod scratch;
+
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 
 fn write(root: &Path, name: &str, body: &str) {
     std::fs::write(root.join(name), body).unwrap();
@@ -23,13 +25,10 @@ fn write(root: &Path, name: &str, body: &str) {
 
 /// `program` with `node_dir` first on `PATH`, as a user's Node would be found.
 fn run(program: &Path, node_dir: Option<&Path>, root: &Path, args: &[&str]) -> Output {
-    let mut command = Command::new(program);
+    let mut command = scratch::command(program);
     command
         .args(args)
         .current_dir(root)
-        .env("XDG_CACHE_HOME", root.join(".cache"))
-        .env_remove("NODE_COMPAT")
-        .env_remove("NODE_OPTIONS")
         .env_remove("__NUB_RUNTIME_CONFIG");
     if let Some(dir) = node_dir {
         let mut path = vec![dir.to_path_buf()];
@@ -53,9 +52,8 @@ fn nodes() -> Vec<(String, Option<PathBuf>)> {
 }
 
 fn node_version(node: &Path) -> [u32; 2] {
-    let out = Command::new(node)
+    let out = scratch::command(node)
         .args(["-p", "process.versions.node"])
-        .env_remove("NODE_OPTIONS")
         .output()
         .unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
@@ -75,7 +73,7 @@ fn node_version(node: &Path) -> [u32; 2] {
 /// `local.ts` and the package's `exports` leave out. It answers `mocked` itself, which
 /// `paths` also maps. `loaded.ts` imports them all.
 fn fixture() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(scratch::dir()).unwrap();
     let root = dir.path();
     write(root, "package.json", r#"{"type":"module"}"#);
     write(
@@ -179,7 +177,7 @@ export async function load(url, context, next) {
 fn a_users_register_hooks_see_the_typescript_nub_compiles() {
     let dir = fixture();
     let root = dir.path();
-    let nub = PathBuf::from(env!("CARGO_BIN_EXE_nub"));
+    let nub = scratch::nub_binary();
     let runtime = Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
         .nth(2)

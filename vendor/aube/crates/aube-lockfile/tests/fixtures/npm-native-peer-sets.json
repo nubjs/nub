@@ -1,0 +1,65 @@
+{
+  "name": "root",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": {
+      "name": "root",
+      "version": "1.0.0",
+      "workspaces": [
+        "packages/*"
+      ],
+      "dependencies": {
+        "wrapper": "1.0.0"
+      }
+    },
+    "node_modules/a": {
+      "resolved": "packages/a",
+      "link": true
+    },
+    "node_modules/a-plugin": {
+      "version": "1.0.0",
+      "resolved": "https://registry.example.com/a-plugin/-/a-plugin-1.0.0.tgz",
+      "integrity": "sha512-Q2OPDtnnqnc3osW5jNuJafIn+NBDxOSDMiJSvxMe9XmZv/JAaU3yfqAwFeWd+G8mqPYAvjjiN3JAsIj/nulxEA==",
+      "peerDependencies": {
+        "host": "^1.0.0"
+      }
+    },
+    "node_modules/host": {
+      "version": "1.0.0",
+      "resolved": "https://registry.example.com/host/-/host-1.0.0.tgz",
+      "integrity": "sha512-zCWdRbioDHdbFsZHmiuCgKWISddJnUDFHX1UF+tfW1O6GfryZGjuxU0RpA8Qrya68pvZT7n+MQFlmHzFFcjdhg==",
+      "peer": true
+    },
+    "node_modules/wrapper": {
+      "version": "1.0.0",
+      "resolved": "https://registry.example.com/wrapper/-/wrapper-1.0.0.tgz",
+      "integrity": "sha512-Owwyfy2iMPmtyBg7F7R3stBWWC4je+Zsm08HNko71oqoRRP1NREHGC6uVu4XMFcEhKilEqLjriiG0qL1tJwL5Q==",
+      "dependencies": {
+        "a-plugin": "1.0.0",
+        "b-plugin": "1.0.0"
+      }
+    },
+    "node_modules/wrapper/node_modules/b-plugin": {
+      "version": "1.0.0",
+      "resolved": "https://registry.example.com/b-plugin/-/b-plugin-1.0.0.tgz",
+      "integrity": "sha512-72ww2rnGvLfmVXex0aT6w/TiNrBKaedTEMUaCPEvKkRrhzfvwfIsmoj9yVraC472gN89c1FLKwEWf1vtmeL+YA==",
+      "peerDependencies": {
+        "host": "^2.0.0"
+      }
+    },
+    "node_modules/wrapper/node_modules/host": {
+      "version": "2.0.0",
+      "resolved": "https://registry.example.com/host/-/host-2.0.0.tgz",
+      "integrity": "sha512-2QSmBYqjHe3i8HvIixcOjxRQ3IziS5QbQuEo5vQ5e4O7wj7kfqaoSoo9e9qW3feRT8rz8OjsrwIl/H0BvO6uNw==",
+      "peer": true
+    },
+    "packages/a": {
+      "version": "1.0.0",
+      "dependencies": {
+        "wrapper": "1.0.0"
+      }
+    }
+  }
+}

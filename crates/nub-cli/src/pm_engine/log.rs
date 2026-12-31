@@ -26,7 +26,8 @@
 
 use super::present;
 use std::borrow::Cow;
-use std::sync::OnceLock;
+use std::collections::HashSet;
+use std::sync::{Mutex, OnceLock};
 use tracing::field::{Field, Visit};
 use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::reload;
@@ -93,7 +94,7 @@ pub fn init() {
     let _ = FILTER_RELOAD.set(handle);
     tracing_subscriber::registry()
         .with(filter)
-        .with(RewriteLayer)
+        .with(RewriteLayer::default())
         .init();
 }
 
@@ -118,7 +119,12 @@ pub fn set_engine_loglevel(level: &str) {
 /// module-path target (a Rust module path is engine internals, not user output).
 /// Redundant human-facing fields may be collapsed before the whole line is
 /// brand-rewritten.
-struct RewriteLayer;
+#[derive(Default)]
+struct RewriteLayer {
+    /// The warnings so far. A command can resolve twice, as `update` does with the install
+    /// that follows it, and each time the engine warns of the same things.
+    warned: Mutex<HashSet<String>>,
+}
 
 impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for RewriteLayer {
     fn on_event(
@@ -128,8 +134,11 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for RewriteLayer {
     ) {
         let mut fields = LineVisitor::default();
         event.record(&mut fields);
-        let line = format_line(event.metadata().level().as_str(), &fields);
-        eprintln!("{}", present::rewrite(&line));
+        let level = *event.metadata().level();
+        let line = format_line(level.as_str(), &fields);
+        if level != tracing::Level::WARN || self.warned.lock().unwrap().insert(line.clone()) {
+            eprintln!("{}", present::rewrite(&line));
+        }
     }
 }
 

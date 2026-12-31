@@ -2,12 +2,13 @@ use super::{
     ListLocation, Location, NpmrcEdit, literal_aliases, read_merged, read_single, resolve_aliases,
     set_cmd, setting_search_score, settings_meta, user_npmrc_path,
 };
+use crate::diagnostic::IntoDiagnostic;
 use crossterm::{
     event::{self, Event, KeyCode, KeyEventKind},
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
-use miette::{IntoDiagnostic, miette};
+use miette::miette;
 use ratatui::{
     Terminal,
     backend::CrosstermBackend,

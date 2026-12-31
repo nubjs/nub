@@ -5,7 +5,8 @@
 //! it with [`set_cwd`] instead of spawning a fresh `aube` process just to
 //! get clean global state.
 
-use miette::{IntoDiagnostic, miette};
+use crate::diagnostic::IntoDiagnostic;
+use miette::miette;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
@@ -97,15 +98,19 @@ pub fn project_root() -> miette::Result<PathBuf> {
 /// nearer: with a workspace yaml it needs no `package.json`.
 pub fn project_or_workspace_root() -> miette::Result<PathBuf> {
     let initial_cwd = cwd()?;
-    let workspace = find_workspace_root(&initial_cwd);
-    find_project_root(&initial_cwd)
+    nearest_root(&initial_cwd).ok_or_else(|| no_root_error(&initial_cwd))
+}
+
+/// [`project_or_workspace_root`] for a command run from `start`.
+pub fn nearest_root(start: &Path) -> Option<PathBuf> {
+    let workspace = find_workspace_root(start);
+    find_project_root(start)
         .filter(|project| {
             workspace
                 .as_ref()
                 .is_none_or(|root| project.starts_with(root))
         })
         .or(workspace)
-        .ok_or_else(|| no_root_error(&initial_cwd))
 }
 
 /// Return the nearest project root, falling back to the cached cwd when
@@ -143,7 +148,7 @@ pub fn find_install_root(start: &Path) -> Option<PathBuf> {
     find_workspace_root(start).or_else(|| find_project_root(start))
 }
 
-fn no_root_error(initial_cwd: &Path) -> miette::Report {
+pub(crate) fn no_root_error(initial_cwd: &Path) -> miette::Report {
     miette!(
         "no package.json or workspace yaml \
          (pnpm-workspace.yaml / aube-workspace.yaml) found in {} \

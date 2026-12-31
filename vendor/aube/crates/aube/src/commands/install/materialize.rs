@@ -1,9 +1,13 @@
+use super::delta;
+use crate::diagnostic::IntoDiagnostic;
 use aube_lockfile::dep_path_filename::dep_path_to_filename;
-use miette::{Context, IntoDiagnostic, miette};
+use aube_store::copy_stays;
+use miette::{Context, miette};
 
 // Inputs for the GVS-prewarm materializer task. Built once before
 // fetch starts, moved into spawned task.
 pub(super) struct GvsPrewarmInputs {
+    /// From [`super::filter_graph_for_install`], as the link phase's is.
     pub graph: std::sync::Arc<aube_lockfile::LockfileGraph>,
     pub store: std::sync::Arc<aube_store::Store>,
     pub cwd: std::path::PathBuf,
@@ -20,15 +24,6 @@ pub(super) struct GvsPrewarmInputs {
     /// from the probe linker's built-in `<modulesDir>/.aube` fallback
     /// instead materialized a SECOND store next to the configured one.
     pub virtual_store_dir: std::path::PathBuf,
-    /// The install's one filter, applied to the prewarm's graph clone under
-    /// BOTH layouts via [`aube_resolver::platform::filter_graph`], so the
-    /// prewarm materializes the SAME host-only graph the link phase will. See
-    /// the filter call in [`run_gvs_prewarm_materializer`] for the two
-    /// distinct failures a graph mismatch here causes.
-    pub optional_filter: aube_resolver::OptionalFilter,
-    /// The names the hidden hoist admits, under the shared store; see
-    /// [`aube_lockfile::LockfileGraph::link_unresolved_optional_peers`].
-    pub optional_peer_hoist: Option<aube_linker::NamePatterns>,
 }
 
 /// Where this install materializes package trees, decided before the
@@ -57,9 +52,11 @@ pub(super) enum VirtualStorePlan {
         hashes: std::sync::Arc<aube_lockfile::graph_hash::GraphHashes>,
     },
     /// `.aube/<dep_path>` entries are per-project directories keyed by
-    /// dep_path alone, so their existence *is* the linker's freshness
-    /// test and there is no shared target to compare against.
-    PerProject,
+    /// dep_path alone. The linker takes one that exists, but the link phase
+    /// removes the `outdated` ones first ([`super::link::removes_outdated_entries`]).
+    PerProject {
+        outdated: std::sync::Arc<std::collections::HashSet<String>>,
+    },
 }
 
 impl VirtualStorePlan {
@@ -67,8 +64,9 @@ impl VirtualStorePlan {
     /// will reuse without a `PackageIndex`. Mirrors `aube-linker`'s own
     /// freshness tests: `classify_entry_state` under the global virtual
     /// store (the stored target must be the subdir this graph expects
-    /// *and* still exist) and the plain existence check the per-project
-    /// materializer uses.
+    /// *and* still exist) and, in a project's own, the check for an entry
+    /// that the link phase leaves in place. Either way one that is to be
+    /// replaced is a miss.
     pub(super) fn entry_is_current(
         &self,
         entry: &std::path::Path,
@@ -84,14 +82,13 @@ impl VirtualStorePlan {
                     &hashes.hashed_dep_path(dep_path),
                     virtual_store_dir_max_length,
                 ));
-                // `read_link` then `exists`: the link has to name the
-                // target this graph expects, and that target has to be
-                // there. `exists` follows the link, so a dangling entry
-                // is a miss.
+                // The link has to name the target this graph expects, and
+                // that target has to be there. `copy_stays` follows the
+                // link, so a dangling entry is a miss.
                 matches!(std::fs::read_link(entry), Ok(target) if target == expected)
-                    && entry.exists()
+                    && copy_stays(entry)
             }
-            Self::PerProject => entry.exists(),
+            Self::PerProject { outdated } => !outdated.contains(dep_path) && copy_stays(entry),
         }
     }
 
@@ -100,19 +97,34 @@ impl VirtualStorePlan {
     fn hashes(&self) -> Option<&std::sync::Arc<aube_lockfile::graph_hash::GraphHashes>> {
         match self {
             Self::Global { hashes, .. } => Some(hashes),
-            Self::PerProject => None,
+            Self::PerProject { .. } => None,
         }
     }
 }
 
+/// Whether the `entry` of a virtual store has the files of another package than `pkg`. An alias
+/// has the same key as the package of its name and version, as long as only one of the two is
+/// installed ([`aube_lockfile::LockfileGraph::tell_aliases_apart`]).
+fn holds_another(entry: &std::path::Path, pkg: &aube_lockfile::LockedPackage) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Manifest {
+        name: Option<String>,
+    }
+    let package = entry.join("node_modules").join(&pkg.name);
+    let manifest = aube_util::package_json::load::<Manifest>(package.join("package.json"));
+    let name = manifest.ok().and_then(|it| it.name);
+    name.is_some_and(|name| name != pkg.registry_name())
+}
+
 /// Everything [`plan_virtual_store`] needs to name each package's
-/// virtual-store subdir. Mirrors the inputs the link phase folds into
-/// `compute_graph_hashes_full`, minus the content fingerprints of
+/// virtual-store subdir. These are the link phase's inputs to
+/// [`super::GraphHashing`], minus the content fingerprints of
 /// source-backed deps — those depend on trees the fetch phase hasn't
 /// imported yet, so such a dep and its ancestors simply miss the
 /// already-linked shortcut and take the verified path instead.
 pub(super) struct VirtualStorePlanInputs<'a> {
     pub cwd: &'a std::path::Path,
+    /// From [`super::filter_graph_for_install`], as the link phase's is.
     pub graph: &'a std::sync::Arc<aube_lockfile::LockfileGraph>,
     pub store: &'a aube_store::Store,
     pub link_strategy: aube_linker::LinkStrategy,
@@ -121,16 +133,12 @@ pub(super) struct VirtualStorePlanInputs<'a> {
     pub patch_hashes: std::collections::BTreeMap<String, String>,
     pub node_version: Option<String>,
     pub build_policy: std::sync::Arc<aube_scripts::BuildPolicy>,
-    /// See [`super::build_may_key_engine`] — the plan must key exactly as the
-    /// link phase will, or link discards these hashes and recomputes.
+    /// See [`super::link::removes_outdated_entries`].
+    pub removes_outdated_entries: bool,
+    /// See [`super::build_may_key_engine`].
     pub default_trust_enabled: bool,
-    /// The install's one filter. The hashes are computed over the
-    /// host-filtered graph so they name the same subdirs the link phase
-    /// will — see the filter call in [`run_gvs_prewarm_materializer`].
-    pub optional_filter: &'a aube_resolver::OptionalFilter,
-    /// The names the hidden hoist admits, under the shared store; see
-    /// [`aube_lockfile::LockfileGraph::link_unresolved_optional_peers`].
-    pub optional_peer_hoist: Option<aube_linker::NamePatterns>,
+    /// Whether every package is to be put in place anew.
+    pub force: bool,
 }
 
 /// Decide the virtual-store layout and, under the global virtual
@@ -160,10 +168,20 @@ pub(super) async fn plan_virtual_store(
         patch_hashes,
         node_version,
         build_policy,
+        removes_outdated_entries,
         default_trust_enabled,
-        optional_filter,
-        optional_peer_hoist,
+        force,
     } = inputs;
+
+    // The graph is known here, and nothing of it is in place yet.
+    for (dep_path, package) in &graph.packages {
+        if force {
+            store.replace_copies(aube_lockfile::without_peers(dep_path));
+        }
+        if let Some(name) = &package.alias_of {
+            store.add_alias(name, &package.version, &package.name);
+        }
+    }
 
     // Probe linker built exactly the way the prewarm and link phases
     // build theirs, so all three agree on whether the global virtual
@@ -174,23 +192,34 @@ pub(super) async fn plan_virtual_store(
         probe = probe.with_use_global_virtual_store(enabled);
     }
     if !probe.uses_global_virtual_store() {
-        return Ok(VirtualStorePlan::PerProject);
+        let linked = removes_outdated_entries
+            .then(|| crate::state::read_state_subtree_hashes(cwd))
+            .flatten();
+        if linked.is_none() {
+            // Only the folders themselves say what is in them then.
+            let packages = std::cell::LazyCell::new(|| {
+                let packages = graph.packages.iter();
+                let packages = packages.filter(|(_, pkg)| pkg.local_source.is_none());
+                let name = |key: &str| dep_path_to_filename(key, virtual_store_dir_max_length);
+                let packages = packages.map(|(key, pkg)| (name(key), pkg));
+                packages.collect::<std::collections::HashMap<_, _>>()
+            });
+            store.replace_project_copies_if(|name, entry| {
+                let package = packages.get(name);
+                package.is_some_and(|package| holds_another(entry, package))
+            });
+        }
+        let outdated = linked.map_or_else(Vec::new, |linked| {
+            let (_, current) = delta::compute_leaf_and_subtree_hashes(graph, &patch_hashes, cwd);
+            delta::changed_subtree_roots(&linked, &current)
+        });
+        return Ok(VirtualStorePlan::PerProject {
+            outdated: std::sync::Arc::new(outdated.into_iter().collect()),
+        });
     }
     let virtual_store = store.virtual_store_dir();
 
-    let engine = aube_lockfile::graph_hash::engine_name(node_version.as_deref());
-    // Hash the HOST-FILTERED graph, which is what the link phase hashes.
-    // A widened graph recursively re-hashes every ancestor of a
-    // platform-specific optional, so the plan would name subdirs the link
-    // phase never writes — see `run_gvs_prewarm_materializer`.
-    let graph = {
-        let mut host_graph = (**graph).clone();
-        aube_resolver::platform::filter_graph(&mut host_graph, optional_filter);
-        if let Some(names) = &optional_peer_hoist {
-            host_graph.link_unresolved_optional_peers(&|name| names.matches(name));
-        }
-        std::sync::Arc::new(host_graph)
-    };
+    let graph = graph.clone();
     aube_util::diag::instant(
         aube_util::diag::Category::Materialize,
         "hash_compute_spawn",
@@ -204,21 +233,14 @@ pub(super) async fn plan_virtual_store(
             aube_util::diag::Category::Materialize,
             "graph_hash_compute",
         );
-        let allow = |pkg: &aube_lockfile::LockedPackage| {
-            super::build_may_key_engine(&build_policy, pkg, default_trust_enabled)
-        };
-        let patch_hash_fn = |name: &str, version: &str| -> Option<String> {
-            let key = format!("{name}@{version}");
-            patch_hashes.get(&key).cloned()
-        };
-        let sources = crate::state::no_integrity_sources(&cwd, &graph);
-        aube_lockfile::graph_hash::compute_graph_hashes_full(
-            &graph,
-            &allow,
-            Some(&engine),
-            &patch_hash_fn,
-            &|dep_path| sources.get(dep_path).cloned(),
-        )
+        super::GraphHashing {
+            project_dir: &cwd,
+            build_policy: &build_policy,
+            default_trust_enabled,
+            node_version: node_version.as_deref(),
+            patch_hashes: &patch_hashes,
+        }
+        .hash(&graph, &Default::default())
     })
     .await
     .into_diagnostic()
@@ -241,12 +263,9 @@ pub(super) async fn plan_virtual_store(
 /// current channel anyway. A static cap keeps the construction
 /// path obvious without dragging cross-run telemetry through the
 /// hot send/recv loops for marginal gain.
-pub(super) const MATERIALIZE_CHANNEL_CAPACITY: usize = 2048;
+const MATERIALIZE_CHANNEL_CAPACITY: usize = 2048;
 
-pub(super) type MaterializeChannel = (
-    tokio::sync::mpsc::Sender<(String, aube_store::PackageIndex)>,
-    tokio::sync::mpsc::Receiver<(String, aube_store::PackageIndex)>,
-);
+pub(super) type MaterializeSender = tokio::sync::mpsc::Sender<(String, aube_store::PackageIndex)>;
 
 pub(super) type MaterializeJoinHandle = tokio::task::JoinHandle<
     miette::Result<(
@@ -255,45 +274,56 @@ pub(super) type MaterializeJoinHandle = tokio::task::JoinHandle<
     )>,
 >;
 
-pub(super) fn materialize_channel() -> MaterializeChannel {
-    let (tx, rx) = tokio::sync::mpsc::channel(MATERIALIZE_CHANNEL_CAPACITY);
-    aube_util::diag::register_channel("materialize", &tx, MATERIALIZE_CHANNEL_CAPACITY);
-    (tx, rx)
-}
-
-/// Spawn the GVS-prewarm consumer of `rx`, which starts once `cleared` says that
-/// the lockfile's versions have passed their check: nothing is written into the
-/// project before that. If they don't, or while a virtual-store mode reset is
-/// pending, it only drains `rx`. The prewarm would write into the old tree the
-/// reset is about to delete (through its symlinks into the shared store, in the
-/// GVS-on → off direction). The link phase materializes serially instead and
-/// computes the graph hashes itself.
+/// Spawn the GVS-prewarm, which starts once `cleared` says that the lockfile's
+/// versions have passed their check: nothing is written into the project before
+/// that. If they don't, or while a virtual-store mode reset is pending, it only
+/// drains what it is sent. The prewarm would write into the old tree the reset is
+/// about to delete (through its symlinks into the shared store, in the GVS-on →
+/// off direction). The link phase materializes serially instead and computes the
+/// graph hashes itself.
+///
+/// The sender comes from here because this needs the resolved graph. A bounded
+/// channel that is open before something reads it fills up in a large project, and
+/// the fetch then waits, and the resolver behind it, which is to give the graph.
 pub(super) fn spawn_gvs_prewarm(
     reset_pending: bool,
     cleared: impl Future<Output = bool> + Send + 'static,
     inputs: GvsPrewarmInputs,
-    mut rx: tokio::sync::mpsc::Receiver<(String, aube_store::PackageIndex)>,
-) -> MaterializeJoinHandle {
-    tokio::spawn(async move {
+) -> (MaterializeSender, MaterializeJoinHandle) {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(MATERIALIZE_CHANNEL_CAPACITY);
+    aube_util::diag::register_channel("materialize", &tx, MATERIALIZE_CHANNEL_CAPACITY);
+    let handle = tokio::spawn(async move {
         if !reset_pending && cleared.await {
             return run_gvs_prewarm_materializer(inputs, rx).await;
         }
         while rx.recv().await.is_some() {}
         Ok((aube_linker::LinkStats::default(), None))
-    })
+    });
+    (tx, handle)
 }
 
-/// When the fetch task fails the surfaced error is often just
-/// "materializer task exited before fetch finished" — a symptom of the
-/// materializer dying first (its `rx` was dropped, fetch's `tx.send`
-/// returned Err). Await the materializer (don't abort) so its real
-/// error joins the chain. The returned report shows both errors:
-///
-/// * top message = how the pipeline aborted (the fetch error)
-/// * source chain = why the materializer task failed (root cause)
-///
-/// If the materializer succeeded the fetch error was the real one and
-/// is returned unchanged.
+fn not_linked(pkg: &aube_lockfile::LockedPackage, error: aube_linker::Error) -> miette::Report {
+    miette::Report::new(error).wrap_err(format!("failed to link {}", pkg.spec_key()))
+}
+
+/// What the fetch fails with when nobody takes its packages any more: the materializer has
+/// failed, and says why itself.
+#[derive(Debug)]
+pub(super) struct MaterializerExited;
+
+impl std::fmt::Display for MaterializerExited {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("materializer task exited before fetch finished")
+    }
+}
+
+impl std::error::Error for MaterializerExited {}
+
+impl miette::Diagnostic for MaterializerExited {}
+
+/// The error of an install whose fetch has failed. Await the materializer (don't abort), since
+/// it can have failed first. Then its error is the one to show, under the fetch's own if there
+/// is one.
 pub(super) async fn combine_install_pipeline_errors(
     materialize_handle: MaterializeJoinHandle,
     fetch_err: miette::Report,
@@ -306,7 +336,45 @@ pub(super) async fn combine_install_pipeline_errors(
             .unwrap_err()
             .wrap_err("materializer task panicked"),
     };
+    if fetch_err.is::<MaterializerExited>() {
+        return mat_err;
+    }
     mat_err.wrap_err(format!("install aborted: {fetch_err}"))
+}
+
+/// What [`link_limit`] remembers its limits under from one install to the next.
+const PREWARM_LIMIT: &str = "linker_prewarm:default";
+const PER_PROJECT_LIMIT: &str = "linker_per_project:default";
+
+/// How many packages are linked at once while others are still on their way.
+///
+/// `link-concurrency` is that number. Without it, Windows keeps to the linker's
+/// default, because there more workers hold up each other and the files that the
+/// download writes. Elsewhere the limit starts at the default and goes up with
+/// each linked package.
+///
+/// It never goes down because packages take longer. How long one takes says
+/// little here: the time also depends on its files and on the virus scanner.
+fn link_limit(
+    link_concurrency: Option<usize>,
+    key: &str,
+) -> std::sync::Arc<aube_util::adaptive::AdaptiveLimit> {
+    use aube_util::adaptive::AdaptiveLimit;
+
+    let default = aube_linker::default_linker_parallelism();
+    let limit = match link_concurrency.or(cfg!(windows).then_some(default)) {
+        Some(fixed) => AdaptiveLimit::new(fixed, fixed, fixed),
+        None => {
+            // 64 bounds the files that are open at once.
+            let (start, min, max) = (default.clamp(16, 48), 8, 64);
+            match aube_util::adaptive::global_persistent_state() {
+                Some(state) => AdaptiveLimit::from_persistent(&state, key, start, min, max),
+                None => AdaptiveLimit::new(start, min, max),
+            }
+        }
+    };
+    limit.disable_cusum_shrink();
+    limit
 }
 
 // Consumes (canonical_key, index) from rx as tarballs land in the CAS,
@@ -332,54 +400,7 @@ pub(super) async fn run_gvs_prewarm_materializer(
         use_global_virtual_store_override,
         virtual_store_plan,
         virtual_store_dir,
-        optional_filter,
-        optional_peer_hoist,
     } = inputs;
-
-    // Host-filter the prewarm's graph to exactly what the link phase will
-    // materialize, BEFORE either layout's materializer runs. The resolver
-    // widens the graph with every common platform's optional native dep so the
-    // committed lockfile stays portable; the link phase then runs
-    // `filter_graph` back to host-only. A prewarm left on the WIDENED graph
-    // diverges from link in a different way per layout, which is why the filter
-    // belongs above the split rather than in the GVS arm:
-    //
-    // - Per-project (`.aube/`): the materializer writes one
-    //   `<dep_path>/node_modules/<name>` symlink per optional edge, but only
-    //   the filtered variants are ever materialized — so every dropped variant
-    //   becomes a DANGLING link (25 of esbuild's 26 `@esbuild/*` on a cold
-    //   install). Nothing prunes them later: the link phase's existence-gated
-    //   step 1 accepts the prewarm's directory as already cached. This layout
-    //   is what a set `CI` auto-selects, so it is the shape CI ships.
-    // - GVS: any package whose subtree holds a platform-specific optional (all
-    //   of a native-touching tree — parcel, next, anything pulling
-    //   lmdb/@swc/@parcel/watcher) recursively hashes differently here than at
-    //   link, and the two phases materialize the SAME dep_path at two
-    //   byte-identical global store dirs. The existence-gated link step then
-    //   never rewires over the prewarm cohort, so one consumer resolves the
-    //   prewarm copy and another the link copy of a would-be singleton — for
-    //   parcel that is two `@parcel/core` instances, two module-scoped
-    //   serializer registries, and a `DataCloneError` at worker-farm startup.
-    //
-    // filter_graph is the hash-affecting transform between prewarm-spawn and
-    // link for a public-registry tree: the intervening lockfile-metadata
-    // mutations (pnpm-config checksums, `optional`/transitivePeerDeps stamping)
-    // don't feed the node hash. Nor does `apply_computed_integrities`: the link
-    // phase takes the plan's hashes, in which a package without a checksum goes
-    // by the URL it comes from. A graph with git or URL packages is hashed again
-    // there, checksums included, and gets a second folder for such a package.
-    // So filtering here makes the two phases agree and the link phase's reuse
-    // fast-path re-engages.
-    let graph = {
-        let mut host_graph = (*graph).clone();
-        aube_resolver::platform::filter_graph(&mut host_graph, &optional_filter);
-        if virtual_store_plan.hashes().is_some()
-            && let Some(names) = &optional_peer_hoist
-        {
-            host_graph.link_unresolved_optional_peers(&|name| names.matches(name));
-        }
-        std::sync::Arc::new(host_graph)
-    };
 
     // Same builder state `plan_virtual_store` probed with, so
     // `virtual_store_plan` and this linker agree on the layout.
@@ -408,31 +429,9 @@ pub(super) async fn run_gvs_prewarm_materializer(
     let nested_link_targets =
         aube_linker::build_nested_link_targets(&cwd, &graph).map(std::sync::Arc::new);
 
-    // Channel emits `pkg.dep_path` (canonical on resolver first-pass,
-    // contextualized on post-pass). When the received key is canonical
-    // and fans out to one-or-more peer-contextualized variants in the
-    // graph, this map points canonical -> {contextualized}. Identity
-    // entries (canonical == dep_path) skip the map and fall back to a
-    // direct graph lookup at receive time.
-    let mut canonical_to_contextualized: aube_util::collections::FxMap<
-        String,
-        aube_util::collections::FxSet<String>,
-    > = aube_util::collections::FxMap::default();
-    for (dep_path, pkg) in &graph.packages {
-        if pkg.local_source.is_some() {
-            continue;
-        }
-        let canonical = pkg.source_key();
-        if canonical != *dep_path {
-            canonical_to_contextualized
-                .entry(canonical)
-                .or_default()
-                .insert(dep_path.clone());
-        }
-    }
-    canonical_to_contextualized.retain(|_, dep_paths| {
-        super::index_remap::share_an_archive(dep_paths.iter().map(|it| &graph.packages[it]))
-    });
+    // What a resolve streamed comes by its archive's key, and a package of the lockfile by its
+    // own.
+    let placements = super::index_remap::placements(&graph);
 
     // Packages whose graph hash folds in a content fingerprint — every
     // globally-shareable source dep (git / remote tarball) plus all of
@@ -457,55 +456,16 @@ pub(super) async fn run_gvs_prewarm_materializer(
     }
     let linker = std::sync::Arc::new(linker);
 
-    /*
-     * Adaptive linker parallelism. The signal is the same as the
-     * network limiter for ceiling/throttle behavior, but with
-     * CUSUM-driven shrink disabled. Per-package
-     * `ensure_in_virtual_store` wall on storage-bound workloads
-     * has high intrinsic variance (Defender scans, NTFS
-     * cold-cache, COW reflink fall-through to copy) that has no
-     * upstream queue to relieve — treating rising RTT as
-     * backpressure was observed to collapse the limit from seed
-     * 16 down to 12 on Windows, queueing 1195 packages behind a
-     * 12-permit cap (mean 2456ms permit_wait).
-     *
-     * `record_throttle` shrink remains active for real IO errors.
-     * `link_concurrency` setting is a *seed* (when set); default
-     * seed clamps `default_linker_parallelism()` into [16, 48].
-     * Floor 8 prevents pathological collapse under throttle
-     * cascades; ceiling 64 caps concurrent open file descriptors.
-     */
-    let permit_seed = link_concurrency.unwrap_or_else(aube_linker::default_linker_parallelism);
-    let linker_persistent = aube_util::adaptive::global_persistent_state();
-    let sem = match linker_persistent.as_ref() {
-        Some(state) => aube_util::adaptive::AdaptiveLimit::from_persistent(
-            state,
-            "linker_prewarm:default",
-            permit_seed.clamp(16, 48),
-            8,
-            64,
-        ),
-        None => aube_util::adaptive::AdaptiveLimit::new(permit_seed.clamp(16, 48), 8, 64),
-    };
-    sem.disable_cusum_shrink();
-    let linker_sem_for_persist = std::sync::Arc::clone(&sem);
-    let linker_persistent_for_save = linker_persistent.clone();
+    let sem = link_limit(link_concurrency, PREWARM_LIMIT);
+    let limit = std::sync::Arc::clone(&sem);
     let mut in_flight: Vec<tokio::task::JoinHandle<miette::Result<aube_linker::LinkStats>>> =
         Vec::new();
     let mut rx = materialize_rx;
     while let Some((key, index)) = rx.recv().await {
-        // canonical_to_contextualized only stores entries where
-        // canonical != dep_path. Identity packages (the common case)
-        // fall through to a direct graph lookup. Without this fallback
-        // the lockfile path — which emits dep_path == canonical for
-        // every non-peer-suffixed package — would silently skip
-        // materialize for every identity entry.
-        let dep_paths: Vec<String> = if let Some(set) = canonical_to_contextualized.get(&key) {
-            set.iter().cloned().collect()
-        } else if graph.packages.contains_key(&key) {
-            vec![key.clone()]
-        } else {
-            continue;
+        let dep_paths: Vec<String> = match placements.get(&key) {
+            Some(copies) => copies.iter().map(|it| it.to_string()).collect(),
+            None if graph.packages.contains_key(&key) => vec![key.clone()],
+            None => continue,
         };
         let index = std::sync::Arc::new(index);
         for dep_path in dep_paths {
@@ -541,7 +501,6 @@ pub(super) async fn run_gvs_prewarm_materializer(
                         || format!(r#"{{"dep_path":{}}}"#, aube_util::diag::jstr(&dep_path)),
                     );
                 }
-                let dep_path_for_err = dep_path.clone();
                 let outcome = tokio::task::spawn_blocking(move || -> miette::Result<_> {
                     let _diag_blk = aube_util::diag::Span::new(
                         aube_util::diag::Category::Materialize,
@@ -557,7 +516,7 @@ pub(super) async fn run_gvs_prewarm_materializer(
                             &mut stats,
                             nested_link_targets.as_deref(),
                         )
-                        .map_err(|e| miette!("prewarm GVS for {dep_path_for_err}: {e}"))?;
+                        .map_err(|e| not_linked(&pkg, e))?;
                     Ok(stats)
                 })
                 .await
@@ -577,8 +536,8 @@ pub(super) async fn run_gvs_prewarm_materializer(
         total.packages_cached += s.packages_cached;
         total.files_linked += s.files_linked;
     }
-    if let Some(state) = linker_persistent_for_save.as_ref() {
-        linker_sem_for_persist.persist(state, "linker_prewarm:default");
+    if let Some(state) = aube_util::adaptive::global_persistent_state() {
+        limit.persist(&state, PREWARM_LIMIT);
     }
     Ok((total, Some(graph_hashes_arc)))
 }
@@ -604,61 +563,13 @@ async fn run_aube_dir_materializer(
     let nested_link_targets =
         aube_linker::build_nested_link_targets(&cwd, &graph).map(std::sync::Arc::new);
 
-    // Channel emits `pkg.dep_path` (canonical on the resolver's
-    // first-pass packages, contextualized on post-pass). When the
-    // received key is a canonical that fans out to one-or-more
-    // peer-contextualized variants in the graph, this map points
-    // canonical -> {contextualized dep_paths}. Identity entries
-    // (canonical == dep_path) are skipped because the receive loop
-    // falls back to a direct graph lookup for those.
-    let mut canonical_to_contextualized: aube_util::collections::FxMap<
-        String,
-        aube_util::collections::FxSet<String>,
-    > = aube_util::collections::FxMap::default();
-    for (dep_path, pkg) in &graph.packages {
-        if pkg.local_source.is_some() {
-            continue;
-        }
-        let canonical = pkg.source_key();
-        if canonical != *dep_path {
-            canonical_to_contextualized
-                .entry(canonical)
-                .or_default()
-                .insert(dep_path.clone());
-        }
-    }
-    canonical_to_contextualized.retain(|_, dep_paths| {
-        super::index_remap::share_an_archive(dep_paths.iter().map(|it| &graph.packages[it]))
-    });
+    // What a resolve streamed comes by its archive's key, and a package of the lockfile by its
+    // own.
+    let placements = super::index_remap::placements(&graph);
 
     let linker = std::sync::Arc::new(linker);
-    /*
-     * Adaptive per-project materialize parallelism. Same gradient
-     * controller as the prewarm path, with CUSUM-driven shrink
-     * disabled for the same reason: per-package `ensure_in_aube_dir`
-     * wall is filesystem-bound (Defender, NTFS cold-cache, COW
-     * fall-through) and rising RTT here is intrinsic noise rather
-     * than upstream backpressure. `record_throttle` shrink remains
-     * active for real IO errors. Floor 8 prevents pathological
-     * collapse under throttle cascades; persisted under
-     * `linker_per_project:default` so the next process resumes
-     * the converged operating point.
-     */
-    let permit_seed = link_concurrency.unwrap_or_else(aube_linker::default_linker_parallelism);
-    let perproj_persistent = aube_util::adaptive::global_persistent_state();
-    let sem = match perproj_persistent.as_ref() {
-        Some(state) => aube_util::adaptive::AdaptiveLimit::from_persistent(
-            state,
-            "linker_per_project:default",
-            permit_seed.clamp(16, 48),
-            8,
-            64,
-        ),
-        None => aube_util::adaptive::AdaptiveLimit::new(permit_seed.clamp(16, 48), 8, 64),
-    };
-    sem.disable_cusum_shrink();
-    let perproj_sem_for_persist = std::sync::Arc::clone(&sem);
-    let perproj_persistent_for_save = perproj_persistent.clone();
+    let sem = link_limit(link_concurrency, PER_PROJECT_LIMIT);
+    let limit = std::sync::Arc::clone(&sem);
     // JoinSet aborts in-flight tasks if we early-return on error,
     // so a failed materialize doesn't leave orphan tasks racing
     // disk writes against the install driver's cleanup.
@@ -676,12 +587,10 @@ async fn run_aube_dir_materializer(
             total.files_linked += s.files_linked;
         }
 
-        let dep_paths: Vec<String> = if let Some(set) = canonical_to_contextualized.get(&key) {
-            set.iter().cloned().collect()
-        } else if graph.packages.contains_key(&key) {
-            vec![key.clone()]
-        } else {
-            continue;
+        let dep_paths: Vec<String> = match placements.get(&key) {
+            Some(copies) => copies.iter().map(|it| it.to_string()).collect(),
+            None if graph.packages.contains_key(&key) => vec![key.clone()],
+            None => continue,
         };
         let index = std::sync::Arc::new(index);
         for dep_path in dep_paths {
@@ -699,7 +608,6 @@ async fn run_aube_dir_materializer(
             let graph = graph.clone();
             in_flight.spawn(async move {
                 let permit = sem.acquire().await;
-                let dep_path_for_err = dep_path.clone();
                 let outcome = tokio::task::spawn_blocking(move || -> miette::Result<_> {
                     let mut stats = aube_linker::LinkStats::default();
                     linker
@@ -712,7 +620,7 @@ async fn run_aube_dir_materializer(
                             &mut stats,
                             nested_link_targets.as_deref(),
                         )
-                        .map_err(|e| miette!("materialize {dep_path_for_err}: {e}"))?;
+                        .map_err(|e| not_linked(&pkg, e))?;
                     Ok(stats)
                 })
                 .await
@@ -731,15 +639,52 @@ async fn run_aube_dir_materializer(
         total.packages_cached += s.packages_cached;
         total.files_linked += s.files_linked;
     }
-    if let Some(state) = perproj_persistent_for_save.as_ref() {
-        perproj_sem_for_persist.persist(state, "linker_per_project:default");
+    if let Some(state) = aube_util::adaptive::global_persistent_state() {
+        limit.persist(&state, PER_PROJECT_LIMIT);
     }
     Ok((total, None))
 }
 
 #[cfg(test)]
+mod virtual_store_plan_tests {
+    use super::VirtualStorePlan;
+
+    #[test]
+    fn a_copy_that_is_to_be_replaced_is_not_current() {
+        let dir = tempfile::tempdir().unwrap();
+        let aube_dir = dir.path().join("node_modules/.aube");
+        let entry = aube_dir.join("foo@1.0.0");
+        std::fs::create_dir_all(&entry).unwrap();
+        let plan = VirtualStorePlan::PerProject {
+            outdated: Default::default(),
+        };
+        assert!(plan.entry_is_current(&entry, "foo@1.0.0", 120));
+
+        let store = aube_store::Store::at(dir.path().join("store/files"));
+        store.set_project_copies(move || aube_store::entries_in(&aube_dir).collect());
+        store.replace_project_copies();
+        assert!(!plan.entry_is_current(&entry, "foo@1.0.0", 120));
+    }
+}
+
+#[cfg(test)]
+mod link_limit_tests {
+    use super::link_limit;
+
+    /// It used to be raised to 16 and to grow from there up to 64.
+    #[tokio::test]
+    async fn link_concurrency_is_the_limit() {
+        let limit = link_limit(Some(3), "test:link_concurrency");
+        for _ in 0..200 {
+            limit.acquire().await.record_success();
+        }
+        assert_eq!(limit.current_limit(), 3);
+    }
+}
+
+#[cfg(test)]
 mod combine_pipeline_errors_tests {
-    use super::combine_install_pipeline_errors;
+    use super::{MaterializerExited, combine_install_pipeline_errors};
     use miette::miette;
 
     fn fmt_chain(report: &miette::Report) -> String {
@@ -771,7 +716,19 @@ mod combine_pipeline_errors_tests {
     }
 
     #[tokio::test]
-    async fn nests_both_errors_when_materializer_failed() {
+    async fn the_materializers_error_shows_without_the_fetchs_symptom() {
+        for (fetch_err, expected) in [
+            (MaterializerExited.into(), "permission denied"),
+            (
+                miette!("network down"),
+                "install aborted: network down :: permission denied",
+            ),
+        ] {
+            check(fetch_err, expected).await;
+        }
+    }
+
+    async fn check(fetch_err: miette::Report, expected: &str) {
         let handle = tokio::spawn(async {
             Err::<
                 (
@@ -779,21 +736,9 @@ mod combine_pipeline_errors_tests {
                     Option<std::sync::Arc<aube_lockfile::graph_hash::GraphHashes>>,
                 ),
                 _,
-            >(miette!("materialize foo@1.0: permission denied"))
+            >(miette!("permission denied"))
         });
-        // The fetch task surfaces the channel-closed symptom.
-        let fetch_err = miette!("materializer task exited before fetch finished");
         let combined = combine_install_pipeline_errors(handle, fetch_err).await;
-        let chain = fmt_chain(&combined);
-        // Both errors visible: fetch's symptom on top, materializer's
-        // root cause in the chain below.
-        assert!(
-            chain.contains("materializer task exited before fetch finished"),
-            "fetch err missing from chain: {chain}"
-        );
-        assert!(
-            chain.contains("permission denied"),
-            "materializer err missing from chain: {chain}"
-        );
+        assert_eq!(fmt_chain(&combined), expected);
     }
 }

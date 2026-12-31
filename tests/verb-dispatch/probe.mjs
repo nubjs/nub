@@ -84,19 +84,21 @@ shipped.length === 1 && shipped[0] === `nub${exe}`
   : no(`platform package should ship only nub${exe}, has: ${shipped.join(", ")}`);
 
 // ── helpers ───────────────────────────────────────────────────────────────────────
-const NUBX_MARK = "Run a tool from";       // nubx --help
+const NUBX_MARK = "Usage: nubx ";          // nubx --help
 const NUBR_MARK = "run TypeScript on Node"; // nubr --help (runtime/nubr.mjs's usage)
 const NUB_MARK = "all-in-one";             // nub --help
 const VERBS = ["nub", "nubx", "nubr"];
 
-// Merge both streams and fold the exit status into the label. A silent failure here
-// (non-executable stub, missing binary) otherwise reads as an empty string, which says
-// nothing about why — the first run of this probe reported `??()` for a plain EACCES.
+// Only help counts: exit 0 and the mark on stdout, since a usage error can name the
+// command too. Anything else is reported with both streams and the exit status. A silent
+// failure (non-executable stub, missing binary) otherwise reads as an empty string, which
+// says nothing about why — the first run of this probe reported `??()` for a plain EACCES.
 function verbOf(res) {
+  const help = res.status === 0 ? res.stdout : "";
+  if (help.includes(NUBX_MARK)) return "nubx";
+  if (help.includes(NUBR_MARK)) return "nubr";
+  if (help.includes(NUB_MARK)) return "nub";
   const out = `${res.stdout ?? ""}${res.stderr ?? ""}`;
-  if (out.includes(NUBX_MARK)) return "nubx";
-  if (out.includes(NUBR_MARK)) return "nubr";
-  if (out.includes(NUB_MARK)) return "nub";
   const why = res.error ? res.error.message : `exit=${res.status}`;
   return `??(${why}: ${out.replace(/\s+/g, " ").trim().slice(0, 80) || "<no output>"})`;
 }

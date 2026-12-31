@@ -237,8 +237,10 @@ where
 }
 
 /// Manifest fields, other than the tool's own namespace, that shape the
-/// install. The active embedder's `manifest_namespace` is folded in at the
-/// digest site (it sorts ahead of these for standalone aube → `"aube"`).
+/// install, or that npm's or Bun's lockfile copies from a project (its license,
+/// its commands), which an install writes again when they change. The active
+/// embedder's `manifest_namespace` is folded in at the digest site (it sorts ahead
+/// of these for standalone aube → `"aube"`).
 pub const INSTALL_SHAPE_FIELDS: &[&str] = &[
     // Brand-neutral build-policy review map (the namespaced variants ride
     // the `pnpm` / manifest-namespace entries below): a newly-allowed dep
@@ -247,19 +249,28 @@ pub const INSTALL_SHAPE_FIELDS: &[&str] = &[
     // neutral field left the warm fast path reporting "up to date" and
     // the script never ran.
     "allowScripts",
+    "acceptDependencies",
+    "bin",
     "bundleDependencies",
     "bundledDependencies",
     "catalog",
     "catalogs",
+    "cpu",
     "dependencies",
     // `dependenciesMeta.<dep>.injected` reshapes the tree (top-level symlink
     // ⇄ injected hard copy) and `.built` flips a dep's build policy, so a
     // change to it must invalidate the install — it was silently ignored.
     "dependenciesMeta",
+    "deprecated",
     "devDependencies",
+    "directories",
     "engines",
+    "funding",
+    "libc",
+    "license",
     "name",
     "optionalDependencies",
+    "os",
     "overrides",
     // `packageExtensions` extends a package's declared deps/optionalDeps/
     // peerDeps/peerDependenciesMeta at resolve time, so an edit reshapes the
@@ -310,6 +321,17 @@ pub fn manifest_install_shape_digest(manifest: &serde_json::Value) -> [u8; 32] {
         hasher.update(b"devEngines.runtime=");
         canonical_json(runtime, &mut hasher);
         hasher.update(b"\n");
+    }
+    // npm's lockfile says whether a project has an install script, not which.
+    let has_script = |name: &&str| {
+        let body = obj.get("scripts").and_then(|scripts| scripts.get(name));
+        body.is_some_and(|body| body.as_str().is_some_and(|body| !body.is_empty()))
+    };
+    if ["preinstall", "install", "postinstall"]
+        .iter()
+        .any(has_script)
+    {
+        hasher.update(b"hasInstallScript\n");
     }
     *hasher.finalize().as_bytes()
 }
@@ -433,13 +455,13 @@ mod tests {
     }
 
     #[test]
-    fn manifest_digest_ignores_scripts_and_license() {
+    fn manifest_digest_ignores_what_no_install_or_lockfile_reads() {
         let a: serde_json::Value = serde_json::from_str(
-            r#"{"name":"x","version":"1.0.0","dependencies":{"react":"19.0.0"},"scripts":{"test":"vitest"},"license":"MIT"}"#,
+            r#"{"name":"x","version":"1.0.0","dependencies":{"react":"19.0.0"},"scripts":{"test":"vitest","postinstall":"node a"},"description":"one"}"#,
         )
         .unwrap();
         let b: serde_json::Value = serde_json::from_str(
-            r#"{"name":"x","version":"1.0.0","dependencies":{"react":"19.0.0"},"scripts":{"test":"jest --watch"},"license":"Apache-2.0"}"#,
+            r#"{"name":"x","version":"1.0.0","dependencies":{"react":"19.0.0"},"scripts":{"test":"jest --watch","postinstall":"node b"},"description":"two"}"#,
         )
         .unwrap();
         assert_eq!(

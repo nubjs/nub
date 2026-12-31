@@ -1,6 +1,8 @@
 use super::{literal_aliases, setting_for_key, settings_meta};
 use crate::commands::npmrc::symlink_target_or_self;
-use miette::{Context, IntoDiagnostic, miette};
+use crate::diagnostic::IntoDiagnostic;
+use aube_manifest::workspace::workspace_yaml_submap;
+use miette::{Context, miette};
 use std::path::{Path, PathBuf};
 use toml_edit::{DocumentMut, Item, Value};
 use yaml_serde::Value as YamlValue;
@@ -126,7 +128,7 @@ pub(crate) fn user_aube_config_path() -> miette::Result<Option<PathBuf>> {
     if let Some(dir) = aube_util::env::xdg_config_home() {
         return Ok(Some(dir.join(ns).join("config.toml")));
     }
-    let home = aube_util::env::home_dir().ok_or_else(|| {
+    let home = aube_util::home::shell_home().ok_or_else(|| {
         miette!(
             "could not locate home directory. set HOME or USERPROFILE to point at {} config",
             aube_util::prog()
@@ -264,22 +266,18 @@ pub(super) fn is_aube_config_key(key: &str) -> Option<&'static settings_meta::Se
     is_aube_config_setting(meta).then_some(meta)
 }
 
-/// Pick the workspace-yaml key to write under for this setting, or
-/// `None` if the setting has no top-level workspace-yaml source.
-/// Nested keys (e.g. `updateConfig.ignoreDependencies`) are skipped —
-/// they require sub-mapping edits beyond the scope of a generic
-/// `config set`.
+/// The workspace-yaml key to write this setting under, `None` if that file has none. A
+/// top-level one wins over a nested one such as `updateConfig.ignoreDependencies`.
 pub(super) fn preferred_workspace_yaml_key(
     meta: &settings_meta::SettingMeta,
 ) -> Option<&'static str> {
-    meta.workspace_yaml_keys
-        .iter()
-        .copied()
-        .find(|k| !k.contains('.'))
+    let keys = meta.workspace_yaml_keys;
+    let top_level = keys.iter().find(|key| !key.contains('.'));
+    top_level.or(keys.first()).copied()
 }
 
-/// Write `raw` to `key` in the workspace yaml at `path`, preserving
-/// surrounding comments and unrelated keys via
+/// Write `raw` to `key` in the workspace yaml at `path`, a nested one into its parent's
+/// mapping, preserving surrounding comments and unrelated keys via
 /// [`aube_manifest::workspace::edit_workspace_yaml`].
 pub(super) fn set_workspace_yaml_value(
     path: &Path,
@@ -289,6 +287,10 @@ pub(super) fn set_workspace_yaml_value(
 ) -> miette::Result<()> {
     let value = raw_to_yaml_value(meta, raw)?;
     aube_manifest::workspace::edit_workspace_yaml(path, |map| {
+        let (map, key) = match key.split_once('.') {
+            Some((parent, entry)) => (workspace_yaml_submap(map, parent, path)?, entry),
+            None => (map, key),
+        };
         map.insert(YamlValue::String(key.to_string()), value);
         Ok(())
     })
@@ -302,24 +304,26 @@ pub(super) fn remove_workspace_yaml_aliases(
     path: &Path,
     meta: &settings_meta::SettingMeta,
 ) -> miette::Result<bool> {
-    let aliases: Vec<&'static str> = meta
-        .workspace_yaml_keys
-        .iter()
-        .copied()
-        .filter(|k| !k.contains('.'))
-        .collect();
-    if aliases.is_empty() {
+    if meta.workspace_yaml_keys.is_empty() {
         return Ok(false);
     }
     let mut removed = false;
     aube_manifest::workspace::edit_workspace_yaml(path, |map| {
-        for alias in &aliases {
-            if map
-                .shift_remove(YamlValue::String((*alias).to_string()))
-                .is_some()
-            {
-                removed = true;
-            }
+        for alias in meta.workspace_yaml_keys {
+            removed |= match alias.split_once('.') {
+                None => map.shift_remove(*alias).is_some(),
+                Some((parent, entry)) => {
+                    let Some(entries) = map.get_mut(parent).and_then(YamlValue::as_mapping_mut)
+                    else {
+                        continue;
+                    };
+                    let found = entries.shift_remove(entry).is_some();
+                    if found && entries.is_empty() {
+                        map.shift_remove(parent);
+                    }
+                    found
+                }
+            };
         }
         Ok(())
     })

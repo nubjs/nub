@@ -23,12 +23,9 @@
 //! nothing, so a lifecycle test that merely didn't assert on augmentation passed
 //! green while running un-augmented.
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
+mod scratch;
 
-fn nub_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
-}
+use std::path::{Path, PathBuf};
 
 /// A root `postinstall` that records the two augmentation signals a lifecycle
 /// script actually sees — `NODE_OPTIONS` (carries nub's preload injection) and
@@ -40,7 +37,7 @@ const EMPTY_LOCK: &str = "lockfileVersion: '9.0'\n\nimporters:\n\n  .: {}\n";
 
 #[test]
 fn install_runs_lifecycle_scripts_under_runtime_augmentation() {
-    let nub = nub_binary();
+    let nub = scratch::nub_binary();
 
     // Precondition — the seam must be exercisable, or this is a harness fault, not
     // a nub regression. `find_public_preload` here uses the exact same resolution
@@ -126,7 +123,7 @@ const POSIX_SHELL_PROBE: &str = "echo \"MARK=${SHELL_PROBE:-posix}\" > shell.txt
 /// `tests/busybox-lifecycle-probe/`.
 #[test]
 fn install_runs_lifecycle_scripts_under_a_posix_shell() {
-    let nub = nub_binary();
+    let nub = scratch::nub_binary();
     let dir = fixture(POSIX_SHELL_PROBE);
     let (stdout, stderr, code) = run(&nub, &dir, &["install"]);
     assert_eq!(
@@ -164,8 +161,8 @@ fn install_runs_lifecycle_scripts_under_a_posix_shell() {
 #[cfg(unix)]
 #[test]
 fn a_lifecycle_shell_change_rebuilds_a_warm_install() {
-    let nub = nub_binary();
-    let dir = std::env::temp_dir().join(format!("nub-warm-shell-{}", std::process::id()));
+    let nub = scratch::nub_binary();
+    let dir = scratch::dir().join("nub-warm-shell");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("dep")).unwrap();
     std::fs::write(
@@ -235,7 +232,7 @@ fn a_lifecycle_shell_change_rebuilds_a_warm_install() {
 fn fixture(postinstall: &str) -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
+    let dir = scratch::dir().join(format!(
         "nub-augment-{}-{}",
         std::process::id(),
         N.fetch_add(1, Ordering::Relaxed)
@@ -253,14 +250,12 @@ fn fixture(postinstall: &str) -> PathBuf {
 }
 
 fn run(nub: &Path, dir: &Path, args: &[&str]) -> (String, String, i32) {
-    let out = Command::new(nub)
+    let out = scratch::command(nub)
         .args(args)
         .current_dir(dir)
         // The fixture pins `nub@0.0.1` to exercise nub identity, not the self-shim —
         // opt out so a PM verb doesn't try to provision that nub.
         .env("NUB_SELF_SHIM", "0")
-        .env("XDG_DATA_HOME", dir.join("xdg-data"))
-        .env("XDG_CACHE_HOME", dir.join("xdg-cache"))
         .output()
         .expect("failed to spawn nub");
     (

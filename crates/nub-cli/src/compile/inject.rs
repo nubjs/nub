@@ -25,11 +25,10 @@ use nub_core::compile::{ContainerFormat, TargetArch, TargetPlatform};
 ///
 /// Signing policy is per format and lives here because it is inseparable from
 /// the write: Mach-O is ad-hoc signed (arm64 refuses to execute an unsigned
-/// image, and Gatekeeper rejects an invalid one) — arm64 by libsui's pure-Rust
-/// signer, x86_64 by `codesign` on a staged temp file — while ELF and PE are
-/// never signed, an unsigned ELF being normal and Authenticode deliberately out
-/// of scope (an unsigned PE runs; SmartScreen may warn). Both Mach-O legs pin
-/// the same CodeDirectory identifier, so the artifact is byte-reproducible.
+/// image, and Gatekeeper rejects an invalid one) by libsui's pure-Rust signer,
+/// which gives the same bytes on every host, while ELF and PE are never signed,
+/// an unsigned ELF being normal and Authenticode deliberately out of scope (an
+/// unsigned PE runs; SmartScreen may warn).
 pub fn inject(
     target: &TargetPlatform,
     template: &[u8],
@@ -384,17 +383,17 @@ pub fn find_manifest_resource(image: &[u8]) -> Result<Option<(&[u8], u32)>> {
 // overflow-checked and computed offsets saturate — a malformed image must return
 // None, never panic.
 
-fn u16le(b: &[u8], at: usize) -> Option<u16> {
+pub(super) fn u16le(b: &[u8], at: usize) -> Option<u16> {
     Some(u16::from_le_bytes(
         b.get(at..at.checked_add(2)?)?.try_into().ok()?,
     ))
 }
-fn u32le(b: &[u8], at: usize) -> Option<u32> {
+pub(super) fn u32le(b: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_le_bytes(
         b.get(at..at.checked_add(4)?)?.try_into().ok()?,
     ))
 }
-fn u64le(b: &[u8], at: usize) -> Option<u64> {
+pub(super) fn u64le(b: &[u8], at: usize) -> Option<u64> {
     Some(u64::from_le_bytes(
         b.get(at..at.checked_add(8)?)?.try_into().ok()?,
     ))
@@ -809,9 +808,13 @@ mod tests {
             node_sha256: String::new(),
             node_blake3: String::new(),
             node_size: 0,
+            node_frames: Vec::new(),
             node_icu: String::new(),
+            node_brings_libatomic: false,
+            unpacks_for_node: false,
             app_compressed: false,
             app_sha256: "aa".into(),
+            app_dirs: Vec::new(),
             minify: true,
             install_message: None,
             node_flags: Vec::new(),
@@ -1003,6 +1006,36 @@ mod tests {
 
         let _ = fs::remove_file(&hidden);
         let _ = fs::remove_file(&plain);
+    }
+
+    /// The official Windows Node is signed. Its certificate table names the signature by
+    /// file offset, so an entry left in place would point into the payload.
+    #[test]
+    fn a_signed_template_loses_its_signature() {
+        const CERTIFICATE_TABLE: usize = 0x80 + 24 + 112 + 4 * 8;
+        let mut template = fixtures::pe();
+        let signature = [0xC5u8; 64];
+        let at = template.len() as u32;
+        template[CERTIFICATE_TABLE..][..4].copy_from_slice(&at.to_le_bytes());
+        template[CERTIFICATE_TABLE + 4..][..4]
+            .copy_from_slice(&(signature.len() as u32).to_le_bytes());
+        template.extend_from_slice(&signature);
+        template.extend_from_slice(b"after the signature");
+
+        let target = TargetPlatform::parse("win32-x64").unwrap();
+        let out = tmp("artifact-signed-template");
+        let payload = payload("main.js");
+        inject(&target, &template, &payload, None, None, false, &out).expect("inject");
+        let produced = fs::read(&out).unwrap();
+
+        assert_eq!(produced[CERTIFICATE_TABLE..][..8], [0; 8]);
+        assert!(!produced.windows(signature.len()).any(|w| w == signature));
+        assert!(produced.ends_with(b"after the signature"));
+        assert_eq!(
+            find_payload(ContainerFormat::Pe, &produced).unwrap(),
+            Some(&payload[..])
+        );
+        let _ = fs::remove_file(&out);
     }
 
     /// The negative control for the scan above: without one it must report none
@@ -1205,19 +1238,8 @@ mod tests {
     #[test]
     fn an_elf_note_segment_with_a_malformed_alignment_is_refused() {
         let mut elf = fixtures::elf();
-        let ph = elf.len();
-        let note_at = ph + 56;
-        elf[56..58].copy_from_slice(&2u16.to_le_bytes()); // e_phnum
-        elf.resize(note_at, 0);
-        elf[ph..ph + 4].copy_from_slice(&PT_NOTE.to_le_bytes());
-        elf[ph + 8..ph + 16].copy_from_slice(&(note_at as u64).to_le_bytes()); // p_offset
-        elf[ph + 32..ph + 40].copy_from_slice(&16u64.to_le_bytes()); // p_filesz
-        elf[ph + 48..ph + 56].copy_from_slice(&u64::MAX.to_le_bytes()); // p_align
-        // One note: namesz 4 ("SUI\0"), descsz 0, type 0.
-        elf.extend_from_slice(&4u32.to_le_bytes());
-        elf.extend_from_slice(&0u32.to_le_bytes());
-        elf.extend_from_slice(&0u32.to_le_bytes());
-        elf.extend_from_slice(b"SUI\0");
+        let note_header = 64 + 56;
+        elf[note_header + 48..note_header + 56].copy_from_slice(&u64::MAX.to_le_bytes());
         assert!(find_payload(ContainerFormat::Elf, &elf).is_err());
     }
 
@@ -1251,12 +1273,16 @@ mod tests {
             ]
         }
 
-        /// A 64-bit LE ELF executable with one `PT_LOAD` covering the file. Enough
-        /// for libsui's `append`, which only reads the ELF + program headers.
+        /// A 64-bit LE ELF executable with one `PT_LOAD` covering the file and a `.bss`
+        /// behind it, and a `PT_NOTE` with one note. Enough for libsui's `append`, which
+        /// only reads the ELF + program headers.
         pub fn elf() -> Vec<u8> {
             const EHSIZE: usize = 64;
             const PHENTSIZE: usize = 56;
-            let mut e = vec![0u8; EHSIZE + PHENTSIZE];
+            const NOTE: usize = EHSIZE + 2 * PHENTSIZE;
+            let mut e = vec![0u8; NOTE];
+            // namesz 4, descsz 0, type 0, and the name.
+            e.extend_from_slice(b"\x04\0\0\0\0\0\0\0\0\0\0\0GNU\0");
             e[0..4].copy_from_slice(b"\x7fELF");
             e[4] = 2; // ELFCLASS64
             e[5] = 1; // ELFDATA2LSB
@@ -1268,7 +1294,7 @@ mod tests {
             e[32..40].copy_from_slice(&(EHSIZE as u64).to_le_bytes()); // e_phoff
             e[52..54].copy_from_slice(&(EHSIZE as u16).to_le_bytes());
             e[54..56].copy_from_slice(&(PHENTSIZE as u16).to_le_bytes());
-            e[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+            e[56..58].copy_from_slice(&2u16.to_le_bytes()); // e_phnum
 
             let p = EHSIZE;
             e[p..p + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
@@ -1276,10 +1302,17 @@ mod tests {
             e[p + 8..p + 16].copy_from_slice(&0u64.to_le_bytes()); // p_offset
             e[p + 16..p + 24].copy_from_slice(&0x400000u64.to_le_bytes()); // p_vaddr
             e[p + 24..p + 32].copy_from_slice(&0x400000u64.to_le_bytes()); // p_paddr
-            let sz = (EHSIZE + PHENTSIZE) as u64;
+            let sz = e.len() as u64;
             e[p + 32..p + 40].copy_from_slice(&sz.to_le_bytes()); // p_filesz
-            e[p + 40..p + 48].copy_from_slice(&sz.to_le_bytes()); // p_memsz
+            e[p + 40..p + 48].copy_from_slice(&(sz + 0x20).to_le_bytes()); // p_memsz
             e[p + 48..p + 56].copy_from_slice(&0x1000u64.to_le_bytes()); // p_align
+
+            let p = EHSIZE + PHENTSIZE;
+            e[p..p + 4].copy_from_slice(&super::super::PT_NOTE.to_le_bytes());
+            e[p + 8..p + 16].copy_from_slice(&(NOTE as u64).to_le_bytes()); // p_offset
+            e[p + 32..p + 40].copy_from_slice(&16u64.to_le_bytes()); // p_filesz
+            e[p + 40..p + 48].copy_from_slice(&16u64.to_le_bytes()); // p_memsz
+            e[p + 48..p + 56].copy_from_slice(&4u64.to_le_bytes()); // p_align
             e
         }
 

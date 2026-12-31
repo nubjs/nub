@@ -3,7 +3,7 @@
 #
 # site/ and docs/ are built off the machine: CI's 'Site build' job runs the builds
 # Vercel runs, on a push to main and on a pull request that asks for CI, and
-# Vercel builds a preview of any pushed branch.
+# Vercel builds a preview of any pushed branch that changes one.
 #
 # NEVER BLOCKS ON INFRASTRUCTURE. A check that cannot run warns and is skipped, and
 # only a genuine failure exits non-zero. A hook that hard-fails on setup gets

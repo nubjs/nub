@@ -440,6 +440,7 @@ EOF
 	cat >pnpm-workspace.yaml <<'EOF'
 packages:
   - 'packages/*'
+  - 'tools/*'
 EOF
 
 	run aube add is-odd
@@ -463,6 +464,7 @@ EOF
 	cat >aube-workspace.yaml <<'EOF'
 packages:
   - 'packages/*'
+  - 'tools/*'
 EOF
 
 	run aube add is-odd

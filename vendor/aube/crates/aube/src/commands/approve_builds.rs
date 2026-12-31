@@ -20,7 +20,8 @@
 //! the printed hint keeps that flow explicit instead.
 
 use super::ignored_builds::IgnoredEntry;
-use miette::{Context, IntoDiagnostic, miette};
+use crate::diagnostic::IntoDiagnostic;
+use miette::{Context, miette};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{IsTerminal, Write};
 use std::path::Path;
@@ -38,19 +39,19 @@ const INTERACTIVE_TTY_ERROR: &str = "approve-builds needs stdin and stderr to be
 
 #[derive(Debug, usage_rs::Args)]
 pub struct ApproveBuildsArgs {
-    /// Approve every pending ignored build without prompting.
+    /// Approve every skipped build without asking.
     #[usage(long)]
     pub all: bool,
 
-    /// Operate on globally-installed packages instead of the current project.
+    /// Approve builds of globally installed packages.
     #[usage(short = 'g', long)]
     pub global: bool,
 
-    /// Packages to approve directly, skipping the picker.
+    /// Packages to approve. Omit them to choose from a list.
     ///
     /// Each name must match a currently-ignored build. Unknown names
     /// are rejected so a typo cannot silently no-op.
-    #[usage(arg, name = "PKG")]
+    #[usage(arg, name = "PACKAGE")]
     pub packages: Vec<String>,
 }
 
@@ -75,7 +76,8 @@ pub async fn run(args: ApproveBuildsArgs) -> miette::Result<()> {
     // scripts. The scoped form of rebuild is exactly the right shape —
     // it runs only the named deps' scripts and skips the root lifecycle
     // hooks; the approvals just written are what let them run.
-    super::rebuild::rebuild_project(&cwd, &approved, None).await
+    let approved = super::rebuild::Rebuild::Named(&approved);
+    super::rebuild::rebuild_project(&cwd, approved, None).await
 }
 
 /// Approve builds for the current project and return the GRAPH names to
@@ -449,7 +451,7 @@ fn print_suspicion_summary(ignored: &[IgnoredEntry]) {
     if flagged.is_empty() {
         return;
     }
-    let mut stderr = std::io::stderr().lock();
+    let mut stderr = nub_output::stderr().lock();
     let _ = writeln!(
         stderr,
         "⚠ {} package(s) have lifecycle scripts that matched dangerous-shape heuristics:",

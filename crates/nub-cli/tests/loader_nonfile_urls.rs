@@ -17,12 +17,9 @@
 //! These spawn the real `nub` binary against whatever `node` is first on PATH, and
 //! skip when none is usable — a local + CI signal, not a build-time dependency.
 
-use std::path::PathBuf;
-use std::process::Command;
+mod scratch;
 
-fn nub_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
-}
+use std::path::PathBuf;
 
 fn fixture_dir() -> PathBuf {
     let manifest = std::env::var("CARGO_MANIFEST_DIR").unwrap();
@@ -30,7 +27,7 @@ fn fixture_dir() -> PathBuf {
 }
 
 fn node_on_path() -> bool {
-    Command::new("node")
+    scratch::command("node")
         .arg("--version")
         .output()
         .is_ok_and(|o| o.status.success())
@@ -39,7 +36,7 @@ fn node_on_path() -> bool {
 /// Run `nub <file>` in the fixture dir. Returns `(stdout, stderr, exit_code)`.
 fn run_nub(file: &str) -> (String, String, i32) {
     let dir = fixture_dir();
-    let output = Command::new(nub_binary())
+    let output = scratch::nub()
         .arg(dir.join(file))
         .current_dir(&dir)
         .output()

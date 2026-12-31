@@ -1,4 +1,5 @@
-//! The run-time half of `--external` and `--allow-dynamic-import`.
+//! The run-time half of `--external`, `--allow-dynamic-import` and the computed `import()`
+//! of an installed package.
 //!
 //! Both flags leave a specifier for the artifact to resolve while it runs, and a
 //! compiled artifact runs its bundle from nub's cache directory — so Node's own
@@ -26,6 +27,12 @@
 //!   stop there — it climbs OUT of the cache directory into whatever
 //!   `node_modules` sits above it, which would silently answer ahead of the
 //!   directory the user actually controls.
+//!
+//! A third case comes with no flag: a package that ships as installed because it works
+//! out the name of a module it imports. A path or a URL leads where it does under Node.
+//! A plain name finds what the payload has, and is refused anything Node's walk meets
+//! above it, which would be whatever the user has beside nub's cache. It fails as in a
+//! project where nobody installed it, so a package that catches that goes on.
 //!
 //! The hook cannot be installed by the bundle itself: Node links a module's
 //! entire static import graph before running any of its code, so a hook the
@@ -58,21 +65,25 @@ pub struct ShimPlan<'a> {
     /// survived into the bundle. A build that sets the flag and has nothing to
     /// use it on ships no wrapper.
     pub dynamic: bool,
+    /// An installed package works out the name of a module it imports.
+    pub computed_in_packages: bool,
 }
 
 impl ShimPlan<'_> {
     pub fn needed(&self) -> bool {
-        !self.external.is_empty() || self.dynamic
+        !self.external.is_empty() || self.dynamic || self.computed_in_packages
     }
 
     /// The flag to name in a diagnostic. `--external` first: both share the same
     /// requirement, but `--external`'s applies unconditionally, so it is the one a
     /// user can act on without first knowing whether a computed import survived.
     fn flag(&self) -> &'static str {
-        if self.external.is_empty() {
+        if !self.external.is_empty() {
+            "--external"
+        } else if self.dynamic {
             "--allow-dynamic-import"
         } else {
-            "--external"
+            "an import() in a dependency"
         }
     }
 }
@@ -119,17 +130,7 @@ pub fn check_node_support(version: &NodeVersion, source: &str, plan: &ShimPlan<'
     } else {
         "or drop --external and let the package be bundled"
     };
-    // Suggest a floor on the line the user already targets. Telling someone on 23.4
-    // to "pass --target 22.15 (or newer)" is both a cross-major downgrade and, taken
-    // literally, wrong — 23.4 IS newer than 22.15.
-    let floor = version.fast_tier_floor_for_line();
-    // "or newer" is only safe from the 23.x floor up; from 22.15 it would sweep the
-    // 23.0–23.4 band right back in, which is the very fallacy this gate exists to fix.
-    let onward = if floor == NodeVersion::new(23, 5, 0) {
-        format!("Pass --target {floor} (or newer)")
-    } else {
-        format!("Pass --target {floor} or newer, other than 23.0 through 23.4")
-    };
+    let onward = newer_target(version);
     bail!(
         "{flag} needs module.registerHooks, and this build targets Node {version} \
          (from {source}).\n\
@@ -139,6 +140,21 @@ pub fn check_node_support(version: &NodeVersion, source: &str, plan: &ShimPlan<'
          \x20\x20line at 23.5.0, so Node {version} does not have it.\n\
          \x20\x20{onward}, {way_out}."
     )
+}
+
+/// The `--target` to ask for instead of `version`, which has no `module.registerHooks`.
+pub fn newer_target(version: &NodeVersion) -> String {
+    // Suggest a floor on the line the user already targets. Telling someone on 23.4
+    // to "pass --target 22.15 (or newer)" is both a cross-major downgrade and, taken
+    // literally, wrong — 23.4 IS newer than 22.15.
+    let floor = version.fast_tier_floor_for_line();
+    // "or newer" is only safe from the 23.x floor up; from 22.15 it would sweep the
+    // 23.0–23.4 band right back in, which is the very fallacy this gate exists to fix.
+    if floor == NodeVersion::new(23, 5, 0) {
+        format!("Pass --target {floor} (or newer)")
+    } else {
+        format!("Pass --target {floor} or newer, other than 23.0 through 23.4")
+    }
 }
 
 /// The generated entry name, plus the two files to add to the payload.
@@ -362,6 +378,30 @@ const shipped = (specifier, parentURL) => {{
     err.code = absent.code;
     throw err;
 "#
+    } else if plan.computed_in_packages {
+        // `require` comes here too, and expects its own error.
+        r#"
+    const found = nextResolve(specifier, context);
+    if (
+      /^(\.{0,2}[\\/]|[a-zA-Z][a-zA-Z\d+\-.]*:)/.test(specifier) ||
+      !found.url.startsWith("file:") ||
+      found.url.startsWith(APP)
+    ) {
+      return found;
+    }
+    const importer = fileURLToPath(context.parentURL);
+    const required = context.conditions.includes("require");
+    throw Object.assign(
+      new Error(
+        required
+          ? `Cannot find module '${specifier}'\nRequire stack:\n- ${importer}`
+          : `Cannot find package '${specifier}' imported from ${importer}`,
+      ),
+      required
+        ? { code: "MODULE_NOT_FOUND", requireStack: [importer] }
+        : { code: "ERR_MODULE_NOT_FOUND" },
+    );
+"#
     } else {
         "\n    return nextResolve(specifier, context);\n"
     };
@@ -376,7 +416,7 @@ const shipped = (specifier, parentURL) => {{
 // runs from a cache directory, where nothing would ever be found.
 const record = process[Symbol.for("nub.compile.bootstrap")];
 const {{ registerHooks{create_require} }} = record.getBuiltin("node:module");
-const {{ pathToFileURL }} = record.getBuiltin("node:url");
+const {{ fileURLToPath, pathToFileURL }} = record.getBuiltin("node:url");
 const {{ join }} = record.getBuiltin("node:path");
 
 // Only imports made from the PAYLOAD are re-based. Once something outside it is
@@ -441,6 +481,7 @@ mod tests {
             external_imports: &[],
             shipped_sources: &[],
             dynamic,
+            computed_in_packages: false,
         }
     }
 
@@ -468,6 +509,7 @@ mod tests {
                 external_imports: &imports,
                 shipped_sources: &[],
                 dynamic,
+                computed_in_packages: false,
             },
         )
         .expect("shim")
@@ -758,6 +800,7 @@ mod tests {
             external_imports: &imports,
             shipped_sources: &[],
             dynamic: false,
+            computed_in_packages: false,
         };
         let generated = shim(&app(&["app.js"]), "app.js", &plan).unwrap();
         let hook = file(&generated, HOOK);
@@ -851,6 +894,7 @@ mod tests {
             external_imports: &imports,
             shipped_sources: &[],
             dynamic: true,
+            computed_in_packages: false,
         };
         let workers = vec![WorkerRoot {
             entry: "worker-a.mjs".into(),

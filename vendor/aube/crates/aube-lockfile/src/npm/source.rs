@@ -130,9 +130,9 @@ pub(super) fn npm_resolved_field(pkg: &LockedPackage) -> Option<String> {
         }
         Some(LocalSource::RemoteTarball(tarball)) => Some(tarball.url.clone()),
         // `file:tar-1.0.0.tgz`: npm drops a leading `./`, as it does for a
-        // linked directory's path.
-        Some(tarball @ LocalSource::Tarball(_)) => {
-            let path = tarball.path_posix();
+        // directory's path.
+        Some(local @ (LocalSource::Tarball(_) | LocalSource::Directory(_))) => {
+            let path = local.path_posix();
             Some(format!("file:{}", path.strip_prefix("./").unwrap_or(&path)))
         }
         _ => None,

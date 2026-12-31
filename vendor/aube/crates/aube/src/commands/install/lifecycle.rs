@@ -1,4 +1,5 @@
-use miette::{Context, IntoDiagnostic, miette};
+use crate::diagnostic::IntoDiagnostic;
+use miette::{Context, miette};
 
 use super::bin_linking::materialized_pkg_dir;
 use super::node_gyp_bootstrap;
@@ -378,10 +379,7 @@ pub(crate) fn build_policy_from_manifest_sources<'a>(
     for manifest in manifests {
         refused.extend(manifest.pnpm_ignored_built_dependencies());
         for (pattern, allow) in manifest.pnpm_allow_builds() {
-            merged
-                .entry(pattern)
-                .and_modify(|existing| merge_allow_build(existing, allow.clone()))
-                .or_insert(allow);
+            aube_manifest::add_build_answer(&mut merged, pattern, allow);
         }
         only_built.extend(manifest.pnpm_only_built_dependencies());
         only_built.extend(manifest.trusted_dependencies());
@@ -390,13 +388,10 @@ pub(crate) fn build_policy_from_manifest_sources<'a>(
         // per-package deny — fold it into the same denylist as
         // `neverBuiltDependencies`. Neutral package.json field, so it
         // applies for every incumbent.
-        never_built.extend(manifest.dependencies_meta_built_false());
+        never_built.extend(manifest.dependencies_meta_built(false));
     }
-    for (k, v) in workspace.allow_builds_raw() {
-        merged
-            .entry(k)
-            .and_modify(|existing| merge_allow_build(existing, v.clone()))
-            .or_insert(v);
+    for (pattern, allow) in workspace.allow_builds_raw() {
+        aube_manifest::add_build_answer(&mut merged, pattern, allow);
     }
     only_built.extend(workspace.only_built_dependencies.iter().cloned());
     never_built.extend(workspace.never_built_dependencies.iter().cloned());
@@ -407,19 +402,6 @@ pub(crate) fn build_policy_from_manifest_sources<'a>(
         dangerously_allow_all_builds,
     );
     (policy.refusing(refused), warnings)
-}
-
-fn merge_allow_build(
-    existing: &mut aube_manifest::AllowBuildRaw,
-    next: aube_manifest::AllowBuildRaw,
-) {
-    use aube_manifest::AllowBuildRaw;
-    match (&*existing, next) {
-        (AllowBuildRaw::Bool(false), _) | (_, AllowBuildRaw::Bool(true)) => {}
-        (_, AllowBuildRaw::Bool(false)) => *existing = AllowBuildRaw::Bool(false),
-        (AllowBuildRaw::Bool(true), other) => *existing = other,
-        (AllowBuildRaw::Other(_), AllowBuildRaw::Other(_)) => {}
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -517,9 +499,9 @@ impl JailBuildPolicy {
 fn resolve_jail_grant_path(project_dir: &std::path::Path, raw: &str) -> std::path::PathBuf {
     let path = raw.trim();
     if let Some(rest) = path.strip_prefix("~/")
-        && let Some(home) = std::env::var_os("HOME")
+        && let Some(home) = aube_util::home::user_home()
     {
-        return std::path::PathBuf::from(home).join(rest);
+        return home.join(rest);
     }
     let path = std::path::Path::new(path);
     if path.is_absolute() {
@@ -602,10 +584,8 @@ pub(super) fn resolve_link_strategy(
                     gvs_dir = %probe_dst.display(),
                     "global virtual store dir is on a different volume than `storeDir`; \
                      install will fall back to per-file copy. Move the two onto one \
-                     volume with `globalVirtualStoreDir` \
-                     (`AUBE_GLOBAL_VIRTUAL_STORE_DIR`, virtual store only), \
-                     `cacheDir` (`AUBE_CACHE_DIR`, the whole cache), or `storeDir` \
-                     (`AUBE_STORE_DIR`)."
+                     volume with `globalVirtualStoreDir` (virtual store only), \
+                     `cacheDir` (the whole cache), or `storeDir`."
                 );
             } else {
                 tracing::debug!(
@@ -704,7 +684,9 @@ pub(crate) async fn run_dep_lifecycle_scripts(
     aube_dir: &std::path::Path,
     graph: &aube_lockfile::LockfileGraph,
     policy: &aube_scripts::BuildPolicy,
-    // The `defaultTrust` floor, consulted only when `policy` leaves a
+    // By dep path, for each package that the policy or the floor lets build.
+    graph_hashes: &std::collections::BTreeMap<String, String>,
+    // The `defaultTrust` floor, consulted only when the build policy leaves a
     // package `Unspecified`.
     floor: &super::default_trust::DefaultTrustFloor,
     virtual_store_dir_max_length: usize,
@@ -746,6 +728,14 @@ pub(crate) async fn run_dep_lifecycle_scripts(
     let mut jobs: Vec<BuildJob> = Vec::new();
     let mut floor_trusted: Vec<String> = Vec::new();
     let mut unbuilt: Vec<String> = Vec::new();
+    // A build belongs to a directory. The hoisted linker can install one
+    // package in several (a shallower slot holds another version, so each
+    // consumer gets its own copy) and serve peer variants of one version from
+    // one, so it builds each directory it placed, once; a package it placed
+    // nowhere is not installed. The isolated layout gives every package its
+    // own directory.
+    let mut scheduled: std::collections::HashSet<std::path::PathBuf> =
+        std::collections::HashSet::new();
     for (dep_path, pkg) in &graph.packages {
         let unchanged = match candidates {
             BuildCandidates::All => false,
@@ -786,121 +776,135 @@ pub(crate) async fn run_dep_lifecycle_scripts(
                 continue;
             }
         }
-        let package_dir = materialized_pkg_dir(
-            aube_dir,
-            dep_path,
-            &pkg.name,
-            virtual_store_dir_max_length,
-            placements,
-        );
-        let Some(readable_dir) = readable_dir(&package_dir, &pkg.name)? else {
-            // An ALLOWED build that cannot even be attempted. Nothing
-            // downstream would otherwise say so — no job means no
-            // `run_script` span, and the package is not unreviewed, so
-            // the ignored-builds warning skips it too. Left at `debug`
-            // this exited 0 with a materialized-but-unbuilt tree
-            // (nubjs/nub#764). `unbuilt` also carries it into the
-            // install state so the next install retries rather than
-            // reporting the tree up to date.
-            tracing::warn!(
-                code = aube_codes::warnings::WARN_AUBE_BUILD_NOT_ATTEMPTED,
-                package = pkg.name.as_str(),
-                path = %package_dir.display(),
-                "build scripts for {} did not run: {} is not on disk",
-                pkg.name,
-                package_dir.display()
-            );
-            unbuilt.push(pkg.build_key());
-            continue;
+        let package_dirs = match placements {
+            Some(placements) => placements.all_package_dirs(dep_path).to_vec(),
+            None => vec![materialized_pkg_dir(
+                aube_dir,
+                dep_path,
+                &pkg.name,
+                virtual_store_dir_max_length,
+                None,
+            )],
         };
-        if unchanged && build_ended(&package_dir, &pkg.name)? {
-            continue;
-        }
-        // With the global virtual store on Windows, changing directory through
-        // an NTFS junction preserves the logical `.aube/<dep_path>` path.
-        // Native build tools such as
-        // node-gyp can then resolve a dependency to its graph-hashed GVS path
-        // but interpret that path relative to the unhashed local `.aube/`
-        // namespace, leaving an apparently missing `node_api.gyp`. POSIX
-        // `getcwd` resolves the outer symlink and masks the same mismatch.
-        // Enter the physical shared-store directory explicitly so the script
-        // cwd and every nested dependency use the same namespace.
-        let package_dir = if canonicalize_package_dir {
-            lifecycle_package_dir(&package_dir, true)
-                .await
-                .into_diagnostic()
+        for package_dir in package_dirs {
+            if !scheduled.insert(package_dir.clone()) {
+                continue;
+            }
+            let Some(readable_dir) = readable_dir(&package_dir, &pkg.name) else {
+                // An ALLOWED build that cannot even be attempted. Nothing
+                // downstream would otherwise say so — no job means no
+                // `run_script` span, and the package is not unreviewed, so
+                // the ignored-builds warning skips it too. Left at `debug`
+                // this exited 0 with a materialized-but-unbuilt tree
+                // (nubjs/nub#764). `unbuilt` also carries it into the
+                // install state so the next install retries rather than
+                // reporting the tree up to date.
+                tracing::warn!(
+                    code = aube_codes::warnings::WARN_AUBE_BUILD_NOT_ATTEMPTED,
+                    package = pkg.name.as_str(),
+                    path = %package_dir.display(),
+                    "build scripts for {} did not run: {} is not on disk",
+                    pkg.name,
+                    package_dir.display()
+                );
+                unbuilt.push(pkg.build_key());
+                continue;
+            };
+            if unchanged && build_ended(&package_dir, &pkg.name) {
+                continue;
+            }
+            // With the global virtual store on Windows, changing directory through
+            // an NTFS junction preserves the logical `.aube/<dep_path>` path.
+            // Native build tools such as
+            // node-gyp can then resolve a dependency to its graph-hashed GVS path
+            // but interpret that path relative to the unhashed local `.aube/`
+            // namespace, leaving an apparently missing `node_api.gyp`. POSIX
+            // `getcwd` resolves the outer symlink and masks the same mismatch.
+            // Enter the physical shared-store directory explicitly so the script
+            // cwd and every nested dependency use the same namespace.
+            let package_dir = if canonicalize_package_dir {
+                lifecycle_package_dir(&package_dir, true)
+                    .await
+                    .into_diagnostic()
+                    .wrap_err_with(|| {
+                        format!(
+                            "failed to resolve isolated package directory for {} at {}",
+                            pkg.name,
+                            package_dir.display()
+                        )
+                    })?
+            } else {
+                package_dir
+            };
+            // Read the dep's `package.json` directly from its materialized
+            // location. Previously we looked it up via `package_indices`,
+            // but the fetch phase now skips `load_index` for packages
+            // whose virtual-store entry already exists (which is every
+            // package on a no-op re-install), so the map is sparse and
+            // many dep_paths legitimately won't have an entry. The
+            // on-disk file is hardlinked to the same bytes the store
+            // would have pointed us at.
+            //
+            // `NotFound` is the only error we swallow here: some packages
+            // legitimately ship without a top-level `package.json` (or
+            // the field gets stripped by linkers that treat the virtual
+            // store as opaque), and we shouldn't fail the install over
+            // that. Every other I/O error — permission denied, disk
+            // corruption, short reads — surfaces as a hard failure so
+            // the user sees the real problem instead of a silently
+            // skipped `node-gyp rebuild` or similar.
+            let pkg_json_path = readable_dir.join("package.json");
+            let pkg_json_content = match aube_util::package_json::read(&pkg_json_path) {
+                Ok(s) => s,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    return Err(miette!(
+                        "failed to read package.json for {} at {}: {}",
+                        pkg.name,
+                        pkg_json_path.display(),
+                        e
+                    ));
+                }
+            };
+            let dep_manifest = aube_manifest::PackageJson::parse(&pkg_json_path, pkg_json_content)
+                .map_err(miette::Report::new)
                 .wrap_err_with(|| {
                     format!(
-                        "failed to resolve isolated package directory for {} at {}",
+                        "failed to parse package.json for {}{}",
                         pkg.name,
-                        package_dir.display()
+                        crate::dep_chain::format_chain_for(&pkg.name, &pkg.version)
                     )
-                })?
-        } else {
-            package_dir
-        };
-        // Read the dep's `package.json` directly from its materialized
-        // location. Previously we looked it up via `package_indices`,
-        // but the fetch phase now skips `load_index` for packages
-        // whose virtual-store entry already exists (which is every
-        // package on a no-op re-install), so the map is sparse and
-        // many dep_paths legitimately won't have an entry. The
-        // on-disk file is hardlinked to the same bytes the store
-        // would have pointed us at.
-        //
-        // `NotFound` is the only error we swallow here: some packages
-        // legitimately ship without a top-level `package.json` (or
-        // the field gets stripped by linkers that treat the virtual
-        // store as opaque), and we shouldn't fail the install over
-        // that. Every other I/O error — permission denied, disk
-        // corruption, short reads — surfaces as a hard failure so
-        // the user sees the real problem instead of a silently
-        // skipped `node-gyp rebuild` or similar.
-        let pkg_json_path = readable_dir.join("package.json");
-        let pkg_json_content = match aube_util::package_json::read(&pkg_json_path) {
-            Ok(s) => s,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => {
-                return Err(miette!(
-                    "failed to read package.json for {} at {}: {}",
-                    pkg.name,
-                    pkg_json_path.display(),
-                    e
-                ));
+                })?;
+            // `has_dep_lifecycle_work` also accounts for the implicit
+            // `node-gyp rebuild` fallback: a package with a top-level
+            // `binding.gyp` and no `install`/`preinstall` script still has
+            // work to run, and pre-filtering on `scripts` alone would drop
+            // it before the fan-out even saw it.
+            if !aube_scripts::has_dep_lifecycle_work(&readable_dir, &dep_manifest) {
+                continue;
             }
-        };
-        let dep_manifest = aube_manifest::PackageJson::parse(&pkg_json_path, pkg_json_content)
-            .map_err(miette::Report::new)
-            .wrap_err_with(|| {
-                format!(
-                    "failed to parse package.json for {}{}",
-                    pkg.name,
-                    crate::dep_chain::format_chain_for(&pkg.name, &pkg.version)
-                )
-            })?;
-        // `has_dep_lifecycle_work` also accounts for the implicit
-        // `node-gyp rebuild` fallback: a package with a top-level
-        // `binding.gyp` and no `install`/`preinstall` script still has
-        // work to run, and pre-filtering on `scripts` alone would drop
-        // it before the fan-out even saw it.
-        if !aube_scripts::has_dep_lifecycle_work(&readable_dir, &dep_manifest) {
-            continue;
+            let record = BuildRecord::new(
+                side_effects_cache,
+                &pkg.name,
+                &pkg.version,
+                &graph_hashes[dep_path],
+                &package_dir,
+            );
+            if via_floor && !floor_trusted.contains(&pkg.spec_key()) {
+                floor_trusted.push(pkg.spec_key());
+            }
+            jobs.push(BuildJob {
+                name: pkg.name.clone(),
+                version: pkg.version.clone(),
+                source_key: pkg.source_approval_key(),
+                jail: jail_policy.jail_for(pkg, &package_dir, project_dir),
+                package_dir,
+                manifest: dep_manifest,
+                record,
+                dep_path: dep_path.clone(),
+                phase: 0,
+            });
         }
-        let record = BuildRecord::new(side_effects_cache, &pkg.name, &pkg.version, &package_dir)?;
-        if via_floor {
-            floor_trusted.push(pkg.spec_key());
-        }
-        jobs.push(BuildJob {
-            name: pkg.name.clone(),
-            version: pkg.version.clone(),
-            source_key: pkg.source_approval_key(),
-            jail: jail_policy.jail_for(pkg, &package_dir, project_dir),
-            package_dir,
-            manifest: dep_manifest,
-            record,
-            dep_path: dep_path.clone(),
-            phase: 0,
-        });
     }
 
     if jobs.is_empty() {
@@ -990,6 +994,16 @@ pub(crate) async fn run_dep_lifecycle_scripts(
     } else {
         node_gyp_bootstrap::lazy_shim_bin_dir(&project_bin_dir)?
     });
+    if any_jailed && let Some(jail_env) = aube_util::engine_context().jail_env {
+        let project_dir = project_dir.to_path_buf();
+        // Blocking, because the embedder can have to download what it names.
+        let env = tokio::task::spawn_blocking(move || jail_env(&project_dir))
+            .await
+            .into_diagnostic()?;
+        for jail in jobs.iter_mut().filter_map(|job| job.jail.as_mut()) {
+            jail.embedder_env = env.clone();
+        }
+    }
 
     // Pass 2 (dependency-ordered, parallel within each phase): all jobs are
     // registered up front, but a job does not start until every EARLIER phase
@@ -1012,10 +1026,15 @@ pub(crate) async fn run_dep_lifecycle_scripts(
     let concurrency = child_concurrency.max(1);
     let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(concurrency));
     let (phase_tx, phase_rx) = tokio::sync::watch::channel(0usize);
+    // Jobs, not packages: a package can build in several directories.
+    let mut jobs_per_phase = vec![0usize; phases.len()];
+    for job in &jobs {
+        jobs_per_phase[job.phase] += 1;
+    }
     let phase_remaining = std::sync::Arc::new(
-        phases
-            .iter()
-            .map(|phase| std::sync::atomic::AtomicUsize::new(phase.len()))
+        jobs_per_phase
+            .into_iter()
+            .map(std::sync::atomic::AtomicUsize::new)
             .collect::<Vec<_>>(),
     );
     // The gate has to open on EVERY exit path a job can take, which is why
@@ -1043,6 +1062,7 @@ pub(crate) async fn run_dep_lifecycle_scripts(
     let modules_dir_name = modules_dir_name.to_string();
     let should_save_side_effects_cache = side_effects_cache.should_save();
     let runs_again = side_effects_cache.runs_again();
+    let open_jail_named = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     // A required build's failure stops every LATER phase from starting, and
     // nothing else: the jobs already past the gate in the failing job's own
     // phase run to completion, so every failure among them is collected and
@@ -1075,6 +1095,7 @@ pub(crate) async fn run_dep_lifecycle_scripts(
         let phase_remaining = phase_remaining.clone();
         let abort_after_phase = abort_after_phase.clone();
         let not_started = not_started.clone();
+        let open_jail_named = open_jail_named.clone();
         let task = crate::dep_chain::scope_current(async move {
             // The task owns a `phase_tx` clone until the guard below takes it,
             // so `changed()` can never see every sender dropped and the error
@@ -1165,7 +1186,6 @@ pub(crate) async fn run_dep_lifecycle_scripts(
                 // (The side-effects-cache restore branch above returns early;
                 // its `copy_dir` removes and recreates the package dir, so a
                 // restored package never reaches a live store link here.)
-                #[cfg(unix)]
                 {
                     let package_dir = job.package_dir.clone();
                     let name = job.name.clone();
@@ -1188,40 +1208,80 @@ pub(crate) async fn run_dep_lifecycle_scripts(
                     .unwrap_or_default();
                 let jail = job.jail.as_ref();
                 let _jail_home_cleanup = jail.map(aube_scripts::ScriptJailHomeCleanup::new);
-                let mut ran_here = 0usize;
-                for hook in aube_scripts::DEP_LIFECYCLE_HOOKS {
-                    let did_run = aube_scripts::run_dep_hook(
-                        &job.package_dir,
-                        &project_dir,
-                        &modules_dir_name,
-                        &job.manifest,
-                        hook,
-                        &tool_dirs,
-                        jail,
-                    )
-                    .await
-                    // `wrap_err`, never `miette!("{e}")`: the typed
-                    // `aube_scripts::Error` has to stay reachable for
-                    // `exit_code_for_report` to hand the script's own exit code
-                    // to the process.
-                    .wrap_err_with(|| {
-                        format!(
-                            "lifecycle script {} failed for {}@{}",
-                            hook.script_name(),
-                            job.name,
-                            job.version
-                        )
-                    })?;
-                    if did_run {
-                        tracing::debug!(
-                            "ran {} for {}@{}",
-                            hook.script_name(),
-                            job.name,
-                            job.version
-                        );
-                        ran_here += 1;
-                    }
+                if jail.is_some()
+                    && !aube_scripts::JAIL_LIMITS_ACCESS
+                    && !open_jail_named.swap(true, std::sync::atomic::Ordering::AcqRel)
+                {
+                    tracing::warn!(
+                        code = aube_codes::warnings::WARN_AUBE_JAIL_LIMITS_ONLY_VARIABLES,
+                        "On Windows, `jailBuilds` only keeps environment variables back from install scripts. It doesn't limit their access to files or the network.",
+                    );
                 }
+                let run_hooks = async {
+                    let mut ran_here = 0usize;
+                    for hook in aube_scripts::DEP_LIFECYCLE_HOOKS {
+                        let did_run = aube_scripts::run_dep_hook(
+                            &job.package_dir,
+                            &project_dir,
+                            &modules_dir_name,
+                            &job.manifest,
+                            hook,
+                            &tool_dirs,
+                            jail,
+                        )
+                        .await
+                        // `wrap_err`, never `miette!("{e}")`: the typed
+                        // `aube_scripts::Error` has to stay reachable for
+                        // `exit_code_for_report` to hand the script's own exit code
+                        // to the process.
+                        .wrap_err_with(|| {
+                            format!(
+                                "lifecycle script {} failed for {}@{}",
+                                hook.script_name(),
+                                job.name,
+                                job.version
+                            )
+                        })?;
+                        if did_run {
+                            tracing::debug!(
+                                "ran {} for {}@{}",
+                                hook.script_name(),
+                                job.name,
+                                job.version
+                            );
+                            ran_here += 1;
+                        }
+                    }
+                    Ok(ran_here)
+                };
+                let ran_here = match run_hooks.await {
+                    Ok(ran_here) => ran_here,
+                    Err(error) => {
+                        // `rebuild` was asked for the scripts, so their failure is its own.
+                        if runs_again {
+                            return Err(error);
+                        }
+                        let package_dir = job.package_dir.clone();
+                        let before = crate::engines::engine_name_before();
+                        let keep = move || cache_entry.keep_earlier_build(before, &package_dir);
+                        let kept = tokio::task::spawn_blocking(keep).await;
+                        if !matches!(kept, Ok(Ok(true))) {
+                            tracing::debug!("no earlier build of {spec} to keep: {kept:?}");
+                            return Err(error);
+                        }
+                        tracing::warn!(
+                            code = aube_codes::warnings::WARN_AUBE_EARLIER_BUILD_KEPT,
+                            "{spec} couldn't be built again, so it keeps the build that an earlier version of {} made, which may be for another Node. The next `{}` tries again: {error:#}",
+                            aube_util::embedder().name,
+                            aube_util::cmd("install"),
+                        );
+                        return Ok(DepLifecycleOutcome {
+                            package_contents_changed: true,
+                            unbuilt: vec![job.source_key.clone().unwrap_or(spec)],
+                            ..Default::default()
+                        });
+                    }
+                };
                 if ran_here > 0 {
                     // A dep build writes its output in place — `node-gyp` emits
                     // `build/Release/*.node` right here — and those inodes are
@@ -1553,7 +1613,7 @@ pub(super) async fn run_import_on_blocking(
     strict_integrity: bool,
     strict_pkg_content_check: bool,
 ) -> miette::Result<(aube_store::PackageIndex, std::time::Duration)> {
-    use miette::IntoDiagnostic;
+    use crate::diagnostic::IntoDiagnostic;
     tokio::task::spawn_blocking(move || -> miette::Result<_> {
         let import_start = std::time::Instant::now();
         let index = import_verified_tarball_streamed(
@@ -1817,7 +1877,7 @@ pub(super) async fn fetch_and_import_tarball_streaming(
                 })?;
             if !matched {
                 return Err(local(miette!(
-                    "{display_name}@{version}: SRI uses non-SHA-512 algo, streaming path cannot re-hash. Set AUBE_DISABLE_TARBALL_STREAM=1 to force buffered fetch{}",
+                    "{display_name}@{version}: SRI uses non-SHA-512 algo, streaming path cannot re-hash{}",
                     crate::dep_chain::format_chain_for(registry_name, version)
                 )));
             }
@@ -1868,6 +1928,8 @@ pub(super) async fn fetch_and_import_tarball_streaming(
 pub(in crate::commands::install) struct UnreviewedBuild {
     pub spec_key: String,
     pub suspicions: Vec<aube_scripts::Suspicion>,
+    /// An entry that allows with a `*` and looks like this package's name.
+    pub look_alike: Option<String>,
 }
 
 /// What one pass over the linked graph found in the way of dependency
@@ -1954,6 +2016,7 @@ pub(super) fn unreviewed_dep_builds(
             unreviewed.push(UnreviewedBuild {
                 spec_key,
                 suspicions: aube_scripts::sniff_lifecycle(&dep_manifest),
+                look_alike: policy.look_alike_allow(&pkg.name).map(str::to_string),
             });
         }
     }

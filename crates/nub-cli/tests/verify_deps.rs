@@ -8,17 +8,14 @@
 //! never needs a real Node or a network install — the gate reads the manifest
 //! and the tree directly.
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
+mod scratch;
 
-fn nub_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
-}
+use std::path::{Path, PathBuf};
 
 fn tmp(tag: &str) -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
+    let dir = scratch::dir().join(format!(
         "nub-vdbr-{tag}-{}-{}",
         std::process::id(),
         N.fetch_add(1, Ordering::Relaxed)
@@ -51,7 +48,7 @@ struct Output {
 }
 
 fn run(dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> Output {
-    run_as(&nub_binary(), dir, args, envs)
+    run_as(&scratch::nub_binary(), dir, args, envs)
 }
 
 /// `nubx` is argv0 dispatch: the same binary, reached under that name.
@@ -59,40 +56,21 @@ fn nubx_binary() -> PathBuf {
     let dir = tmp("nubx");
     let nubx = dir.join(if cfg!(windows) { "nubx.exe" } else { "nubx" });
     #[cfg(unix)]
-    std::os::unix::fs::symlink(nub_binary(), &nubx).unwrap();
+    std::os::unix::fs::symlink(scratch::nub_binary(), &nubx).unwrap();
     #[cfg(windows)]
-    std::fs::copy(nub_binary(), &nubx).unwrap();
+    nub_core::test_support::copy_executable(&scratch::nub_binary(), &nubx);
     nubx
 }
 
 fn run_as(binary: &Path, dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> Output {
-    let mut cmd = Command::new(binary);
-    let home = tmp("home");
+    let mut cmd = scratch::command(binary);
     cmd.args(args)
         .current_dir(dir)
-        .env("XDG_DATA_HOME", tmp("xdg-data"))
-        .env("XDG_CACHE_HOME", tmp("xdg-cache"))
-        // Both of these decide the gate BEFORE the fixture gets a say, so a
-        // suite that inherits them asserts the dev box rather than the tree
-        // under test. `verifyDeps` in the user's global `nub.jsonc` outranks
-        // every project source in `resolve_policy`, and the marker skips the
-        // check outright — which any suite launched from inside a nub-run
-        // script inherits, silently turning `an_inherited_checked_marker_…`
-        // into a test that cannot fail.
-        //
-        // `resolve_policy`'s last rung, the user `~/.npmrc`, stays ambient on
-        // Windows and only there: it resolves through `dirs_next::home_dir()`,
-        // which is `SHGetKnownFolderPath` on that platform and reads no
-        // environment variable at all. The `XDG_CONFIG_HOME` redirect below is
-        // cross-platform — `config_dir()` checks it ahead of every platform
-        // branch.
-        .env("HOME", &home)
-        .env("XDG_CONFIG_HOME", home.join(".config"))
-        // Removed before `envs` is applied, so tests that deliberately set
-        // either marker still can.
-        .env_remove(CHECKED_MARKER)
-        .env_remove("npm_lifecycle_event")
-        .env_remove("NUB_PHANTOM_CHECK");
+        // The marker skips the check outright, and any suite launched from inside
+        // a nub-run script inherits it, silently turning
+        // `an_inherited_checked_marker_…` into a test that cannot fail. Removed
+        // before `envs` is applied, so a test that sets it on purpose still can.
+        .env_remove(CHECKED_MARKER);
     for (k, v) in envs {
         cmd.env(k, v);
     }
@@ -535,7 +513,7 @@ fn pnpm_10_takes_the_workspace_yaml_over_npmrc() {
     let d = tmp("pnpm10yaml");
     write(
         &d.join("package.json"),
-        r#"{"name":"y10","version":"1.0.0","packageManager":"pnpm@10.5.0","scripts":{"build":"echo OK"},"devDependencies":{"typescript":"^5.0.0"}}"#,
+        r#"{"name":"y10","version":"1.0.0","packageManager":"pnpm@10.12.0","scripts":{"build":"echo OK"},"devDependencies":{"typescript":"^5.0.0"}}"#,
     );
     write(
         &d.join("pnpm-workspace.yaml"),
@@ -573,7 +551,6 @@ fn an_inherited_checked_marker_skips_the_gate() {
 /// phantom scan must not walk it: on macOS that walk reached
 /// `~/Library/Containers`, where `open()` waited on a privacy approval forever,
 /// and every run under `~` hung before Node started.
-#[cfg(unix)] // `dirs_next::home_dir()` reads `HOME` only on Unix.
 #[test]
 fn a_project_rooted_at_home_is_not_phantom_scanned() {
     let d = tmp("home-root");
@@ -591,7 +568,8 @@ fn a_project_rooted_at_home_is_not_phantom_scanned() {
         out.stderr
     );
 
-    let out = run(&d, &["run", "go"], &[("HOME", d.to_str().unwrap())]);
+    let home = d.to_str().unwrap();
+    let out = run(&d, &["run", "go"], &[("HOME", home), ("USERPROFILE", home)]);
     assert!(
         !out.stderr.contains("WARN_PHANTOM_DEP"),
         "a project rooted at HOME must not be scanned: {}",

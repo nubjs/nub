@@ -1,6 +1,6 @@
 {
   "name": "@nubjs/nub-win32-x64",
-  "version": "0.11.8",
+  "version": "0.11.9",
   "description": "Nub binary for win32-x64",
   "license": "MIT",
   "repository": "https://github.com/nubjs/nub",
@@ -11,6 +11,7 @@
     "x64"
   ],
   "files": [
+    "alias",
     "bin",
     "share"
   ]

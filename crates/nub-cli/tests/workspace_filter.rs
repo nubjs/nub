@@ -3,17 +3,14 @@
 //! is already up to date. Offline: the only dependencies are local
 //! directories.
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
+mod scratch;
 
-fn nub_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
-}
+use std::path::{Path, PathBuf};
 
 fn tmpdir(tag: &str) -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
+    let dir = scratch::dir().join(format!(
         "nub-wsfilter-{tag}-{}-{}",
         std::process::id(),
         N.fetch_add(1, Ordering::Relaxed)
@@ -60,13 +57,9 @@ fn workspace(
 
 /// Run `nub <args>` in `dir`; panics on failure, returns stdout + stderr.
 fn nub(dir: &Path, args: &[&str]) -> String {
-    let home = dir.parent().unwrap();
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .args(args)
         .current_dir(dir)
-        .env("XDG_DATA_HOME", home.join("xdg-data"))
-        .env("XDG_CACHE_HOME", home.join("xdg-cache"))
-        .env_remove("NODE_COMPAT")
         .env("CI", "false")
         .output()
         .expect("failed to spawn nub");
@@ -224,10 +217,12 @@ fn a_state_without_a_coverage_record_counts_as_covering_the_root_only() {
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         let fields = state.as_object_mut().unwrap();
         assert!(
-            fields.remove("workspace_selection_recorded").is_some(),
+            fields
+                .shift_remove("workspace_selection_recorded")
+                .is_some(),
             "{file} records its coverage"
         );
-        fields.remove("workspace_selection");
+        fields.shift_remove("workspace_selection");
         std::fs::write(&path, state.to_string()).unwrap();
     }
     nub(&dir, &["install"]);

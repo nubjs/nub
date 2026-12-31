@@ -21,7 +21,17 @@
 //! means to the parse. An attached value other than `true`, `false` or empty is
 //! refused: nopt would set the switch and read the value as a stray positional,
 //! which for `install` or `add` names a package to install.
+//!
+//! pnpm also takes every option as `--config.<name>[=<value>]`, and every setting
+//! that way too. [`normalize`] spells the ones that are options of the command as
+//! those, and [`take_settings`] takes the rest off the line, together with the
+//! options that only spell a setting ([`setting_options`]).
 
+use std::ffi::OsStr;
+
+use crate::setting_options;
+use aube_settings::values::to_kebab_case;
+use nub_core::node::argv::{Arg, text};
 use usage_rs::argv::{Command, Error, Event, Flag, Parser};
 
 type Table = &'static Command<'static>;
@@ -31,13 +41,14 @@ type Switch = &'static Flag<'static>;
 /// name) into ones `root` declares. Words after the first positional of a
 /// command named in `forwarding` belong to whatever that command runs and are
 /// left alone, as is everything after a `--`.
-pub(crate) fn normalize(
+pub(crate) fn normalize<A: Arg>(
     root: Table,
-    words: &[String],
+    words: &[A],
     forwarding: &[&str],
-) -> Result<Vec<String>, String> {
+) -> Result<Vec<A>, String> {
     let mut words = words.to_vec();
-    let mut out: Vec<Word> = Vec::with_capacity(words.len());
+    let mut read = text(&words);
+    let mut out: Vec<Word<A>> = Vec::with_capacity(words.len());
     let mut i = 0;
     while i < words.len() {
         let scope = replay(root, &replayed(&out), forwarding);
@@ -45,16 +56,23 @@ pub(crate) fn normalize(
             out.extend(words[i..].iter().map(|w| Word::plain(w.clone())));
             break;
         }
+        if !scope.awaiting_value
+            && let Some(option) = generic_option(&scope.flags, &read[i])
+        {
+            words[i] = option.clone().into();
+            read[i] = option;
+        }
         // nopt reads `-Pg` as `-P -g`, and so does the parser for a cluster of
         // switches. Spelled out, each letter takes part in the rewrites below,
         // and `install -Pg` reaches the routing that looks for a whole `-g`.
         if !scope.awaiting_value
-            && let Some(letters) = switch_cluster(&scope.flags, &words[i])
+            && let Some(letters) = switch_cluster(&scope.flags, &read[i])
         {
-            words.splice(i..=i, letters);
+            words.splice(i..=i, letters.iter().cloned().map(A::from));
+            read.splice(i..=i, letters);
             continue;
         }
-        let word = &words[i];
+        let (word, typed_word) = (&read[i], &words[i]);
         i += 1;
         let spelled = if scope.awaiting_value {
             None
@@ -68,7 +86,7 @@ pub(crate) fn normalize(
             negated,
         }) = spelled
         else {
-            keep(root, &mut out, Word::plain(word.clone()), forwarding);
+            keep(root, &mut out, Word::plain(typed_word.clone()), forwarding);
             continue;
         };
         let mut on = match attached {
@@ -81,13 +99,11 @@ pub(crate) fn normalize(
                 } else {
                     format!("--{}", flag.longs.first().copied().unwrap_or(flag.name))
                 };
-                return Err(format!(
-                    "invalid value '{other}' for '{shown}'\n  [possible values: true, false]"
-                ));
+                return Err(refused_value(other, &shown));
             }
         };
         if attached.is_none()
-            && let Some(next) = words
+            && let Some(next) = read
                 .get(i)
                 .filter(|w| matches!(w.as_str(), "true" | "false"))
         {
@@ -102,12 +118,12 @@ pub(crate) fn normalize(
             !w.flag
                 .is_some_and(|f| family.iter().flatten().any(|&g| same_option(f, g)))
         });
-        if let Some(text) = render(&scope.flags, flag, &typed, on) {
+        if let Some(spelling) = render(&scope.flags, flag, &typed, on) {
             keep(
                 root,
                 &mut out,
                 Word {
-                    text,
+                    typed: spelling.into(),
                     flag: Some(flag),
                     replayed: false,
                 },
@@ -115,32 +131,124 @@ pub(crate) fn normalize(
             );
         }
     }
-    Ok(out.into_iter().map(|w| w.text).collect())
+    Ok(out.into_iter().map(|w| w.typed).collect())
+}
+
+/// `words` without the settings that they name, which count for this process from here on.
+pub(crate) fn take_settings<A: Arg>(
+    root: Table,
+    mut words: Vec<A>,
+    forwarding: &[&str],
+) -> Result<Vec<A>, String> {
+    let settings = named_settings(root, &mut words, forwarding)?;
+    let named = |(name, _): &&(String, String)| name == setting_options::IGNORE_WORKSPACE;
+    if settings
+        .iter()
+        .rfind(named)
+        .is_some_and(|(_, on)| on == "true")
+    {
+        crate::pm_engine::ignore_workspace();
+    }
+    let named = |(name, _): &&(String, String)| name == "node-options";
+    if let Some((_, options)) = settings.iter().rfind(named) {
+        crate::cli::hand_on_node_options(options);
+    }
+    aube_settings::add_global_cli_overrides(settings);
+    Ok(words)
+}
+
+/// pnpm ignores a name that it doesn't know, and nothing looks one up here either. A
+/// registry or a login that went ignored would send requests elsewhere, so that's an error.
+fn named_settings<A: Arg>(
+    root: Table,
+    words: &mut Vec<A>,
+    forwarding: &[&str],
+) -> Result<Vec<(String, String)>, String> {
+    let mut settings = Vec::new();
+    let names_one = |word: &String| {
+        generic(word).is_some() || setting_options::span(std::slice::from_ref(word)).is_some()
+    };
+    let read = text(words);
+    if !read.iter().any(names_one) {
+        return Ok(settings);
+    }
+    let mut out: Vec<Word<A>> = Vec::with_capacity(words.len());
+    let mut i = 0;
+    while let Some(word) = read.get(i) {
+        let scope = replay(root, &replayed(&out), forwarding);
+        i += 1;
+        if scope.awaiting_value || scope.stopped {
+            keep(
+                root,
+                &mut out,
+                Word::plain(words[i - 1].clone()),
+                forwarding,
+            );
+        } else if let Some((name, value)) = generic(word) {
+            if name == "registry" || name.contains(':') {
+                let word = word.split('=').next().unwrap_or(word);
+                return Err(format!("'{word}' isn't supported here. Set it in `.npmrc`"));
+            }
+            if name != setting_options::IGNORE_WORKSPACE {
+                settings.push((name, value.to_string()));
+            }
+        } else if option_width(&scope.flags, word).is_none()
+            && let Some(option) = setting_options::read(&read[i - 1..])?
+        {
+            i += option.width - 1;
+            settings.push((option.name, option.value));
+        } else {
+            keep(
+                root,
+                &mut out,
+                Word::plain(words[i - 1].clone()),
+                forwarding,
+            );
+        }
+    }
+    *words = out.into_iter().map(|w| w.typed).collect();
+    Ok(settings)
+}
+
+/// The name in `--config.<name>[=<value>]`, in kebab case, and the value. A value stands
+/// behind a `=`: after a space, two of three pnpm versions take it for a package.
+fn generic(word: &str) -> Option<(String, &str)> {
+    let body = word.strip_prefix("--config.")?;
+    let (name, value) = body.split_once('=').unwrap_or((body, "true"));
+    (!name.is_empty()).then(|| (to_kebab_case(name), value))
+}
+
+/// `word` as the option `--<name>=<value>`, if `flags` has it.
+fn generic_option(flags: &[Switch], word: &str) -> Option<String> {
+    let (name, value) = generic(word)?;
+    let option = format!("--{name}");
+    option_width(flags, &option)?;
+    Some(format!("{option}={value}"))
 }
 
 /// An output word, the switch it was written for, and whether the parser
 /// accepted it. A word it refuses (an unknown flag) is kept for the real parse
 /// to report, but left out of the replay so it cannot hide the words after it.
-struct Word {
-    text: String,
+struct Word<A> {
+    typed: A,
     flag: Option<Switch>,
     replayed: bool,
 }
 
-impl Word {
-    fn plain(text: String) -> Self {
+impl<A> Word<A> {
+    fn plain(typed: A) -> Self {
         Word {
-            text,
+            typed,
             flag: None,
             replayed: false,
         }
     }
 }
 
-fn replayed(out: &[Word]) -> Vec<String> {
+fn replayed<A: Arg>(out: &[Word<A>]) -> Vec<A> {
     out.iter()
         .filter(|w| w.replayed)
-        .map(|w| w.text.clone())
+        .map(|w| w.typed.clone())
         .collect()
 }
 
@@ -332,9 +440,9 @@ pub(crate) fn is_boolean_value(flag: &Flag<'_>) -> bool {
     flag.takes_value && flag.binding_type.is_some_and(|t| t.name() == "bool")
 }
 
-fn keep(root: Table, out: &mut Vec<Word>, mut word: Word, forwarding: &[&str]) {
+fn keep<A: Arg>(root: Table, out: &mut Vec<Word<A>>, mut word: Word<A>, forwarding: &[&str]) {
     let mut words = replayed(out);
-    words.push(word.text.clone());
+    words.push(word.typed.clone());
     word.replayed = !replay(root, &words, forwarding).refused;
     out.push(word);
 }
@@ -352,8 +460,8 @@ pub(crate) struct Scope {
     refused: bool,
 }
 
-pub(crate) fn replay(root: Table, words: &[String], forwarding: &[&str]) -> Scope {
-    let argv: Vec<&std::ffi::OsStr> = words.iter().map(std::ffi::OsStr::new).collect();
+pub(crate) fn replay(root: Table, words: &[impl AsRef<OsStr>], forwarding: &[&str]) -> Scope {
+    let argv: Vec<&OsStr> = words.iter().map(AsRef::as_ref).collect();
     let mut parser = Parser::new(root, &argv);
     let (mut awaiting_value, mut refused, mut positional) = (false, false, false);
     while let Some(event) = parser.next_event() {
@@ -373,6 +481,10 @@ pub(crate) fn replay(root: Table, words: &[String], forwarding: &[&str]) -> Scop
         stopped,
         refused,
     }
+}
+
+pub(crate) fn refused_value(value: &str, option: &str) -> String {
+    format!("invalid value '{value}' for '{option}'\n  [possible values: true, false]")
 }
 
 /// A refused value, worded as the parser words its own usage errors.
@@ -408,19 +520,13 @@ mod tests {
         let cli = crate::cli::Cli::command();
         let mut out = Vec::new();
         for sub in cli.subcommands {
-            // `nub node` is its own hand-parsed group, never this parser's.
-            if sub.name != "node" {
-                let mut path = vec![sub.name.to_string()];
-                out.push((cli, path.clone()));
-                walk(cli, sub, &mut path, &mut out);
-            }
+            let mut path = vec![sub.name.to_string()];
+            out.push((cli, path.clone()));
+            walk(cli, sub, &mut path, &mut out);
         }
-        use crate::pm_engine::publish_family::ROOT_PROBE;
-        ROOT_PROBE.set(Some(Vec::new()));
-        for spec in crate::pm_engine::ENGINE_VERBS {
-            let _ = crate::pm_engine::dispatch_verb(spec, spec.canonical, &[], "pnpm");
-        }
-        let mut roots = ROOT_PROBE.take().expect("the probe was set");
+        let roots = crate::cli_reference::engine_roots();
+        let roots = roots.into_iter().filter_map(|(_, spec)| spec);
+        let mut roots: Vec<Table> = roots.map(|spec| spec.root.cmd).collect();
         roots.sort_by_key(|root| std::ptr::from_ref(*root) as usize);
         roots.dedup_by_key(|root| std::ptr::from_ref(*root) as usize);
         assert!(
@@ -629,5 +735,85 @@ mod tests {
         );
         let argv = words(&["install", "--", "--prod=false"]);
         assert_eq!(normalize(cli, &argv, &[]).unwrap(), argv);
+    }
+
+    /// pnpm takes any option and any setting as `--config.<name>`.
+    #[test]
+    fn a_generic_option_is_the_commands_own_or_a_setting() {
+        let cli = crate::cli::Cli::command();
+        let read = |list: &[&str]| {
+            let mut words = normalize(cli, &words(list), &["run"])?;
+            let settings = named_settings(cli, &mut words, &["run"])?;
+            Ok::<_, String>((words, settings))
+        };
+        let settings = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+            pairs
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect()
+        };
+        let line = [
+            "install",
+            "--config.frozenLockfile",
+            "--config.node-linker=hoisted",
+            "--config.prod=false",
+            "--config.strictDepBuilds=false",
+            "--config.unknown",
+        ];
+        let known = words(&["install", "--frozen-lockfile", "--node-linker=hoisted"]);
+        let rest = settings(&[("strict-dep-builds", "false"), ("unknown", "true")]);
+        assert_eq!(read(&line).unwrap(), (known, rest));
+
+        let line = [
+            "run",
+            "--config.store-dir=x",
+            "build",
+            "--config.store-dir=y",
+        ];
+        let known = words(&["run", "build", "--config.store-dir=y"]);
+        assert_eq!(
+            read(&line).unwrap(),
+            (known, settings(&[("store-dir", "x")]))
+        );
+
+        // A few options are taken without a parser's knowledge, on every command.
+        let line = [
+            "install",
+            "--store-dir",
+            "../st",
+            "--unsafe-perm",
+            "false",
+            "--network-concurrency=1",
+            "--no-lockfile",
+            "--strict-peer-dependencies",
+        ];
+        let named = settings(&[
+            ("store-dir", "../st"),
+            ("unsafe-perm", "false"),
+            ("network-concurrency", "1"),
+            ("lockfile", "false"),
+            ("strict-peer-dependencies", "true"),
+        ]);
+        assert_eq!(read(&line).unwrap(), (words(&["install"]), named));
+        // These are the value of another option, an option of the command, and a script's.
+        for line in [
+            ["install", "--filter", "--no-lockfile"],
+            ["install", "--filter", "--config.prod=true"],
+            ["run", "--aggregate-output", "build"],
+            ["run", "build", "--no-lockfile"],
+        ] {
+            assert_eq!(read(&line).unwrap(), (words(&line), vec![]));
+        }
+        assert!(read(&["install", "--store-dir"]).is_err());
+        assert!(read(&["install", "--lockfile=maybe"]).is_err());
+
+        let refused = read(&[
+            "run",
+            "--config.@acme:registry=https://me:secret@npm.example.com",
+        ]);
+        let refused = refused.unwrap_err();
+        assert!(read(&["run", "--config.registry=https://npm.example.com"]).is_err());
+        assert!(refused.contains("'--config.@acme:registry'"), "{refused}");
+        assert!(!refused.contains("secret"), "{refused}");
     }
 }

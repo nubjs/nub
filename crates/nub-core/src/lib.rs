@@ -5,10 +5,16 @@
 // so allow it.
 #![allow(clippy::collapsible_if)]
 
+// `println!` and its siblings wait for a slow reader. Unit tests keep std's, whose text the
+// harness captures.
+#[cfg_attr(not(test), macro_use)]
+extern crate nub_output;
+
 pub mod compile;
 pub mod config_cache;
 pub mod incumbent;
 pub mod install_lock;
+pub mod kept;
 pub mod node;
 pub mod pm;
 pub mod pnp;
@@ -26,6 +32,8 @@ pub mod version_management;
 pub mod windows_security;
 pub mod workspace;
 
+/// Where a home folder is, one name per question; shared with the vendored engine.
+pub use nub_home as home;
 /// The host guard, re-exported for crates that reach it only through nub-core
 /// (the launcher).
 pub use nub_host_guard as host_guard;
@@ -41,6 +49,14 @@ pub use nub_package_json as package_json;
 pub fn rand_suffix() -> u64 {
     use std::hash::{BuildHasher, RandomState};
     RandomState::new().hash_one(())
+}
+
+/// Whether this runs in CI: `CI` is set to anything but nothing, `0`, or `false`.
+pub fn is_ci() -> bool {
+    std::env::var("CI").is_ok_and(|value| {
+        let value = value.trim();
+        !(value.is_empty() || value == "0" || value.eq_ignore_ascii_case("false"))
+    })
 }
 
 /// How long a killed run's staging directory stays before a later run removes
@@ -133,6 +149,12 @@ fn is_executable_file(path: &std::path::Path) -> bool {
     }
 }
 
+/// The folders to look a program up in, in the order of `path`. An empty entry, as a
+/// doubled separator makes one, is the current folder by POSIX. Windows skips it.
+pub fn path_dirs(path: &std::ffi::OsStr) -> impl Iterator<Item = std::path::PathBuf> {
+    std::env::split_paths(path).filter(|dir| cfg!(not(windows)) || !dir.as_os_str().is_empty())
+}
+
 /// The first of `names` that resolves to an executable file on `path`, as the
 /// matched PATH ITSELF. Returning the path rather than the name is what keeps
 /// discovery and execution aligned: resolving the name a second time at spawn can
@@ -147,17 +169,21 @@ pub fn find_on_path_in(
     names: &[&str],
 ) -> Option<std::path::PathBuf> {
     let path = path?;
-    for name in names {
-        for dir in std::env::split_paths(path) {
-            if let Some(found) = command_candidates(&dir, name)
-                .into_iter()
-                .find(|candidate| is_executable_file(candidate))
-            {
-                return Some(found);
-            }
-        }
-    }
-    None
+    names
+        .iter()
+        .find_map(|name| all_on_path_in(path, name).next())
+}
+
+/// Every executable file `name` resolves to on `path`, one for each folder that has it.
+pub fn all_on_path_in<'a>(
+    path: &'a std::ffi::OsStr,
+    name: &'a str,
+) -> impl Iterator<Item = std::path::PathBuf> + 'a {
+    path_dirs(path).filter_map(move |dir| {
+        command_candidates(&dir, name)
+            .into_iter()
+            .find(|candidate| is_executable_file(candidate))
+    })
 }
 
 /// [`find_on_path_in`] against this process's own `PATH`.
@@ -167,7 +193,7 @@ pub fn find_on_path(names: &[&str]) -> Option<std::path::PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::{PATH_LIST_SEPARATOR, find_on_path_in};
+    use super::{PATH_LIST_SEPARATOR, find_on_path_in, path_dirs};
     use std::path::PathBuf;
 
     /// Writes `name` into `dir` and makes it executable, so it is a candidate the
@@ -321,6 +347,20 @@ mod tests {
             find_on_path_in(Some(&path), &["curl"]),
             None,
             "a .vbs cannot be started directly, so it must not satisfy the probe"
+        );
+    }
+
+    #[test]
+    fn an_empty_path_entry_is_a_folder_except_on_windows() {
+        let path = format!("a{PATH_LIST_SEPARATOR}{PATH_LIST_SEPARATOR}b");
+        let folders: &[&str] = if cfg!(windows) {
+            &["a", "b"]
+        } else {
+            &["a", "", "b"]
+        };
+        assert!(
+            path_dirs(path.as_ref()).eq(folders.iter().map(PathBuf::from)),
+            "{path}"
         );
     }
 

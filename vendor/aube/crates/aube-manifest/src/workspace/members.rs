@@ -7,7 +7,10 @@ use std::path::Path;
 /// The workspace's package patterns, from `pnpm-workspace.yaml` (or its
 /// aube equivalent) when one exists, else `package.json#workspaces`.
 pub fn workspace_patterns(root: &Path) -> Result<Vec<String>, crate::Error> {
-    WorkspaceRule::reading().patterns(root)
+    match WorkspaceRule::reading() {
+        rule if rule.is_ignored() => Ok(Vec::new()),
+        rule => rule.patterns(root),
+    }
 }
 
 impl WorkspaceRule {

@@ -3,7 +3,7 @@ title: Module resolution
 description: The TypeScript-aware resolution Nub layers on top of Node, covering tsconfig path aliases and base URL, extends chains, extensionless imports, the JavaScript-to-TypeScript extension swap, and workspace packages that haven't been built.
 ---
 
-If your editor's Go-to-Definition follows an import and `tsc` accepts it, Nub resolves it the same way at runtime. No `tsconfig-paths` package, no build step.
+If your editor's Go to Definition follows an import and `tsc` accepts it, Nub resolves it the same way at runtime. No `tsconfig-paths` package, no build step.
 
 ```ts
 // tsconfig.json paths alias
@@ -24,7 +24,7 @@ Nub reads your nearest `tsconfig.json` and applies `paths`, `baseUrl`, and `exte
 
 ### `paths`
 
-The `compilerOptions.paths` mappings resolve `@/...`-style aliases, from any importing file, `.js` included.
+Use `compilerOptions.paths` for `@/...`-style aliases. They resolve from any file in your project, `.js` included:
 
 ```json title="tsconfig.json"
 {
@@ -43,7 +43,7 @@ import { db } from "@db";
 import { Button } from "@/components/Button";
 ```
 
-Matching follows the `tsc` rules: an exact pattern wins, then the longest matching wildcard prefix. Node builtins always win, so `import "os"` is `node:os`, never `baseUrl/os.ts`. A target inside `node_modules`, such as `"*": ["./node_modules/*"]`, resolves through the package's `exports`, as a plain import would.
+Patterns match as in `tsc`: an exact pattern wins, then the longest matching wildcard prefix. Node builtins always win, so `import "os"` is `node:os`, never `baseUrl/os.ts`. A target inside `node_modules`, such as `"*": ["./node_modules/*"]`, resolves through the package's `exports`, like a plain import.
 
 <Callout>
 Read the [full docs](https://www.typescriptlang.org/tsconfig/paths.html) for `paths` on typescriptlang.org.
@@ -51,7 +51,7 @@ Read the [full docs](https://www.typescriptlang.org/tsconfig/paths.html) for `pa
 
 ### `baseUrl`
 
-With `baseUrl` set and no matching `paths` entry, a bare specifier resolves relative to the base directory.
+With no matching `paths` entry, a bare specifier resolves relative to `baseUrl`:
 
 ```json title="tsconfig.json"
 { "compilerOptions": { "baseUrl": "." } }
@@ -66,11 +66,11 @@ import { z } from "zod";               // no <baseUrl>/zod: node_modules
 
 Nub follows `extends` chains as `tsc` does, including array `extends`, configs from packages such as `@tsconfig/node20/tsconfig.json`, and the `${configDir}` template.
 
-Configs are read once per process. After editing `tsconfig.json`, restart the process, or run under [`nub watch`](/docs/watch), which restarts it for you.
+Configs are read once per process. After editing `tsconfig.json`, restart the process, or use [`nub watch`](/docs/watch), which restarts it for you.
 
 ## Extensionless imports
 
-In TypeScript files, a relative import without an extension resolves the way `tsc` resolves it.
+In TypeScript files, a relative import without an extension resolves as it does in `tsc`:
 
 ```ts
 // from a .ts / .tsx / .mts / .cts file
@@ -91,7 +91,7 @@ A directory import reads the directory's `package.json` `"main"` first, then pro
 
 ## Extension swap
 
-With `moduleResolution: "nodenext"`, `tsc` requires a `.js` extension on an import of a `.ts` file. Nub maps the written `.js` to the `.ts` on disk.
+With `moduleResolution: "nodenext"`, `tsc` requires a `.js` extension on an import of a `.ts` file. Nub maps the written `.js` to the `.ts` on disk:
 
 ```ts
 // resolves ./handler.ts when no ./handler.js exists
@@ -101,11 +101,11 @@ import { handler } from "./handler.js";
 import { createPrompt } from "@repo/lib/prompt.js";
 ```
 
-The swap only applies when the written file does not exist. It also maps `.jsx` to `.tsx`, `.mjs` to `.mts`, and `.cjs` to `.cts`.
+The swap only applies when the written file doesn't exist. It also maps `.jsx` to `.tsx`, `.mjs` to `.mts`, and `.cjs` to `.cts`.
 
 ## Package subpaths
 
-A subpath into a dependency without an `exports` map is probed too, from any importing file. An extensionless subpath finds the file on disk, and a workspace package whose `main` points at TypeScript resolves by subpath.
+Nub also probes a subpath into a dependency with no `exports` map, from any file in your project. An extensionless subpath finds the file on disk. So does a subpath into a workspace package whose `main` points at TypeScript:
 
 ```ts
 // node_modules/prismjs/components/prism-python.js
@@ -124,13 +124,13 @@ The probe order is fixed for subpaths:
 .js  .json  .ts  .tsx
 ```
 
-JavaScript comes first because Nub does not transpile inside `node_modules`, where a published package's `.ts` files are unshipped source. A symlinked workspace package ships no `.js`, so the probe reaches its TypeScript.
+JavaScript comes first because Nub doesn't transpile inside `node_modules`. A symlinked workspace package ships no `.js`, so the probe reaches its TypeScript.
 
 <Callout>A dependency that declares `exports` is never probed. Its map alone decides what is reachable, as on Node.</Callout>
 
 ## Unbuilt workspace packages
 
-A workspace package usually points `main`, `exports` or `imports` into its tsconfig's `outDir`. Until that output is built, Nub runs the source `tsc` builds it from.
+A workspace package usually points `main`, `exports`, or `imports` into its tsconfig's `outDir`. Until that output is built, Nub runs the source `tsc` builds it from.
 
 ```json title="packages/lib/package.json"
 {
@@ -150,9 +150,9 @@ import { createPrompt } from "@repo/lib";
 import { format } from "#utils/format.js";
 ```
 
-Only a missing file maps, so once the package is built, Node loads its output. The entry file maps too: `nub dist/index.js` runs `src/index.ts`. Extensions map as `tsc` maps them, `.js` to `.ts` or `.tsx`, `.mjs` to `.mts`, and `.cjs` to `.cts`.
+Only a missing file maps. Once the package is built, Node loads its output. The entry file maps too: `nub dist/index.js` runs `src/index.ts`. Extensions map as in `tsc`: `.js` to `.ts` or `.tsx`, `.mjs` to `.mts`, and `.cjs` to `.cts`.
 
-The package's own `tsconfig.json` decides, with `extends` followed. Paths in an extended config stay relative to that config, so a base shared by every package writes them with `${configDir}`:
+The package's own `tsconfig.json` decides, with `extends` followed. Paths in an extended config stay relative to that config. In a base config shared by every package, write them with `${configDir}`:
 
 ```json title="tsconfig.base.json"
 {
@@ -163,13 +163,13 @@ The package's own `tsconfig.json` decides, with `extends` followed. Paths in an 
 }
 ```
 
-Without `rootDir`, an output maps back from the common directory of the files the tsconfig includes, as `tsc` infers it before 6.0, or from the tsconfig's own directory, the default since. With `"include": ["src"]`, both `dist/index.js` and `dist/src/index.js` map to `src/index.ts`, and a file outside `include` never answers. A package installed into `node_modules` never maps, while a workspace package linked there does.
+Without `rootDir` or `composite`, Nub tries both of `tsc`'s defaults: the common directory of the files the tsconfig includes (before 6.0), and the tsconfig's own directory (6.0 and later). With `"include": ["src"]`, both `dist/index.js` and `dist/src/index.js` map to `src/index.ts`.
 
-A resolve hook of your own sees Node's error first, so its fallback wins. Once mapped, the source is the answer everywhere, `import.meta.resolve()` and a `require()` inside a `try` included. Before Node 22.15, and before 24.12 with an `--import` or `--loader` flag, Nub resolves `import` in Node's loader thread. There a `module.register()` hook or `--loader` of yours turns the mapping off for `import`, and Node's error stands. Elsewhere Nub's hooks run ahead of those, so a not-found such a hook raises itself maps too.
+A workspace package linked into `node_modules` maps. A package installed there never does.
 
 ## Export conditions
 
-Add your own conditions in a [nub.jsonc](/docs/config#conditions), and every resolution in the project matches against them, a bare-specifier [preload](/docs/config#preload) included.
+Add your own conditions in [nub.jsonc](/docs/config#conditions). Every resolution in the project matches against them, including a bare-specifier [preload](/docs/config#preload):
 
 ```jsonc title="nub.jsonc"
 {
@@ -195,7 +195,7 @@ Read the [full docs](https://nodejs.org/api/packages.html) for package entry poi
 
 ## The `nub` condition
 
-The Nub CLI matches a `nub` condition on every run it augments, so a package that publishes a branch for it resolves there. It works like the `bun` and `deno` conditions those runtimes set.
+On every run it augments, the Nub CLI matches a `nub` condition, so a package can publish a branch for Nub. It works like the `bun` and `deno` conditions those runtimes set.
 
 ```json title="node_modules/example/package.json"
 {
@@ -210,18 +210,18 @@ The Nub CLI matches a `nub` condition on every run it augments, so a package tha
 
 Point the branch at JavaScript. Files inside `node_modules` are [never transpiled](/docs/runtime/typescript#plain-javascript), so a TypeScript target fails to load.
 
-A run under `--node` does not match the condition, and neither does the standalone [runner](https://www.npmjs.com/package/@nubjs/runner), so a file resolves the same way under it as under tsx. Both fall through to `default`.
+A run under `--node` doesn't match the condition. Neither does the standalone [runner](https://www.npmjs.com/package/@nubjs/runner), so a file resolves the same way under the runner as under tsx. Both fall through to `default`.
 
 ## Yarn Plug'n'Play
 
-Nub enables Plug'n'Play automatically. It detects a `.pnp.cjs` at the project root and loads it ahead of its own preload, so PnP resolution works for file runs, `nub run`, and `nubx`.
+Nub enables Plug'n'Play automatically. It loads a `.pnp.cjs` at the project root ahead of its own preload, for file runs, `nub run`, and `nubx`:
 
 ```bash
 nub index.ts        # .pnp.cjs is detected and loaded automatically
 nub run build       # same for run scripts and nubx
 ```
 
-Both `require` and `import` resolve under PnP, including packages stored as zips in `.yarn/cache`. Nub runs a PnP project; it does not produce a PnP install.
+Both `require` and `import` resolve under PnP, including packages stored as zips in `.yarn/cache`. Nub runs PnP projects, but doesn't install them.
 
 <Callout>
 Read the [full docs](https://yarnpkg.com/features/pnp) for Plug'n'Play on yarnpkg.com.

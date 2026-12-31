@@ -28,7 +28,8 @@
 //!   choice is gated on the `read_branded_pnpm_config` posture, so a nub-identity
 //!   or npm/yarn/bun project's stray `pnpm-workspace.yaml` is never chosen and no
 //!   file is created for a truly-fresh project (nothing re-reads its lockfile as
-//!   pnpm).
+//!   pnpm). None is created either under a pin below 10.6, which takes no such
+//!   setting from the file: pnpm before 10.5 refuses one that lists no project.
 //! - **Otherwise** (nub identity, npm/yarn/bun compat, fresh) → the project
 //!   `.npmrc`, one `minimumReleaseAgeExclude[]=` line per package — the neutral
 //!   surface nub itself reads `minimumReleaseAge*` from. Earlier releases wrote
@@ -157,8 +158,11 @@ fn resolve_target(cwd: &Path) -> WriteTarget {
     // workspace yaml yet: create one, the only surface pnpm reads the setting
     // from. Gated on the pnpm-compat posture so a nub-identity / npm / yarn /
     // bun project (or a fresh one) is never handed a pnpm-workspace.yaml.
-    if aube_util::engine_context().read_branded_pnpm_config && cwd.join("pnpm-lock.yaml").is_file()
-    {
+    let ctx = aube_util::engine_context();
+    let since = aube_util::pnpm_yaml_since(EXCLUDE_KEY);
+    let read_there = ctx.read_branded_pnpm_config && ctx.pnpm_reaches(since);
+    let lockfile = cwd.join("pnpm-lock.yaml");
+    if read_there && aube_lockfile::on_disk(&lockfile).is_file() {
         return WriteTarget::WorkspaceYaml(cwd.join("pnpm-workspace.yaml"));
     }
     WriteTarget::Npmrc
@@ -360,35 +364,69 @@ impl std::str::FromStr for ReleaseAge {
 // (Plain `//`, not rustdoc: a `///` comment on a usage `Args` struct becomes the
 // augmented command's `--help` about-text and clobbers the verb's own, the same
 // hazard `EngineGlobals` documents. This one leaked onto `nub add --help`.)
-#[derive(Debug, Default, Clone, usage_rs::Args)]
-pub struct AgeGateFlags {
-    /// How old a version must be before it can be installed: a duration with a
-    /// unit (`30s`, `5m`, `2h`, `3d`, `1w`), or a bare number meaning minutes.
-    /// `0` turns the age gate off for this run. Overrides `minimumReleaseAge`
-    /// from config.
-    #[usage(long, value_name = "DURATION")]
-    pub minimum_release_age: Option<ReleaseAge>,
+//
+// `hide` takes an option out of a command's help. It changes nothing else: every
+// twin parses the same options and publishes them, so a command that starts to
+// consult one never drops it.
+macro_rules! age_gate_flags {
+    ($name:ident, age: [$($age:ident)?], locked: [$($locked:ident)?]) => {
+        #[derive(Debug, Default, Clone, usage_rs::Args)]
+        pub struct $name {
+            /// Only pick versions published at least this long ago, such as `3d`.
+            ///
+            /// Takes a unit of `s`, `m`, `h`, `d`, or `w`, or a bare number of minutes.
+            /// `0` turns the check off. Overrides `minimumReleaseAge` from config.
+            #[usage(long, value_name = "DURATION" $(, $age)?)]
+            pub minimum_release_age: Option<ReleaseAge>,
 
-    /// Exempt packages from the age gate for this run (repeatable). Entry
-    /// grammar matches the config field: a bare name, a `*` name glob, or a
-    /// name with a version range. REPLACES any configured
-    /// `minimumReleaseAgeExclude` rather than adding to it, so pass every
-    /// package you still need exempt.
-    #[usage(long, value_name = "PKG")]
-    pub minimum_release_age_exclude: Vec<String>,
+            /// Exempt a package from the release age check.
+            ///
+            /// Takes a name, a name glob, or a name with a version range. Repeat it to
+            /// exempt more. Replaces `minimumReleaseAgeExclude` from config, so pass
+            /// every package you still need exempt.
+            #[usage(long, value_name = "PKG" $(, $age)?)]
+            pub minimum_release_age_exclude: Vec<String>,
 
-    /// Install the versions in the lockfile without checking their age, as
-    /// `trustLockfile: true` in config does.
-    #[usage(long, overrides = "--no-trust-lockfile")]
-    pub trust_lockfile: bool,
+            /// Skip the release age and trust checks for versions in the lockfile.
+            ///
+            /// A project on pnpm 11 or later has them when it sets `minimumReleaseAge`
+            /// or `trustPolicy`. Overrides `trustLockfile` from config.
+            #[usage(long, overrides = "--no-trust-lockfile" $(, $locked)?)]
+            pub trust_lockfile: bool,
 
-    /// Check them for this run, whatever `trustLockfile` in config says.
-    #[usage(long, hide, overrides = "--trust-lockfile")]
-    pub no_trust_lockfile: bool,
+            /// Check them for this run, whatever `trustLockfile` in config says.
+            #[usage(long, hide, overrides = "--trust-lockfile")]
+            pub no_trust_lockfile: bool,
+        }
+
+        impl $name {
+            pub fn apply(&self) {
+                let Self {
+                    minimum_release_age,
+                    minimum_release_age_exclude,
+                    trust_lockfile,
+                    no_trust_lockfile,
+                } = self.clone();
+                AgeGateFlags {
+                    minimum_release_age,
+                    minimum_release_age_exclude,
+                    trust_lockfile,
+                    no_trust_lockfile,
+                }
+                .publish();
+            }
+        }
+    };
 }
+age_gate_flags!(AgeGateFlags, age: [], locked: []);
+// For a command that looks versions up and installs none from the project's
+// lockfile.
+age_gate_flags!(ResolveAgeFlags, age: [], locked: [hide]);
+// For a command that does neither.
+age_gate_flags!(HiddenAgeGateFlags, age: [hide], locked: [hide]);
 
 impl AgeGateFlags {
-    /// The `(setting, value)` pairs for [`aube_settings::set_global_cli_overrides`].
+    /// The `(setting, value)` pairs for [`aube_settings::add_global_cli_overrides`].
     /// Keys are the canonical setting names — `cli_key_matches` compares in
     /// kebab-case, so these reach `minimumReleaseAge` / `minimumReleaseAgeExclude`
     /// without needing a `sources.cli` alias declared in `settings.toml`.
@@ -422,14 +460,8 @@ impl AgeGateFlags {
     /// `managedPolicy = "max"`, applied by the generated accessor's finalizer
     /// after this bag is consulted, so a CLI flag can raise the floor but never
     /// lower one an administrator set.
-    ///
-    /// The bag is a `OnceLock`, so skip the call when nothing was passed rather
-    /// than latching an empty vec.
-    pub fn apply(&self) {
-        let overrides = self.cli_overrides();
-        if !overrides.is_empty() {
-            aube_settings::set_global_cli_overrides(overrides);
-        }
+    fn publish(&self) {
+        aube_settings::add_global_cli_overrides(self.cli_overrides());
     }
 }
 
@@ -552,9 +584,7 @@ mod tests {
     fn resolve_target_creates_workspace_yaml_for_pnpm_incumbent() {
         // `workspace_yaml_existing` and the pnpm-lock signal both read the
         // process-global EngineContext posture; serialize + set it.
-        let _guard = super::super::ENGINE_GLOBAL_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _guard = super::super::EngineGuard::take();
         aube_util::update_engine_context(|c| c.read_branded_pnpm_config = true);
 
         // Existing pnpm-workspace.yaml wins.
@@ -578,13 +608,16 @@ mod tests {
             }
             WriteTarget::Npmrc => panic!("pnpm incumbent should target the workspace yaml"),
         }
+
+        // pnpm 9 takes nothing of the kind from it, and refuses one without projects.
+        let pin = aube_semver::Range::parse("9.15.9");
+        aube_util::update_engine_context(|c| c.declared_pnpm = pin);
+        assert!(matches!(resolve_target(dir2.path()), WriteTarget::Npmrc));
     }
 
     #[test]
     fn record_writes_yaml_sequence_for_pnpm_project() {
-        let _guard = super::super::ENGINE_GLOBAL_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _guard = super::super::EngineGuard::take();
         aube_util::update_engine_context(|c| c.read_branded_pnpm_config = true);
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("pnpm-workspace.yaml"), "packages: []\n").unwrap();

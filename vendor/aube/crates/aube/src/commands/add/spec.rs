@@ -34,14 +34,14 @@ pub(super) struct ParsedPkgSpec {
     /// `link:../sibling`, `https://host/bundle.tgz`). It is saved as it is and
     /// the resolver reads it, without a look at the registry.
     pub(super) local_spec: Option<String>,
-    /// Set when `linkWorkspacePackages=true` matched a local sibling
-    /// for this spec. The string is the sibling's `package.json#version`
+    /// Set when a local sibling stands in for the registry's package
+    /// this spec names. The string is the sibling's `package.json#version`
     /// (or `"0.0.0"` when the sibling has no version). The packument
     /// fetch is skipped and the manifest-write path branches on
     /// `saveWorkspaceProtocol` to choose between rolling
     /// (`workspace:^`), pinned (`workspace:^<version>`), or
     /// registry-style (`^<version>`) — the resolver picks up the
-    /// sibling either way, because the same setting links plain ranges.
+    /// sibling either way, because the same rule links plain ranges.
     pub(super) linked_workspace_version: Option<String>,
 }
 
@@ -58,8 +58,8 @@ pub(super) struct ParsedPkgSpec {
 ///   name=@jsr/std__collections, range=^1 (jsr translation)
 /// - `my-alias@jsr:@std/collections@^1` → alias=my-alias,
 ///   name=@jsr/std__collections, range=^1
-/// - `kevva/is-negative` → git: bare GitHub shorthand, name derived
-///   from the repo segment of the clone URL
+/// - `kevva/is-negative` → git: bare GitHub shorthand. The name is the
+///   repo segment of the clone URL until the package's own is read
 /// - `github:user/repo`, `git+https://host/u/r.git#tag` → git: any
 ///   form `aube_lockfile::parse_git_spec` recognizes
 /// - `my-alias@kevva/is-negative` → git with alias: manifest key is
@@ -256,7 +256,8 @@ fn split_scoped_alias(spec: &str) -> Option<(&str, &str)> {
 
 /// Build a `ParsedPkgSpec` for a git-form spec. The manifest key is
 /// the user-supplied alias when given, otherwise the repo segment of
-/// the clone URL (e.g. `kevva/is-negative` → `is-negative`). The
+/// the clone URL (e.g. `kevva/is-negative` → `is-negative`) for a
+/// package that has no name of its own. The
 /// `range` field carries the verbatim spec so `git_spec` and `range`
 /// agree, and the install pipeline's lockfile reader sees the same
 /// string the user typed.

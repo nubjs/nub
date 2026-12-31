@@ -1,5 +1,6 @@
+use crate::diagnostic::IntoDiagnostic;
 use aube_lockfile::dep_path_filename::dep_path_to_filename;
-use miette::{Context, IntoDiagnostic, miette};
+use miette::{Context, miette};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -66,31 +67,31 @@ pub(crate) struct LinkDepBinsInput<'a> {
     pub(crate) preserved: Option<&'a PreservedBinLinks>,
 }
 
-pub(super) struct LinkAllBinsInput<'a> {
-    pub(super) project_dir: &'a Path,
-    pub(super) settings_ctx: &'a aube_settings::ResolveCtx<'a>,
-    pub(super) modules_dir_name: &'a str,
-    pub(super) aube_dir: &'a Path,
-    pub(super) graph: &'a aube_lockfile::LockfileGraph,
-    pub(super) virtual_store_dir_max_length: usize,
-    pub(super) placements: Option<&'a aube_linker::HoistedPlacements>,
-    pub(super) ws_dirs: &'a BTreeMap<String, PathBuf>,
-    pub(super) manifests: &'a [(String, aube_manifest::PackageJson)],
-    pub(super) manifest: &'a aube_manifest::PackageJson,
-    pub(super) node_linker: aube_linker::NodeLinker,
-    pub(super) has_workspace: bool,
+pub(crate) struct LinkAllBinsInput<'a> {
+    pub(crate) project_dir: &'a Path,
+    pub(crate) settings_ctx: &'a aube_settings::ResolveCtx<'a>,
+    pub(crate) modules_dir_name: &'a str,
+    pub(crate) aube_dir: &'a Path,
+    pub(crate) graph: &'a aube_lockfile::LockfileGraph,
+    pub(crate) virtual_store_dir_max_length: usize,
+    pub(crate) placements: Option<&'a aube_linker::HoistedPlacements>,
+    pub(crate) ws_dirs: &'a BTreeMap<String, PathBuf>,
+    pub(crate) manifests: &'a [(String, aube_manifest::PackageJson)],
+    pub(crate) manifest: &'a aube_manifest::PackageJson,
+    pub(crate) node_linker: aube_linker::NodeLinker,
+    pub(crate) has_workspace: bool,
     /// Layout-only pass (`--virtual-store-only`): no `.bin` is written at all.
-    pub(super) virtual_store_only: bool,
+    pub(crate) virtual_store_only: bool,
     /// The three inputs to [`super::default_trust::dep_build_scripts_may_run`],
     /// which decides whether the per-dep `.bin` pass runs. Kept as inputs
     /// rather than a pre-folded boolean so the link side and the lifecycle
     /// side cannot drift: the `defaultTrust` floor can authorize a package's
     /// build with no explicit allow rule, and those scripts need their own
     /// deps' CLIs on PATH.
-    pub(super) ignore_scripts: bool,
-    pub(super) has_any_allow_rule: bool,
-    pub(super) floor_may_allow_any: bool,
-    pub(super) preserved: Option<&'a PreservedBinLinks>,
+    pub(crate) ignore_scripts: bool,
+    pub(crate) has_any_allow_rule: bool,
+    pub(crate) floor_may_allow_any: bool,
+    pub(crate) preserved: Option<&'a PreservedBinLinks>,
 }
 
 /// Compute the on-disk directory a dep's materialized package lives
@@ -583,16 +584,18 @@ pub(crate) fn project_published_from(dir: &Path) -> Option<PathBuf> {
     })
 }
 
-/// The directories that projects link to and that have no `package.json`: as a
-/// rule another project's output, before its build. Only that build says for sure
-/// which bins they have.
+/// The directories that projects link to, or have a copy of, and that have no
+/// `package.json`: as a rule another project's output, before its build. Only that
+/// build says for sure which bins they have.
 pub(crate) fn unbuilt_links(
     root_dir: &Path,
     graph: &aube_lockfile::LockfileGraph,
 ) -> BTreeSet<PathBuf> {
     let links = graph.importers.values().flatten().filter_map(|dep| {
         match graph.packages.get(&dep.dep_path)?.local_source.as_ref()? {
-            aube_lockfile::LocalSource::Link(dir) => Some(dir),
+            aube_lockfile::LocalSource::Link(dir) | aube_lockfile::LocalSource::Directory(dir) => {
+                Some(dir)
+            }
             _ => None,
         }
     });
@@ -699,8 +702,8 @@ pub(crate) fn maybe_link_dep_bins(
 /// every one of those directories. Running this pass under hoisted would
 /// instead write a nested child's bins into the *enclosing* (often root)
 /// `.bin` — a shared directory whose contents are decided by pass order
-/// inside `link_all_bins`, which standalone callers like `rebuild` do not
-/// reproduce. Skipping keeps that directory owned by the ordered passes.
+/// inside `link_all_bins`. Skipping keeps that directory owned by the ordered
+/// passes.
 pub(crate) fn link_dep_bins(input: LinkDepBinsInput<'_>) -> miette::Result<()> {
     let LinkDepBinsInput {
         aube_dir,
@@ -828,7 +831,7 @@ pub(crate) fn link_dep_bins(input: LinkDepBinsInput<'_>) -> miette::Result<()> {
 /// This runs before dependency lifecycle scripts so builds can invoke their
 /// dependencies, then again after approved builds. The second pass refreshes
 /// packages whose lifecycle replaces a bin target.
-pub(super) fn link_all_bins(input: LinkAllBinsInput<'_>) -> miette::Result<ManagedBinLinks> {
+pub(crate) fn link_all_bins(input: LinkAllBinsInput<'_>) -> miette::Result<ManagedBinLinks> {
     let LinkAllBinsInput {
         project_dir,
         settings_ctx,
@@ -995,36 +998,28 @@ pub(super) fn link_all_bins(input: LinkAllBinsInput<'_>) -> miette::Result<Manag
     Ok(managed)
 }
 
-/// Remove only shims that still match entries created by the pre-build pass.
-/// Lifecycle-produced files or retargeted symlinks are left untouched.
-pub(crate) fn remove_managed_bin_links(
+/// The commands a script has replaced or deleted since `managed` recorded them,
+/// which the pass after the scripts leaves as they are.
+///
+/// A command can be a family of launchers on Windows (`name`, `name.cmd`, and
+/// `name.ps1`). When a script touches one, the whole family counts, or the
+/// command would be gone from some shells.
+///
+/// Nothing is removed here: projects share the `.bin` of a dependency, so
+/// another install may be reading, running, or checking the same files.
+pub(crate) fn bin_links_changed_by_scripts(
     managed: &ManagedBinLinks,
 ) -> miette::Result<PreservedBinLinks> {
     let mut preserved = PreservedBinLinks::new();
     for (bin_dir, entries) in &managed.entries {
         for (name, expected_files) in entries {
-            let mut matching = Vec::new();
-            let mut replaced = false;
             for (path, expected) in expected_files {
-                match read_managed_bin_entry(path)? {
-                    Some(current) if current == *expected => matching.push(path),
-                    Some(_) | None => replaced = true,
-                }
-            }
-            if replaced {
-                preserved
-                    .entry(bin_dir.clone())
-                    .or_default()
-                    .insert(name.clone());
-            } else {
-                // A command can be a family of launchers on Windows
-                // (`name`, `name.cmd`, and `name.ps1`). If a lifecycle
-                // script replaces any member, keep the unchanged siblings
-                // too: the relink pass preserves the whole command, and
-                // deleting only its matching members would make it
-                // unavailable from some shells.
-                for path in matching {
-                    std::fs::remove_file(path).into_diagnostic()?;
+                if read_managed_bin_entry(path)?.as_ref() != Some(expected) {
+                    preserved
+                        .entry(bin_dir.clone())
+                        .or_default()
+                        .insert(name.clone());
+                    break;
                 }
             }
         }
@@ -1032,38 +1027,30 @@ pub(crate) fn remove_managed_bin_links(
     Ok(preserved)
 }
 
-/// Remove preserved command families that are no longer declared by the
-/// post-lifecycle package manifests. Commands encountered by the relink pass
-/// stay preserved, including any intentionally replaced or deleted launcher.
-pub(crate) fn remove_unclaimed_preserved_bin_links(
+/// Remove the commands of `managed` that no package declares any more once its
+/// scripts have run: those `relinked`, the pass after the scripts, didn't meet.
+pub(crate) fn remove_undeclared_bin_links(
     managed: &ManagedBinLinks,
-    preserved: &PreservedBinLinks,
     relinked: &ManagedBinLinks,
 ) -> miette::Result<()> {
-    for (bin_dir, names) in preserved {
-        for name in names {
-            if relinked
-                .seen
-                .get(bin_dir)
-                .is_some_and(|seen| seen.contains(name))
-            {
+    for (bin_dir, entries) in &managed.entries {
+        let declared = relinked.seen.get(bin_dir);
+        for (name, files) in entries {
+            if declared.is_some_and(|names| names.contains(name)) {
                 continue;
             }
-            let Some(expected_files) = managed
-                .entries
-                .get(bin_dir)
-                .and_then(|entries| entries.get(name))
-            else {
-                continue;
-            };
-            for path in expected_files.keys() {
-                match std::fs::symlink_metadata(path) {
-                    Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
-                        std::fs::remove_dir_all(path).into_diagnostic()?;
-                    }
-                    Ok(_) => std::fs::remove_file(path).into_diagnostic()?,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e).into_diagnostic(),
+            for path in files.keys() {
+                let removed = if aube_util::fs::is_real_dir(path) {
+                    std::fs::remove_dir_all(path)
+                } else {
+                    std::fs::remove_file(path)
+                };
+                if let Err(e) = removed
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    return Err(e)
+                        .into_diagnostic()
+                        .wrap_err_with(|| format!("failed to remove {}", path.display()));
                 }
             }
         }
@@ -1072,24 +1059,22 @@ pub(crate) fn remove_unclaimed_preserved_bin_links(
 }
 
 fn read_managed_bin_entry(path: &Path) -> miette::Result<Option<ManagedBinEntry>> {
-    let metadata = match std::fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e).into_diagnostic(),
-    };
-    if metadata.file_type().is_symlink() {
-        return std::fs::read_link(path)
-            .map(ManagedBinEntry::Symlink)
-            .map(Some)
-            .into_diagnostic();
+    let read = std::fs::symlink_metadata(path).and_then(|metadata| {
+        if metadata.file_type().is_symlink() {
+            std::fs::read_link(path).map(ManagedBinEntry::Symlink)
+        } else if metadata.is_file() {
+            std::fs::read(path).map(ManagedBinEntry::File)
+        } else {
+            Ok(ManagedBinEntry::Other)
+        }
+    });
+    match read {
+        Ok(entry) => Ok(Some(entry)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e)
+            .into_diagnostic()
+            .wrap_err_with(|| format!("failed to read {}", path.display())),
     }
-    if metadata.is_file() {
-        return std::fs::read(path)
-            .map(ManagedBinEntry::File)
-            .map(Some)
-            .into_diagnostic();
-    }
-    Ok(Some(ManagedBinEntry::Other))
 }
 
 fn bin_link_paths(bin_dir: &Path, name: &str) -> Vec<PathBuf> {
@@ -1198,9 +1183,10 @@ pub(super) fn declared_bins(
 /// The `(shim name, target path)` pairs a package.json `bin` field declares,
 /// resolving relative targets against `pkg_dir`.
 ///
-/// String-form `bin: "./x.js"` uses the basename of `pkg_name` as the
-/// shim name (scope `@a/b` → `b`); the entry is silently skipped when
-/// `pkg_name` is `None`. A dep's `pkg_name` is the name its own manifest
+/// The names come from [`aube_manifest::Bin::commands`], the view the
+/// lockfile writers read. String-form `bin: "./x.js"` uses the basename of
+/// `pkg_name` as the shim name (scope `@a/b` → `b`); the entry is silently
+/// skipped when `pkg_name` is `None`. A dep's `pkg_name` is the name its own manifest
 /// declares rather than the alias it was installed under, as in npm, pnpm
 /// and bun: `"mk": "npm:mkdirp"` provides `mkdirp`. Object-form
 /// `bin: { foo: "./f" }` uses each key as-is. Entries whose name or target
@@ -1212,32 +1198,18 @@ fn bin_entries(
     pkg_name: Option<&str>,
     bin: &serde_json::Value,
 ) -> Vec<(String, std::path::PathBuf)> {
-    let mut entries = Vec::new();
-    match bin {
-        serde_json::Value::String(bin_path) => {
-            let Some(name) = pkg_name else {
-                return entries;
-            };
-            let bin_name = name.split('/').next_back().unwrap_or(name);
-            if aube_linker::validate_bin_name(bin_name).is_ok()
-                && aube_linker::validate_bin_target(bin_path).is_ok()
-            {
-                entries.push((bin_name.to_string(), pkg_dir.join(bin_path)));
-            }
-        }
-        serde_json::Value::Object(bins) => {
-            for (bin_name, path) in bins {
-                if let Some(path_str) = path.as_str()
-                    && aube_linker::validate_bin_name(bin_name).is_ok()
-                    && aube_linker::validate_bin_target(path_str).is_ok()
-                {
-                    entries.push((bin_name.clone(), pkg_dir.join(path_str)));
-                }
-            }
-        }
-        _ => {}
+    let bin = aube_manifest::Bin::from_declared(bin.clone());
+    if matches!(bin, aube_manifest::Bin::Path(_)) && pkg_name.is_none() {
+        return Vec::new();
     }
-    entries
+    bin.commands(pkg_name.unwrap_or_default())
+        .into_iter()
+        .filter(|(name, path)| {
+            aube_linker::validate_bin_name(name).is_ok()
+                && aube_linker::validate_bin_target(path).is_ok()
+        })
+        .map(|(name, path)| (name, pkg_dir.join(path)))
+        .collect()
 }
 
 /// Fallback bin-linking for a package that declares no top-level
@@ -1828,16 +1800,22 @@ mod tests {
         .unwrap();
 
         std::fs::write(bin_dir.join("replaced"), "#!/bin/sh\necho custom\n").unwrap();
-        let preserved = remove_managed_bin_links(&managed).unwrap();
+        let preserved = bin_links_changed_by_scripts(&managed).unwrap();
+        assert!(
+            bin_dir.join("removed").exists(),
+            "another project's install may be using it"
+        );
+        let mut relinked = ManagedBinLinks::default();
         create_bin_link(
             &bin_dir,
             "replaced",
             &replaced_target,
             opts,
-            &mut ManagedBinLinks::default(),
+            &mut relinked,
             Some(&preserved),
         )
         .unwrap();
+        remove_undeclared_bin_links(&managed, &relinked).unwrap();
 
         assert!(!bin_dir.join("removed").exists());
         assert_eq!(
@@ -1871,7 +1849,7 @@ mod tests {
         managed.entries.insert(bin_dir.clone(), commands);
 
         std::fs::write(&launcher, "lifecycle replacement\n").unwrap();
-        let preserved = remove_managed_bin_links(&managed).unwrap();
+        let preserved = bin_links_changed_by_scripts(&managed).unwrap();
 
         assert!(preserved[&bin_dir].contains("tool"));
         assert_eq!(
@@ -1909,7 +1887,7 @@ mod tests {
         managed.entries.insert(bin_dir.clone(), commands);
 
         std::fs::remove_file(&launcher).unwrap();
-        let preserved = remove_managed_bin_links(&managed).unwrap();
+        let preserved = bin_links_changed_by_scripts(&managed).unwrap();
         let mut relinked = ManagedBinLinks::default();
         create_bin_link(
             &bin_dir,
@@ -1920,7 +1898,7 @@ mod tests {
             Some(&preserved),
         )
         .unwrap();
-        remove_unclaimed_preserved_bin_links(&managed, &preserved, &relinked).unwrap();
+        remove_undeclared_bin_links(&managed, &relinked).unwrap();
 
         assert!(preserved[&bin_dir].contains("tool"));
         assert!(!launcher.exists());
@@ -1996,7 +1974,7 @@ mod tests {
         )
         .unwrap();
         std::fs::remove_file(&shim).unwrap();
-        let preserved = remove_managed_bin_links(&managed).unwrap();
+        let preserved = bin_links_changed_by_scripts(&managed).unwrap();
         let mut relinked = ManagedBinLinks::default();
         link_bins(
             project_dir,
@@ -2013,7 +1991,7 @@ mod tests {
             Some(&preserved),
         )
         .unwrap();
-        remove_unclaimed_preserved_bin_links(&managed, &preserved, &relinked).unwrap();
+        remove_undeclared_bin_links(&managed, &relinked).unwrap();
 
         assert!(!shim.exists());
     }

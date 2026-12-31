@@ -767,7 +767,7 @@ fn report_diagnostics(config_path: &str, diags: &[String], report: Report) {
     drop(seen);
     if report == Report::Now {
         for diag in diags {
-            eprintln!("Nub: {diag}");
+            nub_output::eprintln!("Nub: {diag}");
         }
     }
 }
@@ -1184,7 +1184,7 @@ fn inner_parse(
             _ => Vec::new(),
         };
         if let Some(obj) = config.as_object_mut() {
-            obj.remove("extends");
+            obj.shift_remove("extends");
         }
         // arrays processed in reverse (later entries win).
         //
@@ -1278,7 +1278,7 @@ fn parse_content_mappers(config: &Value) -> Vec<ContentMapper> {
 /// `references` dropped from extended configs.
 fn merge_extends(mut base: Value, child: Value) -> Value {
     if let Some(obj) = base.as_object_mut() {
-        obj.remove("references");
+        obj.shift_remove("references");
     }
     let base_co = base
         .get("compilerOptions")
@@ -1348,7 +1348,7 @@ fn resolve_extends(
     let parent_config_dir = parent_dir(&resolved);
     let mut config = inner_parse(&resolved, stack, diags)?;
     if let Some(obj) = config.as_object_mut() {
-        obj.remove("references");
+        obj.shift_remove("references");
     }
 
     if let Some(co) = config
