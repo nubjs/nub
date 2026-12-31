@@ -1197,6 +1197,13 @@ spawn(process.execPath, ["-e", "console.log(process.version)"]);
 
 The script has to be a file on that machine, because bundling doesn't ship it. It runs on plain Node, without the features Nub adds to your program.
 
+The program's own file starts the program again:
+
+```js
+fork(import.meta.filename, ["child"]);
+spawn(process.execPath, [import.meta.filename, "child"]);
+```
+
 Every worker that is not a traced entry gets one more flag at the front of its `execArgv`, an `--import` of the generated module that loads the preamble. Apart from that flag, an explicit `execArgv` for `node:worker_threads` keeps Node's replacement semantics, and an omitted one inherits the parent's flags. Compiled static workers use a generated wrapper that installs the private bootstrap independently. The global `Worker` API instead merges explicit flags after the inherited flags and keeps one bootstrap at the front.
 
 ## Related

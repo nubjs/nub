@@ -4354,6 +4354,145 @@ fn a_compiled_program_runs_scripts_that_it_started_in_other_ways() {
     }
 }
 
+/// A program can start its own file by any name it has for it, and so can a script that it
+/// starts. The child gets the arguments that it gets under Node.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compiled_program_starts_its_own_file_by_each_of_its_names() {
+    // Shells differ in what they do with a quoted path.
+    let starts = r#"
+const args = process.argv.slice(2);
+if (args[0] === "child") {
+  const said = JSON.stringify([args, Error.stackTraceLimit]);
+  if (process.send) process.send(said, () => process.disconnect());
+  else console.log(said);
+} else {
+  const { execPath } = process;
+  const message = (child) => new Promise((resolve) => {
+    child.on("message", resolve).on("exit", (code) => setTimeout(resolve, 500, `exit ${code}`));
+  });
+  const flag = "--stack-trace-limit=7";
+  const options = { encoding: "utf8" };
+  const output = (...given) => {
+    const { stdout, stderr } = spawnSync(...given);
+    return stdout.trim() || stderr;
+  };
+  const run = async () => {
+    const wrong = [];
+    for (const [name, file] of Object.entries(names)) {
+      const all = {
+        spawn: [10, output(execPath, [file, "child", "b c"], options)],
+        flags: [7, output(execPath, [flag, file, "child", "b c"], options)],
+        fork: [10, await message(fork(file, ["child", "b c"]))],
+        forkFlags: [7, await message(fork(file, ["child", "b c"], { execArgv: [flag] }))],
+      };
+      if (process.platform !== "win32") {
+        const line = [`"${file}"`, "child", "'b c'"];
+        all.shell = [10, output(execPath, line, { ...options, shell: true })];
+      }
+      for (const [how, [limit, said]] of Object.entries(all)) {
+        if (said !== JSON.stringify([["child", "b c"], limit])) wrong.push([name, how, said]);
+      }
+    }
+    console.log(wrong.length === 0 ? "all right" : JSON.stringify(wrong));
+  };
+  run();
+}
+"#;
+    let module = |names: &str| {
+        format!(
+            "import {{ fork, spawnSync }} from 'node:child_process';\n\
+             import {{ fileURLToPath }} from 'node:url';\n\
+             const names = {{ url: fileURLToPath(import.meta.url){names} }};\n{starts}"
+        )
+    };
+    let commonjs = format!(
+        "const {{ fork, spawnSync }} = require('node:child_process');\n\
+         const names = {{ filename: __filename, main: require.main.filename, argv: process.argv[1] }};\n\
+         {starts}"
+    );
+    let script = format!("import 'dep';\n{}", module(""));
+    let files = [
+        ("package.json", r#"{"name":"app"}"#),
+        ("data.txt", "data"),
+        (
+            "node_modules/dep/package.json",
+            r#"{"name":"dep","version":"1.0.0","main":"index.js"}"#,
+        ),
+        ("node_modules/dep/index.js", "module.exports = 'dep';\n"),
+        ("module.mjs", &module(", argv: process.argv[1]")),
+        ("commonjs.cjs", &commonjs),
+        ("lib/script.mjs", &script),
+        (
+            "starter.cjs",
+            "require('node:child_process').fork(require('node:path').join(__dirname, 'lib/script.mjs'));\n",
+        ),
+        (
+            "worker.mjs",
+            "import { Worker, isMainThread, parentPort } from 'node:worker_threads';\n\
+             if (isMainThread) new Worker(process.argv[1]).on('message', (it) => console.log(it));\n\
+             else parentPort.postMessage('all right');\n",
+        ),
+    ];
+    for entry in ["module.mjs", "commonjs.cjs", "starter.cjs", "worker.mjs"] {
+        for flags in [&[][..], &["--include", "data.txt"], &["--smol"]] {
+            assert_compiled_in(
+                &unique_test_cache(),
+                &format!("{entry} {flags:?}"),
+                &files,
+                entry,
+                flags,
+                "all right",
+            );
+        }
+    }
+}
+
+/// A word that a program gives its own executable is an argument of the program, also when the
+/// program's file has that name and is in the folder that the child starts in.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compiled_program_gets_an_argument_that_is_the_name_of_its_file() {
+    let files = [
+        ("package.json", r#"{"name":"app"}"#),
+        ("data.txt", "data"),
+        (
+            "main.js",
+            r#"const { spawnSync } = require("node:child_process");
+const { basename } = require("node:path");
+const { execPath, env, argv } = process;
+if (env.CHILD) {
+  console.log(argv.slice(2).join());
+} else {
+  const isCompiled = basename(execPath).startsWith("artifact");
+  const name = isCompiled ? basename(execPath) : "artifact";
+  const wrong = [];
+  for (const word of [name, `./${name}`]) {
+    // Shells differ in what they do with a path.
+    for (const shell of process.platform === "win32" ? [false] : [false, true]) {
+      const args = [...(isCompiled ? [] : [argv[1]]), word, "x"];
+      const options = { encoding: "utf8", shell, env: { ...env, CHILD: "1" } };
+      const { stdout, stderr } = spawnSync(execPath, args, options);
+      if (stdout.trim() !== `${word},x`) wrong.push([word, shell, stdout, stderr]);
+    }
+  }
+  console.log(wrong.length === 0 ? "all right" : JSON.stringify(wrong));
+}
+"#,
+        ),
+    ];
+    for flags in [&[][..], &["--include", "data.txt"], &["--smol"]] {
+        assert_compiled_in(
+            &unique_test_cache(),
+            &format!("its name {flags:?}"),
+            &files,
+            "main.js",
+            flags,
+            "all right",
+        );
+    }
+}
+
 /// A package that imports whatever it is told to finds what it finds under Node: a dependency
 /// of its own, a file of its own, one of the user's. A package that happens to be installed
 /// above the binary's cache folder is not among them. `tidy` has such an import too, in a file

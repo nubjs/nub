@@ -604,6 +604,17 @@ fn build(
         entry_name = shim.entry;
         app_files.extend(shim.files);
     }
+    for file in &mut app_files {
+        if file.name == nub_core::compile::COMPILE_BOOTSTRAP_NAME {
+            file.bytes = bundle::configure_bootstrap_own_files(
+                &file.bytes,
+                &entry_name,
+                &bundled.entry,
+                &bundled.own_files,
+                |name| layout.bundle_path(name),
+            )?;
+        }
+    }
     // Computed here rather than beside the manifest because the no-extract decision
     // below needs it: only the VERBATIM payload sets can carry a file Node parses
     // that the bundler did not — emitted asset copies, native-island contents, and
@@ -6796,6 +6807,7 @@ mod tests {
             shipped_sources: Vec::new(),
             module_dirs: Default::default(),
             worker_roots: Vec::new(),
+            own_files: Default::default(),
             uses_worker: false,
             deprecations: Default::default(),
             opens_its_own_path: false,
@@ -6881,6 +6893,7 @@ mod tests {
             shipped_sources: Vec::new(),
             module_dirs: Default::default(),
             worker_roots: Vec::new(),
+            own_files: Default::default(),
             uses_worker: false,
             deprecations: Default::default(),
             opens_its_own_path: false,
@@ -6943,6 +6956,7 @@ mod tests {
             shipped_sources: Vec::new(),
             module_dirs: Default::default(),
             worker_roots: Vec::new(),
+            own_files: Default::default(),
             uses_worker: false,
             deprecations: Default::default(),
             opens_its_own_path: false,
@@ -7022,6 +7036,7 @@ mod tests {
             shipped_sources: Vec::new(),
             module_dirs: Default::default(),
             worker_roots: Vec::new(),
+            own_files: Default::default(),
             uses_worker: false,
             deprecations: Default::default(),
             opens_its_own_path: false,
@@ -7072,6 +7087,7 @@ mod tests {
             external_imports: Vec::new(),
             shipped_sources: Vec::new(),
             module_dirs: Default::default(),
+            own_files: Default::default(),
             worker_roots: vec![bundle::WorkerRoot {
                 entry: "worker-a.mjs".into(),
                 chunk: "worker-a-code.mjs".into(),
@@ -7131,6 +7147,7 @@ mod tests {
                 shipped_sources: Vec::new(),
                 module_dirs: Default::default(),
                 worker_roots: Vec::new(),
+                own_files: Default::default(),
                 uses_worker: false,
                 deprecations: Default::default(),
                 opens_its_own_path: false,
