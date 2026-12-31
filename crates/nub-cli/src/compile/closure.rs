@@ -59,7 +59,7 @@ use super::native_layout::IslandFile;
 /// cjs-module-lexer cannot see through a bundled, minified chunk to the names it
 /// re-exports. `fontkit` reaches `@swc/helpers` one way and `pdfkit` reaches
 /// `fontkit` the other, so both formats are real and a package can want both.
-#[derive(Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy)]
 pub struct Uses {
     pub required: bool,
     pub imported: bool,

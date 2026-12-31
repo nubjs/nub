@@ -530,6 +530,8 @@ pub struct NativeAddons {
     reached_subpaths: Mutex<BTreeMap<PathBuf, BTreeSet<String>>>,
     /// Per installed package, what [`Self::cannot_bundle`] found.
     judged: Mutex<BTreeMap<PathBuf, Arc<OnceLock<Option<Reason>>>>>,
+    /// What placing the shipped packages has read of each.
+    readings: Readings,
     /// Where the modules are that Nub adds to every program.
     runtime_dir: PathBuf,
 }
@@ -564,6 +566,7 @@ impl NativeAddons {
             external_edges: Mutex::new(BTreeSet::new()),
             reached_subpaths: Mutex::new(BTreeMap::new()),
             judged: Mutex::default(),
+            readings: Readings::default(),
             runtime_dir,
         }
     }
@@ -671,6 +674,7 @@ impl NativeAddons {
             &walk.members,
             &self.forced_bundled,
             &reached,
+            &self.readings,
             closure,
             payload,
         )? {
@@ -942,7 +946,7 @@ impl NativeAddons {
             let mut names = declared(&manifest);
             if verbatim {
                 let subpaths = reached.get(&dir).unwrap_or(&none);
-                names.extend(undeclared(&dir, &manifest, subpaths));
+                names.extend(self.readings.undeclared(&dir, &manifest, subpaths));
             }
             for name in &names {
                 if self.is_external(name) {
@@ -1893,14 +1897,8 @@ impl NativeAddons {
         // Node reads no `exports` for a name that starts with a dot, so no stub can stand
         // in for `.prisma/client`.
         let installed = super::absent::owning_package(&dir.join("x").to_string_lossy());
-        if installed.is_some_and(|(name, _)| name.starts_with('.')) || first_addon(dir).is_some() {
-            return true;
-        }
-        let Some(code) = crate::compile::unbundlable::loadable_code(dir) else {
-            return true;
-        };
-        code.is_empty()
-            || looks_for_packages(dir, &code)
+        installed.is_some_and(|(name, _)| name.starts_with('.'))
+            || self.readings.needs_its_files(dir)
             || self.cannot_bundle(dir, manifest).is_some()
     }
 
@@ -2172,6 +2170,66 @@ fn looks_for_packages(dir: &Path, code: &[String]) -> bool {
             text.contains("createRequire") || super::own_files::asks_where(&file, &text)
         })
     })
+}
+
+/// What placing the shipped packages has read of each, by its real directory and the files
+/// of it that something outside imports.
+///
+/// Every answer takes reading the package, and one is placed once per dependent that can't
+/// reach another placement: in the tree that pnpm or Nub installs, that is most of them.
+#[derive(Debug, Default)]
+struct Readings {
+    needs_its_files: Mutex<BTreeMap<PathBuf, bool>>,
+    undeclared: Mutex<BTreeMap<Subpaths, BTreeSet<String>>>,
+    boundary: Mutex<BTreeMap<Subpaths, Option<BTreeMap<String, super::closure::Uses>>>>,
+}
+
+type Subpaths = (PathBuf, BTreeSet<String>);
+
+impl Readings {
+    /// Whether the package at `dir` has files that no bundle can hold, or no code for one.
+    fn needs_its_files(&self, dir: &Path) -> bool {
+        kept(&self.needs_its_files, dir.to_path_buf(), || {
+            first_addon(dir).is_some()
+                || super::unbundlable::loadable_code(dir)
+                    .is_none_or(|code| code.is_empty() || looks_for_packages(dir, &code))
+        })
+    }
+
+    /// See [`undeclared`].
+    fn undeclared(
+        &self,
+        dir: &Path,
+        manifest: &serde_json::Value,
+        subpaths: &BTreeSet<String>,
+    ) -> BTreeSet<String> {
+        kept(&self.undeclared, (dir.into(), subpaths.clone()), || {
+            undeclared(dir, manifest, subpaths)
+        })
+    }
+
+    /// See [`super::closure::boundary_specifiers`].
+    fn boundary(
+        &self,
+        dir: &Path,
+        subpaths: &BTreeSet<String>,
+    ) -> Option<BTreeMap<String, super::closure::Uses>> {
+        kept(&self.boundary, (dir.into(), subpaths.clone()), || {
+            super::closure::boundary_specifiers(dir, subpaths)
+        })
+    }
+}
+
+/// The answer in `all` for `key`, worked out by `find` the first time.
+fn kept<K: Ord, V: Clone>(all: &Mutex<BTreeMap<K, V>>, key: K, find: impl FnOnce() -> V) -> V {
+    if let Some(found) = all.lock().ok().and_then(|all| all.get(&key).cloned()) {
+        return found;
+    }
+    let found = find();
+    if let Ok(mut all) = all.lock() {
+        all.insert(key, found.clone());
+    }
+    found
 }
 
 /// One package in an eject closure, and where it lands.
@@ -2558,6 +2616,7 @@ fn plan_closure(
     members: &[Member],
     forced_bundled: &[String],
     reached: &BTreeMap<PathBuf, BTreeSet<String>>,
+    readings: &Readings,
     closure: &mut super::closure::Plan,
     payload: &mut Payload,
 ) -> Result<bool> {
@@ -2566,7 +2625,7 @@ fn plan_closure(
     let none = BTreeSet::new();
     for (index, member) in members.iter().enumerate().filter(|(_, m)| m.verbatim) {
         let reached = reached.get(&member.dir).unwrap_or(&none);
-        match super::closure::boundary_specifiers(&member.dir, reached) {
+        match readings.boundary(&member.dir, reached) {
             Some(found) => named.extend(found.into_iter().map(|(s, u)| (index, s, u))),
             None => refuse = true,
         }
