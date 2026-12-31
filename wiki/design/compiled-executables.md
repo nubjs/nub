@@ -202,7 +202,7 @@ What it still cannot see is the other half of the list: a package that names ano
 
 What is left ships the package as files. That is a name with too little fixed text to tell which files it means, such as `require("./" + name)`, and `require.resolve("./loader")`, which asks for a path rather than for the module. A UMD file is a third: it gives a function its `require`, and a `require("./part")` in there is a plain call to the bundler. [[crates/nub-cli/src/compile/own_files.rs#looks|The rule]] needs both of these:
 
-- The name starts with `./` or `../`, in the call itself or in the variable the call uses.
+- The name starts with `./` or `../`, in the call itself, in the variable the call uses, or in what the module gives a function that passes it to `require`.
 - It leads to something the package ships, outside any `node_modules`.
 
 A name that starts any other way says nothing about whose file it is. Express calls `require(mod)` with the extension of a view, to find an engine the application chose, and nearly every program that uses Express never gets there. One that does names the engine: see [[design/compiled-executables#Compiled executables#Bundle everything possible, and no more#What travels with a package that ships as files]]. The build stays silent about such a call, because a line about it would appear for programs that work.
