@@ -308,10 +308,12 @@ Nobody asked for these files, so [[crates/nub-cli/src/compile/own_shipment.rs#Ru
 
 `--include` and `--exclude` decide before any of these. A path that could lead to any file in a folder the program itself is in ships nothing: the build prints one note with the first place that has one, unless the command has an `--include`. A dependency that reads its own files ships unbundled, with the files: see [[design/compiled-executables]].
 
-A script that the program starts by such a path, with `new Worker` from `node:worker_threads` or `fork`, is bundled when it isn't plain JavaScript or imports a file or a package, under a condition or not. [[crates/nub-cli/src/compile/own_programs.rs#programs]] leaves two kinds as they are:
+A script that the program starts by such a path, with `new Worker` from `node:worker_threads` or `fork`, is bundled when it isn't plain JavaScript or imports a file or a package, under a condition or not. [[crates/nub-cli/src/compile/own_programs.rs#programs]] leaves these as they are:
 
 - A script that asks whether it is the program, because only its own file answers that right.
 - A script that imports nothing by name, or that would make the build fail over an `import()` of a computed name. It keeps what a bundle would take away: its own file to read or to start again, sloppy mode, and that `import()`.
+- A script that `--include` ships with every file and package it imports. The flag promises the file as it is on disk. TypeScript is bundled all the same unless a bundle would fail, because Node only strips types.
+- A plain JavaScript script that would fail in a bundle, and imports only files. It asks where a file beside it is, with `require.resolve("./x")` or `import.meta.resolve("./x")`, or it gives a value to a name that nothing declares, as sloppy mode allows.
 
 A script that ships as written is read like a module of the bundle. The files it names by a path, the files it imports and the scripts it starts ship with it, and theirs too. A package it imports doesn't, and the build says which.
 
@@ -373,6 +375,7 @@ A specifier with a value in it is still settled at build time when it fixes the 
 - It starts with `./` or `../`, or with the name of a package, and names a folder, or the start of a file name, before the first value. `` `./${name}.js` `` would take in every script beside the module, and `` `pkg/${name}.js` `` all of a package.
 - It ends in a fixed extension, which `import()` needs anyway and which keeps a folder's other files out. `.node` is excluded, because one addon per platform is on disk and only one can ship.
 - A `require` can leave the extension out, as in `require("./locales/" + lang)`. The table then holds the scripts and JSON files the name could load, and a lookup tries the endings in Node's order. A folder counts too when its `package.json` has a `main`, and its name then loads that file.
+- A `require` in the entry's folder stays as written when all the files it can load ship by `--include` with what they import, and one of them would fail in a bundle as a started script does.
 - `path.normalize` and `path.join` around the name of a `require` are read through, as in ``require(path.normalize(`../fonts/${font}.json`))``. The call stays, and what it returns is looked up.
 - A value that follows a `/` can contain a `/`, so files in subfolders match. Any other value stays within one name. `node_modules`, names starting with a dot, linked directories and `.d.ts` files never match.
 

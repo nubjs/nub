@@ -550,6 +550,8 @@ new NodeWorker(join(import.meta.dirname, "worker.ts"));
 fork(join(import.meta.dirname, "jobs", "mail.ts"));
 ```
 
+The script is bundled with what it imports. A JavaScript file runs as it is on disk when [`--include`](#--include) ships it with everything it imports, or when it calls `require.resolve("./file")` and imports no package.
+
 A URL handed to a function that starts the worker is not bundled, and neither is a `data:` or `blob:` URL. Those workers still get the preamble, which the artifact loads ahead of their own entry, but their code runs as written. It is not transpiled, and a file it names has to exist at run time.
 
 ```ts

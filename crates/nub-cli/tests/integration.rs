@@ -4058,7 +4058,8 @@ fn a_script_a_compiled_program_starts_by_path_gets_what_it_needs() {
             "main.js",
             "const { fork } = require('node:child_process');\nconst { join } = require('node:path');\n\
              const { Worker } = require('node:worker_threads');\n\
-             const told = (started) =>\n  new Promise((done, fail) => started.once('message', done).once('error', fail).once('exit', fail));\n\
+             const told = (started) =>\n  new Promise((done, fail) => started.once('message', done).once('error', fail)\n    \
+             .once('exit', (code) => setTimeout(fail, 5000, code).unref()));\n\
              Promise.all([\n  \
              fork(join(__dirname, 'jobs/fixed.js')), new Worker(join(__dirname, 'jobs/fixed.js')),\n  \
              fork(join(__dirname, 'jobs/reads.js')), new Worker(join(__dirname, 'jobs/reads')),\n  \
@@ -4078,6 +4079,86 @@ fn a_script_a_compiled_program_starts_by_path_gets_what_it_needs() {
             "fixed fixed reads reads loads loads asks asks loose loose",
         );
     }
+}
+
+/// A script that asks where a file beside it is, or that only runs in sloppy mode, starts from
+/// its own file: with `--include`, which ships it as it is on disk, and without. `load` gets
+/// such a file from a `require` with a value in it.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compiled_program_starts_a_script_that_has_to_be_a_file() {
+    let files = [
+        ("package.json", r#"{"name":"app"}"#),
+        (
+            "lib/say.js",
+            "module.exports = (text) =>\n  \
+             process.send ? process.send(text) : require('node:worker_threads').parentPort.postMessage(text);\n",
+        ),
+        ("lib/x.js", "exports.text = 'x';\n"),
+        ("lib/data.json", r#"{"text":"data"}"#),
+        (
+            "lib/module.js",
+            "const say = require('./say');\nconst at = require.resolve('./x');\nsay(require(at).text);\n",
+        ),
+        (
+            "lib/data.js",
+            "const { readFileSync } = require('node:fs');\n\
+             require('./say')(JSON.parse(readFileSync(require.resolve('./data.json'), 'utf8')).text);\n",
+        ),
+        (
+            "lib/again.js",
+            "const first = require('./x');\ndelete require.cache[require.resolve('./x')];\n\
+             require('./say')(first === require('./x') ? 'same' : 'again');\n",
+        ),
+        (
+            "lib/loose.js",
+            "for (count = 0; count < 2; count++);\nrequire('./say')(`loose${count}`);\n",
+        ),
+        (
+            "lib/url.mjs",
+            "import { readFileSync } from 'node:fs';\nimport say from './say.js';\n\
+             say(JSON.parse(readFileSync(new URL(import.meta.resolve('./data.json')), 'utf8')).text);\n",
+        ),
+        (
+            "lib/plugin.js",
+            "total = 1;\nmodule.exports = `plugin${total}`;\n",
+        ),
+        (
+            "main.js",
+            "const { fork } = require('node:child_process');\nconst { join } = require('node:path');\n\
+             const { Worker } = require('node:worker_threads');\n\
+             const told = (started) =>\n  new Promise((done, fail) => started.once('message', done).once('error', fail)\n    \
+             .once('exit', (code) => setTimeout(fail, 5000, code).unref()));\n\
+             Promise.all([\n  \
+             fork(join(__dirname, 'lib/module.js')), new Worker(join(__dirname, 'lib/module.js')),\n  \
+             fork(join(__dirname, 'lib/data.js')), new Worker(join(__dirname, 'lib/data.js')),\n  \
+             fork(join(__dirname, 'lib/again.js')), new Worker(join(__dirname, 'lib/again.js')),\n  \
+             fork(join(__dirname, 'lib/loose.js')), new Worker(join(__dirname, 'lib/loose.js')),\n  \
+             fork(join(__dirname, 'lib/url.mjs')), new Worker(join(__dirname, 'lib/url.mjs')),\n\
+             ].map(told)).then((all) => console.log(all.join(' ')), (why) => console.log('failed', why));\n",
+        ),
+        (
+            "load.js",
+            "const name = process.env.NO_SUCH_NAME || 'plugin';\nconsole.log(require(`./lib/${name}.js`));\n",
+        ),
+    ];
+    let include = ["--include", "lib"];
+    for flags in [
+        &[][..],
+        &["--smol"],
+        &include,
+        &["--smol", "--include", "lib"],
+    ] {
+        assert_compiled_in(
+            &unique_test_cache(),
+            &format!("scripts that are files {flags:?}"),
+            &files,
+            "main.js",
+            flags,
+            "x x data data again again loose2 loose2 data data",
+        );
+    }
+    assert_compiled_prints_what_node_prints("load", &files, "load.js", &include, "plugin1");
 }
 
 /// A package that imports whatever it is told to finds what it finds under Node: a dependency
