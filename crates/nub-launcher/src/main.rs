@@ -2628,6 +2628,7 @@ fn restore_app_files(view: &PayloadView<'_>, base: &Path, app_dir: &Path) -> Res
     // They are written out first. A note with a new date would also cover what the program
     // wrote before now.
     let restored = extract_app_files(view, damaged.iter().copied(), &tmp)
+        .inspect(|()| take_quarantine_off(&tmp))
         .and_then(|()| kept::sync_tree(&tmp))
         .and_then(|()| move_app_files(view, &damaged, &tmp, app_dir));
     let _ = fs::remove_dir_all(&tmp);
@@ -2952,6 +2953,33 @@ fn create_private_file(path: &Path) -> std::io::Result<fs::File> {
     Ok(file)
 }
 
+/// Take macOS's download mark off the files of the staged tree `dir`.
+///
+/// Some apps have every file marked that a program writes which was started in them, such as
+/// a Git client with a terminal. Gatekeeper then stops the Node this program brought along,
+/// and its native packages, however the program itself is signed, and it stops them in every
+/// other terminal too, because the cache is shared. The files need no second check: they
+/// were part of the program, or matched the checksum of the Node release.
+fn take_quarantine_off(dir: &Path) {
+    /// False once a file had no mark, or one that this process may not take off. The others
+    /// were written by the same process, so they are no different.
+    fn clear(dir: &Path) -> bool {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return true;
+        };
+        entries.flatten().all(|entry| match entry.file_type() {
+            Ok(kind) if kind.is_dir() => clear(&entry.path()),
+            Ok(kind) if kind.is_file() => {
+                nub_core::quarantine::clear(&entry.path()).unwrap_or(false)
+            }
+            _ => true,
+        })
+    }
+    if cfg!(target_os = "macos") {
+        clear(dir);
+    }
+}
+
 /// Write the completion marker, once everything else is in the staged tree.
 fn seal_cache_dir(tmp: &Path) -> Result<()> {
     let marker = tmp.join(CACHE_COMPLETE_MARKER);
@@ -2989,6 +3017,7 @@ where
         Flush::Noted if !on_disk::memory_is_short() => on_disk::current_boot(),
         _ => None,
     };
+    take_quarantine_off(tmp);
     seal_cache_dir(tmp)
         .and_then(|()| match boot {
             Some(_) => Ok(()),
@@ -5060,6 +5089,48 @@ mod tests {
         .unwrap();
         assert_eq!(fs::read(dest.join("node")).unwrap(), b"complete");
         assert!(dest.join(CACHE_COMPLETE_MARKER).is_file());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn what_is_unpacked_carries_no_download_mark() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let base = fresh_cache_dir("quarantine");
+        let tmp = base.join("tmp");
+        let dest = base.join("dest");
+        create_staging_dir(&tmp).unwrap();
+        create_staging_subdirs(&tmp, &tmp.join("node_modules/addon")).unwrap();
+        let files = ["node", "node_modules/addon/addon.node"];
+        for file in files {
+            let path = tmp.join(file);
+            write_file(&path, b"code").unwrap();
+            // As the system does with every file that a program in such an app writes.
+            let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+            let mark = b"0081;00000000;Example;";
+            // SAFETY: both strings end with a NUL and outlive the call.
+            let marked = unsafe {
+                libc::setxattr(
+                    path.as_ptr(),
+                    c"com.apple.quarantine".as_ptr(),
+                    mark.as_ptr().cast(),
+                    mark.len(),
+                    0,
+                    0,
+                )
+            };
+            assert_eq!(marked, 0);
+        }
+
+        publish_cache_dir(&tmp, &dest, Flush::Noted, |dir| {
+            marked_test_artifact_is_ready(dir, &dir.join("node"))
+        })
+        .unwrap();
+        for file in files {
+            let was_marked = nub_core::quarantine::clear(&dest.join(file)).unwrap();
+            assert!(!was_marked, "{file} still had the mark");
+        }
         let _ = fs::remove_dir_all(&base);
     }
 
