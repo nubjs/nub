@@ -82,6 +82,7 @@ Install-time behavior: store layout, filter grammar, and which of pnpm's branded
 - [[installs-without-a-lockfile]] — what an install goes by when a project turns its lockfile off, and which lines turn it off
 - [[lockfile-dir]] — where the paths in a lockfile start that `lockfileDir` keeps in another folder, and which files move with it
 - [[lockfile-rewrites]] — which lines of a lockfile npm and Bun change when a dependency is added, and how Nub follows them
+- [[metadata-freshness]] — which commands see a version that was published a moment ago, and when Nub asks the registry again
 - [[pnpm-peer-copies]] — what keeps pnpm's count of a package's copies low, and how the compatibility database stays out of it
 - [[pnpm-version-choice]] — which version a range takes in each release of pnpm, fresh and over a lockfile
 - [[pnpm-named-registries]] — where pnpm keeps the registry a package comes from, and what tells two packages of one name apart

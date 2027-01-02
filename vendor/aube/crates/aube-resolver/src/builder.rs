@@ -664,6 +664,13 @@ impl Resolver {
         self
     }
 
+    /// Have the registry asked for the newest versions of `name`, for a command that names
+    /// an indirect dependency. A project's own are asked for where they are unlocked.
+    pub fn ask_for_newest(&self, name: &str) {
+        let package = aube_registry::RegistryPackage::configured(name);
+        self.client.ask_for_newest(&package);
+    }
+
     /// Install a name declared in several of an importer's sections from the
     /// section `precedence` picks: the package manager whose lockfile the
     /// resolve writes.

@@ -8,7 +8,7 @@ use crate::diagnostic::IntoDiagnostic;
 use aube_linker::PackageNameMatcher;
 use aube_lockfile::{DepType, LocalSource, LockedPackage, LockfileGraph, LockfileKind};
 use aube_manifest::PackageJson;
-use aube_registry::{NetworkMode, RegistryPackage};
+use aube_registry::RegistryPackage;
 use aube_resolver::{Pick, Picks};
 use aube_settings::resolved::CatalogMode;
 use aube_util::name_match::pattern_matches;
@@ -821,6 +821,7 @@ impl<'a> Update<'a> {
                 let age_gate = age_gate.clone();
                 let cache_dir = super::packument_cache_dir_for_cwd(&self.root);
                 let full_cache_dir = full_cache_dir.clone();
+                client.ask_for_newest(&package);
                 handles.push(tokio::spawn(async move {
                     // A fetch failure here would silently fall through to the
                     // rewrite path and downgrade the prerelease pin — exactly
@@ -835,10 +836,7 @@ impl<'a> Update<'a> {
                             .fetch_packument_with_time_cached(&package, &full_cache_dir)
                             .await
                     } else {
-                        match client.network_mode() {
-                            NetworkMode::Online => client.fetch_packument(&package).await,
-                            _ => client.fetch_packument_cached(&package, &cache_dir).await,
-                        }
+                        client.fetch_packument_cached(&package, &cache_dir).await
                     };
                     let packument = match fetched {
                         Ok(p) => p,
@@ -1308,6 +1306,9 @@ impl<'a> Update<'a> {
         let mut manifests: Vec<(String, PackageJson)> = Vec::new();
         for project in &projects {
             resolver = resolver.with_unlocked(project.importer.clone(), project.unlocked.clone());
+            for name in &project.indirect {
+                resolver.ask_for_newest(name);
+            }
             manifests.push((project.importer.clone(), project.asks.clone()));
         }
         // Every other importer is carried over as locked (see
@@ -1988,6 +1989,7 @@ async fn pick_update_interactively(
         let key_owned = (*key).clone();
         let client = client.clone();
         let cache_dir = cache_dir.clone();
+        client.ask_for_newest(&package);
         set.spawn(async move {
             let result = if needs_time {
                 client
@@ -2151,6 +2153,7 @@ async fn fetch_packuments(
         let client = client.clone();
         let cache_dir = cache_dir.clone();
         let full_cache_dir = full_cache_dir.clone();
+        client.ask_for_newest(&package);
         set.spawn(async move {
             let result = if needs_time {
                 client

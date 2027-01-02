@@ -2,7 +2,7 @@ use super::body::{
     TIMEOUT_RETRY_CAP, check_body_cap, is_retriable_status, read_body_capped,
     read_body_capped_streaming_sha512, retry_after_from,
 };
-use super::cache::{CacheTrust, CachedPackument, now_secs};
+use super::cache::{CacheTrust, CachedPackument, Distrust, now_secs};
 use super::npm_verbs::TOKEN_PATH;
 use super::{RegistryClient, encoded_name};
 use crate::{Error, NamedRegistry, NetworkMode, RegistryPackage};
@@ -127,10 +127,46 @@ impl RegistryClient {
             return false;
         }
         let mut distrusted = self.distrusted.lock().expect("distrusted mutex poisoned");
-        if distrusted.contains_key(package) {
+        if distrusted.get(package).is_some_and(|it| !it.settled()) {
             return false;
         }
-        distrusted.insert(package.clone(), now_secs());
+        let distrust = Distrust {
+            since: now_secs(),
+            settles: false,
+        };
+        distrusted.insert(package.clone(), distrust);
+        true
+    }
+
+    /// Call this for a package before somebody gets its newest version, by a tag or a range.
+    /// A cached document lacks what was published since, so its freshness doesn't count, and
+    /// the registry is asked whether it changed. Only if that gives no answer does a fresh
+    /// one still do. `--offline` and `--prefer-offline` mean the newest version that the
+    /// cache has.
+    pub fn ask_for_newest(&self, package: &RegistryPackage) {
+        if self.network_mode == NetworkMode::Online {
+            let mut distrusted = self.distrusted.lock().expect("distrusted mutex poisoned");
+            let distrust = || Distrust {
+                since: now_secs(),
+                settles: true,
+            };
+            distrusted.entry(package.clone()).or_insert_with(distrust);
+        }
+    }
+
+    /// Whether `error` leaves a fresh cached document of `package` as the best answer. It
+    /// passes again from then on.
+    pub(super) fn settles_for_cached(&self, package: &RegistryPackage, error: &Error) -> bool {
+        let overloaded =
+            matches!(error, Error::Http(e) if e.status().is_some_and(is_retriable_status));
+        if !overloaded && !error.is_unreachable() {
+            return false;
+        }
+        let mut distrusted = self.distrusted.lock().expect("distrusted mutex poisoned");
+        let Some(distrust) = distrusted.get_mut(package).filter(|it| it.settles) else {
+            return false;
+        };
+        distrust.since = 0;
         true
     }
 
@@ -140,7 +176,7 @@ impl RegistryClient {
         }
         let distrusted = self.distrusted.lock().expect("distrusted mutex poisoned");
         match (distrusted.get(package), self.network_mode) {
-            (Some(then), _) => CacheTrust::FreshSince(*then),
+            (Some(distrust), _) => CacheTrust::FreshSince(distrust.since),
             (None, NetworkMode::PreferOffline) => CacheTrust::AnyAge,
             (None, _) => CacheTrust::Fresh,
         }

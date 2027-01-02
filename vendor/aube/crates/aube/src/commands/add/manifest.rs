@@ -564,6 +564,9 @@ pub(super) async fn update_manifest_for_add(
         let corgi_dir = corgi_cache_dir.clone();
         let full_dir = full_cache_dir.clone();
         let package = request.package();
+        if node_semver::Version::parse(&spec.range).is_err() {
+            client.ask_for_newest(&package);
+        }
         handles.spawn(async move {
             let packument =
                 fetch_to_pick(&client, &package, needs_time, &corgi_dir, &full_dir).await;

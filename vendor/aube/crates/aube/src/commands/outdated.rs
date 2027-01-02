@@ -681,9 +681,8 @@ async fn collect_rows(
     // and so must see a dist-tag bump the instant it lands; a report is not
     // load-bearing that way, and nub pins the window on for every project, so
     // an uncached fetch here would mean a full uncached GET per direct
-    // dependency on the default path of a read-only command. The cache's TTL
-    // and ETag revalidation are the same freshness terms the ungated path
-    // already runs on.
+    // dependency on the default path of a read-only command. The registry is
+    // asked about each, but sends only what changed.
     //
     // `registrySupportsTimeField` opts a registry that DOES serve `time` in
     // the abbreviated document out of the heavier fetch.
@@ -717,6 +716,7 @@ async fn collect_rows(
     }
 
     let packages = asked.iter().map(|(_, package)| package);
+    packages.clone().for_each(|it| client.ask_for_newest(it));
     let packuments = fetch_packuments(cwd, &client, packages, needs_time).await?;
 
     let mut rows: Vec<Row> = Vec::new();
