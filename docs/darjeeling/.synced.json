@@ -1,10 +1,9 @@
 {
-  "from": "/Users/colin/Documents/darjeeling",
-  "commit": "ab3f40a",
-  "source": "5abc4393c2f398583ce05de1f8bb30b2dfff6494a49f71fc7653517ec553139e",
+  "commit": "ab3f40a+license-8f1eedb",
+  "source": "7c468457ce046a84e0c0c67483df15716fa57d771c47cc9c3322670a938b32b4",
   "files": {
     ".gitignore": "1d50fec85be0c6747c1286692aad64c8ddcc9e74e8368d7f5989cfa49d47359c",
-    "LICENSE": "c4a29d986bb728a959358e18d51de924920ef876b7c91f471fe0efbf6ae76ad4",
+    "LICENSE": "2d2ab1ee4e564bf907f6958c68eeeec000d5ee385a6e36680c96301938d51920",
     "README.md": "0737709dbe4554aa8484801fe7736c4f5de560b1a18f93bae8781ca725a8a7a3",
     "THIRD_PARTY_LICENSES": "ff59669cf1b96d6290dc8d75db93f493b4f0b3168b0154d98d65fe6f3df95fe6",
     "dist/base.css": "c6c8d7bd9df8b6d864d558102c15d648533492a7ce6b5b7ad5f7d2479b644f4f",
