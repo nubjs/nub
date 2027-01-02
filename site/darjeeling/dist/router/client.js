@@ -118,7 +118,7 @@ export async function start(site) {
         const match = matchRoute(routes, pathname);
         if (!match || match.route.resource)
             return;
-        void match.route.load();
+        match.route.load().catch(() => { });
         void fetchData(pathname);
     };
     window.addEventListener('popstate', () => {
@@ -254,5 +254,35 @@ export async function start(site) {
             setTimeout(redraw);
         });
     }
-    hydrateRoot(document, _jsx(Router, {}));
+    // React takes a page it can no longer draw off the screen whole: a file of it did not load (a dropped
+    // connection, a blocker, a deploy that replaced it), or a component threw. The built page holds the
+    // same text, so it goes back in the document without React, where its links load documents. A page
+    // reached through a link is loaded as a document instead, whose files are all of one build.
+    const first = current.location.pathname;
+    const restore = async () => {
+        const { pathname, href, hash } = window.location;
+        if (current.location.pathname !== first)
+            return window.location.reload();
+        // The browser still has the page it just loaded, so this works with the connection gone.
+        const html = await fetch(href, { cache: 'force-cache' }).then((response) => response.text());
+        // Written, not parsed, so its head scripts run (the theme, the saved tabs); this module doesn't run
+        // twice in one window. Opening the document drops every listener on it and on the window.
+        document.open();
+        document.write(html);
+        document.close();
+        if (hash)
+            document.getElementById(decodeURIComponent(hash.slice(1)))?.scrollIntoView();
+        window.addEventListener('popstate', () => {
+            if (window.location.pathname !== pathname)
+                window.location.reload();
+        });
+    };
+    hydrateRoot(document, _jsx(Router, {}), dev
+        ? undefined
+        : {
+            onUncaughtError(error) {
+                restore().catch(console.error);
+                reportError(error);
+            },
+        });
 }
