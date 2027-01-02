@@ -287,6 +287,8 @@ pub struct FilePlugin {
     /// data family is present too, under [`DATA_FAMILY`], so its extensions get
     /// the same case hint.
     by_ext: BTreeMap<String, &'static str>,
+    /// The same for a package's files, about which `nub.jsonc` has no say.
+    packages: BTreeMap<String, &'static str>,
     collected: Arc<Assets>,
     /// Hints for imports whose extension is mapped only in another case. Kept
     /// here rather than raised from the hook — see the `load` implementation.
@@ -294,16 +296,19 @@ pub struct FilePlugin {
 }
 
 impl FilePlugin {
-    pub fn new(loaders: &Loaders, collected: Arc<Assets>) -> Self {
-        let mut by_ext: BTreeMap<String, &'static str> = loaders
-            .module_types
-            .iter()
-            .map(|(ext, ty)| (ext.clone(), loader_name(ty)))
-            .collect();
-        by_ext.extend(loaders.file.iter().map(|ext| (ext.clone(), "file")));
-        by_ext.extend(loaders.data.keys().map(|ext| (ext.clone(), DATA_FAMILY)));
+    pub fn new(loaders: &Loaders, packages: &Loaders, collected: Arc<Assets>) -> Self {
+        let by_ext = |loaders: &Loaders| {
+            let types = loaders.module_types.iter();
+            let mut by_ext: BTreeMap<String, &'static str> = types
+                .map(|(ext, ty)| (ext.clone(), loader_name(ty)))
+                .collect();
+            by_ext.extend(loaders.file.iter().map(|ext| (ext.clone(), "file")));
+            by_ext.extend(loaders.data.keys().map(|ext| (ext.clone(), DATA_FAMILY)));
+            by_ext
+        };
         Self {
-            by_ext,
+            by_ext: by_ext(loaders),
+            packages: by_ext(packages),
             collected,
             case_hints: Mutex::new(std::collections::BTreeSet::new()),
         }
@@ -346,8 +351,7 @@ impl FilePlugin {
     /// for both families is worth more than a convenience that holds in one;
     /// an uppercase extension is spelled `--loader .PNG=file`.
     pub fn claims(&self, id: &str) -> bool {
-        id.match_indices('.')
-            .find_map(|(i, _)| self.by_ext.get(&id[i + 1..]))
+        most_specific(own_or(&self.by_ext, &self.packages, id), id)
             .is_some_and(|loader| *loader == "file")
     }
 
@@ -362,7 +366,7 @@ impl FilePlugin {
     fn case_mismatch(&self, id: &str) -> Option<(&str, &'static str)> {
         id.match_indices('.').find_map(|(i, _)| {
             let suffix = &id[i + 1..];
-            self.by_ext
+            own_or(&self.by_ext, &self.packages, id)
                 .iter()
                 .find(|(mapped, _)| mapped.eq_ignore_ascii_case(suffix) && *mapped != suffix)
                 .map(|(mapped, loader)| (mapped.as_str(), *loader))
@@ -486,34 +490,33 @@ fn file_module(name: &str) -> String {
 /// parser reaches the artifact, which is the point: the work moved to build time.
 #[derive(Debug, Default)]
 pub struct DataPlugin {
-    /// Every mapped extension → its format where this plugin owns it, after `--loader`
-    /// has had its say. The other families are present so [`DataPlugin::claims`] can
-    /// resolve specificity across them, as [`FilePlugin::claims`] does.
-    by_ext: BTreeMap<String, Option<String>>,
+    by_ext: BTreeMap<String, Mapped>,
     /// The same for a package's files, about which `nub.jsonc` has no say.
-    packages: BTreeMap<String, Option<String>>,
+    packages: BTreeMap<String, Mapped>,
+}
+
+/// What an extension is mapped to, once `--loader` has had its say.
+#[derive(Debug, PartialEq)]
+enum Mapped {
+    /// A format this plugin parses.
+    Data(String),
+    File,
+    Type(ModuleType),
 }
 
 impl DataPlugin {
     pub fn new(loaders: &Loaders, packages: &Loaders) -> Self {
-        let formats = |loaders: &Loaders| {
-            let others = loaders.module_types.keys().chain(&loaders.file);
-            let data = (loaders.data.iter()).map(|(ext, it)| (ext.clone(), Some(it.clone())));
-            others.map(|ext| (ext.clone(), None)).chain(data).collect()
+        let mapped = |loaders: &Loaders| {
+            let data = loaders.data.iter();
+            let data = data.map(|(ext, format)| (ext.clone(), Mapped::Data(format.clone())));
+            let files = loaders.file.iter().map(|ext| (ext.clone(), Mapped::File));
+            let types = loaders.module_types.iter();
+            let types = types.map(|(ext, it)| (ext.clone(), Mapped::Type(it.clone())));
+            data.chain(files).chain(types).collect()
         };
         Self {
-            by_ext: formats(loaders),
-            packages: formats(packages),
-        }
-    }
-
-    fn of(&self, id: &str) -> &BTreeMap<String, Option<String>> {
-        let mut folders = Path::new(id).components();
-        let package = folders.any(|it| it.as_os_str() == "node_modules");
-        if package {
-            &self.packages
-        } else {
-            &self.by_ext
+            by_ext: mapped(loaders),
+            packages: mapped(packages),
         }
     }
 
@@ -523,10 +526,54 @@ impl DataPlugin {
     /// both sides, matching [`FilePlugin::claims`] — Node's own extension matching
     /// is exact.
     fn claims(&self, id: &str) -> Option<&str> {
-        id.match_indices('.')
-            .find_map(|(i, _)| self.of(id).get(&id[i + 1..]))?
-            .as_deref()
+        match most_specific(own_or(&self.by_ext, &self.packages, id), id)? {
+            Mapped::Data(format) => Some(format),
+            _ => None,
+        }
     }
+
+    /// What a package's file is, where the bundler takes it for something else because
+    /// `nub.jsonc` maps the program's own.
+    fn restored(&self, id: &str) -> Option<ModuleType> {
+        let own = most_specific(&self.by_ext, id)?;
+        let is = most_specific(own_or(&self.by_ext, &self.packages, id), id);
+        if is == Some(own) {
+            return None;
+        }
+        Some(match (is, Path::new(id).extension()?.to_str()?) {
+            // The plugins give a file and a data format to the bundler. It reads bytes itself.
+            (Some(Mapped::Type(it)), _)
+                if !matches!(
+                    it,
+                    ModuleType::Base64 | ModuleType::Dataurl | ModuleType::Binary
+                ) =>
+            {
+                it.clone()
+            }
+            (Some(_), _) => return None,
+            (None, "json") => ModuleType::Json,
+            (None, "js" | "mjs" | "cjs") => ModuleType::Js,
+            (None, "jsx") => ModuleType::Jsx,
+            (None, "ts" | "mts" | "cts") => ModuleType::Ts,
+            (None, "tsx") => ModuleType::Tsx,
+            (None, _) => return None,
+        })
+    }
+}
+
+/// The mappings that are for `id`: the program's own, or those for the files of a package.
+fn own_or<'m, T>(own: &'m T, packages: &'m T, id: &str) -> &'m T {
+    let mut folders = Path::new(id).components();
+    match folders.any(|it| it.as_os_str() == "node_modules") {
+        true => packages,
+        false => own,
+    }
+}
+
+/// What `id` is mapped to: the first hit for what is behind each of its dots.
+fn most_specific<'m, T>(of: &'m BTreeMap<String, T>, id: &str) -> Option<&'m T> {
+    id.match_indices('.')
+        .find_map(|(at, _)| of.get(&id[at + 1..]))
 }
 
 impl Plugin for DataPlugin {
@@ -538,26 +585,20 @@ impl Plugin for DataPlugin {
         HookUsage::Load | HookUsage::Transform
     }
 
-    /// Node drops a byte order mark from a JSON file. The bundler's parser refuses one. A
-    /// package's JSON file stays JSON where `nub.jsonc` has the program's own as text.
+    /// Node drops a byte order mark from a JSON file. The bundler's parser refuses one.
     async fn transform(
         &self,
         _ctx: SharedTransformPluginContext,
         args: &HookTransformArgs<'_>,
     ) -> HookTransformReturn {
-        let id = clean_url(args.id);
-        let told = |of: &BTreeMap<String, Option<String>>| of.contains_key("json");
-        let theirs = id.ends_with(".json") && told(&self.by_ext) && !told(self.of(id));
-        let json = theirs || matches!(args.module_type, ModuleType::Json);
         let code = args.code.strip_prefix('\u{feff}');
-        Ok(
-            (json && (theirs || code.is_some())).then(|| HookTransformOutput {
-                code: Some(code.unwrap_or(args.code).to_string()),
-                map: HookTransformOutputMap::Null,
-                module_type: Some(ModuleType::Json),
-                ..Default::default()
-            }),
-        )
+        let code = code.filter(|_| matches!(args.module_type, ModuleType::Json));
+        Ok(code.map(|code| HookTransformOutput {
+            code: Some(code.to_string()),
+            map: HookTransformOutputMap::Null,
+            module_type: Some(ModuleType::Json),
+            ..Default::default()
+        }))
     }
 
     fn load(
@@ -567,7 +608,17 @@ impl Plugin for DataPlugin {
     ) -> impl std::future::Future<Output = HookLoadReturn> + Send {
         let id = clean_url(args.id).to_string();
         let claimed = self.claims(&id).map(str::to_string);
+        let restored = self.restored(&id);
         async move {
+            if restored.is_some() {
+                let source =
+                    std::fs::read(&id).map_err(|e| anyhow::anyhow!("reading {id}: {e}"))?;
+                return Ok(Some(HookLoadOutput {
+                    code: String::from_utf8_lossy(&source).into_owned().into(),
+                    module_type: restored,
+                    ..Default::default()
+                }));
+            }
             let Some(format) = claimed else {
                 return Ok(None);
             };
@@ -665,6 +716,10 @@ impl Plugin for FilePlugin {
 mod tests {
     use super::*;
 
+    fn files(loaders: &Loaders) -> FilePlugin {
+        FilePlugin::new(loaders, loaders, Arc::default())
+    }
+
     #[test]
     fn defaults_cover_text_and_binary_without_claiming_ambiguous_extensions() {
         let l = plan(&[]).expect("defaults are valid");
@@ -709,10 +764,7 @@ mod tests {
     // depending on which loader family the value named.
     #[test]
     fn a_multi_dot_extension_is_claimed_the_way_rolldown_matches_it() {
-        let p = FilePlugin::new(
-            &plan(&[".tar.gz=file".into()]).expect("valid"),
-            Arc::default(),
-        );
+        let p = files(&plan(&[".tar.gz=file".into()]).expect("valid"));
         assert!(p.claims("/proj/bundle.tar.gz"));
         assert!(!p.claims("/proj/notes.gz"), "only .tar.gz was mapped");
     }
@@ -724,7 +776,7 @@ mod tests {
     #[test]
     fn the_more_specific_mapping_wins_across_loader_families() {
         let loaders = plan(&[".gz=file".into(), ".tar.gz=text".into()]).expect("valid");
-        let p = FilePlugin::new(&loaders, Arc::default());
+        let p = files(&loaders);
         assert!(
             !p.claims("/proj/bundle.tar.gz"),
             "the text mapping is more specific and must win"
@@ -756,10 +808,41 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_package_keeps_its_files_where_the_program_maps_its_own() {
+        let own = [
+            ".schema.json=text",
+            ".tpl.js=text",
+            ".md=base64",
+            ".svg=file",
+        ];
+        let own = plan(&own.map(String::from)).expect("valid");
+        let packages = plan(&[]).expect("valid");
+        let p = DataPlugin::new(&own, &packages);
+        let restored = |id: &str| p.restored(id);
+        let dep = "/app/node_modules/dep";
+        for (id, expected) in [
+            (format!("{dep}/a.schema.json"), Some(ModuleType::Json)),
+            (format!("{dep}/a.tpl.js"), Some(ModuleType::Js)),
+            (format!("{dep}/a.json"), None),
+            (format!("{dep}/a.md"), Some(ModuleType::Text)),
+            ("/app/a.schema.json".to_string(), None),
+        ] {
+            assert_eq!(restored(&id), expected, "{id}");
+        }
+        let files = FilePlugin::new(&own, &packages, Arc::default());
+        assert!(files.claims("/app/a.svg") && !files.claims(&format!("{dep}/a.svg")));
+        // The flag is for every file.
+        assert_eq!(
+            DataPlugin::new(&own, &own).restored(&format!("{dep}/a.tpl.js")),
+            None
+        );
+    }
+
     // A path component containing a dot must not be read as an extension.
     #[test]
     fn a_dot_in_a_directory_name_does_not_decide_the_loader() {
-        let p = FilePlugin::new(&plan(&[]).expect("valid"), Arc::default());
+        let p = files(&plan(&[]).expect("valid"));
         assert!(p.claims("/home/user.v2/app/icon.png"));
         assert!(!p.claims("/home/user.v2/app/main.ts"));
     }
@@ -790,7 +873,7 @@ mod tests {
     // the mapped extension is in.
     #[test]
     fn a_case_mismatched_extension_names_the_flag_that_fixes_it() {
-        let p = FilePlugin::new(&plan(&[]).expect("valid"), Arc::default());
+        let p = files(&plan(&[]).expect("valid"));
         assert_eq!(p.case_mismatch("/proj/PHOTO.PNG"), Some(("png", "file")));
         assert_eq!(p.case_mismatch("/proj/PROMPT.MD"), Some(("md", "text")));
         assert_eq!(
@@ -810,7 +893,7 @@ mod tests {
     // data parsers, so the hint names the spelling that works instead of a flag.
     #[test]
     fn a_case_mismatched_data_extension_suggests_the_mapped_spelling() {
-        let p = FilePlugin::new(&plan(&[]).expect("valid"), Arc::default());
+        let p = files(&plan(&[]).expect("valid"));
         assert_eq!(
             p.case_mismatch("/proj/CONFIG.YAML"),
             Some(("yaml", DATA_FAMILY))
@@ -839,7 +922,7 @@ mod tests {
 
     #[test]
     fn extension_matching_is_case_sensitive_in_both_families() {
-        let d = FilePlugin::new(&plan(&[]).expect("valid"), Arc::default());
+        let d = files(&plan(&[]).expect("valid"));
         assert!(d.claims("/proj/photo.png"));
         assert!(
             !d.claims("/proj/PHOTO.PNG"),
@@ -850,7 +933,7 @@ mod tests {
 
         let upper = plan(&[".PNG=file".into()]).expect("valid");
         assert!(
-            FilePlugin::new(&upper, Arc::default()).claims("/proj/PHOTO.PNG"),
+            files(&upper).claims("/proj/PHOTO.PNG"),
             "naming the extension as written is how an uppercase one is mapped"
         );
     }

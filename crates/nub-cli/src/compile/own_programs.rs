@@ -15,6 +15,8 @@
 //!   file answers right;
 //! - one that `--include` ships together with everything it imports.
 //!
+//! None of them does when Node can't load it as it is: see [`super::as_written`].
+//!
 //! [`super::own_folder`] ships those with what they need.
 
 use std::collections::BTreeSet;
@@ -27,6 +29,7 @@ use oxc_ast_visit::{Visit, walk};
 use oxc_span::GetSpan;
 
 use super::absent::package_of;
+use super::as_written;
 use super::assets::Flags;
 use super::bundle::{has_computed_import, is_module_extension, loads_as_commonjs, splice_point};
 use super::own_path::{Around, Names};
@@ -195,6 +198,12 @@ impl<'a> Visit<'a> for Scan<'_, '_> {
     }
 }
 
+/// The options after which Node starts no script. The first take code, and what comes after that
+/// is for the code to read, also a path. The others look at a file as it is.
+const OTHER_MODES: &[&str] = &[
+    "-e", "--eval", "-p", "-pe", "--print", "-c", "--check", "--test",
+];
+
 /// The script in the arguments of a Node, after its options. None when one that isn't written
 /// out can be an option too.
 fn script_of<'e, 'a>(line: &'e ArrayExpression<'a>) -> Option<&'e Expression<'a>> {
@@ -204,7 +213,8 @@ fn script_of<'e, 'a>(line: &'e ArrayExpression<'a>) -> Option<&'e Expression<'a>
         let Expression::StringLiteral(option) = word else {
             return Some(word);
         };
-        if !option.value.starts_with('-') || option.value == "--" {
+        let name = option.value.split('=').next().unwrap_or_default();
+        if !name.starts_with('-') || name == "--" || OTHER_MODES.contains(&name) {
             return None;
         }
         if VALUE_OPTIONS.contains(&option.value.as_str()) {
@@ -213,7 +223,8 @@ fn script_of<'e, 'a>(line: &'e ArrayExpression<'a>) -> Option<&'e Expression<'a>
     }
 }
 
-/// Whether `file` is a script that needs what isn't a file beside it.
+/// Whether `file` is a script that needs what isn't a file beside it, or that Node can't load
+/// as it is.
 ///
 /// Any other keeps what a bundle takes away: its own file to read or to start again, sloppy
 /// mode, an `import()` of a name it is handed.
@@ -229,6 +240,9 @@ fn needs_a_bundle(file: &Path, flags: &Flags, above: &[&Path]) -> bool {
     else {
         return false;
     };
+    if !as_written::runs(file) {
+        return true;
+    }
     let asks = ["require.main", "import.meta.main"];
     if names_the_program(&source) || asks.iter().any(|asks| source.contains(asks)) {
         return false;
@@ -268,6 +282,7 @@ pub fn run_as_files<'f>(files: impl Iterator<Item = &'f PathBuf>, flags: &Flags)
     };
     files.iter().all(|file| flags.include(file))
         && files.iter().any(|file| fails(file))
+        && files.iter().all(|file| as_written::runs(file))
         && files
             .iter()
             .all(|file| is_whole(file, true, &|file| flags.include(file), flags))
@@ -317,7 +332,7 @@ fn resolved(source: &str) -> impl Iterator<Item = &str> {
 
 /// Whether `source` does what no bundle can: ask where a file beside it is, or give a value to a
 /// name that nothing declares, which sloppy mode allows.
-fn fails_in_a_bundle(file: &Path, source: &str) -> bool {
+pub fn fails_in_a_bundle(file: &Path, source: &str) -> bool {
     resolved(source).any(|name| name.starts_with('.'))
         || Parsed::read(file, source).is_some_and(|parsed| {
             let names = parsed.names();
@@ -408,6 +423,18 @@ mod tests {
             ),
             (
                 "cp.spawn(process.execPath, ['--require', join(__dirname, 'a.js')])",
+                None,
+            ),
+            (
+                "cp.spawn(process.execPath, ['-e', code, join(__dirname, 'a.js')])",
+                None,
+            ),
+            (
+                "cp.spawn(process.execPath, ['--print=1', join(__dirname, 'a.js')])",
+                None,
+            ),
+            (
+                "cp.spawn(process.execPath, ['--check', join(__dirname, 'a.js')])",
                 None,
             ),
             ("cp.spawn('git', [join(__dirname, 'a.js')])", None),
@@ -555,7 +582,9 @@ mod tests {
                 "require('./b'); import(process.argv[2])".to_string(),
             ),
             ("node_modules/dep/package.json", package(r#""deep":"1""#)),
+            ("node_modules/dep/index.js", String::new()),
             ("node_modules/deep/package.json", package("")),
+            ("node_modules/deep/index.js", String::new()),
         ] {
             let path = name
                 .split('/')
@@ -564,8 +593,11 @@ mod tests {
             std::fs::write(path, text).unwrap();
         }
         let (dep, deep) = (
-            "node_modules/dep/package.json",
-            "node_modules/deep/package.json",
+            ["node_modules/dep/package.json", "node_modules/dep/index.js"],
+            [
+                "node_modules/deep/package.json",
+                "node_modules/deep/index.js",
+            ],
         );
         let both = ["b.js", "c.js", "t.cts"];
         let runs = |script: &str, included: &[&str], unbundled: &[&str]| {
@@ -614,11 +646,15 @@ mod tests {
         }
         for script in ["dep.js", "dep-asks.js", "asks-dep.js", "may.js"] {
             let with = |more: &[&'static str]| [&[script], &both[..], more].concat();
-            assert!(runs(script, &with(&[dep, deep]), &[]), "{script}");
-            assert!(
-                !runs(script, &with(&[dep]), &[]),
-                "{script} without what `dep` needs"
-            );
+            let packages = [dep, deep].concat();
+            assert!(runs(script, &with(&packages), &[]), "{script}");
+            for (without, some) in [
+                ("what `dep` needs", &packages[..2]),
+                ("the files of `deep`", &packages[..3]),
+            ] {
+                let runs = runs(script, &with(some), &[]);
+                assert!(!runs, "{script} without {without}");
+            }
             assert!(runs(script, &with(&[]), &["dep"]), "{script}");
         }
     }

@@ -62,6 +62,68 @@ pub struct Shipment {
     pub left_out: Vec<PathBuf>,
 }
 
+/// The files that a build takes unasked, for a reader to find a secret that it can't
+/// recognize.
+#[derive(Default)]
+pub struct List {
+    files: BTreeSet<PathBuf>,
+    bytes: u64,
+    lines: Vec<String>,
+}
+
+impl List {
+    /// Add a line for the files that no line before it has. `name` is one file, or a folder and
+    /// what names in it look like.
+    pub fn add<'f>(
+        &mut self,
+        name: &str,
+        is_folder: bool,
+        files: impl IntoIterator<Item = &'f PathBuf>,
+    ) {
+        let new = files.into_iter();
+        let new: Vec<_> = new
+            .filter(|file| self.files.insert((*file).clone()))
+            .collect();
+        if new.is_empty() {
+            return;
+        }
+        let bytes = new.iter().filter_map(|file| std::fs::metadata(file).ok());
+        let bytes: u64 = bytes.map(|file| file.len()).sum();
+        self.bytes += bytes;
+        let count = match is_folder {
+            true => format!(" {},", files_of(new.len())),
+            false => String::new(),
+        };
+        let size = super::file_size(bytes);
+        self.lines.push(format!("{name} {count} {size}"));
+    }
+
+    pub fn count(&self) -> String {
+        files_of(self.files.len())
+    }
+
+    pub fn size(&self) -> String {
+        super::file_size(self.bytes)
+    }
+
+    pub fn lines(mut self) -> Vec<String> {
+        const LINES: usize = 20;
+        let more = self.lines.len().saturating_sub(LINES);
+        self.lines.truncate(LINES);
+        if more > 0 {
+            self.lines.push(format!("and {more} more"));
+        }
+        self.lines
+    }
+}
+
+fn files_of(count: usize) -> String {
+    match count {
+        1 => "1 file".to_string(),
+        count => format!("{count} files"),
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Verdict {
     Ship(Shipment),
@@ -260,6 +322,22 @@ pub fn is_secret(module: &Path, path: &Path) -> bool {
     has_secret_name(path) || named.any(has_secret_name) || holds_private_key(&real)
 }
 
+/// Whether a file that one of the program's own modules names with
+/// `new URL("./x", import.meta.url)` ships to where it is, and not as a copy beside the chunks.
+///
+/// One that can hold a secret only ships when a flag says so. A script that asks for what is
+/// around it finds nothing around a copy.
+pub fn keeps_its_place(module: &Path, file: &Path) -> bool {
+    is_secret(module, file)
+        || is_module_extension(file) && normalize(file) != *module && looks_around(file)
+}
+
+fn looks_around(script: &Path) -> bool {
+    let source = std::fs::read_to_string(script).unwrap_or_default();
+    let own = ["import.meta", "__dirname", "__filename"];
+    own.iter().any(|it| source.contains(it)) || !imports(script, &source).is_empty()
+}
+
 /// By its name, except for a `.pem`: that is as often the list of the CAs a client trusts,
 /// so what is in it decides.
 fn has_secret_name(path: &Path) -> bool {
@@ -393,6 +471,14 @@ pub fn installed(folder: &Path, name: &str) -> Option<PathBuf> {
     packages.find(|package| package.is_dir())
 }
 
+/// The file that `require(name)` finds from `folder`.
+pub fn beside(folder: &Path, name: &str) -> Option<PathBuf> {
+    let path = normalize(&folder.join(name));
+    let with = |ending: &&str| PathBuf::from(format!("{}{ending}", path.display()));
+    let mut files = ["", ".js", ".json", ".node", "/index.js"].iter().map(with);
+    files.find(|path| path.is_file())
+}
+
 /// What the script `file` imports by a name that is in it.
 pub fn imports(file: &Path, source: &str) -> Vec<Import> {
     let Some(dir) = file.parent() else {
@@ -402,10 +488,7 @@ pub fn imports(file: &Path, source: &str) -> Vec<Import> {
     all.filter_map(|it| {
         let (file, is_there) = match classify(&it.spec) {
             SpecKind::Relative => {
-                let path = normalize(&dir.join(&it.spec));
-                let with = |ending: &&str| PathBuf::from(format!("{}{ending}", path.display()));
-                let mut files = ["", ".js", ".json", ".node", "/index.js"].iter().map(with);
-                let file = files.find(|path| path.is_file());
+                let file = beside(dir, &it.spec);
                 (file.clone(), file.is_some())
             }
             SpecKind::Bare(_) if is_builtin(&it.spec) => return None,

@@ -15,8 +15,9 @@ use std::path::{Path, PathBuf};
 
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
-    Argument, AssignmentTarget, BindingIdentifier, BindingPattern, Expression, FormalParameters,
-    Function, IdentifierReference, ImportDeclarationSpecifier, NewExpression, ObjectExpression,
+    Argument, AssignmentTarget, BindingIdentifier, BindingPattern, CallExpression,
+    ExportDefaultDeclaration, ExportNamedDeclaration, Expression, FormalParameters, Function,
+    IdentifierReference, ImportDeclarationSpecifier, NewExpression, ObjectExpression,
     ObjectPropertyKind, Program, VariableDeclarator,
 };
 use oxc_ast_visit::{Visit, walk};
@@ -24,10 +25,10 @@ use oxc_semantic::{ScopeFlags, Scoping, SymbolId};
 use rustc_hash::FxHashMap;
 
 use super::assets::normalize;
-use super::bundle::{has_url_scheme, percent_decode, static_specifier};
-use super::known_imports::only_return;
+use super::bundle::{has_url_scheme, percent_decode, slash_path, static_specifier};
+use super::known_imports::{exported_as_default, exported_by, only_return};
 use super::own_links::Links;
-use super::own_shipment::is_secret;
+use super::own_shipment::keeps_its_place;
 use super::program_path::own_member;
 
 /// As much of a string as the source tells.
@@ -37,6 +38,8 @@ pub struct Known {
     from: Option<PathBuf>,
     /// The text after it. Between two of these is something only known when it runs.
     text: Vec<String>,
+    /// The place that a module put into a global variable, when it starts from there.
+    shared: Option<PathBuf>,
 }
 
 impl Known {
@@ -44,6 +47,7 @@ impl Known {
         Self {
             from: None,
             text: vec![text.to_string()],
+            shared: None,
         }
     }
 
@@ -51,6 +55,7 @@ impl Known {
         Self {
             from: None,
             text: vec![String::new(); 2],
+            shared: None,
         }
     }
 
@@ -72,6 +77,7 @@ impl Known {
             return next.clone();
         }
         let mut both = self.clone();
+        both.shared = both.shared.or_else(|| next.shared.clone());
         let mut more = next.text.iter();
         match (next.from.is_none(), both.text.last_mut(), more.next()) {
             (true, Some(end), Some(start)) => {
@@ -90,6 +96,11 @@ impl Known {
     /// Whether it starts from where the module is.
     pub fn is_placed(&self) -> bool {
         self.from.is_some()
+    }
+
+    /// The place of another module that it starts from, when that one is in a global.
+    pub fn shared(&self) -> Option<&Path> {
+        self.shared.as_deref()
     }
 
     fn is_whole(&self) -> bool {
@@ -126,6 +137,28 @@ impl Known {
         self.is_whole().then(|| normalize(&folder.join(name)))
     }
 
+    /// The text of it as a `require` in `folder` names it: `../routes/` and `.js` for
+    /// `join(__dirname, "..", "routes", `${name}.js`)`.
+    pub fn seen_from(&self, folder: &Path) -> Option<Vec<String>> {
+        let ends_in_folder = self.is_whole() && self.start().ends_with('/');
+        let (into, name) = match self.path() {
+            Some(path) if ends_in_folder => (path, String::new()),
+            Some(path) => {
+                let name = path.file_name()?.to_str()?.to_string();
+                (path.parent()?.to_path_buf(), name)
+            }
+            None => self.split()?,
+        };
+        let step = pathdiff::diff_paths(into, folder).filter(|step| step.is_relative())?;
+        let start = match slash_path(&step).as_str() {
+            "" => format!("./{name}"),
+            step if step.split('/').next() == Some("..") => format!("{step}/{name}"),
+            step => format!("./{step}/{name}"),
+        };
+        let rest = self.text[1..].iter().cloned();
+        Some(std::iter::once(start).chain(rest).collect())
+    }
+
     /// The folder it looks in, when what comes after is a value: `${dir}/x-${name}`, and
     /// not `${dir}: ${message}`, whose text only makes another name of the last one.
     pub fn searched(&self) -> Option<PathBuf> {
@@ -157,7 +190,15 @@ impl Known {
 
     /// The folder it is in.
     fn parent(&self) -> Option<Self> {
-        Some(Self::place(self.path()?.parent()?))
+        Some(self.at(self.path()?.parent()?))
+    }
+
+    /// Another place that this one leads to.
+    fn at(&self, place: &Path) -> Self {
+        Self {
+            shared: self.shared.clone(),
+            ..Self::place(place)
+        }
     }
 
     /// The folder a `require` that `createRequire` makes for this place looks from.
@@ -173,7 +214,7 @@ impl Known {
     /// The folder that a URL's relative references start from.
     fn url_folder(&self) -> Option<Self> {
         if self.is_whole() && self.start().ends_with('/') {
-            Some(Self::place(&self.path()?))
+            Some(self.at(&self.path()?))
         } else {
             self.parent()
         }
@@ -192,6 +233,7 @@ impl Known {
         let mut beside = Self {
             from: None,
             text: decoded.collect::<Option<_>>()?,
+            shared: None,
         };
         let last = self.start().rsplit('/').next();
         if self.is_whole() && matches!(last, Some("." | "..")) {
@@ -259,13 +301,13 @@ const VALUES: usize = 8;
 /// they have in common.
 fn distinct(values: impl IntoIterator<Item = Known>) -> Vec<Known> {
     let mut each = Vec::new();
-    let mut shared: BTreeMap<Option<PathBuf>, String> = BTreeMap::new();
+    let mut shared: BTreeMap<_, String> = BTreeMap::new();
     for value in values {
         if each.len() <= VALUES && !each.contains(&value) {
             each.push(value.clone());
         }
         let start = value.start().to_string();
-        let folder = shared.entry(value.from).or_insert(start);
+        let folder = shared.entry((value.from, value.shared)).or_insert(start);
         let same = folder
             .bytes()
             .zip(value.text[0].bytes())
@@ -287,9 +329,10 @@ fn distinct(values: impl IntoIterator<Item = Known>) -> Vec<Known> {
     if each.len() <= VALUES {
         return each;
     }
-    let folders = shared.into_iter().map(|(from, folder)| Known {
+    let folders = shared.into_iter().map(|((from, shared), folder)| Known {
         from,
         text: vec![folder, String::new()],
+        shared,
     });
     folders.collect()
 }
@@ -334,11 +377,11 @@ const SAME_PATH: &[&str] = &[
     "realpathSync",
 ];
 
-/// Where Nitro, which builds Nuxt's server, keeps the `import.meta` of its entry.
-pub const NITRO_META: &str = "_importMeta_";
+/// Where Nitro 2, which builds Nuxt's server, keeps the `import.meta` of its entry.
+const NITRO_META: &str = "_importMeta_";
 
 /// What an object holds: the names that lead to a value, and what it can be.
-type Table = Vec<(Vec<String>, Vec<Known>)>;
+pub type Table = Vec<(Vec<String>, Vec<Known>)>;
 
 /// What a module doesn't say itself.
 #[derive(Clone, Copy, Default)]
@@ -348,12 +391,10 @@ pub struct Around<'l> {
     /// The bundle puts a file that `new URL("./x", import.meta.url)` names beside the
     /// chunk and points the URL there, so it is no path to that file.
     pub places_urls: bool,
-    /// The module that gives [`NITRO_META`] its value.
-    pub nitro: Option<&'l Path>,
-    /// What the modules it imports export.
+    /// What the modules of the program export, and the globals they set.
     pub links: Option<&'l Links<'l>>,
-    /// A parameter holds what the module calls the function with, though another module can
-    /// call it with something else.
+    /// A parameter holds what the module calls the function with. It can be anything beside
+    /// that when others can call the function too.
     pub calls: bool,
     /// Tell only what holds whoever calls the module. Where files are looked for, a place
     /// too many does no harm, but a `require` followed from the wrong folder loads another
@@ -372,6 +413,8 @@ pub struct Names<'m, 's> {
     held: FxHashMap<SymbolId, Vec<Known>>,
     /// What an object written out in full holds, by the names that lead to it.
     tables: BTreeMap<SymbolId, Table>,
+    /// The global variables that it tells where it is, as `globalThis` holds them.
+    pub globals: Table,
     /// What a function returns that takes nothing and does nothing else.
     results: BTreeMap<SymbolId, Vec<Known>>,
     /// The exports it imports, as the import names the module.
@@ -382,6 +425,8 @@ pub struct Names<'m, 's> {
     giving: Option<SymbolId>,
     /// The parameters of each function that has a name. See [`Around::calls`].
     parameters: BTreeMap<SymbolId, Vec<Option<SymbolId>>>,
+    /// Those of them that something else calls too, or with arguments that aren't seen.
+    passed_on: BTreeSet<SymbolId>,
 }
 
 impl<'m, 's> Names<'m, 's> {
@@ -398,16 +443,24 @@ impl<'m, 's> Names<'m, 's> {
             renamed: BTreeMap::new(),
             held: FxHashMap::default(),
             tables: BTreeMap::new(),
+            globals: Table::new(),
             results: BTreeMap::new(),
             taken: BTreeSet::new(),
             seen: FxHashMap::default(),
             giving: None,
             parameters: BTreeMap::new(),
+            passed_on: BTreeSet::new(),
         };
         if around.calls {
-            let mut functions = Functions::default();
+            let mut functions = Functions {
+                scoping,
+                parameters: BTreeMap::new(),
+                calls: BTreeMap::new(),
+                exported: BTreeSet::new(),
+            };
             functions.visit_program(program);
-            names.parameters = functions.0;
+            names.passed_on = functions.passed_on();
+            names.parameters = functions.parameters;
         }
         let mut giving = Giving {
             calls: around.calls,
@@ -416,6 +469,7 @@ impl<'m, 's> Names<'m, 's> {
         giving.visit_program(program);
         // A variable can be read above where it is given its value.
         for _ in 0..ROUNDS {
+            names.globals.clear();
             for it in &giving.all {
                 names.take_in(it);
             }
@@ -497,8 +551,26 @@ impl<'m, 's> Names<'m, 's> {
                 Some(false) => of(&it.alternate),
                 None => either(of(&it.consequent), of(&it.alternate)),
             },
-            Expression::LogicalExpression(both) if both.operator.is_and() => of(&both.right),
-            Expression::LogicalExpression(it) => either(of(&it.left), of(&it.right)),
+            // With nothing in `it`, `require(it && file)` stops, so the file isn't settled.
+            // Where files are looked for, it counts.
+            Expression::LogicalExpression(both) if both.operator.is_and() => {
+                match self.around.settled && self.holds_in_node(&both.left) != Some(true) {
+                    true => either(Vec::new(), of(&both.right)),
+                    false => of(&both.right),
+                }
+            }
+            Expression::LogicalExpression(it) => {
+                let first = match it.left.get_inner_expression() {
+                    // `it && file || other` is `other` with nothing in `it`.
+                    Expression::LogicalExpression(both)
+                        if both.operator.is_and() && it.operator.is_or() =>
+                    {
+                        &both.right
+                    }
+                    first => first,
+                };
+                either(of(first), of(&it.right))
+            }
             Expression::Identifier(id) => match self.symbol(id) {
                 Some(symbol) if self.giving == Some(symbol) || self.is_open(symbol) => Vec::new(),
                 symbol @ Some(_) => self.held(symbol),
@@ -512,10 +584,11 @@ impl<'m, 's> Names<'m, 's> {
                 "filename" if self.is_module(&member.object) => self.own("filename"),
                 "path" if self.is_module(&member.object) => self.own("dirname"),
                 name => match member.object.get_inner_expression() {
+                    // Where the module that sets it isn't known, this one's folder is near.
                     Expression::StaticMemberExpression(meta)
                         if meta.property.name == NITRO_META =>
                     {
-                        self.location(self.around.nitro.unwrap_or(self.module), name)
+                        self.own(name)
                     }
                     _ => Vec::new(),
                 },
@@ -633,8 +706,7 @@ impl<'m, 's> Names<'m, 's> {
         })
     }
 
-    /// Whether `new` is a URL of a file for the bundle to place, which one that can hold a
-    /// secret isn't.
+    /// Whether `new` is a URL of a file for the bundle to place.
     fn is_placed(&self, new: &NewExpression<'_>) -> bool {
         let argument = |at: usize| new.arguments.get(at).and_then(Argument::as_expression);
         let base = argument(1).and_then(own_member);
@@ -646,11 +718,20 @@ impl<'m, 's> Names<'m, 's> {
                     let own = self.own("dirname");
                     own.first()?.then_text("/").then(&name).path()
                 })
-                .is_some_and(|path| path.is_file() && !is_secret(self.module, &path))
+                .is_some_and(|path| path.is_file() && !keeps_its_place(self.module, &path))
     }
 
     /// What `files[id].path` or `folders.views` can be, when the object is written out.
     fn listed(&self, expr: &Expression<'_>) -> Option<Vec<Known>> {
+        let found = self.under(expr)?.into_iter();
+        let values = found.filter(|(below, _)| below.is_empty());
+        let values = distinct(values.flat_map(|(_, values)| values.iter().cloned()));
+        (!values.is_empty()).then_some(values)
+    }
+
+    /// What the object that `expr` leads to holds: what is left of the names that lead to
+    /// each value, and what it can be.
+    fn under(&self, expr: &Expression<'_>) -> Option<Vec<(&[String], &[Known])>> {
         let mut names = Vec::new();
         let mut at = expr.get_inner_expression();
         let table = loop {
@@ -666,21 +747,45 @@ impl<'m, 's> Names<'m, 's> {
                     });
                     member.object.get_inner_expression()
                 }
-                Expression::Identifier(id) => break self.tables.get(&self.symbol(id)?)?,
+                Expression::Identifier(id) => match self.symbol(id) {
+                    Some(symbol) => break self.tables.get(&symbol)?,
+                    None if self.around.commonjs && COMMONJS.contains(&id.name.as_str()) => {
+                        return None;
+                    }
+                    None => {
+                        if !is_global_object(id) {
+                            names.push(Some(id.name.as_str()));
+                        }
+                        // `globalThis[name]` can be anything.
+                        names.last().copied().flatten()?;
+                        break &self.around.links?.globals;
+                    }
+                },
                 _ => return None,
             }
         };
         names.reverse();
-        let leads = |path: &[String]| {
-            path.len() == names.len()
-                && path
-                    .iter()
-                    .zip(&names)
-                    .all(|(one, name)| name.is_none_or(|name| name == one))
-        };
-        let found = table.iter().filter(|(path, _)| leads(path));
-        let values = distinct(found.flat_map(|(_, values)| values.iter().cloned()));
-        (!values.is_empty()).then_some(values)
+        let found = table.iter().filter_map(|(path, values)| {
+            let (first, below) = path.split_at_checked(names.len())?;
+            let mut each = first.iter().zip(&names);
+            each.all(|(one, name)| name.is_none_or(|name| name == one))
+                .then_some((below, &values[..]))
+        });
+        Some(found.collect())
+    }
+
+    /// What a variable holds that is given a part of an object: `const file = files[id]`.
+    fn part(&self, expr: &Expression<'_>) -> Table {
+        let mut parts: BTreeMap<&[String], Vec<Known>> = BTreeMap::new();
+        for (below, values) in self.under(expr).into_iter().flatten() {
+            if !below.is_empty() {
+                parts.entry(below).or_default().extend_from_slice(values);
+            }
+        }
+        let parts = parts.into_iter();
+        parts
+            .map(|(below, values)| (below.to_vec(), distinct(values)))
+            .collect()
     }
 
     /// What `object` holds, for the objects in it too.
@@ -781,20 +886,36 @@ impl<'m, 's> Names<'m, 's> {
                     }
                 }
             }
-            AstKind::AssignmentExpression(it) => {
-                if let AssignmentTarget::AssignmentTargetIdentifier(id) = &it.left {
+            AstKind::AssignmentExpression(it) => match &it.left {
+                AssignmentTarget::AssignmentTargetIdentifier(id) => {
                     let added = it.operator.as_str() == "+=";
                     self.hold(self.symbol(id), &it.right, added);
                 }
-            }
+                AssignmentTarget::StaticMemberExpression(member) => {
+                    if let Expression::Identifier(id) = member.object.get_inner_expression()
+                        && matches!(it.operator.as_str(), "=" | "||=" | "??=")
+                        && is_global_object(id)
+                        && self.symbol(id).is_none()
+                    {
+                        self.share(&member.property.name, &it.right);
+                    }
+                }
+                _ => {}
+            },
             AstKind::CallExpression(it) => {
                 if let Expression::Identifier(id) = it.callee.get_inner_expression()
-                    && let Some(parameters) =
-                        self.symbol(id).and_then(|it| self.parameters.get(&it))
+                    && let Some(function) = self.symbol(id)
+                    && let Some(parameters) = self.parameters.get(&function)
                 {
                     for (parameter, given) in parameters.clone().into_iter().zip(&it.arguments) {
-                        if let Some(given) = given.as_expression().filter(|_| parameter.is_some()) {
-                            self.hold(parameter, given, false);
+                        let (Some(symbol), Some(given)) = (parameter, given.as_expression()) else {
+                            continue;
+                        };
+                        self.hold(parameter, given, false);
+                        if self.passed_on.contains(&function)
+                            && let Some(held) = self.seen.get_mut(&symbol)
+                        {
+                            *held = either(std::mem::take(held), Vec::new());
                         }
                     }
                 }
@@ -826,6 +947,10 @@ impl<'m, 's> Names<'m, 's> {
                     }
                     _ => {}
                 }
+                let part = self.part(init);
+                if let Some(symbol) = id.symbol_id.get().filter(|_| !part.is_empty()) {
+                    self.tables.insert(symbol, part);
+                }
                 self.hold(id.symbol_id.get(), init, false);
             }
             (BindingPattern::ObjectPattern(taken), _) => {
@@ -838,6 +963,31 @@ impl<'m, 's> Names<'m, 's> {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Note the global variable `name` when it is told where this module is, or a folder
+    /// around it. A path to anything else ships where it is put together.
+    fn share(&mut self, name: &str, value: &Expression<'_>) {
+        let mut path = vec![name.to_string()];
+        let mut given = Table::new();
+        if let Expression::ObjectExpression(object) = value.get_inner_expression() {
+            self.list(object, &mut path, &mut given);
+        } else {
+            let part = self.part(value).into_iter();
+            given.extend(part.map(|(below, values)| ([path.clone(), below].concat(), values)));
+            given.push((path, self.of(value)));
+        }
+        for (names, values) in given {
+            let places = values.into_iter().filter_map(|value| {
+                let place = value.path().filter(|it| self.module.starts_with(it))?;
+                let shared = Some(place);
+                Some(Known { shared, ..value })
+            });
+            let values: Vec<_> = places.collect();
+            if !values.is_empty() {
+                self.globals.push((names, values));
+            }
         }
     }
 
@@ -866,6 +1016,14 @@ impl<'m, 's> Names<'m, 's> {
         };
         self.seen.insert(symbol, values);
     }
+}
+
+/// What Node gives each CommonJS module, whatever a global of that name holds.
+const COMMONJS: &[&str] = &["__dirname", "__filename", "exports", "module", "require"];
+
+/// Whether `id` is what the global object is called, where no variable has that name.
+fn is_global_object(id: &IdentifierReference<'_>) -> bool {
+    matches!(id.name.as_str(), "global" | "globalThis")
 }
 
 /// How deep an expression is followed.
@@ -919,25 +1077,72 @@ impl<'a> Visit<'a> for Giving<'a> {
     }
 }
 
-/// The parameters of each function that has a name.
-#[derive(Default)]
-struct Functions(BTreeMap<SymbolId, Vec<Option<SymbolId>>>);
+/// The functions of a module that have a name, and who calls them.
+struct Functions<'s> {
+    scoping: &'s Scoping,
+    parameters: BTreeMap<SymbolId, Vec<Option<SymbolId>>>,
+    /// How many of its uses are a call that shows what it is given.
+    calls: BTreeMap<SymbolId, usize>,
+    /// The ones that have a use which is no use of their name.
+    exported: BTreeSet<SymbolId>,
+}
 
-impl Functions {
+impl Functions<'_> {
     fn note(&mut self, name: Option<&BindingIdentifier<'_>>, parameters: &FormalParameters<'_>) {
         if let Some(function) = name.and_then(|name| name.symbol_id.get()) {
+            // One with a default value can hold that too, so it counts as unknown.
             let parameters = parameters.items.iter().map(|it| match &it.pattern {
-                BindingPattern::BindingIdentifier(id) => id.symbol_id.get(),
+                BindingPattern::BindingIdentifier(id) if it.initializer.is_none() => {
+                    id.symbol_id.get()
+                }
                 _ => None,
             });
-            self.0.insert(function, parameters.collect());
+            self.parameters.insert(function, parameters.collect());
         }
+    }
+
+    /// The functions that are used for more than such calls, as in `files.map(load)`.
+    fn passed_on(&self) -> BTreeSet<SymbolId> {
+        let functions = self.parameters.keys().copied();
+        functions
+            .filter(|function| {
+                let calls = self.calls.get(function).copied().unwrap_or_default();
+                self.exported.contains(function)
+                    || calls < self.scoping.get_resolved_reference_ids(*function).len()
+            })
+            .collect()
     }
 }
 
-impl<'a> Visit<'a> for Functions {
+impl<'a> Visit<'a> for Functions<'_> {
+    fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
+        if let Expression::Identifier(id) = it.callee.get_inner_expression()
+            && !it.arguments.iter().any(Argument::is_spread)
+            && let Some(reference) = id.reference_id.get()
+            && let Some(function) = self.scoping.get_reference(reference).symbol_id()
+        {
+            *self.calls.entry(function).or_default() += 1;
+        }
+        walk::walk_call_expression(self, it);
+    }
+
+    fn visit_export_named_declaration(&mut self, it: &ExportNamedDeclaration<'a>) {
+        self.exported.extend(exported_by(it));
+        walk::walk_export_named_declaration(self, it);
+    }
+
+    fn visit_export_default_declaration(&mut self, it: &ExportDefaultDeclaration<'a>) {
+        self.exported.extend(exported_as_default(it));
+        walk::walk_export_default_declaration(self, it);
+    }
+
     fn visit_function(&mut self, it: &Function<'a>, flags: ScopeFlags) {
         self.note(it.id.as_ref(), &it.params);
+        if it.is_expression() {
+            // Its name is for itself, and whoever has the function calls it too.
+            let own = it.id.as_ref().and_then(|id| id.symbol_id.get());
+            self.exported.extend(own);
+        }
         walk::walk_function(self, it, flags);
     }
 

@@ -38,6 +38,7 @@ use unicode_normalization::UnicodeNormalization;
 
 mod absent;
 mod absent_types;
+mod as_written;
 mod assets;
 pub mod bundle;
 mod closure;
@@ -509,12 +510,14 @@ fn build(
         layout
     };
     let mut node_flags = node_flags.to_vec();
-    if gate_version >= flags::MIN_DISABLE_WARNING {
+    if flags::has_disable_warning(&gate_version) {
         // A range leaves open which Node a `--smol` program finds.
         let is_known = !opts.smol || smol_requires_exact_target(pin);
         let node = opts.bundle.target_node.filter(|_| is_known);
         let shipped = layout.assets.iter().map(|it| it.source.as_path());
         node_flags.extend(bundled.deprecations.flags(node, shipped));
+        let shipped = layout.assets.iter().map(|it| it.source.as_path());
+        node_flags.extend(deprecations::typeless(shipped, &bundled.assets));
     }
     // Written as soon as the bundle exists, not at the end: everything after this
     // point can fail on the network or on the target's launcher, and a report of
@@ -626,6 +629,15 @@ fn build(
         bundled.assets.len() + bundled.native_files.len() + layout.assets.len() > 0;
     let sealed_module_graph = !shim_plan.needed() && !carries_verbatim_files;
 
+    // Only an unpacked program has its `package.json`: see [`assets::Layout::manifest`]. One
+    // that gives up its rights couldn't load what it unpacked.
+    let manifest = bundled.seeks_manifest.as_ref().and_then(|seeks| {
+        let (path, _) = assets::own_manifest(entry_dir)?;
+        Some((seeks, path))
+    });
+    let seeks_its_manifest = manifest.as_ref().is_some_and(|(seeks, _)| !seeks.maybe)
+        && !inline::gives_up_rights(&app_files);
+
     // Can this payload run WITHOUT being written to disk? A sealed graph is
     // necessary and not sufficient: a statically traced worker chunk and a
     // `--sourcemap=linked` map are both files the bundler itself parsed, so the
@@ -635,6 +647,7 @@ fn build(
         resolves_at_run_time: shim_plan.needed(),
         ships_files: carries_verbatim_files,
         opens_its_own_path: bundled.opens_its_own_path,
+        seeks_its_manifest,
         worker_roots: bundled.worker_roots.len(),
         worker_wrappers: worker_wrappers.len() + usize::from(worker_scope.is_some()),
         // The mode, not whether one was asked for. The single-executable container
@@ -756,11 +769,10 @@ fn build(
     if !layout.assets.is_empty() {
         phase("embedding", &format!("{} files", layout.assets.len()));
     }
-    // An extracted program has its manifest beside it: see [`assets::Layout::manifest`].
     if !matches!(app_delivery, AppDelivery::Extracted(_))
-        && let Some(package) = &bundled.seeks_manifest
-        && let Some((path, _)) = assets::own_manifest(entry_dir)
+        && let Some((seeks, path)) = manifest
     {
+        let package = &seeks.package;
         let path = pathdiff::diff_paths(&path, bundle::working_dir()).unwrap_or(path);
         note(&format!(
             "note: {package} looks for the program's package.json when it runs.\n\

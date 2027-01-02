@@ -122,6 +122,14 @@
       "vetted": "2026-12-01",
       "why": "Node dropped the --no-experimental-sqlite opt-out and left the flag as an accepted no-op (nodejs/node#67698); node:sqlite still loads by default. feature_matrix.rs injects it only on [22.5.0, 22.13.0) and [23.0.0, 23.4.0), never on this Node, and the no-op still parses.",
       "removeWhen": "The snapshot moves to a released Node where the flag is a no-op."
+    },
+    "--experimental-bench": {
+      "from": "kBoolean, env=0, default=off",
+      "to": "kBoolean, env=0, default=on",
+      "firstSeen": "v28.0.0-nightly20261231997494d80c",
+      "vetted": "2027-01-01",
+      "why": "Node enabled node:bench and the --bench runner by default (nodejs/node#68672). feature_matrix.rs never injects the flag. The module requires the node: prefix, so bare bench still resolves as a package, and --bench always names a file, which crates/nub-core/src/node/argv.rs finds.",
+      "removeWhen": "The snapshot moves to a released Node where the flag defaults to on. Then add --bench-gc, new since 26.13, to the value-taking flags in argv.rs and runtime/nubr.mjs, so `nub --bench-gc once --bench app.ts` finds its file."
     }
   }
 }

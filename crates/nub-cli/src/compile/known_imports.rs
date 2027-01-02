@@ -1,7 +1,7 @@
 //! Imports that are not written as a plain `import` or `require` of a fixed name, and
 //! whose files the build can still tell.
 //!
-//! Three forms, all of which Node runs and the bundler leaves alone:
+//! Four forms, all of which Node runs and the bundler leaves alone:
 //!
 //! - `import(`./locales/${lang}.js`)`, and `require` of the same. The folder and the
 //!   extension are fixed, so every file the value can name is on disk now. The call
@@ -12,6 +12,10 @@
 //!   the same through another name for a CommonJS module's own `require`. The name is
 //!   fixed; only the function calling it is a value. The call becomes a plain `require`,
 //!   which the bundler follows.
+//! - `require(path.join(__dirname, "state"))` and `require(path.join(__dirname, "routes",
+//!   name))` in the program's own source, which are `require("./state")` and
+//!   `require("./routes/" + name)` by another name. Loaded from its file, the module would
+//!   be a second one beside that of the bundle, with a state of its own: see [`Placed`].
 //! - `const load = (name) => import(name)`, when every use of `load` is a call with a
 //!   fixed name. It is written to keep a bundler for browsers away from the import. Each
 //!   call becomes the `import()` it stands for: see [`Wrapper`].
@@ -27,7 +31,8 @@
 //! written and keeps to the forms that are refused otherwise. An installed package left
 //! that way ships as files: see [`super::own_files`]. The program's own source has nothing
 //! like that behind it, so it is the last to be left, and the build says so: see
-//! [`KnownImports::report`].
+//! [`KnownImports::report`]. A file that is named by its place ships as well when it isn't
+//! followed, so those calls are the first to be left.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -35,7 +40,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use nub_phantom_core::module_syntax::ModuleSyntax;
 use oxc_ast::ast::{
     Argument, AssignmentExpression, AssignmentOperator, AssignmentTarget, BindingPattern,
     CallExpression, Declaration, ExportDefaultDeclaration, ExportDefaultDeclarationKind,
@@ -55,14 +59,20 @@ use rolldown_utils::url::clean_url;
 use string_wizard::{Hires, MagicString, SourceMapOptions};
 
 use super::absent::{owning_package, package_of};
+use super::as_written;
 use super::assets::{Flags, normalize};
 use super::bundle::{
-    argument_is_one_static_string, dynamic_import_allowed, is_package_specifier,
-    node_classifies_as_commonjs, slash_path, static_specifier,
+    argument_is_one_static_string, canonicalize_for_bundler, dynamic_import_allowed,
+    is_module_extension, is_package_specifier, loads_as_commonjs, slash_path, static_specifier,
 };
+use super::own_folder::Tops;
+use super::own_links::Links;
 use super::own_path::{Around, Names as Paths};
-use super::own_programs::run_as_files;
+use super::own_programs::{fails_in_a_bundle, run_as_files};
+use super::own_shipment::{List, is_secret};
+use super::own_uses::{How, uses};
 use super::parsed::Parsed;
+use super::scope;
 
 /// Which calls to follow. See the module comment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -84,6 +94,17 @@ pub struct Left {
     files: Vec<PathBuf>,
     /// The package whose folder that is, when the name starts with one.
     package: Option<String>,
+    /// The name starts from the module's folder on disk, so the files ship.
+    placed: bool,
+}
+
+/// The files that a name with a value in it stands for.
+#[derive(Debug)]
+pub struct Computed {
+    folder: PathBuf,
+    /// What the names in the folder look like, as in `*.js`.
+    names: String,
+    files: Vec<PathBuf>,
 }
 
 /// What a `require` binding made by `createRequire` is renamed to, so that the plain
@@ -106,17 +127,66 @@ pub struct KnownImports {
     pub root: PathBuf,
     /// Nub's own runtime, whose `createRequire` calls name files the payload carries.
     pub runtime_dir: Option<PathBuf>,
+    pub tsconfig: Option<PathBuf>,
     /// Why the last [`Scope`] did not build.
     pub why: Option<String>,
+    /// Why the program doesn't build with the files that it names by their place in the
+    /// bundle, so that those calls stay as written.
+    pub why_not_placed: Option<String>,
     /// Whether a call was followed that would also have built as written: in an installed
     /// package, and in the program's own source.
     pub followed_in_packages: AtomicBool,
     pub followed_in_own_source: AtomicBool,
+    /// For each module of the program's own source, what a `require` of a path in it gets
+    /// from the bundle.
+    pub placed: Mutex<BTreeMap<PathBuf, BTreeSet<PathBuf>>>,
     /// Per module of the program's own source.
     pub left: Mutex<BTreeMap<String, Vec<Left>>>,
+    /// For each module of the program's own source, the files that its computed names bring
+    /// into the bundle.
+    pub computed: Mutex<BTreeMap<String, Vec<Computed>>>,
 }
 
 impl KnownImports {
+    /// Name the files that are in the program because a computed name can lead to them, as
+    /// [`super::own_folder`] does with those that ship. Whoever wrote the name didn't ask for
+    /// each of them. `named` are the files that the build has told of, `shipped` as in
+    /// [`Self::report`].
+    pub fn list(&self, shipped: &BTreeSet<&str>, named: &BTreeSet<PathBuf>) {
+        let Ok(computed) = self.computed.lock() else {
+            return;
+        };
+        let is_new = |file: &&PathBuf| {
+            let id = canonicalize_for_bundler(file);
+            id.to_str().is_some_and(|id| shipped.contains(id))
+                && !named.contains(*file)
+                && !self.flags.include(file)
+        };
+        let mut all: BTreeMap<_, BTreeSet<&PathBuf>> = BTreeMap::new();
+        let in_program = computed
+            .iter()
+            .filter(|(id, _)| shipped.contains(id.as_str()));
+        for it in in_program.flat_map(|(_, calls)| calls) {
+            let files = all.entry((&it.folder, &it.names)).or_default();
+            files.extend(it.files.iter().filter(is_new));
+        }
+        let mut list = List::default();
+        for ((folder, names), files) in all {
+            let folder = pathdiff::diff_paths(folder, &self.working_dir);
+            let folder = slash_path(&folder.unwrap_or_default());
+            let slash = if folder.is_empty() { "" } else { "/" };
+            list.add(&format!("{folder}{slash}{names}"), true, files);
+        }
+        let (count, size) = (list.count(), list.size());
+        let lines = list.lines();
+        if !lines.is_empty() {
+            super::note(&format!(
+                "note: bundling {count} that a computed name can load, {size}:\n  {}",
+                lines.join("\n  ")
+            ));
+        }
+    }
+
     /// Say which files the program will look for and not find. `shipped` is every module
     /// in the output, and `included` the files `--include` puts beside it.
     pub fn report(&self, shipped: &BTreeSet<&str>, included: &BTreeSet<PathBuf>) {
@@ -127,32 +197,54 @@ impl KnownImports {
             let path = pathdiff::diff_paths(path, &self.working_dir);
             path.map(|path| slash_path(&path)).unwrap_or_default()
         };
+        let mut placed = Vec::new();
         for (module, sites) in left.iter().filter(|(id, _)| shipped.contains(id.as_str())) {
             for site in sites {
+                let at = relative(Path::new(clean_url(module)));
+                let at = format!("{at}:{}", site.line);
+                if site.placed {
+                    placed.push(at);
+                    continue;
+                }
                 if site.files.iter().all(|file| included.contains(file)) {
                     continue;
                 }
-                let folder = relative(&site.folder);
+                let folder = match relative(&site.folder) {
+                    folder if folder.is_empty() => ".".to_string(),
+                    folder => folder,
+                };
                 let mut body: Vec<&str> = self.why.iter().flat_map(|why| why.lines()).collect();
                 let what_now = match &site.package {
-                    Some(package) => format!("the package with --unbundled {package}"),
-                    None => format!("the folder with --include {folder}"),
+                    Some(package) => format!(
+                        "The program looks for them on disk when it runs. Fix that file, or ship \
+                         the package: --unbundled {package}"
+                    ),
+                    None => format!(
+                        "The program looks for them on disk when it runs. Fix that file, or ship \
+                         the folder: --include {folder}"
+                    ),
                 };
-                let what_now = format!(
-                    "The program looks for them on disk when it runs. Fix that file, or ship \
-                     {what_now}."
-                );
                 body.push(&what_now);
                 super::warn(
-                    &format!(
-                        "{}:{} loads files from {folder}, and they can't be bundled",
-                        relative(Path::new(clean_url(module))),
-                        site.line
-                    ),
+                    &format!("{at} loads files from {folder}, and they can't be bundled"),
                     &body,
                 );
             }
         }
+        // One file keeps all of these out, and nothing is lost by it.
+        let Some((first, others)) = placed.split_first() else {
+            return;
+        };
+        let these = match others.len() {
+            0 => format!("{first} loads"),
+            more => format!("{first} and {more} more load"),
+        };
+        let why = self.why_not_placed.iter().flat_map(|why| why.lines());
+        let why: String = why.map(|line| format!("\n    {line}")).collect();
+        super::note(&format!(
+            "note: {these} files by their path. They run as the files they are, since one of \
+             them can't be bundled:{why}"
+        ));
     }
 }
 
@@ -196,12 +288,28 @@ impl Plugin for KnownImports {
         }
         let mut found = self.find(id, args.code);
         self.keep_what_resolves(&ctx, args.id, &mut found).await;
+        self.keep_own_code(&ctx, args.id, args.code, &mut found)
+            .await;
         // From the entry's folder, `require` finds the files that ship beside the bundle.
         if Path::new(id).parent() == Some(&self.root) {
             found.templates.retain(|template| {
                 let files = template.reached.files.values();
-                template.require.is_none() || !run_as_files(files, &self.flags)
+                template.require.is_none()
+                    || template.placed.is_some()
+                    || !run_as_files(files, &self.flags)
             });
+        }
+        let mut left = Vec::new();
+        if self.why_not_placed.is_some() {
+            left.extend(found.leave_placed(Path::new(id), args.code));
+        }
+        if self.scope == Scope::Refused && owning_package(args.id).is_none() {
+            left.extend(found.leave(args.code));
+        }
+        if !left.is_empty()
+            && let Ok(mut all) = self.left.lock()
+        {
+            all.insert(args.id.to_string(), left);
         }
         if found.templates.is_empty() && found.fixed.is_empty() && found.wrappers.is_empty() {
             return Ok(None);
@@ -240,7 +348,7 @@ impl Plugin for KnownImports {
         };
         let (mut edits, optional) = found.edits(args.code, &answers, scope);
         if scope == Scope::Refused && own_source {
-            edits.extend(self.leave(args.id, args.code, &found));
+            edits.extend(self.look_from_the_module(args.id, &found));
         }
         for wrapper in &found.wrappers {
             if self.reaches_all(&ctx, args.id, wrapper).await {
@@ -249,6 +357,19 @@ impl Plugin for KnownImports {
         }
         if edits.is_empty() {
             return Ok(None);
+        }
+        if scope != Scope::Refused
+            && let placed = found.placed_files(&answers)
+            && !placed.is_empty()
+            && let Ok(mut all) = self.placed.lock()
+        {
+            all.insert(PathBuf::from(id), placed);
+        }
+        if own_source && let Ok(mut all) = self.computed.lock() {
+            let mut templates = found.templates;
+            templates.retain(|it| it.require.is_none() || scope != Scope::Refused);
+            let computed = templates.into_iter().flat_map(|it| it.reached.computed);
+            all.insert(args.id.to_string(), computed.collect());
         }
         if optional {
             let followed = if own_source {
@@ -427,6 +548,37 @@ pub(super) fn only_return<'b, 'a>(body: &'b FunctionBody<'a>) -> Option<&'b Expr
     }
 }
 
+/// What `export const load = …` and `export function load() {}` declare.
+pub(super) fn exported_by(it: &ExportNamedDeclaration<'_>) -> Vec<SymbolId> {
+    match &it.declaration {
+        Some(Declaration::VariableDeclaration(declaration)) => {
+            let names = declaration
+                .declarations
+                .iter()
+                .filter_map(|it| match &it.id {
+                    BindingPattern::BindingIdentifier(id) => id.symbol_id.get(),
+                    _ => None,
+                });
+            names.collect()
+        }
+        Some(Declaration::FunctionDeclaration(function)) => {
+            let name = function.id.as_ref().and_then(|id| id.symbol_id.get());
+            name.into_iter().collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// What `export default function load() {}` declares.
+pub(super) fn exported_as_default(it: &ExportDefaultDeclaration<'_>) -> Option<SymbolId> {
+    match &it.declaration {
+        ExportDefaultDeclarationKind::FunctionDeclaration(function) => {
+            function.id.as_ref().and_then(|id| id.symbol_id.get())
+        }
+        _ => None,
+    }
+}
+
 impl<'a> Visit<'a> for Wrappers<'_> {
     fn visit_variable_declarator(&mut self, it: &VariableDeclarator<'a>) {
         if let BindingPattern::BindingIdentifier(id) = &it.id
@@ -449,28 +601,12 @@ impl<'a> Visit<'a> for Wrappers<'_> {
     }
 
     fn visit_export_named_declaration(&mut self, it: &ExportNamedDeclaration<'a>) {
-        match &it.declaration {
-            Some(Declaration::VariableDeclaration(declaration)) => {
-                for declarator in &declaration.declarations {
-                    if let BindingPattern::BindingIdentifier(id) = &declarator.id {
-                        self.exported.extend(id.symbol_id.get());
-                    }
-                }
-            }
-            Some(Declaration::FunctionDeclaration(function)) => {
-                self.exported
-                    .extend(function.id.as_ref().and_then(|id| id.symbol_id.get()));
-            }
-            _ => {}
-        }
+        self.exported.extend(exported_by(it));
         walk::walk_export_named_declaration(self, it);
     }
 
     fn visit_export_default_declaration(&mut self, it: &ExportDefaultDeclaration<'a>) {
-        if let ExportDefaultDeclarationKind::FunctionDeclaration(function) = &it.declaration {
-            self.exported
-                .extend(function.id.as_ref().and_then(|id| id.symbol_id.get()));
-        }
+        self.exported.extend(exported_as_default(it));
         walk::walk_export_default_declaration(self, it);
     }
 
@@ -505,7 +641,8 @@ impl<'a> Visit<'a> for Wrappers<'_> {
 /// - It ends in a fixed file extension, which an `import()` needs anyway. `.node` does not
 ///   count: a folder of addons is one per platform, and only one of them can ship. A
 ///   `require` tries the extensions itself, so without one it matches the files it would
-///   try: scripts and `.json`, and folders whose `package.json` names one.
+///   try: scripts and `.json`, and folders whose `package.json` names one. So does one that
+///   ends in another extension, which can be a part of the name: `./routes/${name}.route`.
 ///
 /// A value that follows a `/` may hold a `/` of its own, so files in subfolders match.
 /// Leaving them out would build a program that fails on a file that was there. Any other
@@ -522,7 +659,7 @@ impl<'a> Visit<'a> for Wrappers<'_> {
 struct Pattern {
     /// The fixed text around the values: always one more entry than there are values.
     text: Vec<String>,
-    /// The name ends in no extension.
+    /// The name can leave out how the file ends.
     bare: bool,
     /// The call is a `require`, which adds one to such a name.
     required: bool,
@@ -544,6 +681,8 @@ struct Reached {
     /// The names are what a package's `exports` has under any condition, so each has to be
     /// resolved before it counts.
     candidates: bool,
+    /// The files of the program's own that a value in the name stands for.
+    computed: Vec<Computed>,
 }
 
 impl Pattern {
@@ -564,30 +703,42 @@ impl Pattern {
             }
             _ => flatten(expr, &mut text, 32)?,
         }
+        Self::new(text, required).filter(|pattern| pattern.text.len() > 1 && !pattern.is_open())
+    }
+
+    /// The same of a name that starts from where the module is on disk.
+    ///
+    /// Such a name can have no more than the module's own folder before the first value, as
+    /// in `require(path.join(__dirname, file))`: see [`Self::reached_by_place`]. Or it has no
+    /// value and is one of several, as in `require(it ? join(__dirname, "a") : other)`.
+    fn placed(mut text: Vec<String>) -> Option<Self> {
+        let has_a_way_around = |text: &String| {
+            ["//", "/./", "/../"].iter().any(|it| text.contains(it))
+                || ["/.", "/.."].iter().any(|it| text.ends_with(it))
+        };
+        if text[1..].iter().any(has_a_way_around) {
+            return None;
+        }
+        let last = text.last_mut()?;
+        last.truncate(last.trim_end_matches('/').len());
+        Self::new(text, true)
+    }
+
+    fn new(text: Vec<String>, required: bool) -> Option<Self> {
         let (first, last) = (text.first()?, text.last()?);
         let package = package_of(first)
             .filter(|package| package.len() < first.len())
             .map(str::to_string);
-        if text.len() < 2
-            || !(first.starts_with("./") || first.starts_with("../") || package.is_some())
+        if !(first.starts_with("./") || first.starts_with("../") || package.is_some())
             // Characters an `import()` reads as part of a URL rather than of a name.
             || text.iter().any(|t| t.contains(['?', '#', '%', '\\']))
         {
             return None;
         }
-        let within = package.as_ref().map_or(0, String::len);
-        let (folder, name) = first[within..].rsplit_once('/')?;
-        if name.is_empty()
-            && folder
-                .split('/')
-                .all(|part| matches!(part, "" | "." | ".."))
-        {
-            return None;
-        }
-        let extension = last.rsplit('/').next()?.rsplit_once('.');
-        let bare = extension.is_none();
+        let extension = extension_of(last);
+        let bare = extension.is_none_or(|it| required && !SCRIPTS_AND_JSON.contains(&it));
         match extension {
-            Some((_, extension)) => {
+            Some(extension) => {
                 !extension.is_empty()
                     && extension != "node"
                     && extension.bytes().all(|b| b.is_ascii_alphanumeric())
@@ -602,23 +753,35 @@ impl Pattern {
         })
     }
 
+    /// Whether the first value can be anything in the module's folder, in one above it, or in
+    /// the package.
+    fn is_open(&self) -> bool {
+        let within = self.package.as_ref().map_or(0, String::len);
+        self.text[0][within..]
+            .rsplit_once('/')
+            .is_none_or(|(folder, name)| {
+                let mut parts = folder.split('/');
+                name.is_empty() && parts.all(|part| matches!(part, "" | "." | ".."))
+            })
+    }
+
     fn folder(&self) -> &str {
         self.text[0]
             .rsplit_once('/')
             .map_or("", |(folder, _)| folder)
     }
 
-    fn extension(&self) -> &str {
-        self.text
-            .last()
-            .and_then(|last| last.rsplit_once('.'))
-            .map_or("", |(_, extension)| extension)
+    fn extension(&self) -> Option<&str> {
+        extension_of(self.text.last()?)
     }
 
     /// Whether this can evaluate to a name that loads `file`.
     fn reaches(&self, file: &str) -> bool {
+        if self.extension().is_some() && self.matches(file) {
+            return true;
+        }
         if !self.bare {
-            return self.matches(file);
+            return false;
         }
         let Some((stem, extension)) = file.rsplit_once('.') else {
             return false;
@@ -645,6 +808,9 @@ impl Pattern {
             name.match_indices(fixed.as_str()).any(|(at, _)| {
                 (deep || !name[..at].contains('/')) && rest(more, fixed, &name[at + fixed.len()..])
             })
+        }
+        if let [whole] = self.text.as_slice() {
+            return name == whole;
         }
         name.strip_prefix(self.text[0].as_str())
             .is_some_and(|name| rest(&self.text[1..], &self.text[0], name))
@@ -673,20 +839,73 @@ impl Pattern {
                     files: self.exported(package, &root, &manifest["exports"]),
                     endings: &[],
                     candidates: true,
+                    computed: Vec::new(),
                 });
             }
         }
         let folder = base.join(self.folder());
         let mut files = Files::new();
         if self.required || !self.bare {
-            self.walk(&folder, self.folder(), &mut files);
+            self.walk(&folder, self.folder(), true, &mut files);
+        }
+        self.reaches_any(folder, files)
+    }
+
+    fn reaches_any(&self, folder: PathBuf, files: Files) -> Option<Reached> {
+        let mut computed = Vec::new();
+        if self.package.is_none() && self.text.len() > 1 {
+            let names = self.text.join("*").split_off(self.folder().len() + 1);
+            let files = files.values();
+            let files = files.filter_map(|file| match file.is_dir() {
+                true => main_of(file).map(|main| normalize(&main)),
+                false => Some(normalize(file)),
+            });
+            computed.push(Computed {
+                folder: normalize(&folder),
+                names,
+                files: files.collect(),
+            });
         }
         (!files.is_empty()).then_some(Reached {
             folder,
             files,
             endings: if self.bare { ENDINGS } else { &[] },
             candidates: false,
+            computed,
         })
+    }
+
+    /// What [`Self::reached`] is for a name that starts from where the module is on disk.
+    ///
+    /// The files ship as well, for the program to list them, so the table can leave out what
+    /// is better loaded from there. An [open](Self::is_open) name is of whatever is beside the
+    /// module or above it, and only `--include` tells which of that the program loads.
+    fn reached_by_place(&self, importer: &Path, flags: &Flags) -> Option<Reached> {
+        let folder = normalize(&importer.parent()?.join(self.folder()));
+        if folder
+            .components()
+            .any(|it| it.as_os_str() == "node_modules")
+        {
+            return None;
+        }
+        let is_open = self.is_open();
+        if is_open && flags.included.is_empty() {
+            return None;
+        }
+        // `join(__dirname, name, "routes.js")` leads into every folder, and only to that file.
+        let deep = !is_open || self.text[1..].iter().any(|text| text.contains('/'));
+        let is_included = |file: &Path| match file.is_dir() {
+            true => flags.include(&file.join("package.json")),
+            false => flags.include(file),
+        };
+        let mut files = Files::new();
+        self.walk(&folder, self.folder(), deep, &mut files);
+        files.retain(|_, file| {
+            (!is_open || is_included(file))
+                && !is_a_test(file)
+                && (file.is_dir() || is_own_code(importer, file, flags))
+        });
+        self.reaches_any(folder, files)
     }
 
     /// The names that `exports` has for the files of a package, by the keys and, for one
@@ -733,7 +952,7 @@ impl Pattern {
         }
         names.retain(|name, file| {
             let file = file.to_string_lossy();
-            let loads = !self.bare
+            let loads = self.extension().is_some()
                 || file
                     .rsplit_once('.')
                     .is_some_and(|(_, extension)| SCRIPTS_AND_JSON.contains(&extension));
@@ -742,22 +961,48 @@ impl Pattern {
         names
     }
 
-    fn walk(&self, dir: &Path, at: &str, found: &mut Files) {
+    fn walk(&self, dir: &Path, at: &str, deep: bool, found: &mut Files) {
         for (name, entry) in entries(dir) {
             let at = format!("{at}/{name}");
             if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                if self.bare && self.matches(&at) && main_leads_to_code(&entry.path()) {
+                let is_named = self.bare && self.matches(&at);
+                if is_named && main_of(&entry.path()).is_some() {
                     found.insert(at.clone(), entry.path());
                 }
-                if self.reaches_subfolders() {
-                    self.walk(&entry.path(), &at, found);
+                if deep && self.reaches_subfolders() {
+                    self.walk(&entry.path(), &at, deep, found);
+                } else if is_named {
+                    let folder = entry.path();
+                    for (name, entry) in entries(&folder) {
+                        if name.starts_with("index.") {
+                            self.take(&format!("{at}/{name}"), entry.path(), found);
+                        }
+                    }
                 }
-            } else if entry.path().is_file() {
-                let names = written_as(&at).into_iter().filter(|at| self.reaches(at));
-                found.extend(names.map(|name| (name, entry.path())));
+            } else {
+                self.take(&at, entry.path(), found);
             }
         }
     }
+
+    fn take(&self, at: &str, file: PathBuf, found: &mut Files) {
+        if !file.is_file() {
+            return;
+        }
+        for name in written_as(at).into_iter().filter(|at| self.reaches(at)) {
+            // A name is of the file that has it before it's of the source it stands for.
+            if name == at {
+                found.insert(name, file.clone());
+            } else {
+                found.entry(name).or_insert_with(|| file.clone());
+            }
+        }
+    }
+}
+
+fn extension_of(name: &str) -> Option<&str> {
+    let (_, extension) = name.rsplit('/').next()?.rsplit_once('.')?;
+    Some(extension)
 }
 
 /// What can hold a file that a name leads to.
@@ -786,23 +1031,21 @@ fn files_under(dir: &Path, at: &str) -> Files {
     files
 }
 
-/// Whether `require` of this folder loads what `main` says in its `package.json`. The
-/// `index.js` it falls back to is among [`ENDINGS`].
-fn main_leads_to_code(folder: &Path) -> bool {
-    let main = nub_core::package_json::load::<serde_json::Value>(folder.join("package.json"))
-        .ok()
-        .and_then(|manifest| manifest["main"].as_str().map(|main| folder.join(main)));
-    main.is_some_and(|main| {
-        std::iter::once("")
-            .chain(ENDINGS.iter().copied())
-            .map(|ending| PathBuf::from(format!("{}{ending}", main.display())))
-            .any(|file| {
-                file.is_file()
-                    && file.extension().is_some_and(|extension| {
-                        SCRIPTS_AND_JSON.contains(&extension.to_str().unwrap_or_default())
-                    })
-            })
-    })
+/// The code that `require` of this folder loads for what `main` says in its `package.json`.
+/// The `index.js` it falls back to is among [`ENDINGS`].
+fn main_of(folder: &Path) -> Option<PathBuf> {
+    let manifest = folder.join("package.json");
+    let manifest = nub_core::package_json::load::<serde_json::Value>(manifest).ok()?;
+    let main = folder.join(manifest["main"].as_str()?);
+    std::iter::once("")
+        .chain(ENDINGS.iter().copied())
+        .map(|ending| PathBuf::from(format!("{}{ending}", main.display())))
+        .find(|file| {
+            file.is_file()
+                && file.extension().is_some_and(|extension| {
+                    SCRIPTS_AND_JSON.contains(&extension.to_str().unwrap_or_default())
+                })
+        })
 }
 
 /// The names a file answers to. A TypeScript source is imported by the name of the
@@ -825,6 +1068,28 @@ fn written_as(file: &str) -> Vec<String> {
         }
     }
     names
+}
+
+/// Whether a program that lists the folder leaves this file out.
+pub fn is_a_test(file: &Path) -> bool {
+    let name = file.file_stem().and_then(|name| name.to_str());
+    name.is_some_and(|name| name.ends_with(".test") || name.ends_with(".spec"))
+}
+
+/// Whether `file`, which `importer` names by its place, is code of the program that runs the
+/// same from the bundle, or doesn't run at all as a file. Data ships as a file, for the build
+/// to list it.
+fn is_own_code(importer: &Path, file: &Path, flags: &Flags) -> bool {
+    let runs_there = || {
+        let source = std::fs::read_to_string(file);
+        source.is_ok_and(|source| !fails_in_a_bundle(file, &source) || !as_written::runs(file))
+    };
+    is_module_extension(file)
+        && file != importer
+        && owning_package(&file.to_string_lossy()).is_none()
+        && !flags.excludes.cover(file)
+        && !is_secret(importer, file)
+        && runs_there()
 }
 
 /// Whether a file holds only types.
@@ -887,6 +1152,19 @@ struct Fixed {
     maker: Option<SymbolId>,
     specifier: String,
     through: Through,
+    placed: Option<Placed>,
+}
+
+/// A name that starts from the module's folder on disk, as `path.join(__dirname, "state")`
+/// does. The file is code of the program, so the bundle can hold it, and has to: what else
+/// loads the module gets the bundle's, and one from the file would be another.
+#[derive(Debug)]
+struct Placed {
+    /// Where it is written.
+    argument: (u32, u32),
+    /// What it says, and the file that this leads to.
+    path: PathBuf,
+    file: PathBuf,
 }
 
 #[derive(Debug)]
@@ -897,7 +1175,21 @@ struct Template {
     package: Option<String>,
     /// `None` for an `import()`.
     require: Option<TemplateRequire>,
+    /// The name starts from the module's folder on disk.
+    placed: Option<Beside>,
 }
+
+/// How a computed name that starts from the module's folder is looked up.
+#[derive(Debug)]
+struct Beside {
+    /// The folder of the names in the table, from the module's own.
+    folder: String,
+    /// The module's own, as the program has it when it runs.
+    own: &'static str,
+}
+
+const FOLDER: &str = "__dirname";
+const FOLDER_OF_ES_MODULE: &str = "p.dirname(b(\"node:url\").fileURLToPath(import.meta.url))";
 
 #[derive(Debug)]
 struct TemplateRequire {
@@ -953,9 +1245,72 @@ type Edit = ((u32, u32), String);
 impl Found {
     /// Whether the scan refuses this call as written.
     fn is_refused(&self, call: &Fixed) -> bool {
-        call.through
-            .variable
-            .is_some_and(|symbol| self.bindings[&symbol].refused)
+        let variable = call.through.variable;
+        call.placed.is_none() && variable.is_some_and(|symbol| self.bindings[&symbol].refused)
+    }
+
+    /// Each file that is loaded from the bundle and named by its place.
+    fn placed_files(&self, answers: &BTreeMap<String, Answer>) -> BTreeSet<PathBuf> {
+        let fixed = self.fixed.iter().filter_map(|call| {
+            let placed = call.placed.as_ref()?;
+            matches!(answers.get(&call.specifier), Some(Answer::Bundled))
+                .then(|| [placed.path.clone(), placed.file.clone()])
+        });
+        let templates = self.templates.iter().filter(|it| it.placed.is_some());
+        let listed = templates.flat_map(|it| it.reached.files.values());
+        fixed.flatten().chain(listed.cloned()).collect()
+    }
+
+    /// Take out the calls that name a file by its place, to stay as written.
+    fn leave_placed(&mut self, module: &Path, source: &str) -> Vec<Left> {
+        let line = |at: u32| source[..at as usize].matches('\n').count() + 1;
+        let mut left = Vec::new();
+        self.fixed.retain(|call| {
+            let Some(placed) = &call.placed else {
+                return true;
+            };
+            left.push(Left {
+                line: line(call.callee.0),
+                folder: placed.file.parent().unwrap_or(module).to_path_buf(),
+                files: vec![placed.file.clone()],
+                package: None,
+                placed: true,
+            });
+            false
+        });
+        self.templates.retain(|template| {
+            if template.placed.is_none() {
+                return true;
+            }
+            left.push(Left {
+                line: line(template.call.0),
+                folder: template.reached.folder.clone(),
+                files: template.reached.files.values().cloned().collect(),
+                package: None,
+                placed: true,
+            });
+            false
+        });
+        left
+    }
+
+    /// Note each `require` of a computed name that stays as written.
+    fn leave(&self, source: &str) -> Vec<Left> {
+        let templates = self.templates.iter().filter(|it| it.require.is_some());
+        let left = templates.map(|template| {
+            let files = template.reached.files.values();
+            Left {
+                line: source[..template.call.0 as usize].matches('\n').count() + 1,
+                folder: normalize(&template.reached.folder),
+                files: files
+                    .filter(|file| file.is_file())
+                    .map(|file| normalize(file))
+                    .collect(),
+                package: template.package.clone(),
+                placed: false,
+            }
+        });
+        left.collect()
     }
 
     /// The edits, and whether one of them follows a call that builds as written.
@@ -977,6 +1332,9 @@ impl Found {
             match answers.get(&call.specifier) {
                 Some(Answer::Bundled) => {
                     edits.push((call.callee, "require".to_string()));
+                    if let Some(placed) = &call.placed {
+                        edits.push((placed.argument, js_string(&call.specifier)));
+                    }
                     followed.insert(call.callee);
                     optional |= !required;
                     used.extend(call.through.variable);
@@ -1027,8 +1385,21 @@ impl Found {
                 .reached
                 .endings
                 .iter()
-                .map(|ending| format!("??g(n+\"{ending}\")"))
+                .map(|ending| format!("??g(r+\"{ending}\")"))
                 .collect();
+            let name = match &template.placed {
+                None => "n".to_string(),
+                // The same, whatever the program has for the module's folder.
+                Some(Beside { folder, own }) => {
+                    let folder = js_string(folder);
+                    format!(
+                        "(b=>{{const p=b(\"node:path\");\
+                         return p.join({folder},p.relative(p.join({own},{folder}),n))\
+                         .replaceAll(\"\\\\\",\"/\")}})\
+                         (process[Symbol.for(\"nub.compile.bootstrap\")].getBuiltin)"
+                    )
+                }
+            };
             // A name spelled another way, such as `./locales/./en.js`, is the same file,
             // so a miss compares both as URLs under a base deep enough for any `..`.
             edits.push((
@@ -1036,7 +1407,7 @@ impl Found {
                 format!(
                     "((f,n)=>{{const u=s=>new URL(s,\"file:///\"+\"-/\".repeat(99)).href,\
                      g=n=>Object.hasOwn(f,n)?n:Object.keys(f).find(k=>u(k)===u(n)),\
-                     k=g(n){endings};\
+                     r={name},k=g(r){endings};\
                      return k?f[k]():{miss}}})({{{table}}},"
                 ),
             ));
@@ -1134,41 +1505,75 @@ fn js_string(value: &str) -> String {
 }
 
 impl KnownImports {
-    /// Note each `require` that stays as written. In a module that sits in another folder
-    /// than the entry it also has to look from there, where `--include` puts the files, and
-    /// not from the bundle.
-    fn leave(&self, id: &str, source: &str, found: &Found) -> Vec<Edit> {
-        let path = Path::new(clean_url(id));
-        let dir = path.parent().unwrap_or(path);
-        let mut edits = Vec::new();
-        let mut left = Vec::new();
-        for template in &found.templates {
-            let Some(call) = &template.require else {
-                continue;
-            };
-            let files = template.reached.files.values();
-            left.push(Left {
-                line: source[..template.call.0 as usize].matches('\n').count() + 1,
-                folder: normalize(&template.reached.folder),
-                files: files
-                    .filter(|file| file.is_file())
-                    .map(|file| normalize(file))
-                    .collect(),
-                package: template.package.clone(),
-            });
-            if call.of_the_module && dir != self.root {
-                edits.push((
-                    call.callee,
-                    "require(\"node:module\").createRequire(__filename)".to_string(),
-                ));
+    /// In a module that sits in another folder than the entry, a `require` that stays as
+    /// written has to look from there, where `--include` puts the files, and not from the
+    /// bundle.
+    fn look_from_the_module(&self, id: &str, found: &Found) -> Vec<Edit> {
+        if Path::new(clean_url(id)).parent() == Some(&self.root) {
+            return Vec::new();
+        }
+        let templates = found.templates.iter().filter(|it| it.placed.is_none());
+        let calls = templates.filter_map(|it| it.require.as_ref());
+        calls
+            .filter(|call| call.of_the_module)
+            .map(|call| {
+                let from_here = "require(\"node:module\").createRequire(__filename)";
+                (call.callee, from_here.to_string())
+            })
+            .collect()
+    }
+
+    /// Of the calls that name one file by its place, keep those that lead to the program's own
+    /// code.
+    async fn keep_own_code(
+        &self,
+        ctx: &SharedTransformPluginContext,
+        importer: &str,
+        source: &str,
+        found: &mut Found,
+    ) {
+        let module = Path::new(clean_url(importer));
+        let mut kept = Vec::new();
+        for mut call in std::mem::take(&mut found.fixed) {
+            if let Some(placed) = &mut call.placed {
+                let options = PluginContextResolveOptions {
+                    import_kind: ImportKind::Require,
+                    ..Default::default()
+                };
+                let resolved = ctx.resolve(&call.specifier, Some(importer), Some(options));
+                let Ok(Ok(resolved)) = resolved.await else {
+                    continue;
+                };
+                placed.file = PathBuf::from(clean_url(&resolved.id));
+                if resolved.external.is_external()
+                    || !is_own_code(module, &placed.file, &self.flags)
+                {
+                    continue;
+                }
             }
+            kept.push(call);
         }
-        if !left.is_empty()
-            && let Ok(mut all) = self.left.lock()
-        {
-            all.insert(id.to_string(), left);
+        found.fixed = kept;
+        // A file that a user can put there, and that the program does without, is not the
+        // program's: [`super::own_folder`] tells about it.
+        let tops = Tops::of(&self.root);
+        let can_be_a_users = |call: &Fixed| {
+            let placed = call.placed.as_ref();
+            placed.is_some_and(|it| tops.have(&it.file) && !self.flags.include(&it.file))
+        };
+        if !found.fixed.iter().any(can_be_a_users) {
+            return;
         }
-        edits
+        let modules = BTreeMap::new();
+        let links = Links::read(&modules, self.tsconfig.as_deref(), &self.flags);
+        let uses = uses(module, source, &links, false).uses;
+        let is_spared = |call: &Fixed| {
+            let mut uses = uses.iter().filter(|it| it.how == How::Spared);
+            uses.any(|it| it.required == Some(call.argument as usize))
+        };
+        found
+            .fixed
+            .retain(|call| !can_be_a_users(call) || !is_spared(call));
     }
 
     /// Take out what only looked as if it could be loaded.
@@ -1242,11 +1647,24 @@ impl KnownImports {
         };
         let (program, scoping) = (parsed.program(), parsed.names());
 
-        let mut makers = Makers::imported(program, scoping, path, source);
+        let commonjs = loads_as_commonjs(Path::new(path), program, self.tsconfig.as_deref());
+        let names_place = owning_package(path).is_none() && names_its_place(source);
+        let mut makers = Makers::imported(program, scoping, commonjs);
+        if source.contains("createRequire") || names_place {
+            makers.read_places(program, path);
+        }
         makers.visit_program(program);
+        let around = Around {
+            commonjs,
+            calls: true,
+            ..Around::default()
+        };
+        let module = Path::new(path);
         let mut calls = Calls {
             makers,
-            path: Path::new(path),
+            path: module,
+            flags: &self.flags,
+            places: names_place.then(|| Paths::read(program, module, scoping, around)),
             imports_kept: dynamic_import_allowed(&self.allow_dynamic, &self.working_dir, path),
             found: Found::default(),
         };
@@ -1284,6 +1702,15 @@ impl KnownImports {
     }
 }
 
+/// The cheap reject for a `require` of a path from the module's folder.
+///
+/// A module that takes something out of the cache of `require` wants its file read again,
+/// which the bundle can't do. Its calls stay as written.
+fn names_its_place(source: &str) -> bool {
+    let has = |names: &[&str]| names.iter().any(|name| source.contains(name));
+    has(&["__dirname", "__filename", "import.meta"]) && !has(&["require.cache", "Module._cache"])
+}
+
 #[derive(Clone, Copy)]
 struct Made {
     declared: (u32, u32),
@@ -1294,8 +1721,8 @@ struct Made {
 /// The names a module has for `createRequire`, and the variables it made with it.
 pub(super) struct Makers<'s> {
     scoping: &'s Scoping,
-    /// The folder the module is in, and what its variables hold. For a module that names
-    /// `createRequire`.
+    /// The folder the module is in, and what its variables hold: see
+    /// [`Self::read_places`].
     places: Option<(&'s Path, Paths<'s, 's>)>,
     /// Node loads the module as CommonJS, so it is given a `require`.
     pub(super) commonjs: bool,
@@ -1315,23 +1742,10 @@ pub(super) struct Makers<'s> {
 }
 
 impl<'s> Makers<'s> {
-    pub(super) fn imported(
-        program: &Program<'_>,
-        scoping: &'s Scoping,
-        path: &'s str,
-        source: &str,
-    ) -> Self {
-        let commonjs = node_classifies_as_commonjs(path, ModuleSyntax::of(program), false);
-        let around = Around {
-            commonjs,
-            settled: true,
-            ..Around::default()
-        };
-        let module = Path::new(path);
-        let folder = module.parent().filter(|_| source.contains("createRequire"));
+    pub(super) fn imported(program: &Program<'_>, scoping: &'s Scoping, commonjs: bool) -> Self {
         let mut makers = Self {
             scoping,
-            places: folder.map(|it| (it, Paths::read(program, module, scoping, around))),
+            places: None,
             commonjs,
             create_require: BTreeMap::new(),
             module: BTreeSet::new(),
@@ -1369,6 +1783,19 @@ impl<'s> Makers<'s> {
             }
         }
         makers
+    }
+
+    /// Read what the module's variables hold of its own place, for a module that names
+    /// `createRequire`, or gives `require` such a path.
+    pub(super) fn read_places(&mut self, program: &Program<'_>, path: &'s str) {
+        let around = Around {
+            commonjs: self.commonjs,
+            settled: true,
+            ..Around::default()
+        };
+        let module = Path::new(path);
+        let read = |folder| (folder, Paths::read(program, module, self.scoping, around));
+        self.places = module.parent().map(read);
     }
 
     pub(super) fn symbol(&self, id: &IdentifierReference<'_>) -> Option<SymbolId> {
@@ -1747,6 +2174,10 @@ impl<'a> Visit<'a> for Names<'_, '_> {
 struct Calls<'p, 's> {
     makers: Makers<'s>,
     path: &'p Path,
+    flags: &'p Flags,
+    /// What the variables of a module of the program's own hold of its place, and what a
+    /// function is called with.
+    places: Option<Paths<'p, 's>>,
     /// `--allow-dynamic-import` names this module.
     imports_kept: bool,
     found: Found,
@@ -1804,6 +2235,65 @@ impl Calls<'_, '_> {
         }
         Some((Through { variable, shadow }, own))
     }
+
+    /// Note a `require` of a path from the module's folder.
+    fn note_placed(
+        &mut self,
+        call: &CallExpression<'_>,
+        name: &Expression<'_>,
+        require: TemplateRequire,
+    ) -> Option<()> {
+        let places = self.places.as_ref()?;
+        let folder = self.path.parent()?;
+        let argument = (name.span().start, name.span().end);
+        let (_, settled) = self.makers.places.as_ref()?;
+        if let [known] = settled.of(name).as_slice()
+            && let Some(path) = known.path()
+        {
+            self.found.fixed.push(Fixed {
+                callee: require.callee,
+                argument: argument.0,
+                maker: self.makers.maker(&call.callee),
+                specifier: known.seen_from(folder)?.pop()?,
+                through: require.through,
+                placed: Some(Placed {
+                    argument,
+                    file: path.clone(),
+                    path,
+                }),
+            });
+            return Some(());
+        }
+        let own = match self.makers.commonjs {
+            true if scope::declares_one_of(self.makers.scoping, &[FOLDER]) => return None,
+            true => FOLDER,
+            false => FOLDER_OF_ES_MODULE,
+        };
+        // The table is asked for the path that the name turns out to be, so a place that it
+        // never is does no harm.
+        let mut all = places.of(name).into_iter().filter_map(|known| {
+            let pattern = Pattern::placed(known.seen_from(folder)?)?;
+            let reached = pattern.reached_by_place(self.path, self.flags)?;
+            Some((pattern.folder().to_string(), reached))
+        });
+        let (folder, mut reached) = all.next()?;
+        for (_, more) in all {
+            reached.files.extend(more.files);
+            reached.computed.extend(more.computed);
+            if reached.endings.is_empty() {
+                reached.endings = more.endings;
+            }
+        }
+        self.found.templates.push(Template {
+            call: (call.span.start, call.span.end),
+            argument,
+            reached,
+            package: None,
+            require: Some(require),
+            placed: Some(Beside { folder, own }),
+        });
+        Some(())
+    }
 }
 
 impl<'a> Visit<'a> for Calls<'_, '_> {
@@ -1816,7 +2306,7 @@ impl<'a> Visit<'a> for Calls<'_, '_> {
             && import
                 .options
                 .as_ref()
-                .is_none_or(|options| pattern.extension() == "json" && says_json(options))
+                .is_none_or(|options| pattern.extension() == Some("json") && says_json(options))
         {
             let argument = import.source.span();
             self.found.templates.push(Template {
@@ -1825,6 +2315,7 @@ impl<'a> Visit<'a> for Calls<'_, '_> {
                 reached,
                 package: pattern.package,
                 require: None,
+                placed: None,
             });
         }
         walk::walk_expression(self, expr);
@@ -1846,6 +2337,7 @@ impl<'a> Visit<'a> for Calls<'_, '_> {
                         maker: self.makers.maker(&call.callee),
                         specifier,
                         through,
+                        placed: None,
                     });
                 }
             } else if let Some(pattern) = Pattern::of(argument, true)
@@ -1862,7 +2354,15 @@ impl<'a> Visit<'a> for Calls<'_, '_> {
                         of_the_module: own,
                         through,
                     }),
+                    placed: None,
                 });
+            } else {
+                let require = TemplateRequire {
+                    callee,
+                    of_the_module: own,
+                    through,
+                };
+                self.note_placed(call, argument, require);
             }
         }
         walk::walk_call_expression(self, call);

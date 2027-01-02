@@ -21,10 +21,11 @@ use oxc_semantic::ScopeFlags;
 use oxc_span::{GetSpan, SourceType, Span};
 use rustc_hash::FxHashMap;
 
-use super::bundle::{is_module_extension, loads_as_commonjs, static_specifier};
+use super::bundle::{is_module_extension, loads_as_commonjs, static_specifier, url_files};
 use super::own_links::Links;
 use super::own_path::{Known, Named, Names};
 use super::own_programs::programs;
+use super::own_shipment::keeps_its_place;
 use super::scope;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,6 +52,12 @@ pub struct Use {
     pub exported: Option<String>,
     /// What is there runs, as a process, a thread or a module.
     pub runs: bool,
+    /// The bundled module gives it to `require`, whose argument starts here.
+    pub required: Option<usize>,
+    /// The module has it from `new URL("./x", import.meta.url)`, so it always ships.
+    pub by_url: bool,
+    /// The place in a global variable that it starts from. See [`Known::shared`].
+    pub shared: Option<PathBuf>,
 }
 
 #[derive(Debug, Default)]
@@ -105,6 +112,8 @@ const READS: &[&str] = &[
     "readFile",
     "readFileSync",
     "sendFile",
+    "serveFile",
+    "serveStatic",
     "stat",
     "statSync",
 ];
@@ -143,7 +152,13 @@ pub fn uses(module: &Path, source: &str, links: &Links<'_>, as_written: bool) ->
         true => (BTreeSet::new(), started.chain(programs.files).collect()),
         false => (started.collect(), programs.files.into_iter().collect()),
     };
+    let is_kept = |file: &PathBuf| is_module_extension(file) && keeps_its_place(module, file);
+    let urls = match as_written {
+        true => BTreeSet::new(),
+        false => url_files(module, source).filter(is_kept).collect(),
+    };
     let mut scan = Scan {
+        urls,
         names: Names::read(
             &parsed.program,
             module,
@@ -154,8 +169,10 @@ pub fn uses(module: &Path, source: &str, links: &Links<'_>, as_written: bool) ->
         files,
         folder: module.parent().filter(|_| as_written),
         databases: BTreeSet::new(),
+        requires: BTreeSet::new(),
         inside: false,
         runs: false,
+        required: None,
         reads: false,
         takes: Takes::Reads,
         spared: Vec::new(),
@@ -186,6 +203,8 @@ enum Takes {
 
 struct Scan<'m, 's> {
     names: Names<'m, 's>,
+    /// The scripts for [`Use::by_url`].
+    urls: BTreeSet<PathBuf>,
     /// Where the path of a script starts that is bundled, which leaves no path to it.
     bundled: BTreeSet<usize>,
     /// The same, of a script that starts from its own file.
@@ -194,9 +213,12 @@ struct Scan<'m, 's> {
     folder: Option<&'m Path>,
     /// What the module calls the packages in [`SQLITE`].
     databases: BTreeSet<String>,
+    /// What it calls a `require` that `createRequire` made.
+    requires: BTreeSet<String>,
     /// The walk is in a path that is already counted, or is the value of a variable.
     inside: bool,
     runs: bool,
+    required: Option<usize>,
     reads: bool,
     takes: Takes,
     /// The errors that the program goes on after here: the `code` of each, once for every
@@ -246,13 +268,17 @@ impl<'a> Scan<'_, '_> {
             let made = self.made.iter().find(|(made, _)| made == path);
             let at = made.map_or(at, |(_, at)| *at);
             let is_script = named.pattern.is_none() && is_module_extension(&named.path);
+            let by_url = named.pattern.is_none() && self.urls.contains(&named.path);
             self.uses.push(Use {
                 named,
+                by_url,
                 computed: path.path().is_none(),
                 how,
                 at: (at.start as usize, at.end as usize),
                 exported: exported.map(str::to_string),
                 runs: self.runs || is_script && !self.reads,
+                required: self.required,
+                shared: path.shared().map(Path::to_path_buf),
             });
         }
     }
@@ -279,9 +305,51 @@ impl<'a> Scan<'_, '_> {
         if paths.is_empty() || self.inside {
             return false;
         }
+        // The bundle can have the module already, and a second copy has a state of its own.
+        if paths.iter().any(|path| path.shared().is_some()) {
+            self.within(name);
+            return true;
+        }
         let runs = std::mem::replace(&mut self.runs, true);
+        self.required = self.folder.is_none().then(|| name.span().start as usize);
         self.count(&paths, name.span(), Some(self.read(&paths, NO_MODULE)));
-        self.runs = runs;
+        (self.runs, self.required) = (runs, None);
+        self.within(name);
+        true
+    }
+
+    /// Whether this is the `resolve` of a `require`.
+    fn is_require_resolve(&self, callee: &Expression<'a>) -> bool {
+        let Expression::StaticMemberExpression(member) = callee.get_inner_expression() else {
+            return false;
+        };
+        member.property.name == "resolve"
+            && match member.object.get_inner_expression() {
+                Expression::Identifier(id) => {
+                    id.name == "require" || self.requires.contains(id.name.as_str())
+                }
+                object => self.makes_require(object),
+            }
+    }
+
+    fn makes_require(&self, expr: &Expression<'a>) -> bool {
+        matches!(expr.get_inner_expression(), Expression::CallExpression(call)
+            if self.names.called(&call.callee) == Some("createRequire"))
+    }
+
+    /// Count the module that `name` leads to in a `require.resolve`. That looks for the file,
+    /// also where the `require` of what it answers gets the module of the bundle.
+    fn look_for(&mut self, name: &Expression<'a>) -> bool {
+        let paths = self.paths(name);
+        if paths.is_empty() {
+            return false;
+        }
+        let files: Vec<Known> = paths.iter().map(with_ending).collect();
+        let how = self.read(&paths, NO_MODULE);
+        let runs = std::mem::replace(&mut self.runs, false);
+        let reads = std::mem::replace(&mut self.reads, true);
+        self.count(&files, name.span(), Some(how));
+        (self.runs, self.reads) = (runs, reads);
         self.within(name);
         true
     }
@@ -457,6 +525,13 @@ impl<'a> Visit<'a> for Scan<'_, '_> {
         {
             return;
         }
+        if self.folder.is_none()
+            && self.is_require_resolve(&it.callee)
+            && let Some(module) = it.arguments.first().and_then(Argument::as_expression)
+            && self.look_for(module)
+        {
+            return;
+        }
         let name = self.names.called(&it.callee).map(str::to_string);
         let object = first_name(&it.callee).map(str::to_string);
         self.call(name.as_deref(), object.as_deref(), &it.arguments);
@@ -475,9 +550,14 @@ impl<'a> Visit<'a> for Scan<'_, '_> {
         self.call(name.as_deref(), object.as_deref(), arguments);
     }
 
-    // In the bundle, the bundler follows it, or refuses to build.
     fn visit_import_expression(&mut self, it: &ImportExpression<'a>) {
-        if self.folder.is_some() && !self.load(&it.source) {
+        // In the bundle, the bundler follows it or refuses to build. A flag allows one of a
+        // URL.
+        let of_a_url = || {
+            let mut paths = self.names.of(&it.source).into_iter();
+            paths.any(|it| it.path().is_some_and(|path| self.urls.contains(&path)))
+        };
+        if (self.folder.is_some() || of_a_url()) && !self.load(&it.source) {
             self.visit_expression(&it.source);
         }
     }
@@ -498,6 +578,11 @@ impl<'a> Visit<'a> for Scan<'_, '_> {
             let bound = it.id.get_binding_identifiers();
             let bound = bound.iter().map(|id| id.name.to_string());
             self.databases.extend(bound);
+        }
+        if let BindingPattern::BindingIdentifier(id) = &it.id
+            && self.makes_require(value)
+        {
+            self.requires.insert(id.name.to_string());
         }
         if matches!(it.id, BindingPattern::BindingIdentifier(_)) {
             self.give(value);

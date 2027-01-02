@@ -265,7 +265,7 @@ pub struct BundleResult {
     /// starts it.
     pub starts_a_package: bool,
     /// A package that looks for the program's `package.json` when it runs.
-    pub seeks_manifest: Option<String>,
+    pub seeks_manifest: Option<super::own_files::SeeksManifest>,
     /// Owning package identities plus `.node` names, for the compile summary.
     pub native_addons: Vec<String>,
     /// The anchor-relative directory of each module whose text was pointed at its
@@ -575,8 +575,14 @@ fn bundle_inner(
         moved.entry(package.dir).or_insert(reason);
     }
     let from_module = FromModule::default();
-    let build = |scope, why: Option<&anyhow::Error>| {
-        let known = known_imports_plugin(entry_abs, opts, scope, why);
+    let mut why_not_placed = None;
+    let mut build = |scope, why: Option<&anyhow::Error>, leave_placed: bool| {
+        if leave_placed {
+            why_not_placed = why.map(known_imports::reason);
+        }
+        let mut known = known_imports_plugin(entry_abs, opts, scope, why);
+        known.why_not_placed.clone_from(&why_not_placed);
+        let known = Arc::new(known);
         let built = bundle_once(
             entry_abs,
             opts,
@@ -589,17 +595,21 @@ fn bundle_inner(
         (built, known)
     };
     // See `known_imports`: what it follows beyond the refused forms builds as written.
-    let (mut built, known) = build(Scope::All, None);
+    let (mut built, mut known) = build(Scope::All, None, false);
+    let has_placed = known.placed.lock().is_ok_and(|placed| !placed.is_empty());
+    if let (true, Err(why)) = (has_placed, &built) {
+        (built, known) = build(Scope::All, Some(why), true);
+    }
     let followed = |by: &AtomicBool| by.load(AtomicOrdering::Relaxed);
     let packages = followed(&known.followed_in_packages);
     let own_source = followed(&known.followed_in_own_source);
     if built.is_err() && packages && own_source {
-        (built, _) = build(Scope::OwnSource, None);
+        (built, _) = build(Scope::OwnSource, None, false);
     }
     if let Err(why) = &built
         && (packages || own_source)
     {
-        (built, _) = build(Scope::Refused, Some(why));
+        (built, _) = build(Scope::Refused, Some(why), false);
     }
     built
 }
@@ -609,8 +619,8 @@ fn known_imports_plugin(
     opts: &BundleOptions,
     scope: known_imports::Scope,
     why: Option<&anyhow::Error>,
-) -> Arc<known_imports::KnownImports> {
-    Arc::new(known_imports::KnownImports {
+) -> known_imports::KnownImports {
+    known_imports::KnownImports {
         scope,
         allow_dynamic: opts.allow_dynamic_import.clone(),
         working_dir: working_dir(),
@@ -620,9 +630,10 @@ fn known_imports_plugin(
         runtime_dir: compile_runtime_dir()
             .ok()
             .map(|dir| canonicalize_for_bundler(&dir)),
+        tsconfig: opts.tsconfig.clone(),
         why: why.map(known_imports::reason),
         ..Default::default()
-    })
+    }
 }
 
 fn bundle_once(
@@ -763,6 +774,7 @@ fn bundle_once(
     let collected = Arc::new(loaders::Assets::default());
     let files_plugin = Arc::new(loaders::FilePlugin::new(
         &loader_plan,
+        &package_loaders,
         Arc::clone(&collected),
     ));
     let main_file = main_file::MainFile::new(opts.tsconfig.clone(), opts.target_node, from_module);
@@ -1284,6 +1296,11 @@ fn bundle_once(
                     .filter_map(|file| file.name.strip_prefix("node_modules/"))
                     .map(|name| super::closure::package_of(name).to_string())
                     .collect(),
+                required: known
+                    .placed
+                    .lock()
+                    .map(|placed| placed.clone())
+                    .unwrap_or_default(),
             });
             if !found.files().is_empty() {
                 return Ok(Bundled::Names(Box::new(found)));
@@ -1352,6 +1369,7 @@ fn bundle_once(
 
     absent::report(&left_out);
     known.report(&emitted, &opts.module_mirror.included);
+    known.list(&emitted, &own.files());
     own.report(&opts.flags, &working_dir);
     if !deferred.is_empty() {
         warn_deferred_imports(&deferred);
@@ -1450,7 +1468,9 @@ fn bundle_once(
         }
     }
 
-    let own_files = own_files(&output.assets, &prelude, &new_urls, &mirror, &entry);
+    let mut own_files = own_files(&output.assets, &prelude, &new_urls, &mirror, &entry);
+    // The program is the file of a package that ships.
+    own_files.extend(start.iter().map(|file| (file.clone(), Some(entry.clone()))));
     Ok(Bundled::Done(Box::new(BundleResult {
         entry,
         files,
@@ -3437,6 +3457,11 @@ pub(super) fn working_dir() -> PathBuf {
     canonicalize_for_bundler(&std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
 }
 
+/// How a message names a file: from [`working_dir`].
+fn diagnostic_options() -> DiagnosticOptions {
+    DiagnosticOptions { cwd: working_dir() }
+}
+
 /// The only code generated for a root.  Both imports are static and
 /// side-effectful: prelude first, program second.  JSON quoting keeps Windows
 /// separators and every filename character out of JavaScript grammar concerns;
@@ -5081,12 +5106,15 @@ impl Plugin for NewUrlAssets {
         };
         self.note_worker_refusals(scan.worker_refusals);
         let mut edits = scan.edits;
-        // One that can hold a secret only ships when a flag says so, and then to where the
-        // module finds it: see [`own_folder`].
-        let is_secret = |source: &Path| {
-            self.is_own(args.id) && own_shipment::is_secret(Path::new(clean_url(args.id)), source)
+        // [`own_folder`] ships those, to where the module finds them. A URL of the program's
+        // entry leads to a copy, because what is in its place starts the program.
+        let keeps_its_place = |source: &Path| {
+            let is_entry = || self.prelude.role(&source.to_string_lossy()) == Role::Entry;
+            self.is_own(args.id)
+                && own_shipment::keeps_its_place(Path::new(clean_url(args.id)), source)
+                && !is_entry()
         };
-        edits.retain(|edit| edit.worker || !is_secret(&edit.source));
+        edits.retain(|edit| edit.worker || !keeps_its_place(&assets::normalize(&edit.source)));
         let programs = if scannable {
             self.programs(args.id, args.code)
         } else {
@@ -5184,6 +5212,14 @@ fn has_word(source: &str, word: &str) -> bool {
     source.match_indices(word).any(|(at, _)| {
         !source[..at].ends_with(in_a_name) && !source[at + word.len()..].starts_with(in_a_name)
     })
+}
+
+/// The files that `module` names with `new URL(<literal>, import.meta.url)`, other than the
+/// workers it starts right there.
+pub(super) fn url_files(module: &Path, source: &str) -> impl Iterator<Item = PathBuf> {
+    let edits = scan_new_urls(&module.to_string_lossy(), source).edits;
+    let named = edits.into_iter().filter(|edit| !edit.worker);
+    named.map(|edit| assets::normalize(&edit.source))
 }
 
 /// Every embeddable `new URL(<literal>, import.meta.url)` in `source`, in source
@@ -7757,7 +7793,7 @@ pub(super) fn snippet(source: &str, start: usize, end: usize) -> String {
 /// real migration without reproducing each failure standalone. Rolldown carries
 /// the location already; `to_diagnostic_with` is what materializes it.
 pub(super) fn render_diagnostics(err: &rolldown_error::BatchedBuildDiagnostic) -> String {
-    let opts = DiagnosticOptions::default();
+    let opts = diagnostic_options();
     in_source_order(err.iter())
         .into_iter()
         .map(|d| {
@@ -7800,7 +7836,7 @@ pub(super) fn render_diagnostics(err: &rolldown_error::BatchedBuildDiagnostic) -
 fn in_source_order<'d>(
     found: impl IntoIterator<Item = &'d BuildDiagnostic>,
 ) -> Vec<&'d BuildDiagnostic> {
-    let opts = DiagnosticOptions::default();
+    let opts = diagnostic_options();
     let mut found: Vec<_> = found.into_iter().collect();
     found.sort_by_cached_key(|d| {
         let at = d.to_diagnostic_with(&opts).get_primary_location();
@@ -7824,7 +7860,7 @@ fn packages_missing_a_file(
         .filter(|d| matches!(d.kind(), EventKind::UnresolvedImport))
         .filter_map(|d| {
             // The importer has no accessor of its own: see `unresolved_importer_is_dependency`.
-            let message = d.to_message_with(&DiagnosticOptions::default());
+            let message = d.to_message_with(&diagnostic_options());
             let (_, importer) = message.lines().next()?.rsplit_once(" in ")?;
             absent::owning_package(importer).map(|(name, _)| name)
         })
@@ -7983,7 +8019,7 @@ fn reject_unresolved(
             site.module, site.line, site.column, site.snippet
         ));
     }
-    let diag_opts = DiagnosticOptions::default();
+    let diag_opts = diagnostic_options();
     // An unresolved import whose importer is itself under node_modules is a
     // different failure from one in the author's own source, and every hint below
     // talks past it — see `optional_backend_hint`.
@@ -10523,6 +10559,11 @@ mod tests {
                 compiled,
             ),
             ("folder", "", "module_1.createRequire(__dirname + '/')"),
+            (
+                "guarded",
+                "const own = typeof __filename !== 'undefined' && __filename || __filename;",
+                "module_1.createRequire(own)",
+            ),
             (
                 "beside",
                 "const { join } = require('path');",

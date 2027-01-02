@@ -66,6 +66,12 @@ fn source_maps_safe(node_version: &NodeVersion) -> bool {
 /// better than refusing to start. Verified against real Node 18.19 / 20.11 / 22.13.
 pub const MIN_DISABLE_WARNING: NodeVersion = NodeVersion::new(20, 11, 0);
 
+/// Whether this Node has `--disable-warning`. 21.0 to 21.2 are above the floor and don't.
+pub fn has_disable_warning(node_version: &NodeVersion) -> bool {
+    *node_version >= MIN_DISABLE_WARNING
+        && !(node_version.major() == 21 && *node_version < NodeVersion::new(21, 3, 0))
+}
+
 /// Whether the target Node has Web Storage at all — DERIVED from the matrix: true
 /// iff the `webstorage` feature has ANY mitigation band covering this version
 /// (its floor is 22.4.0, where `--experimental-webstorage` / `--localstorage-file`
@@ -252,7 +258,7 @@ fn user_supplied_either_polarity(user_argv: &[String], flag: &str) -> bool {
 /// a user-supplied `--localstorage-file` leaves it usable instead.
 ///
 /// Callers that place application arguments after the Node entry (such as the
-/// compiled launcher) must pass an empty `user_argv`: those are not Node flags.
+/// compiled launcher) must leave those out of `user_argv`: they are not Node flags.
 /// Such callers still pass inherited `NODE_OPTIONS`, where Node actually reads a
 /// user-provided storage-file option.
 pub fn should_neutralize_experimental_webstorage_localstorage(
@@ -451,9 +457,9 @@ pub fn compute_inject_flags(
         flags.push(flag);
     }
 
-    // Warning suppression — only where the flag exists (>= 20.11) and the user
-    // hasn't asked to see warnings.
-    if !show_warnings && node_version >= MIN_DISABLE_WARNING {
+    // Warning suppression — only where the flag exists and the user hasn't asked to
+    // see warnings.
+    if !show_warnings && has_disable_warning(&node_version) {
         flags.push("--disable-warning=ExperimentalWarning");
     }
 
@@ -1042,10 +1048,10 @@ mod tests {
 
     #[test]
     fn disable_warning_gated_to_node_that_supports_it() {
-        // Node 18.19 and 20.0–20.10 reject `--disable-warning` ("bad option" /
+        // Node 18.19, 20.0–20.10 and 21.0–21.2 reject `--disable-warning` ("bad option" /
         // "not allowed in NODE_OPTIONS"), which crashed the compat tier. It must
-        // not be injected below 20.11; from 20.11 onward it is.
-        for ver in [v(18, 19, 0), v(20, 0, 0), v(20, 10, 0)] {
+        // not be injected there; from 20.11 onward it is everywhere else.
+        for ver in [v(18, 19, 0), v(20, 0, 0), v(20, 10, 0), v(21, 2, 0)] {
             let flags = compute_inject_flags(ver.clone(), &[], None, false, None);
             assert!(
                 !flags.contains(&"--disable-warning=ExperimentalWarning"),
@@ -1057,7 +1063,7 @@ mod tests {
                 "source-maps must still inject on {ver:?}"
             );
         }
-        for ver in [v(20, 11, 0), v(22, 13, 0)] {
+        for ver in [v(20, 11, 0), v(21, 3, 0), v(22, 13, 0)] {
             let flags = compute_inject_flags(ver.clone(), &[], None, false, None);
             assert!(
                 flags.contains(&"--disable-warning=ExperimentalWarning"),

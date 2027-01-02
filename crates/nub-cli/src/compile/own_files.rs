@@ -26,6 +26,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use nub_phantom_core::module_syntax::ModuleSyntax;
 use oxc_allocator::Allocator;
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
@@ -45,7 +46,9 @@ use rolldown_utils::url::clean_url;
 use string_wizard::{Hires, MagicString, SourceMapOptions};
 
 use super::absent::{installed, owning_package};
-use super::bundle::{canonicalize, line_col, slash_path, snippet, static_specifier};
+use super::bundle::{
+    canonicalize, line_col, node_classifies_as_commonjs, slash_path, snippet, static_specifier,
+};
 use super::closure::{is_bare, package_of};
 use super::handed_require::Handed;
 use super::known_imports::{Makers, OWN_REQUIRE, computes_a_name, hands_on_require};
@@ -63,8 +66,9 @@ pub struct OwnFiles {
     by_name: Mutex<BTreeSet<String>>,
     /// The modules that build a path from where they are, whatever it leads to.
     builds: Mutex<BTreeSet<String>>,
-    /// The modules that look for a `package.json` other than their own.
-    manifests: Mutex<BTreeSet<String>>,
+    /// The modules that look for a `package.json` other than their own, and whether it can be
+    /// the one of another package. See [`Looks::manifest`].
+    manifests: Mutex<BTreeMap<String, bool>>,
     /// Per module, where it asks for the path of an installed package.
     asks: Mutex<BTreeMap<String, Vec<Ask>>>,
 }
@@ -193,12 +197,16 @@ impl OwnFiles {
 
     /// A package with a module in `shipped` that looks for a `package.json` other than its
     /// own.
-    pub fn seeks_a_manifest(&self, shipped: &BTreeSet<&str>) -> Option<String> {
+    pub fn seeks_a_manifest(&self, shipped: &BTreeSet<&str>) -> Option<SeeksManifest> {
         let manifests = self.manifests.lock().ok()?;
-        let seeker = manifests
-            .iter()
-            .find(|module| shipped.contains(module.as_str()))?;
-        Some(owning_package(seeker)?.0)
+        let seekers = manifests.iter();
+        let (module, maybe) = seekers
+            .filter(|(module, _)| shipped.contains(module.as_str()))
+            .min_by_key(|(_, maybe)| **maybe)?;
+        Some(SeeksManifest {
+            package: owning_package(module)?.0,
+            maybe: *maybe,
+        })
     }
 
     /// Whether a module in `shipped` loads another by a name that can be anything.
@@ -289,7 +297,7 @@ impl Plugin for OwnFiles {
             if package.is_some() {
                 found.extend(looks.own_file.map(|file| (id(), file)));
                 builds.extend(builds_a_path(args.code).then(id));
-                manifests.extend(looks.manifest.then(id));
+                manifests.extend(looks.manifest.map(|maybe| (id(), maybe)));
                 for ask in &mut looks.asks {
                     let package = package_of(&ask.specifier);
                     ask.answered = ask.guarded && ask.unused && looks.loads.contains(package);
@@ -418,6 +426,23 @@ pub(super) fn is_among_the_given(code: &str, name: &str) -> bool {
     })
 }
 
+fn is_a_manifest(it: &Expression<'_>) -> bool {
+    static_specifier(it).is_some_and(|text| text == "package.json")
+}
+
+fn speaks_of_installed_packages(code: &str) -> bool {
+    let code = code.to_ascii_lowercase();
+    code.contains("node_modules") || code.contains("nodemodules")
+}
+
+/// A package that looks for the program's `package.json` when it runs.
+#[derive(Debug, Clone)]
+pub struct SeeksManifest {
+    pub package: String,
+    /// It can be another package's that it looks for.
+    pub maybe: bool,
+}
+
 /// What a module loads that the bundler leaves alone.
 #[derive(Default)]
 struct Looks {
@@ -427,8 +452,11 @@ struct Looks {
     by_name: bool,
     /// The same with `import()`.
     imports: bool,
-    /// A `package.json`, and not by a path from where the module is.
-    manifest: bool,
+    /// A `package.json`, and not by a path from where the module is. `true` when it can be
+    /// the one of another package: the module speaks of `node_modules` too, as TypeScript and
+    /// `resolve` do, and doesn't search for the file by its name, as in
+    /// `findUp("package.json")`.
+    manifest: Option<bool>,
     asks: Vec<Ask>,
     /// The packages it loads by name, which the bundler follows.
     loads: BTreeSet<String>,
@@ -456,7 +484,12 @@ pub struct Ask {
 fn looks(package: &Path, module: &Path, source: &str) -> Option<Looks> {
     let parsed = Parsed::read(module, source)?;
     let (program, scoping) = (parsed.program(), parsed.names());
-    let mut makers = Makers::imported(program, scoping, module.to_str()?, source);
+    let path = module.to_str()?;
+    let commonjs = node_classifies_as_commonjs(path, ModuleSyntax::of(program), false);
+    let mut makers = Makers::imported(program, scoping, commonjs);
+    if source.contains("createRequire") {
+        makers.read_places(program, path);
+    }
     makers.visit_program(program);
     let names = |calls| {
         let around = Around {
@@ -701,8 +734,11 @@ impl<'a> Visit<'a> for Calls<'_, '_, '_> {
                 placed = true;
             }
         }
-        self.looks.manifest |=
-            self.placed == 0 && static_specifier(it).is_some_and(|text| text == "package.json");
+        if self.placed == 0 && is_a_manifest(it) {
+            let source = self.source;
+            let maybe = || speaks_of_installed_packages(source);
+            self.looks.manifest.get_or_insert_with(maybe);
+        }
         self.placed += usize::from(placed);
         walk::walk_expression(self, it);
         self.placed -= usize::from(placed);
@@ -755,6 +791,10 @@ impl<'a> Visit<'a> for Calls<'_, '_, '_> {
         self.at_once.extend(called_on_the_spot(it));
         self.looks.asks.extend(self.ask(it, false));
         self.call(&it.callee, &it.arguments);
+        let first = it.arguments.first().and_then(Argument::as_expression);
+        if self.placed == 0 && first.is_some_and(is_a_manifest) {
+            self.looks.manifest = Some(false);
+        }
         walk::walk_call_expression(self, it);
     }
 
@@ -818,10 +858,18 @@ mod tests {
     fn a_manifest_is_the_packages_own_when_the_path_starts_from_the_module() {
         let package = Path::new("/packages/dep");
         for (source, seeks) in [
-            ("findUp('package.json', { cwd })", true),
-            ("for (;;) read(path.join(dir, 'package.json'))", true),
-            ("read(path.join(__dirname, '..', 'package.json'))", false),
-            ("require('../package.json')", false),
+            ("findUp('package.json', { cwd })", Some(false)),
+            (
+                "name === 'node_modules'; findUp('package.json', { cwd })",
+                Some(false),
+            ),
+            ("for (;;) read(path.join(dir, 'package.json'))", Some(false)),
+            (
+                "read(path.join(dir, 'node_modules', name, 'package.json'))",
+                Some(true),
+            ),
+            ("read(path.join(__dirname, '..', 'package.json'))", None),
+            ("require('../package.json')", None),
         ] {
             let looks = looks(package, &package.join("lib/index.js"), source).unwrap();
             assert_eq!(looks.manifest, seeks, "{source}");

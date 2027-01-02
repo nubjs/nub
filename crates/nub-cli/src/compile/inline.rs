@@ -130,6 +130,8 @@ pub enum Decline {
     ShipsFiles,
     /// A module opens its own file or directory, which only an unpacked payload has.
     OwnPath,
+    /// A package looks for the program's `package.json`, which only an unpacked payload has.
+    SeeksManifest,
     /// A statically traced `new Worker(...)`. Its chunk is loaded by URL from inside
     /// the program rather than imported by another chunk, and `new Worker` does not
     /// take a `data:` URL.
@@ -205,6 +207,7 @@ impl Decline {
             Self::UnsealedGraph => "it resolves modules at run time",
             Self::ShipsFiles => "it has files to unpack",
             Self::OwnPath => "it opens its own file or directory",
+            Self::SeeksManifest => "a package looks for its package.json",
             Self::StaticWorker => "it carries a worker chunk",
             Self::NonChunkFile => "it carries a file that is not a compiled chunk",
             Self::CyclicChunks => "its chunks import each other in a cycle",
@@ -225,6 +228,7 @@ pub struct Inputs<'a> {
     pub resolves_at_run_time: bool,
     pub ships_files: bool,
     pub opens_its_own_path: bool,
+    pub seeks_its_manifest: bool,
     /// Statically traced worker roots, plus the public wrappers written for them.
     pub worker_roots: usize,
     pub worker_wrappers: usize,
@@ -361,6 +365,9 @@ pub fn classify(
     }
     if inputs.opens_its_own_path {
         return Ok(Err(Decline::OwnPath));
+    }
+    if inputs.seeks_its_manifest {
+        return Ok(Err(Decline::SeeksManifest));
     }
     if mode == Mode::Inline && (inputs.worker_roots != 0 || inputs.worker_wrappers != 0) {
         return Ok(Err(Decline::StaticWorker));
@@ -593,6 +600,7 @@ mod tests {
             resolves_at_run_time: false,
             ships_files: false,
             opens_its_own_path: false,
+            seeks_its_manifest: false,
             worker_roots: 0,
             worker_wrappers: 0,
             sourcemap: bundle::SourcemapMode::None,
@@ -756,7 +764,8 @@ mod tests {
 
     /// A child process that runs one of the program's files works from memory, so
     /// neither builtin that starts one decides the shape. A program that opens its
-    /// own file still needs that file on disk.
+    /// own file still needs that file on disk, and so does one whose package looks for
+    /// its `package.json`.
     #[test]
     fn a_program_extracts_for_a_file_it_opens_and_not_for_a_child_it_starts() {
         for source in [
@@ -770,14 +779,21 @@ mod tests {
             "main.mjs".to_string(),
             b"console.log(1);\n".to_vec(),
         )];
-        let mut inputs = sealed("main.mjs");
-        inputs.opens_its_own_path = true;
+        let mut own_path = sealed("main.mjs");
+        own_path.opens_its_own_path = true;
+        let mut manifest = sealed("main.mjs");
+        manifest.seeks_its_manifest = true;
         for mode in [Mode::Sea, Mode::Inline] {
-            assert_eq!(
-                classify(&files, &inputs, mode).expect("classification succeeds"),
-                Err(Decline::OwnPath),
-                "{mode:?}"
-            );
+            for (inputs, decline) in [
+                (&own_path, Decline::OwnPath),
+                (&manifest, Decline::SeeksManifest),
+            ] {
+                assert_eq!(
+                    classify(&files, inputs, mode).expect("classification succeeds"),
+                    Err(decline),
+                    "{mode:?}"
+                );
+            }
         }
     }
 

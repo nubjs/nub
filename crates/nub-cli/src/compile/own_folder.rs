@@ -23,11 +23,13 @@ use nub_core::compile::NameRules;
 use rayon::prelude::*;
 
 use super::absent::package_of;
+use super::as_written;
 use super::assets::Flags;
 use super::bundle::{is_module_extension, line_col, slash_path, snippet};
+use super::known_imports::is_a_test;
 use super::own_links::Links;
 use super::own_path::Named;
-use super::own_shipment::{Held, Rules, Shipment, Verdict, imports, missing};
+use super::own_shipment::{Held, List, Rules, Shipment, Verdict, imports, missing};
 use super::own_uses::{How, Use, uses};
 
 /// The program whose modules are read.
@@ -43,6 +45,8 @@ pub struct Program<'a> {
     pub names: Option<NameRules>,
     /// The packages that ship as files.
     pub shipped: BTreeSet<String>,
+    /// For each module, what a `require` of a path in it gets from the bundle.
+    pub required: BTreeMap<PathBuf, BTreeSet<PathBuf>>,
 }
 
 /// What a program finds from its own folder.
@@ -54,6 +58,12 @@ pub struct Found {
     search: Option<Search>,
     /// Those of the shipped files that the program runs.
     scripts: BTreeSet<PathBuf>,
+    /// Those that a `require` in the bundle loads.
+    loaded: BTreeSet<PathBuf>,
+    /// The modules of the bundle that such a file loads again, and the file.
+    twice: BTreeMap<PathBuf, PathBuf>,
+    /// The shipped files that are in the bundle too.
+    bundled: BTreeSet<PathBuf>,
     /// The packages that ship as files.
     packages: BTreeSet<String>,
     commands: Option<Commands>,
@@ -96,8 +106,9 @@ pub fn find(program: &Program<'_>) -> Found {
     let mut scripts = BTreeSet::new();
     // A script can name files too, and start another.
     loop {
-        let found = look(program, &own, &scripts);
+        let mut found = look(program, &own, &scripts);
         if found.scripts.is_subset(&scripts) {
+            found.twice = twice(program, &found.loaded);
             return found;
         }
         for script in &found.scripts {
@@ -108,6 +119,25 @@ pub fn find(program: &Program<'_>) -> Found {
         }
         scripts.extend(found.scripts);
     }
+}
+
+/// The modules of the bundle that the files in `loaded` load from disk, each with one of those.
+fn twice(program: &Program<'_>, loaded: &BTreeSet<PathBuf>) -> BTreeMap<PathBuf, PathBuf> {
+    let mut seen = loaded.clone();
+    let mut queue: Vec<_> = loaded.iter().map(|file| (file, file.clone())).collect();
+    let mut twice = BTreeMap::new();
+    while let Some((by, file)) = queue.pop() {
+        let source = std::fs::read_to_string(&file).unwrap_or_default();
+        for import in imports(&file, &source) {
+            let next = import.file.filter(|file| is_module_extension(file));
+            queue.extend(next.filter(|it| seen.insert(it.clone())).map(|it| (by, it)));
+        }
+        let name = file.to_str();
+        if name.is_some_and(|name| program.modules.contains(name)) {
+            twice.insert(file, by.clone());
+        }
+    }
+    twice
 }
 
 /// What the modules in `own` find, of which `scripts` run as written.
@@ -144,6 +174,9 @@ fn look(
             at: (0, 0),
             exported: None,
             runs: true,
+            required: None,
+            by_url: false,
+            shared: None,
         });
         used.extend(named.map(|it| (script.as_path(), it)));
     }
@@ -152,48 +185,105 @@ fn look(
         let export = it.exported.as_ref();
         export.is_none_or(|name| !taken.contains(&(module.to_path_buf(), name.clone())))
     });
-    let written = used.iter().filter(|(_, it)| it.how == How::Written);
-    let written: BTreeSet<Named> = written.map(|(_, it)| it.named.clone()).collect();
+    let written = |by: fn(&Use) -> bool| -> BTreeSet<Named> {
+        let written = used
+            .iter()
+            .filter(|(_, it)| it.how == How::Written && by(it));
+        written.map(|(_, it)| it.named.clone()).collect()
+    };
+    // Writing through a global variable says nothing against a folder that is named without
+    // one: the program can put a file more into what it serves.
+    let (written, all_written) = (written(|it| it.shared.is_none()), written(|_| true));
     let needed: BTreeSet<&PathBuf> = used
         .iter()
         .filter(|(_, it)| it.how == How::Needed)
         .map(|(_, it)| &it.named.path)
         .collect();
-    let (project, package) = project(program.entry);
-    let rules = Rules {
+    let folder = program.entry.parent().unwrap_or(program.entry);
+    let tops = Tops::of(folder);
+    let rules = |written| Rules {
         entry: program.entry,
-        project: &project,
+        project: &tops.project,
         flags: program.flags,
-        written: &written,
+        written,
         names: program.names,
     };
-    let is_users = |path: &Path| {
-        path.parent().is_some_and(|folder| {
-            [
-                Some(project.as_path()),
-                Some(&package),
-                program.entry.parent(),
-            ]
-            .contains(&Some(folder))
-        }) && path.file_name().is_some_and(|name| name != "package.json")
-            && path.is_file()
+    let (rules, rules_of_shared) = (rules(&written), rules(&all_written));
+    let is_in_bundle = |file: &Path| {
+        let file = file.to_str();
+        file.is_some_and(|file| program.modules.contains(file))
+    };
+    // Whether a file is there is asked of the disk.
+    let is_asked_for = |file: &Path| {
+        let mut asked = used.iter().filter(|(_, it)| it.how == How::Asked);
+        asked.any(|(_, it)| match file.strip_prefix(&it.named.path) {
+            Ok(name) => it
+                .named
+                .pattern
+                .as_ref()
+                .is_none_or(|pattern| pattern.matches(&slash_path(name))),
+            Err(_) => false,
+        })
     };
     let mut found = Found::default();
     for (module, it) in &used {
-        if !matches!(it.how, How::Needed | How::Spared) {
+        if !matches!(it.how, How::Needed | How::Spared) && !it.by_url {
             continue;
         }
+        let mut scripts = BTreeSet::new();
+        let place = it.shared.as_deref();
+        let around = place.filter(|place| place.starts_with(&it.named.path));
         // One that names its own file, for `createRequire` or to start again, is no script by that.
-        let runs = it.runs && it.named.path != **module;
-        match rules.judge(module, &it.named) {
-            Verdict::Ship(_) if !needed.contains(&it.named.path) && is_users(&it.named.path) => {
+        let runs = it.runs && it.named.path != **module && place != Some(it.named.path.as_path());
+        let bundled = it.required.and_then(|_| program.required.get(*module));
+        // A folder in there stands for the module that `require` finds in it.
+        let is_bundled = |file: &Path| {
+            bundled.is_some_and(|files| {
+                files.contains(file)
+                    || is_in_bundle(file) && file.ancestors().any(|it| files.contains(it))
+            })
+        };
+        if !it.computed && is_bundled(&it.named.path) && !is_asked_for(&it.named.path) {
+            continue;
+        }
+        let mut verdict = match (around, place) {
+            (Some(_), _) => Verdict::Ignore,
+            (None, Some(_)) => rules_of_shared.judge(module, &it.named),
+            (None, None) => rules.judge(module, &it.named),
+        };
+        // A copy of any other file that a URL names is in the bundle, wherever it is.
+        verdict = match verdict {
+            Verdict::Hold(why) if it.by_url && !matches!(why, Held::Secret(_)) => {
+                Verdict::Ship(Shipment {
+                    named: it.named.clone(),
+                    files: vec![it.named.path.clone()],
+                    left_out: Vec::new(),
+                })
+            }
+            verdict => verdict,
+        };
+        if let (Some(_), Verdict::Ship(shipment)) = (bundled, &mut verdict) {
+            let files = &mut shipment.files;
+            files.retain(|file| !is_bundled(file) || is_asked_for(file));
+        }
+        let runs_from_disk = |file: &Path| {
+            let is_picked = it.required.is_none() || !is_a_test(file);
+            runs && is_module_extension(file) && is_picked && !is_bundled(file)
+        };
+        match verdict {
+            Verdict::Ship(shipment) if shipment.files.is_empty() => {}
+            Verdict::Hold(_)
+                if bundled.is_some_and(|files| {
+                    files.iter().any(|file| file.starts_with(&it.named.path))
+                }) => {}
+            Verdict::Ship(_)
+                if !it.by_url && !needed.contains(&it.named.path) && tops.have(&it.named.path) =>
+            {
                 found.held.insert(it.named.path.clone(), Held::Optional);
             }
             Verdict::Ship(shipment) => {
-                if runs {
-                    let files = shipment.files.iter().filter(|it| is_module_extension(it));
-                    found.scripts.extend(files.cloned());
-                }
+                let files = shipment.files.iter();
+                scripts.extend(files.filter(|file| runs_from_disk(file)).cloned());
                 found.ship.insert(shipment);
             }
             Verdict::Hold(why) => {
@@ -201,10 +291,13 @@ fn look(
             }
             Verdict::Ignore => {
                 let path = &it.named.path;
-                if runs && program.flags.include(path) && is_module_extension(path) {
-                    found.scripts.insert(path.clone());
+                if program.flags.include(path) && runs_from_disk(path) {
+                    scripts.insert(path.clone());
                 }
-                if found.search.is_none() && it.computed && is_in(&it.named, module) {
+                if found.search.is_none()
+                    && it.computed
+                    && is_in(&it.named, around.unwrap_or(*module))
+                {
                     let (start, end) = it.at;
                     let source = &own[*module];
                     found.search = Some(Search {
@@ -215,9 +308,28 @@ fn look(
                 }
             }
         }
+        if it.required.is_some() {
+            found.loaded.extend(scripts.iter().cloned());
+        }
+        found.scripts.extend(scripts);
     }
+    // A `require` can need fewer files of a folder than what lists it.
+    let all = found.ship.clone();
+    found.ship.retain(|part| {
+        !all.iter().any(|whole| {
+            whole.named == part.named
+                && whole.files.len() > part.files.len()
+                && part.files.iter().all(|file| whole.files.contains(file))
+        })
+    });
     let shipped = found.files();
-    found.held.retain(|path, _| !shipped.contains(path));
+    let ships = |path: &PathBuf| {
+        let mut whole = found.ship.iter().filter(|it| it.named.pattern.is_none());
+        shipped.contains(path) || whole.any(|it| it.named.path == *path)
+    };
+    found.held.retain(|path, _| !ships(path));
+    let bundled = shipped.iter().filter(|file| is_in_bundle(file));
+    found.bundled = bundled.cloned().collect();
     found.packages.clone_from(&program.shipped);
     let oclif = program.shipped.contains("@oclif/core");
     found.commands = oclif.then(|| commands(program)).flatten();
@@ -306,11 +418,38 @@ fn is_in(named: &Named, module: &Path) -> bool {
         })
 }
 
-/// The project a program is part of, and its package in there. The project is the folder of
-/// the outermost `package.json` in the same repository: what a framework builds has one of
-/// its own, and reads files beside it.
-fn project(entry: &Path) -> (PathBuf, PathBuf) {
-    let own = entry.parent().unwrap_or(entry);
+/// Where the settings of a program's user are: beside the entry, and in the top folder of the
+/// project and of the program's package in there.
+pub struct Tops {
+    entry: PathBuf,
+    /// The folder of the outermost `package.json` in the same repository: what a framework
+    /// builds has one of its own, and reads files beside it.
+    project: PathBuf,
+    package: PathBuf,
+}
+
+impl Tops {
+    /// Of a program whose entry is in `folder`.
+    pub fn of(folder: &Path) -> Self {
+        let (project, package) = project(folder);
+        Self {
+            entry: folder.to_path_buf(),
+            project,
+            package,
+        }
+    }
+
+    /// Whether `path` is a file in one of them.
+    pub fn have(&self, path: &Path) -> bool {
+        let tops = [&self.entry, &self.project, &self.package];
+        path.parent()
+            .is_some_and(|folder| tops.into_iter().any(|top| top == folder))
+            && path.file_name().is_some_and(|name| name != "package.json")
+            && path.is_file()
+    }
+}
+
+fn project(own: &Path) -> (PathBuf, PathBuf) {
     let mut project = own;
     let mut package = None;
     for folder in own.ancestors() {
@@ -394,7 +533,10 @@ impl Found {
         files.extend(flags.included.iter().cloned());
         let partial: Vec<String> = files
             .iter()
-            .filter(|file| !flags.included.contains(*file) && !self.scripts.contains(*file))
+            .filter(|file| {
+                let sets = [&flags.included, &self.scripts, &self.bundled];
+                !sets.iter().any(|set| set.contains(*file))
+            })
             .filter(|file| missing(file, &files).iter().any(|it| !it.guarded))
             .map(|file| shown(file))
             .collect();
@@ -434,6 +576,25 @@ impl Found {
                 some_of(without)
             ));
         }
+        if !self.twice.is_empty() {
+            let twice = self.twice.iter();
+            let twice = twice.map(|(module, by)| format!("{} (by {})", shown(module), shown(by)));
+            notes.push(format!(
+                "note: these modules load twice, in the program and as files, and each copy has a \
+                 state of its own: {}",
+                some_of(twice.collect())
+            ));
+        }
+        let unloadable = self.scripts.iter().filter(|it| !as_written::runs(it));
+        let unloadable: Vec<String> = unloadable.map(|it| shown(it)).collect();
+        if !unloadable.is_empty() {
+            notes.push(format!(
+                "note: these scripts run as the files they are, and Node can't load them like \
+                 that: {}\n  They have TypeScript to compile, or import a file that isn't code. A \
+                 script that `fork` or `new Worker` starts right there is bundled instead",
+                some_of(unloadable)
+            ));
+        }
         for (path, why) in &self.held {
             if !flags.settle(path) {
                 notes.push(held(path, why, shown));
@@ -453,38 +614,21 @@ impl Found {
         notes
     }
 
-    /// The build can't recognize every secret, so this list is what lets a reader do it.
     fn shipped(&self, shown: &dyn Fn(&Path) -> String) -> String {
-        const LINES: usize = 20;
-        let mut unlisted = self.files();
-        let count = unlisted.len();
-        let mut total = 0;
-        let mut lines = Vec::new();
+        let mut list = List::default();
         // In path order, so a folder comes before what is in it.
         for Shipment { named, files, .. } in &self.ship {
-            let new: Vec<_> = files.iter().filter(|file| unlisted.remove(*file)).collect();
-            if new.is_empty() {
-                continue;
-            }
-            let bytes = new.iter().filter_map(|file| std::fs::metadata(file).ok());
-            let bytes: u64 = bytes.map(|file| file.len()).sum();
-            total += bytes;
-            let mut line = shown(&named.path);
-            if named.path.is_dir() {
+            let mut name = shown(&named.path);
+            let is_folder = named.path.is_dir();
+            if is_folder {
                 let pattern = named.pattern.as_ref().map(ToString::to_string);
-                line.push('/');
-                line.push_str(&pattern.unwrap_or_default());
-                line.push_str(&format!("  {},", files_of(new.len())));
-            } else {
-                line.push(' ');
+                name.push('/');
+                name.push_str(&pattern.unwrap_or_default());
             }
-            lines.push(format!("{line} {}", super::file_size(bytes)));
+            list.add(&name, is_folder, files);
         }
-        let more = lines.len().saturating_sub(LINES);
-        lines.truncate(LINES);
-        if more > 0 {
-            lines.push(format!("and {more} more"));
-        }
+        let (count, size) = (list.count(), list.size());
+        let mut lines = list.lines();
         let shipped = self.files();
         let left_out: BTreeSet<&PathBuf> = self
             .ship
@@ -503,9 +647,7 @@ impl Found {
             ));
         }
         format!(
-            "note: shipping {} the program names by path, {}:\n  {}",
-            files_of(count),
-            super::file_size(total),
+            "note: shipping {count} the program names by path, {size}:\n  {}",
             lines.join("\n  ")
         )
     }
@@ -543,13 +685,6 @@ fn held(path: &Path, why: &Held, shown: &dyn Fn(&Path) -> String) -> String {
         "note: {name} is named by the program but not in the executable, because {why}. {flag} \
          ships {all}"
     )
-}
-
-fn files_of(count: usize) -> String {
-    match count {
-        1 => "1 file".to_string(),
-        count => format!("{count} files"),
-    }
 }
 
 fn some_of(mut names: Vec<String>) -> String {
@@ -623,6 +758,7 @@ mod tests {
                 flags,
                 names: None,
                 shipped: BTreeSet::from(["@oclif/core".to_string(), "there".to_string()]),
+                required: BTreeMap::new(),
             })
         }
 
@@ -736,9 +872,10 @@ mod tests {
         for (source, shown) in [
             // As Nitro writes it, with a list that isn't in the module.
             (
-                "const dir = dirname(fileURLToPath(globalThis._importMeta_.url));\n\
+                "globalThis._importMeta_={url:import.meta.url};\n\
+                 const dir = dirname(fileURLToPath(globalThis._importMeta_.url));\n\
                  const read = (id) => readFile(resolve(dir, assets[id].path));",
-                Some((2, "resolve(dir, assets[id].path)")),
+                Some((3, "resolve(dir, assets[id].path)")),
             ),
             // As Astro's Node adapter does: up from the module to a folder it knows.
             (
@@ -933,6 +1070,7 @@ mod tests {
                 "import './two.js'; import.meta.resolve('../text/b.txt')",
             ),
             ("node_modules/dep/index.js", ""),
+            ("jobs/typed.mts", "enum Kind { A }"),
             ("text/a.txt", "a"),
             ("text/b.txt", "b"),
         ]);
@@ -1020,6 +1158,12 @@ mod tests {
         let without =
             "import there: jobs/needs.js (dep, no)\n  To add the packages: --unbundled dep";
         assert!(said.ends_with(without), "{said}");
+        for (source, runs) in [("new Pool", true), ("readFile", false)] {
+            let source = format!("{source}(join(__dirname, '../jobs/typed.mts'))");
+            let said = project.says(&source, &[], &[]);
+            let unloadable = "Node can't load them like that: jobs/typed.mts\n";
+            assert_eq!(said.contains(unloadable), runs, "{said}");
+        }
         // Read, and not run.
         let said = project.says("readFile(join(__dirname, '../jobs/mail.js'))", &[], &[]);
         assert_eq!(ships(&said), ["jobs/mail.js"], "{said}");
@@ -1267,7 +1411,6 @@ mod tests {
 
     #[test]
     fn a_path_is_followed_to_the_modules_that_import_it() {
-        let nitro = "globalThis._importMeta_={url:import.meta.url,env:process.env};";
         let dir = "export const dir = dirname(fileURLToPath(import.meta.url));";
         for (paths, uses, shipped) in [
             // As SvelteKit's Node adapter writes it.
@@ -1276,12 +1419,93 @@ mod tests {
                 "import { dir, base } from '../lib/paths.mjs'; serve(`${dir}/client${base}`)",
                 "lib/client",
             ),
-            // As Nitro does.
+            // As Nitro 2 does, and Nitro 3.
             (
-                nitro.to_string(),
+                "globalThis._importMeta_={url:import.meta.url,env:process.env};".to_string(),
                 "const assets = { a: { path: './client/a.txt' } };\n\
                  readFile(resolve(dirname(fileURLToPath(globalThis._importMeta_.url)), assets[id].path))",
                 "lib/client/a.txt",
+            ),
+            (
+                "globalThis.__nitro_main__ = import.meta.url;".to_string(),
+                "const assets = { a: { type: 'text/plain', path: './client/a.txt' } };\n\
+                 const file = assets[id], main = globalThis.__nitro_main__;\n\
+                 readFile(main ? resolve(dirname(fileURLToPath(main)), file.path) : file.path)",
+                "lib/client/a.txt",
+            ),
+            // By the name alone, and from an object that has one of its own.
+            (
+                "global.root = import.meta.dirname;".to_string(),
+                "serve(join(root, 'client'))",
+                "lib/client",
+            ),
+            (
+                "const at = { root: import.meta.dirname }; global.app = at;".to_string(),
+                "serve(join(global.app.root, 'client'))",
+                "lib/client",
+            ),
+            (
+                "globalThis.root = join(import.meta.dirname, '..');".to_string(),
+                "readFile(join(root, `lib/client/${name}.txt`))",
+                "lib/client",
+            ),
+            // A variable of that name is another one, and a computed name can be any.
+            (
+                "globalThis.root = import.meta.dirname;".to_string(),
+                "const root = homedir(); serve(join(root, 'client'))",
+                "",
+            ),
+            (
+                "globalThis.root = import.meta.dirname;".to_string(),
+                "serve(join(globalThis[name], 'client'))",
+                "",
+            ),
+            // The folder of the module that sets it holds code, as the module's own does.
+            (
+                "globalThis.root = import.meta.dirname;".to_string(),
+                "readFile(join(root, name)); serve(root)",
+                "",
+            ),
+            (
+                "globalThis.here = new URL('.', import.meta.url);".to_string(),
+                "readFile(new URL('client/a.txt', here))",
+                "lib/client/a.txt",
+            ),
+            // Only as high as it says.
+            (
+                "globalThis.root = import.meta.dirname;\n\
+                 while (up) globalThis.root = dirname(globalThis.root);"
+                    .to_string(),
+                "serve(join(globalThis.root, 'lib/client'))",
+                "",
+            ),
+            // A second copy of a module would have a state of its own.
+            (
+                "globalThis.root = import.meta.dirname;".to_string(),
+                "try { require(join(root, 'paths.mjs')) } catch {}",
+                "",
+            ),
+            (
+                "globalThis.main = import.meta.url;".to_string(),
+                "const load = createRequire(globalThis.main)",
+                "",
+            ),
+            // What the program writes to stays out, unless it is named without the global.
+            (
+                "globalThis.root = import.meta.dirname;".to_string(),
+                "serve(join(root, 'client')); writeFile(join(root, 'client', name), x)",
+                "",
+            ),
+            (
+                "globalThis.root = import.meta.dirname; serve(join(import.meta.dirname, 'client'));"
+                    .to_string(),
+                "serve(join(root, 'client')); writeFile(join(root, 'client', name), x)",
+                "lib/client",
+            ),
+            (
+                "globalThis.data = join(import.meta.dirname, 'client');".to_string(),
+                "serve(globalThis.data); writeFile(join(globalThis.data, name), x)",
+                "lib/client",
             ),
             (
                 dir.to_string(),
@@ -1349,6 +1573,30 @@ mod tests {
         assert_eq!(found.files().len(), 1);
     }
 
+    /// Nitro compresses its public files when it builds, and picks one for each request.
+    #[test]
+    fn the_compressed_copies_of_a_listed_file_ship_with_it() {
+        let project = Project::new(&[
+            ("public/a.js", "x"),
+            ("public/a.js.br", "x"),
+            ("public/a.js.gz", "x"),
+            ("public/other.js", "x"),
+            (
+                "src/main.mjs",
+                "const files = { '/a.js': { path: '../public/a.js' } };\n\
+                 const file = files[id];\n\
+                 const name = file.path + (encoding ? ENDINGS[encoding] : '');\n\
+                 readFile(resolve(import.meta.dirname, name))",
+            ),
+        ]);
+        let found = project.found(&["src/main.mjs"], &Flags::default());
+        let expected = ["public/a.js", "public/a.js.br", "public/a.js.gz"];
+        assert_eq!(
+            found.files(),
+            expected.map(|name| project.path(name)).into()
+        );
+    }
+
     /// What a framework builds is a package of its own, in the project's.
     #[test]
     fn a_built_server_in_a_package_of_its_own_gets_the_files_beside_it() {
@@ -1386,6 +1634,7 @@ mod tests {
                 flags: &Flags::default(),
                 names,
                 shipped: BTreeSet::new(),
+                required: BTreeMap::new(),
             });
             found.files().len()
         };

@@ -612,6 +612,7 @@ function readNodeArguments(args, getBuiltin, isNode, options, startOf) {
     const cwd = options?.cwd;
     const from = cwd instanceof URL ? getBuiltin("node:url").fileURLToPath(cwd) : (cwd ?? "");
     const file = getBuiltin("node:path").resolve(from, given);
+    if (/\.[cm]?[jt]s$/.test(file)) return fs.existsSync(file);
     // Node adds the ending itself.
     if (fs.existsSync(`${file}.js`)) return true;
     let fd;
@@ -631,6 +632,7 @@ function readNodeArguments(args, getBuiltin, isNode, options, startOf) {
 
   let index = 0;
   let sourceIsNodes = false;
+  let checksOrTests = false;
   for (; typeof args[index] === "string" && args[index].startsWith("-"); index++) {
     const arg = args[index];
     const [typed] = arg.split("=", 1);
@@ -642,8 +644,13 @@ function readNodeArguments(args, getBuiltin, isNode, options, startOf) {
       return sourceIsNodes || /[\w$\])]\(|\bprocess\./.test(source) ? -1 : undefined;
     }
     if (name === "--v8-options") return -1;
+    const isForFiles =
+      /^(?:-c|--check|--test)$/.test(name) ||
+      (name.startsWith("--test-") && args.includes("--test"));
+    checksOrTests ||= isForFiles;
     if (
       !isNode &&
+      !isForFiles &&
       !(
         (name.startsWith("--") || name === "-r") &&
         (process.allowedNodeEnvironmentFlags.has(name) || name === "--expose-gc")
@@ -657,8 +664,11 @@ function readNodeArguments(args, getBuiltin, isNode, options, startOf) {
   }
   const file = args[index];
   if (typeof file !== "string") return undefined;
-  if (isNode || file === process.argv[1] || /\.[cm]?[jt]s$/.test(file)) return index;
+  if (isNode || file === process.argv[1]) return index;
   if (startOf?.(withoutQuotes(file, options)) !== undefined) return index;
+  // A program may have a `-c <file>` too, so there the script has to be one that is there.
+  if (!args.slice(0, index).includes("-c") && /\.[cm]?[jt]s$/.test(file)) return index;
+  if (checksOrTests) return isNodeScript(withoutQuotes(file, options)) ? index : undefined;
   // A bare word is the program's own, also where a file has that name, unless a script that
   // runs as Node started this process through a shell (compile-sea-loader.cjs).
   const isPath = getBuiltin("node:path").isAbsolute(file) || /^\.\.?[\\/]/.test(file);

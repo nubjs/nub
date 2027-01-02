@@ -82,7 +82,8 @@ fn as_parameters(path: &str, source: &str, untyped: bool) -> Option<String> {
         return None;
     }
     let scoping = parsed.names();
-    let exports_through = if source.contains("module.exports") {
+    let through_module = ["module.exports", "module[\"exports\"]", "module['exports']"];
+    let exports_through = if through_module.iter().any(|it| source.contains(it)) {
         "module"
     } else {
         "exports"
@@ -195,6 +196,10 @@ mod tests {
                 "module.exports = 1;\nif (false) { var module; }",
                 "module.exports = 1;\nif (false) {     module; }",
             ),
+            (
+                "if (false) { var module; }\nmodule['exports'] = 1;",
+                "if (false) {     module; }\nmodule['exports'] = 1;",
+            ),
         ] {
             assert_eq!(written(source).as_deref(), Some(expected), "{source}");
         }
@@ -205,6 +210,7 @@ mod tests {
         for source in [
             "var exports = module.exports = {};\nexports.a = 1;",
             "var exports = {};\nif (typeof module !== 'undefined') module.exports = exports;",
+            "var exports\n(function () { module[\"exports\"] = 1; })();",
             "var module = require('./module');\nexports.a = module.a;",
             "(function (root) { var module = {}; module.exports = root; })(this);",
             "function module() {}\nmodule.exports = 1;",
