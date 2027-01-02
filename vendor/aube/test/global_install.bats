@@ -203,7 +203,7 @@ teardown() {
 }
 
 @test "aube outdated -g filters multi-package installs by alias" {
-	run aube add -g is-odd@0.1.2 is-even@0.1.2
+	run aube add -g is-odd@0.1.2,is-even@0.1.2
 	assert_success
 
 	mkdir -p "$TEST_TEMP_DIR/no-project"

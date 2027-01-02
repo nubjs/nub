@@ -276,7 +276,9 @@ pub struct AddArgs {
     /// Install globally instead of in the project.
     ///
     /// Installs into the global package directory and links its
-    /// binaries into the global bin directory.
+    /// binaries into the global bin directory. Each package gets an
+    /// install of its own. Those of a comma-separated list, `a,b`, share
+    /// one, and are replaced and removed together.
     #[usage(short = 'g', long)]
     pub global: bool,
     /// Save to `optionalDependencies`.
@@ -648,10 +650,10 @@ pub async fn run(
                 global_pnpmfile: global_pnpmfile.map(absolutise),
                 ignore_pnpmfile,
                 ignore_scripts,
+                lockfile,
+                network,
+                virtual_store,
             },
-            lockfile,
-            network,
-            virtual_store,
         )
         .await;
     }

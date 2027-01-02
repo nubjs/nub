@@ -1,9 +1,11 @@
 use super::{AddArgs, run};
+use crate::commands::remove::RemoveArgs;
 use crate::diagnostic::IntoDiagnostic;
 use miette::Context;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
+#[derive(Clone)]
 pub(super) struct GlobalAddOptions {
     pub(super) allow_build: Vec<String>,
     pub(super) allow_similar_name: bool,
@@ -24,10 +26,124 @@ pub(super) struct GlobalAddOptions {
     pub(super) global_pnpmfile: Option<std::path::PathBuf>,
     pub(super) ignore_pnpmfile: Option<bool>,
     pub(super) ignore_scripts: Option<bool>,
+    pub(super) lockfile: crate::cli_args::HiddenLockfileArgs,
+    pub(super) network: crate::cli_args::NetworkArgs,
+    pub(super) virtual_store: crate::cli_args::VirtualStoreArgs,
 }
 
-/// `aube add -g <pkg>...` — install into an isolated global install dir
+/// What one command did, over all its installs.
+#[derive(Default)]
+struct Outcome {
+    /// How many bins it linked.
+    linked: usize,
+    /// The packages it removed without being asked to, with their saved ranges:
+    /// those of a group one of whose others it installed anew.
+    dropped: BTreeMap<String, String>,
+}
+
+/// `aube add -g <pkg>...` — install into isolated global install dirs
 /// and symlink the resulting binaries into the global bin dir.
+///
+/// As in pnpm, each argument gets an install of its own, and so does a
+/// comma-separated list as a whole. They go in order, and a failure ends the
+/// command with the earlier ones in place.
+pub(super) async fn run_global(
+    packages: &[String],
+    options: GlobalAddOptions,
+) -> miette::Result<()> {
+    let cwd = crate::dirs::cwd()?;
+    let mut installs: Vec<Vec<String>> = packages
+        .iter()
+        .map(|arg| packages_named_by(arg, &cwd))
+        .collect();
+    installs.retain(|packages| !packages.is_empty());
+    if installs.is_empty() {
+        return Err(miette::miette!("no packages specified"));
+    }
+
+    let mut layout = crate::commands::global::GlobalLayout::resolve_for_write()?;
+    let mut outcome = Outcome::default();
+    let mut result = Ok(());
+    for packages in &installs {
+        result = install_together(packages, options.clone(), &mut layout, &cwd, &mut outcome).await;
+        if result.is_err() {
+            break;
+        }
+    }
+
+    // After a failure too: what the earlier installs replaced is gone.
+    if !outcome.dropped.is_empty() {
+        let names: Vec<&str> = outcome.dropped.keys().map(String::as_str).collect();
+        let specs: Vec<String> = outcome
+            .dropped
+            .iter()
+            .map(|(name, range)| {
+                let spec = format!("{name}@{range}");
+                let plain = |c: char| c.is_ascii_alphanumeric() || "@/:._+-".contains(c);
+                if spec.chars().all(plain) {
+                    return spec;
+                }
+                aube_scripts::shell_quote_arg(&spec)
+            })
+            .collect();
+        tracing::warn!(
+            code = aube_codes::warnings::WARN_AUBE_GLOBAL_GROUP_REPLACED,
+            "removed global {}, installed in one group with a package that was installed again. \
+             To get it back, run `{}`",
+            names.join(", "),
+            aube_util::cmd(&format!("add -g {}", specs.join(" "))),
+        );
+    }
+    if outcome.linked > 0 {
+        eprintln!(
+            "Linked {} into {}",
+            pluralizer::pluralize("bin", outcome.linked as isize, true),
+            layout.bin_dir.display()
+        );
+        // Whether the bin dir is on PATH — and what to do when it is not — is
+        // deliberately NOT reported here. A host that wires PATH itself would
+        // otherwise print a remediation immediately before announcing it had
+        // already applied it. `global::dir_is_on_path` is public so the host
+        // owns that decision and emits exactly one message.
+    }
+    result
+}
+
+/// The packages `arg` names: one, or those of a comma-separated list. As in pnpm,
+/// a URL keeps its commas, and so does the path of something that exists. A
+/// relative path is made absolute, since each install runs in its own directory.
+fn packages_named_by(arg: &str, cwd: &Path) -> Vec<String> {
+    fn split_protocol(spec: &str) -> (&str, &str) {
+        let protocol = ["file:", "link:"]
+            .into_iter()
+            .find(|protocol| spec.starts_with(protocol));
+        spec.split_at(protocol.map_or(0, str::len))
+    }
+    let is_on_disk = || {
+        let (protocol, path) = split_protocol(arg);
+        (!protocol.is_empty() || aube_util::pkg::is_path_spec(path))
+            && aube_util::path::expand_home(path).is_some_and(|path| cwd.join(path).exists())
+    };
+    let specs: Vec<&str> = if arg.contains("://") || is_on_disk() {
+        vec![arg]
+    } else {
+        arg.split(',').map(str::trim).collect()
+    };
+    specs
+        .into_iter()
+        .filter(|spec| !spec.is_empty())
+        .map(|spec| {
+            let (protocol, path) = split_protocol(spec);
+            if !path.starts_with('.') {
+                return spec.to_string();
+            }
+            let path = aube_util::path::normalize_lexical(&cwd.join(path));
+            format!("{protocol}{}", path.display())
+        })
+        .collect()
+}
+
+/// Install `packages` into one fresh install dir.
 ///
 /// The project-local `run` path assumes a `package.json` in the cwd. The
 /// global path deliberately does *not* — it creates a fresh install dir
@@ -42,16 +158,15 @@ pub(super) struct GlobalAddOptions {
 /// bin linking. Without this guard every failed `add -g` would leak a
 /// subdir that `scan_packages` ignores (no hash symlink) but disk space
 /// keeps.
-pub(super) async fn run_global(
+async fn install_together(
     packages: &[String],
     options: GlobalAddOptions,
-    lockfile: crate::cli_args::HiddenLockfileArgs,
-    network: crate::cli_args::NetworkArgs,
-    virtual_store: crate::cli_args::VirtualStoreArgs,
+    layout: &mut crate::commands::global::GlobalLayout,
+    cwd: &Path,
+    outcome: &mut Outcome,
 ) -> miette::Result<()> {
     use crate::commands::global;
 
-    let mut layout = global::GlobalLayout::resolve_for_write()?;
     let install_dir_raw = global::create_install_dir(&layout.pkg_dir)?;
 
     // Canonicalize both the install dir and the layout's pkg dir so the
@@ -88,14 +203,14 @@ pub(super) async fn run_global(
     let result = run_global_inner(
         packages,
         options,
-        &layout,
+        layout,
         &install_dir,
-        lockfile,
-        network,
-        virtual_store,
         &mut replaced_bins,
+        outcome,
     )
     .await;
+    // Out of the install dir first: Windows deletes no process's current directory.
+    let result = crate::commands::finish_filtered_workspace(cwd, result);
     if result.is_err() {
         roll_back(&layout.pkg_dir, &install_dir, &before, &replaced_bins);
     }
@@ -143,16 +258,13 @@ fn roll_back(
     let _ = std::fs::remove_dir_all(install_dir);
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn run_global_inner(
     packages: &[String],
     options: GlobalAddOptions,
     layout: &crate::commands::global::GlobalLayout,
     install_dir: &std::path::Path,
-    lockfile: crate::cli_args::HiddenLockfileArgs,
-    network: crate::cli_args::NetworkArgs,
-    virtual_store: crate::cli_args::VirtualStoreArgs,
     replaced_bins: &mut Vec<aube_linker::SavedBinShim>,
+    outcome: &mut Outcome,
 ) -> miette::Result<()> {
     use crate::commands::global;
     let GlobalAddOptions {
@@ -167,13 +279,16 @@ async fn run_global_inner(
         global_pnpmfile,
         ignore_pnpmfile,
         ignore_scripts,
+        lockfile,
+        network,
+        virtual_store,
     } = options;
 
     // Seed a minimal package.json so the resolver has a project to work
     // against. We never persist metadata beyond this; the install dir is
     // throwaway and lives only to host `node_modules/`.
     let seed = serde_json::json!({
-        "name": "aube-global",
+        "name": if packages.len() > 1 { global::GROUP_NAME } else { "aube-global" },
         "version": "0.0.0",
         "private": true,
     });
@@ -187,14 +302,9 @@ async fn run_global_inner(
     .into_diagnostic()
     .wrap_err("failed to write seed package.json")?;
 
-    // chdir into the install dir before anything reads `dirs::cwd()` so
-    // the whole install pipeline targets the fresh directory. See the
-    // invariant note on `run_global` above — this works only because
-    // nothing upstream has called `dirs::cwd()` yet.
-    std::env::set_current_dir(install_dir)
-        .into_diagnostic()
-        .wrap_err_with(|| format!("failed to chdir into {}", install_dir.display()))?;
-    crate::dirs::set_cwd(install_dir)?;
+    // Both the process's and the logical cwd, so the whole install pipeline
+    // targets the fresh directory.
+    crate::commands::retarget_cwd(install_dir)?;
 
     // Build registry map before the inner `run` takes its own view of
     // the config — we need it for the cache key hash.
@@ -204,6 +314,16 @@ async fn run_global_inner(
     for (scope, url) in &npm_config.scoped_registries {
         registries.insert(scope.clone(), url.clone());
     }
+
+    // For a package this one takes the place of in an install that stays.
+    let remove = RemoveArgs {
+        ignore_scripts,
+        cache,
+        lockfile,
+        network: network.clone(),
+        virtual_store,
+        ..Default::default()
+    };
 
     // Re-enter the local add path inside the throwaway project. As with
     // `pnpm add -g`, the resolved version is saved without the save prefix,
@@ -315,7 +435,8 @@ async fn run_global_inner(
     // 1. The install a same-hash pointer used to point at (the caller
     //    re-ran `add -g` with the exact same alias set).
     // 2. Installs that own one of the new aliases under a *different*
-    //    hash (alias set grew/shrank).
+    //    hash (alias set grew/shrank). Their other packages stay, unless they
+    //    were asked for as one group ([`global::GlobalPackageInfo::leaving`]).
     let hash = global::cache_key(&aliases, &registries);
     let hash_ptr = global::hash_link(&layout.pkg_dir, &hash);
     let mut priors: Vec<global::GlobalPackageInfo> = Vec::new();
@@ -390,7 +511,16 @@ async fn run_global_inner(
     // what stops the teardown from deleting the live install's own bins.
     let linked_set: std::collections::BTreeSet<&str> = linked.iter().map(String::as_str).collect();
     for prior in &priors {
-        let res = if prior.hash == hash {
+        let leaving = prior.leaving(&aliases);
+        if prior.grouped
+            && let Ok(manifest) =
+                crate::commands::load_manifest(&prior.install_dir.join("package.json"))
+        {
+            outcome.dropped.extend(manifest.dependencies);
+        }
+        let res = if leaving.len() < prior.aliases.len() {
+            global::take_packages_out(prior, leaving, layout, &linked_set, remove.clone()).await
+        } else if prior.hash == hash {
             let bins: Vec<global::OwnedBin> =
                 global::owned_bins(&prior.install_dir, &prior.aliases)
                     .into_iter()
@@ -419,18 +549,11 @@ async fn run_global_inner(
         }
     }
 
-    if !linked.is_empty() {
-        eprintln!(
-            "Linked {} into {}",
-            pluralizer::pluralize("bin", linked.len() as isize, true),
-            layout.bin_dir.display()
-        );
-        // Whether the bin dir is on PATH — and what to do when it is not — is
-        // deliberately NOT reported here. A host that wires PATH itself would
-        // otherwise print a remediation immediately before announcing it had
-        // already applied it. `global::dir_is_on_path` is public so the host
-        // owns that decision and emits exactly one message.
+    // Of this install or of an earlier one of the same command.
+    for alias in &aliases {
+        outcome.dropped.remove(alias);
     }
+    outcome.linked += linked.len();
 
     Ok(())
 }
@@ -439,6 +562,29 @@ async fn run_global_inner(
 mod tests {
     use super::*;
     use crate::commands::symlink_dir;
+
+    #[test]
+    fn a_comma_separated_list_names_several_packages() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        std::fs::create_dir(cwd.join("a,b")).unwrap();
+        let absolute = |name: &str| cwd.join(name).display().to_string();
+        let url = "https://example.test/tool.tgz?x=1,2";
+        for (arg, packages) in [
+            ("semver@7", vec!["semver@7".to_string()]),
+            (
+                "eslint@9, @acme/cli@^1",
+                vec!["eslint@9".to_string(), "@acme/cli@^1".to_string()],
+            ),
+            ("./a,b", vec![absolute("a,b")]),
+            ("./a,./b", vec![absolute("a"), absolute("b")]),
+            ("file:./a", vec![format!("file:{}", absolute("a"))]),
+            (url, vec![url.to_string()]),
+            (",", vec![]),
+        ] {
+            assert_eq!(packages_named_by(arg, cwd), packages, "{arg}");
+        }
+    }
 
     #[test]
     fn a_failed_global_install_gives_back_the_pointers_it_took() {
