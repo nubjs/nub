@@ -10,6 +10,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use aube_util::fs_atomic::{rename_with_retry, sibling_tempdir};
+
 const THIS_TEST: &str = "the_first_command_after_an_update_is_the_new_version";
 
 fn exe(name: &str) -> String {
@@ -32,7 +34,13 @@ fn put(program: &Path, path: &Path, written: SystemTime) {
     let file = open.read(true).write(cfg!(windows)).open(&staged).unwrap();
     file.set_modified(written).unwrap();
     drop(file);
-    fs::rename(&staged, path).unwrap();
+    // As `nub upgrade` does it, because a scanner can hold a program that just ran or was
+    // just written. Windows says so when the old one is moved, and `rename_with_retry` waits.
+    // When it is replaced, the error is "access denied", which can also mean never.
+    if cfg!(windows) && path.exists() {
+        rename_with_retry(path, &sibling_tempdir(path)).unwrap();
+    }
+    rename_with_retry(&staged, path).unwrap();
 }
 
 /// An installed nub with both kinds of shims.
@@ -63,7 +71,7 @@ fn is(shim: &Path, program: &Path) -> bool {
 #[test]
 fn the_first_command_after_an_update_is_the_new_version() {
     let nub = install();
-    fs::remove_file(shim("yarn")).unwrap();
+    rename_with_retry(&shim("yarn"), &scratch::dir().join("yarn")).unwrap();
 
     let newer = std::env::current_exe().unwrap();
     put(&newer, &nub, SystemTime::now() - Duration::from_secs(3600));
