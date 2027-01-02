@@ -8,7 +8,8 @@
 // <port-file>, and then serves two endpoints that mirror the shape of
 // `/-/v1/login` as implemented by the npm registry:
 //
-//   POST /-/v1/login       -> 200 { loginUrl, doneUrl }
+//   POST /-/v1/login       -> 200 { loginUrl, doneUrl }, or 401 without
+//                             the `npm-auth-type: web` header
 //   GET  /-/v1/done?...    -> 202 once (with Retry-After: 1), then
 //                             200 { token: "mock-web-token" }
 //
@@ -31,6 +32,11 @@ const server = createServer((req, res) => {
 		// Drain the body (hostname is echoed by real npm but we don't care).
 		req.on("data", () => {});
 		req.on("end", () => {
+			if (req.headers["npm-auth-type"] !== "web") {
+				res.writeHead(401);
+				res.end();
+				return;
+			}
 			const { port } = server.address();
 			const base = `http://127.0.0.1:${port}`;
 			const body = JSON.stringify({

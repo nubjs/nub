@@ -167,6 +167,8 @@ async fn web_login(registry: &str) -> miette::Result<String> {
 
     let resp = client
         .post(&login_endpoint)
+        // registry.npmjs.org answers 401 without it. npm and pnpm send it to every registry.
+        .header("npm-auth-type", "web")
         .json(&serde_json::json!({ "hostname": hostname }))
         .send()
         .await
