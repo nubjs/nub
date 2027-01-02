@@ -5,7 +5,6 @@ import { darjeeling, frontmatterSchema } from 'darjeeling/vite';
 import { defineConfig } from 'vite';
 import { z } from 'zod';
 import { functions } from './lib/vite-functions.ts';
-import { omitUnpublished } from './lib/vite-unpublished.ts';
 
 /** Exported so that `collections/server` and `collections/browser` are typed from it. */
 export const collections = {
@@ -66,7 +65,6 @@ const routes = [
 
 export default defineConfig({
   plugins: [
-    omitUnpublished(['content/docs', ...Object.values(collections).map(({ dir }) => dir)]),
     ...darjeeling({
       mdx: async (environment) => (await import('./lib/mdx-options.ts')).mdxOptions(environment),
       collections,

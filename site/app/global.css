@@ -1,6 +1,10 @@
 @import 'darjeeling/style.css';
 @import './marketing.css';
-@plugin './article-typography.js';
+/* A post's typography: Darjeeling's `prose` without its docs styles (a rule under each h2, the
+   reading measure, the accent underline), which are written for `.prose`. marketing.css adds the blog's own. */
+@plugin 'darjeeling/typography' {
+  className: blog-prose;
+}
 
 @theme {
   /* Tailwind's own `xl`, 80rem, for the pages around the docs: Darjeeling's is 64rem. */

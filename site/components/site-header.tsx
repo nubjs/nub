@@ -1,7 +1,6 @@
-import { Link, ThemeSwitch } from 'darjeeling/components';
+import { Link, SearchButton, ThemeSwitch } from 'darjeeling/components';
 import { useLocation } from 'darjeeling/route';
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
-import { flushSync } from 'react-dom';
 import { GitHubStarPill } from './github-star-pill';
 
 /* The wordmark — stylized with a trailing period as a logo.
@@ -44,12 +43,6 @@ function SearchIcon({ className }: { className?: string }) {
     </svg>
   );
 }
-
-/**
- * Opens Darjeeling's search with the key that opens it from anywhere. Inside the press, so that a
- * phone raises its keyboard for the field the dialog focuses.
- */
-const openSearch = () => flushSync(() => window.dispatchEvent(new KeyboardEvent('keydown', { key: '/' })));
 
 /** ⌘ on a Mac, Ctrl elsewhere, known once the page is in a browser. */
 function useMetaKey() {
@@ -116,27 +109,22 @@ export function SiteHeader({ stars }: { stars: string | null }) {
           </ul>
 
           <div className="flex flex-1 flex-row items-center justify-end gap-1.5 max-md:hidden">
-            <button
-              type="button"
-              onClick={openSearch}
-              aria-haspopup="dialog"
-              className="inline-flex w-full max-w-[240px] items-center gap-2 rounded-full border bg-dk-secondary/50 p-1.5 ps-2.5 text-sm text-dk-muted-foreground transition-colors hover:bg-dk-accent hover:text-dk-accent-foreground"
-            >
+            <SearchButton className="inline-flex w-full max-w-[240px] items-center gap-2 rounded-full border bg-dk-secondary/50 p-1.5 ps-2.5 text-sm text-dk-muted-foreground transition-colors hover:bg-dk-accent hover:text-dk-accent-foreground">
               <SearchIcon className="size-4" />
               Search
               <div className="ms-auto inline-flex gap-0.5">
                 <kbd className={KEY}>{metaKey}</kbd>
                 <kbd className={KEY}>K</kbd>
               </div>
-            </button>
+            </SearchButton>
             <ThemeSwitch />
             <GitHubStarPill stars={stars} />
           </div>
 
           <div className="-me-1.5 ms-auto flex flex-row items-center md:hidden">
-            <button type="button" onClick={openSearch} aria-label="Open Search" aria-haspopup="dialog" className={`${ICON_BUTTON} p-2`}>
+            <SearchButton aria-label="Open Search" className={`${ICON_BUTTON} p-2`}>
               <SearchIcon className="size-4.5" />
-            </button>
+            </SearchButton>
             <button
               ref={trigger}
               type="button"

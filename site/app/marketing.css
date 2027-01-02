@@ -135,7 +135,7 @@
 
 /* ── Posts ─────────────────────────────────────────────────────────────── */
 
-/* The type is `blog-prose`'s (article-typography.js). Its scale is tuned for
+/* The type is `blog-prose`'s (global.css). Its scale is tuned for
    docs density; on the editorial blog column its headings read barely larger
    than the body (h2 24px / h3 20px / h4 16px against 16px body). Size the
    hierarchy up. */
@@ -279,10 +279,6 @@
 }
 .blog-prose figure.shiki button:hover {
   color: var(--nub-code-foreground);
-}
-/* A blank line of a transcript is an empty span inside its line; it keeps its height. */
-.blog-prose figure.shiki .line:has(> span:only-child:empty) {
-  height: 1lh;
 }
 /* A fence with `full` shows every line. */
 .blog-prose figure.shiki[data-full] > [role='region'] {
