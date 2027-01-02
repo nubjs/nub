@@ -168,6 +168,9 @@ pub(crate) async fn fetch_version(
     spec: Option<&str>,
 ) -> miette::Result<(serde_json::Value, String)> {
     let package = RegistryPackage::configured(name);
+    if spec.is_none_or(|spec| node_semver::Version::parse(spec).is_err()) {
+        client.ask_for_newest(&package);
+    }
     loop {
         let packument = client
             .fetch_packument_full_cached(&package, &super::packument_full_cache_dir())

@@ -102,6 +102,21 @@ impl CacheTrust {
     }
 }
 
+/// Why the cached documents of a package don't pass for their age alone.
+pub(super) struct Distrust {
+    /// Only one fetched after this passes.
+    pub(super) since: u64,
+    /// Whether an older one does once the registry gives no answer.
+    pub(super) settles: bool,
+}
+
+impl Distrust {
+    /// Whether the registry gave no answer, so that the older ones pass again.
+    pub(super) fn settled(&self) -> bool {
+        self.settles && self.since == 0
+    }
+}
+
 /// Whether the registry served an entry. Older versions also saved metadata that
 /// came with the binary here, with a fetch time of 0. That lacks versions the
 /// registry has, so such an entry counts as no entry.

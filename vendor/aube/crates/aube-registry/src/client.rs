@@ -20,12 +20,15 @@ mod retry_policy;
 mod tarball;
 
 #[cfg(test)]
+mod newest_tests;
+#[cfg(test)]
 mod retry_tests;
 #[cfg(test)]
 mod seed_tests;
 #[cfg(test)]
 mod slow_tarball_tests;
 
+use cache::Distrust;
 pub use cache::{CachedPackumentLookup, PACKUMENT_CACHE_FORMAT};
 use dist_tags::*;
 pub use endpoints::PackageSearchResult;
@@ -99,7 +102,7 @@ pub struct RegistryClient {
     config: NpmConfig,
     network_mode: NetworkMode,
     /// See [`RegistryClient::distrust_cached`].
-    distrusted: Mutex<BTreeMap<RegistryPackage, u64>>,
+    distrusted: Mutex<BTreeMap<RegistryPackage, Distrust>>,
     /// The registries that kept asking for fewer requests. See
     /// [`RegistryClient::fetch_single_version_metadata`].
     busy_registries: Mutex<BTreeSet<String>>,

@@ -837,10 +837,11 @@ impl<'a> ResolveDriver<'a> {
         for task in self.queue.iter() {
             if names_registries
                 && let Some(spec) = self.asked_range(task)
-                && let Some((package, _)) = self.named_request(&task.name, &spec)
+                && let Some((package, range)) = self.named_request(&task.name, &spec)
             {
                 let is_unlocked = self.is_unlocked(&task.importer, &task.name, &task.ancestors);
                 if is_unlocked || !self.locks_name(package.name()) {
+                    self.ask_for_newest(task, &package, &range);
                     wanted.push(package);
                 }
                 continue;
@@ -875,6 +876,7 @@ impl<'a> ResolveDriver<'a> {
                 continue;
             }
             if !self.may_be_reused(&task.importer, &task.name, &task.ancestors) {
+                self.ask_for_newest(task, &package, &task.range);
                 wanted.push(package);
             }
         }
@@ -882,6 +884,16 @@ impl<'a> ResolveDriver<'a> {
             if !self.resolver.cache.contains_key(&package) {
                 self.fetcher.ensure_fetch(&package, false);
             }
+        }
+    }
+
+    /// Have the registry asked for `package` where a project means the newest version by its
+    /// dependency `task`, in `range`: one that an update moves, and one on a tag such as
+    /// `latest`.
+    fn ask_for_newest(&self, task: &ResolveTask, package: &RegistryPackage, range: &str) {
+        let moves = || self.is_unlocked(&task.importer, &task.name, &task.ancestors);
+        if task.is_root && (aube_util::pkg::is_tag(range) || moves()) {
+            self.resolver.client.ask_for_newest(package);
         }
     }
 
@@ -1763,6 +1775,9 @@ impl<'a> ResolveDriver<'a> {
         // prefetch failure so this range task can perform that refresh.
         if exact_optional_version.is_none() && self.trust_histories.contains_key(&package) {
             self.failed_fetches.remove(&fetch_key);
+        }
+        if !self.cache_satisfies(&package, exact_optional_version) {
+            self.ask_for_newest(&task, &package, &task.range);
         }
         while !self.cache_satisfies(&package, exact_optional_version)
             && (!self.failed_fetches.contains_key(&fetch_key)

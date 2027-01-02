@@ -135,6 +135,25 @@ impl RegistryClient {
         package: &RegistryPackage,
         cache_dir: &Path,
     ) -> Result<serde_json::Value, Error> {
+        match self.fetch_full_packument(package, cache_dir).await {
+            Err(error) if self.settles_for_cached(package, &error) => {
+                let registry_url = self.registry_url_for(package);
+                let path = packument_full_cache_path(cache_dir, package.name(), &registry_url);
+                let trust = self.cache_trust(package);
+                path.and_then(|path| read_cached_full_packument(&path))
+                    .filter(|it| trust.admits(it.fetched_at, it.max_age_secs))
+                    .map(|it| it.packument)
+                    .ok_or(error)
+            }
+            fetched => fetched,
+        }
+    }
+
+    async fn fetch_full_packument(
+        &self,
+        package: &RegistryPackage,
+        cache_dir: &Path,
+    ) -> Result<serde_json::Value, Error> {
         let name = package.name();
         let registry_url = self.registry_url_for(package);
         let cache_path = packument_full_cache_path(cache_dir, name, &registry_url)
@@ -377,8 +396,14 @@ impl RegistryClient {
     ) -> Result<Packument, Error> {
         match lookup.cached {
             Some(CachedPackumentLookupEntry::Full(cached)) => {
-                self.revalidate_full_packument_typed(package, cache_dir, cached)
-                    .await
+                let fetched = self.revalidate_full_packument_typed(package, cache_dir, cached);
+                match fetched.await {
+                    Err(error) if self.settles_for_cached(package, &error) => {
+                        let cached = self.cached_full_packument_lookup(package, cache_dir);
+                        cached.packument.ok_or(error)
+                    }
+                    fetched => fetched,
+                }
             }
             _ => {
                 self.fetch_packument_with_time_cached(package, cache_dir)
@@ -961,6 +986,25 @@ impl RegistryClient {
     }
 
     pub(super) async fn fetch_packument_cached_with_entry(
+        &self,
+        package: &RegistryPackage,
+        cache_path: PathBuf,
+        cached: Option<CachedPackument>,
+    ) -> Result<Packument, Error> {
+        let fetched = self.fetch_abbreviated_packument(package, cache_path.clone(), cached);
+        match fetched.await {
+            Err(error) if self.settles_for_cached(package, &error) => {
+                let trust = self.cache_trust(package);
+                read_cached_packument(&cache_path)
+                    .filter(|it| self.trusts_cached_packument(trust, it))
+                    .map(|it| it.packument)
+                    .ok_or(error)
+            }
+            fetched => fetched,
+        }
+    }
+
+    async fn fetch_abbreviated_packument(
         &self,
         package: &RegistryPackage,
         cache_path: PathBuf,
