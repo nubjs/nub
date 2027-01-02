@@ -61,6 +61,8 @@ export async function start(site) {
     const saveScroll = () => {
         positions[key] = window.scrollY;
     };
+    // A fragment the browser follows itself (an `<a href="#…">`) moves the window before the router hears of it.
+    window.addEventListener('click', saveScroll, true);
     window.addEventListener('pagehide', () => {
         saveScroll();
         try {
@@ -68,6 +70,16 @@ export async function start(site) {
         }
         catch { }
     });
+    /** Moves the window where a navigation asked: a position, a section, or the top. */
+    const scrollTo = (scroll) => {
+        if (scroll === undefined)
+            return;
+        const target = typeof scroll === 'number' || scroll === 'top' ? null : document.getElementById(decodeURIComponent(scroll.slice(1)));
+        if (target)
+            target.scrollIntoView();
+        else
+            window.scrollTo(0, typeof scroll === 'number' ? scroll : 0);
+    };
     const here = () => {
         const pathname = stripBase(window.location.pathname, base);
         return pathname === null ? null : { pathname, search: window.location.search, hash: window.location.hash };
@@ -221,20 +233,7 @@ export async function start(site) {
         }, [page]);
         // Once a page is drawn, the window goes where its navigation asked.
         useLayoutEffect(() => {
-            const scroll = page.scroll;
-            if (scroll === undefined)
-                return;
-            if (typeof scroll === 'number')
-                window.scrollTo(0, scroll);
-            else if (scroll === 'top')
-                window.scrollTo(0, 0);
-            else {
-                const target = document.getElementById(decodeURIComponent(scroll.slice(1)));
-                if (target)
-                    target.scrollIntoView();
-                else
-                    window.scrollTo(0, 0);
-            }
+            scrollTo(page.scroll);
         }, [page]);
         return _jsx(App, { router: router, root: site.root, module: page.module, params: page.params, loaderData: page.loaderData, error: page.error });
     }
@@ -285,9 +284,11 @@ export async function start(site) {
         else
             document.append(page);
         window.scrollTo(0, scroll);
-        show = ({ location }) => {
+        show = ({ location, scroll }) => {
             if (location.pathname !== first)
                 window.location.reload();
+            else
+                scrollTo(scroll);
         };
     };
     hydrateRoot(document, dev ? _jsx(Router, {}) : _jsx(Kept, { restore: restore, children: _jsx(Router, {}) }));
