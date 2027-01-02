@@ -469,16 +469,19 @@ fn publish_dry_run_stays_offline_and_exits_clean() {
 }
 
 /// A registry that has no package and takes every one: its url, and the method,
-/// path, token and dist-tag of each request.
+/// path, token, way to log in and dist-tag of each request.
 fn registry() -> (String, Arc<Mutex<Vec<String>>>) {
     registry_with(None)
 }
 
 /// [`registry`], with this answer to every read. The first request for `cut-off` gets
-/// none.
+/// none. The answer to a write is that to the start of a web login.
 fn registry_with(packument: Option<serde_json::Value>) -> (String, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
+    let started = serde_json::json!({
+        "loginUrl": format!("{url}login"), "doneUrl": format!("{url}-/v1/done"),
+    });
     let seen = Arc::new(Mutex::new(Vec::new()));
     let log = seen.clone();
     std::thread::spawn(move || {
@@ -491,7 +494,7 @@ fn registry_with(packument: Option<serde_json::Value>) -> (String, Arc<Mutex<Vec
             if request.ends_with("cut-off") && !std::mem::replace(&mut cut_off, true) {
                 continue;
             }
-            let (mut token, mut length) = (String::new(), 0);
+            let (mut token, mut login, mut length) = (String::new(), String::new(), 0);
             loop {
                 line.clear();
                 stream.read_line(&mut line).unwrap();
@@ -499,6 +502,7 @@ fn registry_with(packument: Option<serde_json::Value>) -> (String, Arc<Mutex<Vec
                     None => break,
                     Some((name, value)) => match name.to_ascii_lowercase().as_str() {
                         "authorization" => token = value.replace("Bearer ", " with "),
+                        "npm-auth-type" => login = format!(" by {value}"),
                         "content-length" => length = value.parse().unwrap(),
                         _ => {}
                     },
@@ -512,9 +516,11 @@ fn registry_with(packument: Option<serde_json::Value>) -> (String, Arc<Mutex<Vec
             let (status, answer) = match (request.starts_with("GET"), &packument) {
                 (true, Some(packument)) => ("200 OK", packument.to_string()),
                 (true, None) => ("404 Not Found", "{}".to_string()),
-                (false, _) => ("201 Created", "{}".to_string()),
+                (false, _) => ("201 Created", started.to_string()),
             };
-            log.lock().unwrap().push(format!("{request}{token}{tag}"));
+            log.lock()
+                .unwrap()
+                .push(format!("{request}{token}{login}{tag}"));
             let head = format!(
                 "content-type: application/json\r\ncontent-length: {}\r\nconnection: close",
                 answer.len()
@@ -1527,6 +1533,19 @@ fn config_auth_defaults_to_user_scope_unless_local_is_explicit() {
     );
     assert!(read(&ctx.project.join(".npmrc")).contains(&format!("{key}={token}")));
     assert!(!read(&ctx.home.join(".npmrc")).contains(key));
+}
+
+/// npm's registry turns away a web login that doesn't say it is one.
+#[test]
+fn a_web_login_says_that_it_is_one() {
+    let (url, seen) = registry_with(Some(serde_json::json!({ "token": "npm_new" })));
+    let ctx = Ctx::new("web-login", MANIFEST);
+    let (_, stderr, code) = ctx.run(&["login", "--auth-type", "web", "--registry", &url]);
+    assert_eq!(code, 0, "{stderr}");
+    let requests = ["POST /-/v1/login by web", "GET /-/v1/done"];
+    assert_eq!(*seen.lock().unwrap(), requests);
+    let saved = format!("{}:_authToken=npm_new\n", &url["http:".len()..]);
+    assert_eq!(read(&ctx.home.join(".npmrc")), saved);
 }
 
 /// A login closes the file to other users, also one that names no registry. Any other
