@@ -21,8 +21,9 @@
 //! and costs one obligation: every write there must prove ownership first,
 //! because the neighbours are other tools' binaries.
 //!
-//! Each `aube add -g <pkg>` runs a full normal install into a fresh
-//! `<pid>-<ts>` directory, then:
+//! Each package of an `aube add -g a b` gets an install of its own, and a
+//! comma-separated list, `a,b`, one for all of it ([`GROUP_NAME`]). That is a
+//! full normal install into a fresh `<pid>-<ts>` directory, then:
 //!   1. Computes a hash of the resolved aliases.
 //!   2. Creates `<pkg_dir>/<hash>` as a symlink to the install dir. Any
 //!      existing installs of the same aliases are removed first.
@@ -403,12 +404,32 @@ pub fn hash_link(pkg_dir: &Path, hash: &str) -> PathBuf {
     pkg_dir.join(hash)
 }
 
+/// The `name` in the `package.json` of an install that `add -g a,b` made.
+pub(super) const GROUP_NAME: &str = "aube-global-group";
+
 #[derive(Debug, Clone)]
 pub struct GlobalPackageInfo {
     pub hash: String,
     pub install_dir: PathBuf,
     /// Aliases from the install dir's `package.json` `dependencies`.
     pub aliases: Vec<String>,
+    /// Whether these were asked for as one ([`GROUP_NAME`]).
+    pub grouped: bool,
+}
+
+impl GlobalPackageInfo {
+    /// What goes from this install when `named` are removed or installed anew: a
+    /// group as a whole, as in pnpm, and otherwise only those. An install of
+    /// several packages that is no group is left from when one command put all it
+    /// was given into one, which nobody had asked for.
+    pub fn leaving(&self, named: &[String]) -> Vec<String> {
+        let mut leaving = self.aliases.clone();
+        leaving.retain(|alias| named.contains(alias));
+        if self.grouped && !leaving.is_empty() {
+            return self.aliases.clone();
+        }
+        leaving
+    }
 }
 
 /// Walk `pkg_dir`, resolve every symlink entry to its physical install
@@ -452,6 +473,7 @@ pub fn scan_packages(pkg_dir: &Path) -> Vec<GlobalPackageInfo> {
             hash: entry.file_name().to_string_lossy().into_owned(),
             install_dir,
             aliases,
+            grouped: json.get("name").is_some_and(|name| name == GROUP_NAME),
         });
     }
     out
@@ -813,6 +835,53 @@ pub fn remove_package(
     Ok(())
 }
 
+/// Take `leaving` out of an install whose other packages stay: a normal remove in
+/// its directory, and then their commands go, which a remove that fails leaves.
+///
+/// Leaves the process in that directory. `keep_bins` as in [`remove_package`].
+pub async fn take_packages_out(
+    info: &GlobalPackageInfo,
+    leaving: Vec<String>,
+    layout: &GlobalLayout,
+    keep_bins: &std::collections::BTreeSet<&str>,
+    options: super::remove::RemoveArgs,
+) -> miette::Result<()> {
+    let modules = super::project_modules_dir(&info.install_dir);
+    let bins: Vec<(PathBuf, Vec<OwnedBin>)> = leaving
+        .iter()
+        .map(|alias| {
+            let mut bins = owned_bins(&info.install_dir, std::slice::from_ref(alias));
+            bins.retain(|bin| !keep_bins.contains(bin.name.as_str()));
+            (modules.join(alias), bins)
+        })
+        .collect();
+    let mut staying = info.aliases.clone();
+    staying.retain(|alias| !leaving.contains(alias));
+    eprintln!(
+        "Taking {} out of the install shared with {}",
+        leaving.join(", "),
+        staying.join(", ")
+    );
+    super::retarget_cwd(&info.install_dir)?;
+    Box::pin(super::remove::run(
+        super::remove::RemoveArgs {
+            packages: leaving,
+            global: false,
+            save_dev: false,
+            lockfile_only: false,
+            ..options
+        },
+        aube_workspace::selector::EffectiveFilter::default(),
+    ))
+    .await?;
+    for (package_dir, bins) in bins {
+        // By the package's own directory: another package of this install can
+        // have a command of the same name.
+        unlink_bins(&package_dir, &layout.bin_dir, &bins);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1155,6 +1224,7 @@ mod tests {
                 hash: "deadbeef".to_string(),
                 install_dir: crate::dirs::canonicalize(&install_dir).unwrap(),
                 aliases: vec!["pkg".to_string()],
+                grouped: false,
             };
             let layout = GlobalLayout {
                 bin_dir: bin_dir.clone(),

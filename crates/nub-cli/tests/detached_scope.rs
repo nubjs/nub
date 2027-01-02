@@ -382,6 +382,110 @@ fn a_global_install_ignores_the_project_it_runs_from() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// A global command touches the packages it names, as in pnpm. The exception is a
+/// comma-separated list, whose packages come and go as one.
+#[test]
+fn a_global_command_leaves_the_packages_it_does_not_name() {
+    let registry = Registry::start();
+    let root = tmpdir();
+    let home = user_home(&root, &registry);
+    let run = |args: &[&str]| {
+        let out = nub(&root, &home, args);
+        assert_ok(&out, &args.join(" "));
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let installed = || {
+        let out = nub(&root, &home, &["ls", "-g", "--json"]);
+        assert_ok(&out, "ls -g");
+        let packages: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).unwrap();
+        let mut packages: Vec<String> = packages
+            .iter()
+            .map(|package| format!("{}@{}", package["name"], package["version"]).replace('"', ""))
+            .collect();
+        packages.sort();
+        packages.join(" ")
+    };
+    let bin = nub(&root, &home, &["bin", "-g"]);
+    let bin = PathBuf::from(String::from_utf8(bin.stdout).unwrap().trim());
+    let tool = bin.join(if cfg!(windows) { "tool.cmd" } else { "tool" });
+    let installs = || {
+        files_named(&home, &["package.json"])
+            .into_iter()
+            .filter(|path| {
+                std::fs::read_to_string(path)
+                    .unwrap()
+                    .contains("aube-global")
+            })
+    };
+
+    run(&["add", "-g", "tool", "dep@1.0.0"]);
+    run(&["add", "-g", "dep"]);
+    assert_eq!(installed(), "dep@1.1.0 tool@1.0.0");
+    run(&["remove", "-g", "dep"]);
+    assert_eq!(installed(), "tool@1.0.0");
+    assert!(tool.exists());
+
+    // Nub 0.11 put all that one command was given into one install, like a group
+    // but without its name.
+    let bundle = || {
+        run(&["add", "-g", "tool,dep@1.0.0,@acme/tool"]);
+        for manifest in installs() {
+            let text = std::fs::read_to_string(&manifest).unwrap();
+            std::fs::write(manifest, text.replace("aube-global-group", "aube-global")).unwrap();
+        }
+        assert_eq!(installs().count(), 1);
+    };
+    bundle();
+    run(&["add", "-g", "dep"]);
+    assert_eq!(installed(), "@acme/tool@1.0.0 dep@1.1.0 tool@1.0.0");
+    assert_eq!(installs().count(), 2);
+    assert!(tool.exists());
+    run(&["update", "-g"]);
+    assert_eq!(installed(), "@acme/tool@1.0.0 dep@1.1.0 tool@1.0.0");
+    let locks = files_named(&home, &["nub.lock"]);
+    let locks: Vec<(PathBuf, Vec<u8>)> = locks
+        .into_iter()
+        .map(|lock| (lock.clone(), std::fs::read(lock).unwrap()))
+        .collect();
+    for (lock, _) in &locks {
+        std::fs::write(lock, "{").unwrap();
+    }
+    let failed = nub(&root, &home, &["remove", "-g", "tool"]);
+    assert!(!failed.status.success() && tool.exists());
+    for (lock, text) in locks {
+        std::fs::write(lock, text).unwrap();
+    }
+    run(&["remove", "-g", "tool"]);
+    assert_eq!(installed(), "@acme/tool@1.0.0 dep@1.1.0");
+    assert!(tool.symlink_metadata().is_err());
+    run(&["remove", "-g", "dep", "@acme/tool"]);
+    assert_eq!(installs().count(), 0);
+
+    run(&["add", "-g", "tool,dep@1.0.0"]);
+    let replaced = run(&["add", "-g", "dep"]);
+    assert_eq!(installed(), "dep@1.1.0");
+    assert!(
+        replaced.contains("WARN_NUB_GLOBAL_GROUP_REPLACED")
+            && replaced.contains("nub add -g tool@1.0.0"),
+        "{replaced}"
+    );
+    run(&["add", "-g", "tool,dep"]);
+    let split = run(&["add", "-g", "tool", "dep"]);
+    assert!(!split.contains("WARN_NUB_GLOBAL_GROUP_REPLACED"), "{split}");
+    assert_eq!(installs().count(), 2);
+    run(&["add", "-g", "tool,dep"]);
+    assert_eq!(installs().count(), 1);
+    let removed = run(&["remove", "-g", "dep"]);
+    assert!(
+        removed.contains("Removed global tool, installed in one group with dep"),
+        "{removed}"
+    );
+    assert_eq!(installs().count(), 0);
+    assert!(tool.symlink_metadata().is_err());
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn only_a_scratch_install_reads_the_project_registry_config() {
     let registry = Registry::start();

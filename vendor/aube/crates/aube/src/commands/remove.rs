@@ -5,7 +5,7 @@ use miette::{Context, miette};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, usage_rs::Args)]
+#[derive(Debug, Clone, Default, usage_rs::Args)]
 pub struct RemoveArgs {
     /// Packages to remove.
     #[usage(arg, name = "PACKAGE")]
@@ -75,7 +75,7 @@ pub async fn run(
     }
 
     if args.global {
-        return run_global(packages);
+        return run_global(args).await;
     }
 
     // `--workspace-root` / `-w`: redirect the remove at the workspace root
@@ -687,28 +687,48 @@ fn manifest_present_deps(
 }
 
 /// `aube remove -g <pkg>...` — delete globally-installed packages and
-/// unlink their bins. Each named package is looked up in the global pkg
-/// dir; if found, the whole install (hash symlink + physical dir + bins)
-/// is removed atomically.
-fn run_global(packages: &[String]) -> miette::Result<()> {
+/// unlink their bins. An install goes with its last package, and a group
+/// (`add -g a,b`) as a whole.
+async fn run_global(args: RemoveArgs) -> miette::Result<()> {
     let layout = super::global::GlobalLayout::resolve_for_write()?;
+    let cwd = crate::dirs::cwd()?;
+    // Nothing to keep: `remove -g` is not replacing these packages, so every bin
+    // they own should go.
+    let keep_bins = std::collections::BTreeSet::new();
 
-    let mut any_removed = false;
-    for name in packages {
-        match super::global::find_package(&layout.pkg_dir, name) {
-            Some(info) => {
-                // Nothing to keep: `remove -g` is not replacing this package,
-                // so every bin it owns should go.
-                super::global::remove_package(&info, &layout, &std::collections::BTreeSet::new())?;
-                eprintln!("Removed global {name}");
-                any_removed = true;
-            }
-            None => {
-                eprintln!("Not globally installed: {name}");
+    let mut removed = Vec::new();
+    for name in &args.packages {
+        if removed.contains(name) {
+            continue;
+        }
+        let Some(info) = super::global::find_package(&layout.pkg_dir, name) else {
+            eprintln!("Not globally installed: {name}");
+            continue;
+        };
+        let leaving = info.leaving(&args.packages);
+        if leaving.len() == info.aliases.len() {
+            super::global::remove_package(&info, &layout, &keep_bins)?;
+        } else {
+            let taken = super::global::take_packages_out(
+                &info,
+                leaving.clone(),
+                &layout,
+                &keep_bins,
+                args.clone(),
+            )
+            .await;
+            super::finish_filtered_workspace(&cwd, taken)?;
+        }
+        for alias in &leaving {
+            if args.packages.contains(alias) {
+                eprintln!("Removed global {alias}");
+            } else {
+                eprintln!("Removed global {alias}, installed in one group with {name}");
             }
         }
+        removed.extend(leaving);
     }
-    if !any_removed {
+    if removed.is_empty() {
         return Err(miette!("no matching global packages were removed"));
     }
     Ok(())

@@ -138,6 +138,7 @@ pub const WARN_AUBE_BUNDLED_PACKAGES_NOT_RECORDED: &str = "WARN_AUBE_BUNDLED_PAC
 // ── global installs ─────────────────────────────────────────────────
 pub const WARN_AUBE_GLOBAL_DIR_LEGACY_LOCATION: &str = "WARN_AUBE_GLOBAL_DIR_LEGACY_LOCATION";
 pub const WARN_AUBE_GLOBAL_BIN_DIR_NOT_ON_PATH: &str = "WARN_AUBE_GLOBAL_BIN_DIR_NOT_ON_PATH";
+pub const WARN_AUBE_GLOBAL_GROUP_REPLACED: &str = "WARN_AUBE_GLOBAL_GROUP_REPLACED";
 
 // ── progress UI ─────────────────────────────────────────────────────
 pub const WARN_AUBE_PROGRESS_OVERFLOW: &str = "WARN_AUBE_PROGRESS_OVERFLOW";
@@ -795,6 +796,12 @@ pub const ALL: &[CodeMeta] = &[
         name: WARN_AUBE_GLOBAL_BIN_DIR_NOT_ON_PATH,
         category: category::GLOBAL_INSTALLS,
         description: "`aube add -g` linked a bin into a directory that is not on `$PATH`, so the command it installed won't be found. Add the directory to `PATH`, or point `globalBinDir` / `AUBE_HOME` at one that already is.",
+        exit_code: None,
+    },
+    CodeMeta {
+        name: WARN_AUBE_GLOBAL_GROUP_REPLACED,
+        category: category::GLOBAL_INSTALLS,
+        description: "`aube add -g` installed one package of a group (`aube add -g a,b`) again without the others. A group is replaced as a whole, so the others were removed. The message has the command that installs them again.",
         exit_code: None,
     },
     // Progress UI
