@@ -62,6 +62,8 @@ const pkgs = [
   "npm/runner-linux-arm64-musl/package.json",
   "npm/runner-win32-x64/package.json",
   "npm/runner-win32-arm64/package.json",
+  // Loads its addon from the runner's platform packages.
+  "npm/module-graph/package.json",
 ];
 for (const f of pkgs) {
   const p = JSON.parse(fs.readFileSync(f, "utf8"));

@@ -126,6 +126,10 @@ npm/runner/LICENSE
 npm/runner/*.tgz
 npm/runner-*/nub-native.node
 npm/runner-*/*.tgz
+# The same for npm/module-graph, staged by scripts/build-module-graph-npm.mjs.
+npm/module-graph/runtime/
+npm/module-graph/LICENSE
+npm/module-graph/*.tgz
 
 # nub's localStorage/cache leaking into cwd as `0/<node-version>-<arch>-…` when
 # XDG_CACHE_HOME is unset and the store path resolves relative (a real nub bug —

@@ -103,6 +103,7 @@ if (existsSync(addonPath)) {
 
 if (pack) {
   for (const dir of packed) {
-    execFileSync("npm", ["pack"], { cwd: dir, stdio: "inherit" });
+    // npm is a .cmd on Windows, which only a shell starts.
+    execFileSync("npm", ["pack"], { cwd: dir, stdio: "inherit", shell: process.platform === "win32" });
   }
 }

@@ -113,6 +113,7 @@ jobs:
               - '.cargo/**'
               - 'tests/**'
               - 'runtime/**'
+              - 'npm/module-graph/**'
               - '.github/workflows/**'
               # Four site files are Rust test inputs, so a change confined to
               # site/** would otherwise skip the tests that check them on a PR
@@ -1264,6 +1265,9 @@ jobs:
       - name: Standalone runner package fixtures
         if: matrix.os == 'ubuntu-latest' && matrix.node == '22.15'
         run: tests/runner/run-matrix.sh
+      - name: Module graph package
+        if: "!matrix.part"
+        run: node tests/module-graph/run.mjs
       # ubuntu-26.04 mounts /tmp as a quota-limited tmpfs, and the suite copies the
       # nub binary into many temp homes in parallel: tests failed with EDQUOT
       # ("Disk quota exceeded"). RUNNER_TEMP is on the runner's disk.
