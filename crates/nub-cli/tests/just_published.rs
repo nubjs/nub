@@ -257,11 +257,21 @@ fn a_command_that_means_the_newest_version_asks_the_registry() {
         }
     }
 
-    let user = User::new();
-    let manifest = json!({ "name": "app", "dependencies": { "tool": "latest" } });
-    std::fs::write(user.empty.join("package.json"), manifest.to_string()).unwrap();
-    user.run(&user.empty, &["install"]);
-    got.push(("install of a tag".to_string(), installed(&user.empty)));
+    // `old` needs the same metadata first, and is content with the cached one.
+    for (spec, old) in [
+        ("latest", "npm:tool@1.0.0"),
+        ("work:tool@latest", "work:tool@1.0.0"),
+    ] {
+        let user = User::new();
+        let registries = format!("namedRegistries:\n  work: {}\n", user.registry.url);
+        std::fs::write(user.empty.join("pnpm-workspace.yaml"), registries).unwrap();
+        let manifest = json!({
+            "packageManager": "pnpm@11.5.0", "dependencies": { "old": old, "tool": spec },
+        });
+        std::fs::write(user.empty.join("package.json"), manifest.to_string()).unwrap();
+        user.run(&user.empty, &["install"]);
+        got.push((format!("install of {spec}"), installed(&user.empty)));
+    }
 
     // These print the version.
     let user = User::new();
