@@ -1,6 +1,6 @@
 {
-  "commit": "5e955fb",
-  "source": "ac3d2f84bebcc14e2d944ad92a3f04f44265745cbfd8b5cce9f2470ad5312ce6",
+  "commit": "f37c87a",
+  "source": "448e7b1dac981a130272becf3c90174e093113030b3ef70cc57dd5bbe45b7058",
   "files": {
     ".gitignore": "1d50fec85be0c6747c1286692aad64c8ddcc9e74e8368d7f5989cfa49d47359c",
     "LICENSE": "2d2ab1ee4e564bf907f6958c68eeeec000d5ee385a6e36680c96301938d51920",
@@ -158,7 +158,7 @@
     "dist/router/app.d.ts": "63f5a66d270be96f460f267240d39eb87b5453cf8832ef3622b1f6a9b7ea0c50",
     "dist/router/app.js": "8257615dcec51d08c377daf3d0cb00fcae70f547b76749379664ecf650671ff9",
     "dist/router/client.d.ts": "9ed6d1d6d4596521cd5cc79760acaeefdd05c5c242fbd663e749c09b588767fa",
-    "dist/router/client.js": "158ba4d213afcb2b9725b61814e0ae72bcd4e9095d763fdd87f4310b01ff0469",
+    "dist/router/client.js": "ce2e14cd859a8a4fdaef0bff817a71c0f75a64cadcd3a13de92bee7ce922fad9",
     "dist/router/context.d.ts": "ccc508a83b8ca4350243780442b2aa4a03235825740a49c781232776c5d1de1f",
     "dist/router/context.js": "424f79e3469a075d5ba2aecf5a05d7e86770b96fd63eeb49d6f1c9a3a1fe91a8",
     "dist/router/match.d.ts": "ff6791ec08f70e8b8b4b1773eb7a794a1d4a25040ec62b7421dd01b7881555c5",

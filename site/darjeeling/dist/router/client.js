@@ -4,7 +4,7 @@ import { jsx as _jsx } from "react/jsx-runtime";
 // loading a new document. A page is its route's module (a chunk of the build) and its data (the JSON file
 // written beside it, `dataPath`); history entries each keep a key, and the scroll position the reader
 // left each at, which back and forward return to, as React Router's `<ScrollRestoration>` did.
-import { startTransition, useLayoutEffect, useMemo, useState } from 'react';
+import { Component, startTransition, useLayoutEffect, useMemo, useState } from 'react';
 import { hydrateRoot } from 'react-dom/client';
 import { App, headOf } from "./app.js";
 import { ErrorResponse, SCROLL_KEY } from "./context.js";
@@ -17,6 +17,26 @@ function anchorOf(location) {
         return location.hash;
     const section = location.search ? new URLSearchParams(location.search).get('section') : null;
     return section ? `#${section}` : '';
+}
+/**
+ * Around a built page. React takes a page it can no longer draw off the screen whole: a file of it did
+ * not load (a dropped connection, a blocker, a deploy that replaced it), or a component threw. The
+ * document still holds the page when React asks for the state that follows an error, so a copy of it is
+ * kept there, and `restore` puts it back once React has emptied the document.
+ */
+class Kept extends Component {
+    state = { scroll: 0 };
+    static getDerivedStateFromError() {
+        return { page: document.documentElement.cloneNode(true), scroll: window.scrollY };
+    }
+    componentDidCatch(error) {
+        const { page, scroll } = this.state;
+        queueMicrotask(() => this.props.restore(page, scroll));
+        reportError(error);
+    }
+    render() {
+        return this.state.page ? null : this.props.children;
+    }
 }
 export async function start(site) {
     const { routes, base, dev } = site;
@@ -254,35 +274,21 @@ export async function start(site) {
             setTimeout(redraw);
         });
     }
-    // React takes a page it can no longer draw off the screen whole: a file of it did not load (a dropped
-    // connection, a blocker, a deploy that replaced it), or a component threw. The built page holds the
-    // same text, so it goes back in the document without React, where its links load documents. A page
-    // reached through a link is loaded as a document instead, whose files are all of one build.
+    // The page goes back without React: it reads as it did, and its links load documents. A page reached
+    // through a link is loaded as a document instead, whose files are all of one build.
     const first = current.location.pathname;
-    const restore = async () => {
-        const { pathname, href, hash } = window.location;
+    const restore = (page, scroll) => {
         if (current.location.pathname !== first)
             return window.location.reload();
-        // The browser still has the page it just loaded, so this works with the connection gone.
-        const html = await fetch(href, { cache: 'force-cache' }).then((response) => response.text());
-        // Written, not parsed, so its head scripts run (the theme, the saved tabs); this module doesn't run
-        // twice in one window. Opening the document drops every listener on it and on the window.
-        document.open();
-        document.write(html);
-        document.close();
-        if (hash)
-            document.getElementById(decodeURIComponent(hash.slice(1)))?.scrollIntoView();
-        window.addEventListener('popstate', () => {
-            if (window.location.pathname !== pathname)
+        if (document.documentElement)
+            document.documentElement.replaceWith(page);
+        else
+            document.append(page);
+        window.scrollTo(0, scroll);
+        show = ({ location }) => {
+            if (location.pathname !== first)
                 window.location.reload();
-        });
+        };
     };
-    hydrateRoot(document, _jsx(Router, {}), dev
-        ? undefined
-        : {
-            onUncaughtError(error) {
-                restore().catch(console.error);
-                reportError(error);
-            },
-        });
+    hydrateRoot(document, dev ? _jsx(Router, {}) : _jsx(Kept, { restore: restore, children: _jsx(Router, {}) }));
 }
