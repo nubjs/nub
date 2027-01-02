@@ -1,7 +1,7 @@
 //! Holds the docs' CLI reference, and the two hand-written `nub` help pages, to
 //! the CLI's own definitions.
 //!
-//! `docs/content/docs/cli.mdx` owns its order, its `##` groups and the prose
+//! `site/content/docs/cli.mdx` owns its order, its `##` groups and the prose
 //! under each. Everything below a command's `###` heading, and every table on
 //! the page, is rendered here from the metadata each parser carries. The test
 //! fails when the two differ, and `make cli-reference` rewrites the page.
@@ -200,7 +200,7 @@ fn aliases(meta: Meta) -> Vec<&'static str> {
 }
 
 fn docs() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/content/docs")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../site/content/docs")
 }
 
 /// Whether the docs hold back the command's own page. The reference is published
@@ -666,7 +666,7 @@ fn the_docs_reference_matches_the_cli() {
         .find(|(_, (is, should))| is != should);
     if let Some((line, (is, should))) = stale {
         panic!(
-            "docs/content/docs/cli.mdx is out of date with the CLI: run `make cli-reference`.\n\
+            "site/content/docs/cli.mdx is out of date with the CLI: run `make cli-reference`.\n\
              line {}\n  page: {is}\n  cli:  {should}",
             line + 1
         );

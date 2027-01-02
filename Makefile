@@ -204,7 +204,7 @@ fix:
 	NUB_ALLOW_INCOMPLETE_RUNTIME=1 "$(RUST_BUILD)" clippy --fix --workspace --all-targets --all-features --profile fast --allow-dirty --allow-staged; \
 	(cd crates/nub-native && "$(RUST_BUILD)" clippy --fix --all-features --profile fast --allow-dirty --allow-staged)
 
-# Rewrite the generated parts of docs/content/docs/cli.mdx from the CLI's own
+# Rewrite the generated parts of site/content/docs/cli.mdx from the CLI's own
 # definitions. `cargo test` fails while the page is behind them.
 cli-reference:
 	NUB_BLESS=1 "$(RUST_BUILD)" test -p nub-cli --bin nub the_docs_reference_matches_the_cli

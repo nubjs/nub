@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // check-docs-links — validate every internal docs link + #anchor in
-// docs/content/docs/** resolves to a real page and a real heading.
+// site/content/docs/** resolves to a real page and a real heading.
 //
 // Runs under BOTH plain Node (type-stripping) and nub:
 //   node scripts/check-docs-links.ts
@@ -15,7 +15,7 @@
 //      content/docs/X/index.mdx; /docs maps to content/docs/index.mdx.
 //   2. If the link carries a #anchor, that anchor matches a real heading on
 //      the target page. Headings are slugified with github-slugger (the same
-//      version fumadocs uses) so anchor matching is byte-exact with what the
+//      version the site uses) so anchor matching is byte-exact with what the
 //      rendered site produces.
 // A same-page `[text](#anchor)` link gets check 2 against the page it sits on.
 // Skipping those outright once left every one of them unguarded.
@@ -36,24 +36,30 @@ import { createRequire } from "node:module";
 const require = createRequire(import.meta.url);
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(__dirname, "..");
-const DOCS_ROOT = join(REPO_ROOT, "docs", "content", "docs");
+const DOCS_ROOT = join(REPO_ROOT, "site", "content", "docs");
+
+// The docs lived in docs/content until they joined the rest of the site. Git carries an edit
+// across the move but not always a new file, and nothing builds one left behind.
+if (existsSync(join(REPO_ROOT, "docs", "content"))) {
+  console.error("check-docs-links: docs/content/ is not built any more. Move its pages to site/content/.");
+  process.exit(1);
+}
 
 // github-slugger slugifies headings identically to the rendered site (it is
-// the heading-slug dependency shared with the docs app and site workspace so
-// anchor matching stays byte-exact). Resolving from docs/ or site/ keeps it
-// independent of the repo-root install.
+// the site's own heading-slug dependency, so anchor matching stays byte-exact).
+// Resolving from site/ keeps it independent of the repo-root install.
 function resolveGithubSlugger(): any {
   try {
     return require(
       require.resolve("github-slugger", {
-        paths: [join(REPO_ROOT, "docs"), join(REPO_ROOT, "site")],
+        paths: [join(REPO_ROOT, "site")],
       }),
     ).default;
   } catch (err) {
     console.error(
-      "check-docs-links: could not resolve github-slugger from docs/ or site/ node_modules.",
+      "check-docs-links: could not resolve github-slugger from site/ node_modules.",
     );
-    console.error("Run `pnpm install --ignore-scripts` in docs/ or site/ first.");
+    console.error("Run `pnpm install --ignore-scripts` in site/ first.");
     console.error(String((err as Error)?.message ?? err));
     process.exit(2);
   }
@@ -106,14 +112,14 @@ function stripFences(src: string): string {
 
 // Strip inline code spans (`…`) within a single line, used when extracting
 // heading TEXT for slugifying — github-slugger slugs the rendered text content,
-// and fumadocs renders `--node` to the text "--node". Backticks are removed,
+// and the site renders `--node` to the text "--node". Backticks are removed,
 // content kept. (Block fences are already gone before this is called.)
 function stripInlineCode(text: string): string {
   return text.replace(/`([^`]*)`/g, "$1");
 }
 
 // Extract heading slugs from a page (fences already stripped). Returns the set
-// of github-slugger slugs, mirroring fumadocs' remark-heading: a fresh slugger
+// of github-slugger slugs, mirroring Darjeeling's remark-heading: a fresh slugger
 // per document (so duplicate headings get -1, -2 … suffixes deterministically).
 function headingSlugs(srcNoFences: string): Set<string> {
   const slugger = new GithubSlugger();
@@ -122,9 +128,9 @@ function headingSlugs(srcNoFences: string): Set<string> {
     const m = line.match(/^(#{1,6})\s+(.+?)\s*#*\s*$/);
     if (!m) continue;
     let text = m[2];
-    // fumadocs custom heading id: `## Title [#custom-id]` — remark-heading
+    // Darjeeling's custom heading id: `## Title [#custom-id]` — remark-heading
     // strips the trailing `[#slug]` and uses it verbatim as the id (NOT
-    // slugified). Mirror that exactly (regex from fumadocs' remark-heading)
+    // slugified). Mirror that exactly (regex from Darjeeling's remark-heading)
     // so a `#custom-id` link validates and the shadowed auto-slug isn't used.
     const custom = text.match(/\s*\[#(?<slug>[^\]]+?)\]\s*$/);
     if (custom && custom.groups) {

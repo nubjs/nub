@@ -1,9 +1,9 @@
 #!/bin/sh
 # pre-push hook: quick static checks before a push. It builds and tests nothing.
 #
-# site/ and docs/ are built off the machine: CI's 'Site build' job runs the builds
-# Vercel runs, on a push to main and on a pull request that asks for CI, and
-# Vercel builds a preview of any pushed branch that changes one.
+# site/ is built off the machine: CI's 'Site build' job runs the build Vercel
+# runs, on a push to main and on a pull request that asks for CI, and Vercel
+# builds a preview of any pushed branch that changes it.
 #
 # NEVER BLOCKS ON INFRASTRUCTURE. A check that cannot run warns and is skipped, and
 # only a genuine failure exits non-zero. A hook that hard-fails on setup gets
@@ -202,7 +202,7 @@ if [ -z "${NUB_SKIP_README_TABLE_CHECK:-}" ] && [ -n "$SKILLS_ROOT" ] && [ -f "$
     [ -n "$base" ] || { table_touched=1; continue; }
     # The checker also validates figures hand-copied into the site and the
     # wiki, so a push touching only those surfaces must run it too.
-    changed=$(git diff --name-only "$base" "$local_sha" -- tests/cross-runtime/ "site/src/app/(home)/page.tsx" site/content/blog/introducing-nub.mdx wiki/research/node-test-suite-leverage.md 2>/dev/null) || table_touched=1
+    changed=$(git diff --name-only "$base" "$local_sha" -- tests/cross-runtime/ site/app/routes/home.tsx site/content/blog/introducing-nub.mdx wiki/research/node-test-suite-leverage.md 2>/dev/null) || table_touched=1
     [ -n "$changed" ] && table_touched=1
   done <<PUSHREFS
 $PUSH_REFS
@@ -296,8 +296,8 @@ ROOT="$SKILLS_ROOT"
 [ -n "$ROOT" ] || exit 0
 [ -d "$ROOT/site" ] || exit 0
 
-# Code-block width, when the pushed range touches site/** or docs/**. An over-long
-# fenced line gives the docs a horizontal scrollbar, which neither build rejects.
+# Code-block width, when the pushed range touches site/**. An over-long fenced
+# line gives the docs a horizontal scrollbar, which the build doesn't reject.
 # Pure Node with no dependencies, and it costs milliseconds, so a range we cannot
 # resolve runs it rather than skipping it.
 web_touched=0
@@ -311,7 +311,7 @@ while read -r _local_ref local_sha _remote_ref remote_sha; do
     *) base=$(git merge-base "$local_sha" origin/main 2>/dev/null) ;;
   esac
   [ -n "$base" ] || { web_touched=1; continue; }
-  changed=$(git diff --name-only "$base" "$local_sha" -- site/ docs/ 2>/dev/null) || web_touched=1
+  changed=$(git diff --name-only "$base" "$local_sha" -- site/ 2>/dev/null) || web_touched=1
   [ -n "$changed" ] && web_touched=1
 done <<PUSHREFS
 $PUSH_REFS

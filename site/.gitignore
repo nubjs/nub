@@ -1,24 +1,8 @@
-# dependencies
-/node_modules
-
-# next.js
-/.next/
-/out/
-next-env.d.ts
-
-# production
-/build
-
-# typescript
-*.tsbuildinfo
-
-# fumadocs generated source
-/.source/
-
-# vercel
-.vercel
-
-# misc
-.DS_Store
-*.pem
-.env*.local
+node_modules/
+build/
+.vite/
+.vercel/
+.darjeeling/
+!darjeeling/.synced.json
+!darjeeling/.gitignore
+!.gitignore

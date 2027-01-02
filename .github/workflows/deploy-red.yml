@@ -3,8 +3,8 @@ name: Deploy red
 # nubjs.com deploys are only ever reported POST-merge, by Vercel, and a failed one
 # notifies nobody. Between 2026-08-19 and 2026-08-21 twenty-five consecutive
 # production deploys failed at Vercel's "Deploying outputs" step (0d54774bc7 pinned
-# the Next workspace root; 18a7fd2124 reverted it) while the site quietly kept
-# serving the last good bundle. Nothing caught it: `next build` succeeds on the very
+# the build's workspace root; 18a7fd2124 reverted it) while the site quietly kept
+# serving the last good bundle. Nothing caught it: the build succeeds on the very
 # commits that fail to deploy, so the pre-push site gate and every CI leg stayed
 # green throughout.
 #
@@ -76,7 +76,7 @@ jobs:
           body=$(printf '%s\n\n%s\n\n%s\n' \
             "The production deploy of nubjs.com failed on \`$short\` (\`$STATE\`)." \
             "$DESCRIPTION" \
-            "A deploy can fail while \`next build\` succeeds, so CI stays green and the live site keeps serving the previous bundle. Closes automatically when a production deploy succeeds again.")
+            "A deploy can fail while the build succeeds, so CI stays green and the live site keeps serving the previous bundle. Closes automatically when a production deploy succeeds again.")
 
           if [[ -n "$existing" ]]; then
             gh issue comment "$existing" --repo "$REPO" --body "$body"

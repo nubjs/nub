@@ -24,7 +24,7 @@ A chart is the last step, never the first. The number comes from a benchmark und
 | --- | --- |
 | published assets | [`site/public/blog/`](../../../site/public/blog/) — flat, no subdirectories, even for docs pages |
 | the renderer | [`scripts/chart.mjs`](scripts/chart.mjs) next to this file |
-| the `Figure` component | [`site/src/components/figure.tsx`](../../../site/src/components/figure.tsx) — `darkSrc` takes the dark rendering |
+| the `Figure` component | [`site/components/figure.tsx`](../../../site/components/figure.tsx) — `darkSrc` takes the dark rendering |
 | the benchmark | `tests/bench/<family>/`, tracked, with a saved run under `results/`; the caption links to it |
 | the one-off generator | your scratch directory — see "The generator is scratch, the benchmark is not" |
 
@@ -70,7 +70,7 @@ Pick by whether the two numbers are the *same measurement under two conditions*.
 - **One accent color per chart, ember by default.** Ember is the subject; everything else is the track. The other four accents (`acid`, `sky`, `orchid`, `pink`) exist for a figure that sits next to a homepage section already using one of them — pass `accent`. `alt` (sky) exists only for a second nub configuration in a ranked chart.
 - **The value label is bold on the subject bar, muted for the comparison.** A trailing muted note (`+23%`, `1.9× faster`, `flat`) after the subject's label is the only commentary a figure carries.
 
-Both themes come from `THEMES` in `scripts/chart.mjs`, and every value there is a token from [`site/src/app/global.css`](../../../site/src/app/global.css): the fumadocs page and text pair, and the accent quintet in its darkened light-mode and bright dark-mode variants. Do not invent colors — a chart with an off-palette gray reads as a screenshot from somewhere else. The type is Encode Sans and Geist Mono, the site's own faces, with the same system fallbacks the CSS names.
+Both themes come from `THEMES` in `scripts/chart.mjs`, and every value there is a token from [`site/app/global.css`](../../../site/app/global.css): the page and text pair, and the accent quintet in its darkened light-mode and bright dark-mode variants. Do not invent colors — a chart with an off-palette gray reads as a screenshot from somewhere else. The type is Encode Sans and Geist Mono, the site's own faces, with the same system fallbacks the CSS names.
 
 ## The light/dark/opaque triple
 

@@ -3,7 +3,7 @@
 # paths given has changed since the branch's last deployment or, when it has none yet, since the
 # branch left main. Production's first deployment, and any command that fails, builds.
 #
-# Usage, from site/ or docs/: sh ../scripts/skip-vercel-build.sh <path>...
+# Usage, from site/: sh ../scripts/skip-vercel-build.sh <path>...
 repo=https://github.com/nubjs/nub.git
 export GIT_TERMINAL_PROMPT=0
 

@@ -132,7 +132,7 @@ test('the context keeps every file a Rust build reads from outside its crate', {
     .split('\0')
     .filter(Boolean)
   const reads = [...buildReads(tracked)]
-  assert.ok(reads.length > 0, 'found the build reads (nub-cli/build.rs bakes docs/content/docs)')
+  assert.ok(reads.length > 0, 'found the build reads (nub-cli/build.rs bakes site/content/docs)')
   const dropped = tracked.filter(
     (file) => reads.some((read) => file === read || file.startsWith(`${read}/`)) && !kept(file),
   )

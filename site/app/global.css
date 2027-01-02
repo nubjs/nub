@@ -1,0 +1,371 @@
+@import 'darjeeling/style.css';
+@import './marketing.css';
+@plugin './article-typography.js';
+
+@theme {
+  /* Tailwind's own `xl`, 80rem, for the pages around the docs: Darjeeling's is 64rem. */
+  --breakpoint-wide: 80rem;
+  --font-display: 'Encode Sans', 'Encode Sans Fallback', ui-sans-serif, system-ui, sans-serif;
+  --color-ember: #ff5d3b;
+  --color-acid: #4fe173;
+  --color-sky: #7bb0ff;
+  --color-orchid: #c9a3ff;
+  --color-pink: #ff6fb5;
+}
+
+:root {
+  --font-text: 'Encode Sans', 'Encode Sans Fallback';
+  --font-code: 'Geist Mono', ui-monospace, 'SF Mono', Menlo, monospace;
+  --font-hand: 'Caveat', 'Caveat Fallback';
+
+  --color-dk-background: #faf7f0;
+  --color-dk-foreground: #1a1714;
+  --color-dk-headings: #1a1714;
+  --color-dk-muted: #efe9dd;
+  --color-dk-muted-foreground: #6b6358;
+  --color-dk-popover: #fffdf8;
+  --color-dk-popover-foreground: #1a1714;
+  --color-dk-card: #fffdf8;
+  --color-dk-card-foreground: #1a1714;
+  --color-dk-border: #e4dccb;
+  --color-dk-primary: #d6431f;
+  --color-dk-primary-foreground: #fffdf8;
+  --color-dk-secondary: #efe9dd;
+  --color-dk-secondary-foreground: #1a1714;
+  --color-dk-accent: #efe9dd;
+  --color-dk-accent-foreground: #1a1714;
+  --color-dk-ring: #d6431f;
+
+  --dk-accent: #d6431f;
+  --dk-code-size: 12.5px;
+
+  --color-ember: #b33210;
+  --color-acid: #0f7a29;
+  --color-sky: #1f5fb0;
+  --color-orchid: #6d28d9;
+  --color-pink: #bd3576;
+
+  --status-warn: #92400e;
+  --status-bad: #b91c1c;
+  --status-ok: #047857;
+
+  --nub-code-background: #0b0a08;
+  --nub-code-foreground: #ece6d8;
+  --nub-code-muted: #9f988c;
+  --nub-code-border: #2a2620;
+  --nub-code-hairline: color-mix(in srgb, var(--nub-code-foreground) 16%, transparent);
+  --nub-code-track: color-mix(in srgb, var(--nub-code-foreground) 14%, transparent);
+  --nub-code-bar-muted: color-mix(in srgb, var(--nub-code-foreground) 68%, transparent);
+}
+
+/* Code plates are dark in both themes, so they take the dark theme's colours too. */
+.dark,
+#dk-page .nub-code-panel,
+#dk-page figure.shiki,
+#dk-page .dk-code-tabs {
+  --color-dk-background: #100f0d;
+  --color-dk-foreground: #ece6d8;
+  --color-dk-headings: #f3eee2;
+  --color-dk-muted: #1b1916;
+  --color-dk-muted-foreground: #aba297;
+  --color-dk-popover: #161410;
+  --color-dk-popover-foreground: #ece6d8;
+  --color-dk-card: #16140f;
+  --color-dk-card-foreground: #ece6d8;
+  --color-dk-border: #2a2620;
+  --color-dk-primary: #ff5d3b;
+  --color-dk-primary-foreground: #160c08;
+  --color-dk-secondary: #1d1a15;
+  --color-dk-secondary-foreground: #ece6d8;
+  --color-dk-accent: #221e18;
+  --color-dk-accent-foreground: #f3eee2;
+  --color-dk-ring: #ff5d3b;
+
+  --dk-accent: #ff5d3b;
+
+  --color-ember: #ff5d3b;
+  --color-acid: #4fe173;
+  --color-sky: #7bb0ff;
+  --color-orchid: #c9a3ff;
+  --color-pink: #ff6fb5;
+
+  --status-warn: #fbbf24;
+  --status-bad: #f87171;
+  --status-ok: #34d399;
+}
+
+/* Wordmark (`components/brand.tsx`): `nub.` with an ember period. */
+.nub-brand {
+  display: inline-flex;
+  align-items: baseline;
+  font-family: var(--font-display);
+  font-size: 1.375rem;
+  font-weight: 600;
+  letter-spacing: -0.025em;
+  line-height: 1;
+  color: var(--color-dk-headings);
+  text-decoration: none;
+}
+
+/* Widen the left page list so command titles + mono command chips
+   ("Package meta-manager" + `nub pm`, "Package manager" + `nub install`)
+   sit comfortably on one line without wrapping. The gutter keeps the list and the table of
+   contents off the window's edges where the columns fill it (64–82rem); the text column gives up
+   the width. 284px holds "Package meta-manager", its chip and its chevron on one line with 3px to
+   spare; the list takes 12px more only from 90rem, where the grid's own margins cover it. */
+@media (min-width: 64rem) {
+  #dk-docs-layout[data-dk-pages] {
+    --dk-sidebar-width: 284px !important;
+    padding-inline: 2rem;
+  }
+}
+
+@media (min-width: 80rem) {
+  #dk-docs-layout[data-dk-pages] {
+    padding-inline: 2.5rem;
+  }
+}
+
+@media (min-width: 90rem) {
+  #dk-docs-layout[data-dk-pages] {
+    --dk-sidebar-width: 296px !important;
+  }
+}
+
+/* A benchmark or a transcript (`Bench`, `ShimDemo`): a code block's plate around something else.
+   app/marketing.css draws the same panels on the pages around the docs. */
+#dk-page .nub-code-panel {
+  position: relative;
+  border: 1px solid var(--color-dk-border);
+  border-radius: 0;
+  background: var(--dk-plate);
+}
+#dk-page .nub-code-panel :is(.nub-code-track, .nub-code-track > *) {
+  border-radius: 0;
+}
+#dk-page .nub-code-panel::before {
+  content: '';
+  position: absolute;
+  inset: -1px;
+  pointer-events: none;
+  color: var(--dk-tick);
+  opacity: 0.72;
+  background: var(--dk-corner-marks);
+}
+
+.nub-code-separator,
+.nub-code-row-border {
+  border-color: var(--nub-code-hairline);
+}
+
+.nub-code-fg {
+  color: var(--nub-code-foreground);
+}
+
+.nub-code-muted {
+  color: var(--nub-code-muted);
+}
+
+.nub-code-track {
+  background: var(--nub-code-track);
+}
+
+.nub-code-bar-muted {
+  background: var(--nub-code-bar-muted);
+}
+
+.nub-code-link:hover {
+  color: var(--nub-code-foreground);
+}
+
+/* Darjeeling draws code plates, their title bars and their corner brackets in the page's colours;
+   Nub's take the always-dark panel's. */
+#dk-page .nub-code-panel,
+#dk-page figure.shiki,
+#dk-page .dk-code-tabs {
+  --dk-plate: var(--nub-code-background);
+  --dk-plate-bar: color-mix(in srgb, var(--nub-code-foreground) 5%, var(--nub-code-background));
+  --dk-tick: color-mix(in srgb, var(--color-dk-muted-foreground) 55%, var(--color-dk-background));
+  color: var(--nub-code-foreground);
+}
+
+#dk-page figure.shiki > div:first-child:has(figcaption) {
+  border-color: var(--nub-code-border);
+  color: var(--nub-code-muted);
+}
+
+#dk-page figure.shiki :is(pre, code, .line) {
+  color: var(--nub-code-foreground);
+}
+
+#dk-page figure.shiki button {
+  color: var(--nub-code-muted);
+}
+
+#dk-page figure.shiki button:hover {
+  color: var(--nub-code-foreground);
+}
+
+/* Lift vesper's low-contrast comment token to clear WCAG AA against #0b0a08. */
+#dk-page pre span[style*='#8B8B8B94'],
+#dk-page pre span[style*='#6A737D'],
+#dk-page pre span[style*='#6a737d'] {
+  color: var(--nub-code-muted) !important;
+}
+
+/* ```diff fences (shiki-diff.ts). */
+#dk-page figure.shiki .line[data-diff],
+#dk-page figure.shiki .line[data-diff] span {
+  color: var(--nub-code-foreground);
+}
+#dk-page figure.shiki .line[data-diff='add'] {
+  background: rgba(63, 185, 110, 0.14);
+  box-shadow: inset 2px 0 0 rgba(63, 185, 110, 0.65);
+}
+#dk-page figure.shiki .line[data-diff='remove'] {
+  background: rgba(240, 98, 98, 0.13);
+  box-shadow: inset 2px 0 0 rgba(240, 98, 98, 0.6);
+}
+
+/* Terminal transcripts: Darjeeling marks the `$ ` prompt `.dk-prompt`, command lines `.dk-term-cmd`
+   and output `.dk-term-out`. Its colors follow the page's theme, so they are restated for the
+   always-dark panel. */
+#dk-page figure.shiki {
+  --dk-term-prompt: var(--color-ember);
+  --dk-term-out: var(--nub-code-muted);
+  --dk-term-dim: var(--nub-code-muted);
+  --dk-term-out-dim: color-mix(in srgb, var(--nub-code-muted) 70%, var(--nub-code-background));
+}
+#dk-page figure.shiki .line.dk-term-out {
+  color: var(--dk-term-out);
+}
+#dk-page figure.shiki .line.dk-term-cmd span:not(.dk-prompt) {
+  color: var(--nub-code-foreground);
+}
+
+/* No hairline under h1 (the hairline sits
+   under the Copy Markdown / Open row instead). */
+#dk-page h1 {
+  border-bottom: none;
+  padding-bottom: 0;
+}
+/* A whole-pixel line, here and on the eyebrow's chip, keeps the row of buttons below at one offset
+   on every page: text snaps to a whole pixel and an icon does not, so a fraction parts the two. */
+#dk-page .dk-description {
+  margin: -0.5rem 0 0;
+  line-height: 1.6875rem;
+}
+
+/* Parent-section eyebrow above h1 on nested docs pages (`Runtime` + `nub <file>`). */
+.nub-eyebrow-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  color: var(--color-dk-primary);
+  text-decoration: none;
+  transition: opacity 120ms;
+}
+.nub-eyebrow-link:hover {
+  opacity: 0.85;
+}
+.nub-eyebrow-chip {
+  font-family: var(--font-code);
+  font-size: 0.625rem;
+  font-weight: 400;
+  line-height: 0.75rem;
+  /* The eyebrow is set in spaced capitals; a command keeps its own case. */
+  letter-spacing: 0;
+  text-transform: none;
+  padding: 0.125rem 0.375rem;
+  border-radius: 0;
+  border: 1px solid color-mix(in srgb, var(--color-dk-border) 70%, transparent);
+  background: var(--color-dk-muted);
+  color: var(--color-dk-muted-foreground);
+}
+
+/* Replace Darjeeling's hairline text footer with the centered GitHub Star button. */
+#dk-page .dk-footer {
+  margin-top: 2.5rem;
+  padding-top: 0;
+  border-top: none;
+}
+#dk-page .dk-footer a {
+  text-decoration: none;
+}
+
+/* Optical alignment for Encode Sans and Geist Mono, measured from the rendered ink (Darjeeling's
+   default offsets target a higher cap band). Each pair is within 0.25px of level; re-measure after
+   a Darjeeling sync. */
+.dk-search-field > svg,
+.dk-search-head > svg {
+  translate: 0 0;
+}
+.dk-search-row > svg {
+  translate: 0 0.5px;
+}
+[data-toc-popover-trigger] svg {
+  translate: 0 -0.25px;
+}
+.dk-pages-toggle::after {
+  translate: 0 -0.75px;
+}
+.dk-search-field kbd > span {
+  padding-top: 2px;
+}
+#dk-page .dk-pager-label svg {
+  translate: 0 -0.3px;
+}
+.dk-toc-star-link svg {
+  translate: 0 1px;
+}
+#dk-page .dk-callout-head svg {
+  transform: none;
+}
+
+/* The CLI reference (`#global-options` is on no other page). In a group's table, the bold rows are
+   its subcommands and the rows under each are that subcommand's options: the first take the header's
+   fill, the second an indent. */
+#dk-page:has(#global-options) .prose tr:has(> td:first-child > strong) > td {
+  background: var(--color-dk-muted);
+}
+#dk-page:has(#global-options) .prose td:first-child > strong > code {
+  font-weight: 600;
+}
+#dk-page:has(#global-options) .prose tr:has(> td:first-child > strong) ~ tr:not(:has(> td:first-child > strong)) > td:first-child {
+  padding-inline-start: 1.5rem;
+}
+
+/* An option's spellings stay on one line, and a command's name is never cut at its hyphen. */
+@media (min-width: 640px) {
+  #dk-page:has(#global-options) .prose td:first-child:has(> code) {
+    white-space: nowrap;
+  }
+}
+#dk-page:has(#global-options) .prose td > a > code {
+  white-space: nowrap;
+}
+
+/* That is often wider than half a phone, which squeezed the description to a word a line and ran it
+   off the edge. There each option stacks on its description instead. */
+@media (max-width: 639px) {
+  #dk-page:has(#global-options) .prose table:has(td:first-child code) {
+    display: block;
+  }
+  #dk-page:has(#global-options) .prose table:has(td:first-child code) > thead {
+    display: none;
+  }
+  #dk-page:has(#global-options) .prose table:has(td:first-child code) :is(tbody, tr, td) {
+    display: block;
+  }
+  #dk-page:has(#global-options) .prose table:has(td:first-child code) td:first-child {
+    border-bottom: none;
+    padding-bottom: 0.25rem;
+  }
+  #dk-page:has(#global-options) .prose table:has(td:first-child code) td:last-child {
+    border-inline-start: none;
+    padding-top: 0;
+  }
+  #dk-page:has(#global-options) .prose tr:has(> td:first-child > strong) ~ tr:not(:has(> td:first-child > strong)) > td:last-child {
+    padding-inline-start: 1.5rem;
+  }
+}

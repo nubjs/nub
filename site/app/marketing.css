@@ -1,0 +1,418 @@
+/* ----------------------------------------------------------------------------
+   The pages around the docs: the homepage, the blog and the schema index, each
+   inside `.nub-site` (components/site-shell.tsx). Dark, humanist, editorial:
+   Encode Sans as the voice, mono for the machine, restrained ink ground with
+   deliberate pops of color. The colors themselves are global.css's, which the
+   docs share.
+---------------------------------------------------------------------------- */
+
+.nub-site {
+  font-feature-settings: 'kern', 'liga', 'calt';
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+  text-wrap: pretty;
+}
+
+/* Headings carry the display face with tight, editorial spacing. */
+.nub-site :is(h1, h2, h3, h4, .font-display) {
+  font-family: var(--font-display);
+  letter-spacing: -0.015em;
+}
+
+.nub-site ::selection {
+  background: var(--color-ember);
+  color: #160c08;
+}
+
+/* Respect users who ask for less motion: collapse non-essential transitions
+   and animations to a single near-instant tick rather than removing them
+   outright (avoids breaking JS that waits on transitionend). */
+@media (prefers-reduced-motion: reduce) {
+  .nub-site :is(*, *::before, *::after) {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+/* Small UI labels / eyebrows: mono, tracked, uppercase. */
+.eyebrow {
+  font-family: var(--font-mono);
+  text-transform: uppercase;
+  letter-spacing: 0.18em;
+  font-size: 0.7rem;
+  font-weight: 500;
+}
+
+/* ── The bar and the homepage ──────────────────────────────────────────── */
+
+/* The bar's menu below 48rem slides open under it. Closed, its links leave the tab order. */
+.nub-menu {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  visibility: hidden;
+  transition:
+    grid-template-rows 200ms ease,
+    opacity 200ms ease,
+    visibility 200ms;
+}
+.nub-menu[data-open] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+  visibility: visible;
+}
+
+/* "Leave a star!" (components/star-nudge.tsx): laid over the bar at the top of the page, taking no
+   height, and scrolling off with the page. It once stayed with the bar and faded, by a scroll-driven
+   animation, which froze the page for good in Chrome 148 after a visit to the docs and back
+   (2026-12-30): don't bring `animation-timeline` back for an ornament. */
+.star-nudge {
+  position: absolute;
+  inset: 0 0 auto;
+  z-index: 60;
+  height: 0;
+  pointer-events: none;
+}
+
+/* The homepage hero and closing section stand on a dot grid that fades out
+   downward. lib/og-card.mjs draws the same grid. */
+.dot-grid {
+  background-image: radial-gradient(
+    circle at 1px 1px,
+    color-mix(in srgb, var(--color-dk-foreground) 22%, transparent) 1px,
+    transparent 0
+  );
+  background-size: 22px 22px;
+  mask-image: linear-gradient(to bottom, #000, transparent 75%);
+}
+
+/* ── Code panels ───────────────────────────────────────────────────────── */
+
+.nub-site .nub-code-panel {
+  background: var(--nub-code-background);
+  border-color: var(--nub-code-border);
+  color: var(--nub-code-foreground);
+  box-shadow: 0 30px 80px -40px rgb(0 0 0 / 0.9);
+}
+
+.nub-site .nub-code-panel .text-dk-foreground {
+  color: var(--nub-code-foreground);
+}
+
+.nub-site .nub-code-panel .text-dk-muted-foreground {
+  color: var(--nub-code-muted);
+}
+
+/* The code panels + shiki code blocks render on a near-black ground in BOTH
+   light and dark mode. The light-mode :root darkens the accent pops for AA on
+   the cream page — but on these always-dark surfaces those darkened accents
+   lose contrast (green/blue/pink drop to ~3.1–3.7:1). Restore the bright
+   dark-mode accent values inside these panels so accent text + bench bars clear
+   AA against the dark ground regardless of the page theme.
+
+   `.ansi-player-overlay` is the play control of `<AnsiPlayer>`. It paints ON the
+   dark panel but is a SIBLING of the figure rather than a descendant, so it does
+   not inherit the restore from the selector beside it. */
+.nub-site .nub-code-panel,
+.nub-site figure.shiki,
+.ansi-player-overlay {
+  --color-ember: #ff5d3b;
+  --color-acid: #4fe173;
+  --color-sky: #7bb0ff;
+  --color-orchid: #c9a3ff;
+  --color-pink: #ff6fb5;
+}
+
+/* Shiki comment tokens fail WCAG AA against the dark code window: `vesper` emits
+   `#8B8B8B94` (2.65:1 over #0b0a08). It arrives as an inline style on token spans,
+   so lift it to a warm muted that clears AA (≈5.4:1) without losing the dimmed
+   "this is a comment" read. */
+.nub-site pre span[style*='#8B8B8B94'] {
+  color: var(--nub-code-muted) !important;
+}
+
+/* ── Posts ─────────────────────────────────────────────────────────────── */
+
+/* The type is `blog-prose`'s (article-typography.js). Its scale is tuned for
+   docs density; on the editorial blog column its headings read barely larger
+   than the body (h2 24px / h3 20px / h4 16px against 16px body). Size the
+   hierarchy up. */
+.blog-prose h2 {
+  font-size: 2rem;
+  line-height: 1.15;
+  font-weight: 500;
+  margin-top: 3.5rem;
+}
+.blog-prose h3 {
+  font-size: 1.4rem;
+  line-height: 1.25;
+  font-weight: 500;
+  margin-top: 2.75rem;
+}
+.blog-prose h4 {
+  font-size: 1.125rem;
+  font-weight: 600;
+  margin-top: 2.25rem;
+}
+
+/* An accordion's trigger is an <h3>, so the heading rules above land INSIDE the
+   card: the top margin drew a 44px empty band above the title, and the editorial
+   scale set that title larger than the prose it hides. The component's own
+   `not-prose` cannot stop either — both are plain descendant selectors, and an
+   attribute selector is what outranks them. The panel is then inset to the
+   trigger's text (12px padding + 16px chevron + 8px gap) so the two share a left
+   edge, and given a bottom padding that matches the top of the card. */
+.blog-prose h3[data-accordion-value] {
+  margin-top: 0;
+  font-size: 1rem;
+  line-height: 1.5;
+}
+.blog-prose h3[data-accordion-value] + div > div {
+  padding-left: 2.25rem;
+  padding-bottom: 0.875rem;
+}
+
+/* Blockquotes as editorial asides — a hairline ember rule on a faint card,
+   roman (not italic), no inserted quotation marks. The default prose
+   blockquote reads as an unstyled gray slab against this page. */
+.blog-prose blockquote {
+  border-left: 2px solid color-mix(in srgb, var(--color-ember) 55%, transparent);
+  background: var(--color-dk-card);
+  border-radius: 0 0.5rem 0.5rem 0;
+  padding: 0.875rem 1.25rem;
+  margin-block: 1.75rem;
+  font-style: normal;
+  font-size: 0.9375rem;
+  color: var(--color-dk-muted-foreground);
+  quotes: none;
+}
+.blog-prose blockquote p {
+  margin: 0;
+}
+.blog-prose blockquote p:first-of-type::before,
+.blog-prose blockquote p:last-of-type::after {
+  content: none;
+}
+
+/* A callout (components/blog-mdx.tsx): a clean, border-less card, its text one tick
+   below the body's 16px. */
+.blog-callout {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  margin-block: 1rem;
+  padding: 1rem 1.25rem;
+  border: 1px solid var(--color-dk-border);
+  border-radius: var(--radius-xl);
+  background: var(--color-dk-card);
+  color: var(--color-dk-card-foreground);
+  box-shadow: var(--shadow-md);
+  font-size: 0.875rem;
+  line-height: 1.25rem;
+}
+.blog-callout p {
+  font-size: 0.9375rem;
+  line-height: 1.75rem;
+}
+.blog-callout > p {
+  margin: 0;
+}
+
+/* The collapsible contents above a post, below 64rem. */
+.nub-inline-toc summary {
+  list-style: none;
+}
+.nub-inline-toc summary::-webkit-details-marker {
+  display: none;
+}
+.nub-inline-toc[open] summary svg {
+  rotate: 180deg;
+}
+.nub-inline-toc::details-content {
+  block-size: 0;
+  overflow: clip;
+  opacity: 0;
+  transition:
+    block-size 150ms cubic-bezier(0.45, 0, 0.55, 1),
+    opacity 150ms cubic-bezier(0.45, 0, 0.55, 1),
+    content-visibility 150ms allow-discrete;
+}
+.nub-inline-toc[open]::details-content {
+  block-size: auto;
+  opacity: 1;
+}
+.nub-inline-toc {
+  interpolate-size: allow-keywords;
+}
+
+/* ── Code in a post ────────────────────────────────────────────────────── */
+
+/* Darjeeling's code block, as a rounded card on the always-dark panel. */
+.blog-prose figure.shiki {
+  overflow: hidden;
+  border-radius: var(--radius-xl);
+  background: var(--nub-code-background);
+  border-color: var(--nub-code-border);
+  color: var(--nub-code-foreground);
+  box-shadow: 0 18px 45px -34px rgb(0 0 0 / 0.85), 0 1px 2px rgb(0 0 0 / 0.24);
+
+  /* Terminal transcripts: the `$ ` prompt in ember, the output a step dimmer than the command. */
+  --dk-term-prompt: var(--color-ember);
+  --dk-term-out: var(--nub-code-muted);
+  --dk-term-dim: var(--nub-code-muted);
+  --dk-term-out-dim: color-mix(in srgb, var(--nub-code-muted) 70%, var(--nub-code-background));
+}
+.blog-prose figure.shiki :is(pre, code, .line) {
+  color: var(--nub-code-foreground);
+}
+.blog-prose figure.shiki .line.dk-term-out {
+  color: var(--dk-term-out);
+}
+/* Darjeeling colors a token by a rule on `code span`, which this has to outrank. */
+.blog-prose figure.shiki .line.dk-term-cmd span:not(.dk-prompt) {
+  color: var(--nub-code-foreground) !important;
+}
+.blog-prose figure.shiki button {
+  color: var(--nub-code-muted);
+}
+.blog-prose figure.shiki button:hover {
+  color: var(--nub-code-foreground);
+}
+/* A blank line of a transcript is an empty span inside its line; it keeps its height. */
+.blog-prose figure.shiki .line:has(> span:only-child:empty) {
+  height: 1lh;
+}
+/* A fence with `full` shows every line. */
+.blog-prose figure.shiki[data-full] > [role='region'] {
+  max-height: none;
+}
+
+/* ```diff fences. lib/shiki-diff.ts strips the leading +/- marker and tags each
+   changed line `data-diff="add|remove"`; here we paint a subtle, GitHub-style line
+   highlight — a light green/red wash plus a solid left accent bar — and neutralize
+   shiki's bright green/red diff text to the normal code foreground so the
+   BACKGROUND (not a marker column or loud text) carries the add/remove signal. The
+   line is a flex child that stretches to the code's full width, so the wash is
+   full-bleed across the scroll extent. */
+.blog-prose figure.shiki .line[data-diff],
+.blog-prose figure.shiki .line[data-diff] span {
+  color: var(--nub-code-foreground);
+}
+.blog-prose figure.shiki .line[data-diff='add'] {
+  background: rgba(63, 185, 110, 0.14);
+  box-shadow: inset 2px 0 0 rgba(63, 185, 110, 0.65);
+}
+.blog-prose figure.shiki .line[data-diff='remove'] {
+  background: rgba(240, 98, 98, 0.13);
+  box-shadow: inset 2px 0 0 rgba(240, 98, 98, 0.6);
+}
+
+/* ── Inline code ───────────────────────────────────────────────────────── */
+
+/* Geist Mono against the Encode Sans body. X-height parity with Encode Sans lands
+   near 1.0em, but even at parity the mono reads a touch large in a sentence, so we
+   set it a tick UNDER (0.95em ≈ x-height ratio 0.93) so the token sits *in* the
+   line rather than on top of it. Border removed — the soft background tint alone
+   marks a token as code without boxing it in. em-relative so it tracks the
+   surrounding size in headings, tables, and body. Code blocks (`pre code`) are
+   excluded and keep their own sizing. */
+.nub-site :not(pre) > code {
+  font-size: 0.95em;
+  letter-spacing: -0.005em;
+  font-variant-ligatures: none;
+  border: none;
+}
+
+/* The bg-only chip needs a visible step above the page to register: the muted
+   token (#1b1916) sits barely above the #100f0d dark ground, so lift the
+   inline-code tint a notch in dark mode. Light mode's tint already reads. */
+.dark .nub-site :not(pre) > code {
+  background-color: #2a2620;
+}
+
+/* A backtick token in a frontmatter title (blog h1, blog index h2) renders
+   outside the prose scope, so it gets the tint above but no chip: no padding,
+   no radius. At display sizes the 0.95em token also reads a touch large next
+   to the heading's medium weight, so take it down another notch. em-relative
+   throughout, so the 5xl post title and the 3xl index title scale together. */
+.nub-site :not(pre) > code.title-code {
+  font-size: 0.85em;
+  padding: 0.06em 0.28em;
+  border-radius: 0.22em;
+}
+
+/* A code token in a post's contents is a chip, as in the post. */
+.blog-toc code {
+  padding: 3px;
+  border-radius: 5px;
+  background: var(--color-dk-muted);
+}
+
+/* ── Tables ────────────────────────────────────────────────────────────── */
+
+/* Auto layout hands the first column most of the row when later columns wrap.
+   Shrink all but the last to their content (width:1% + nowrap) so the
+   prose-length last column gets the remaining space.
+
+   `.tool-matrix` (the N-tool capability matrix) is the one table shaped the
+   other way round — prose in the FIRST column, glyphs in the rest — so it sizes
+   its own columns with a <colgroup> and opts out here.
+
+   `.extensions-table` (the paginated package-extensions list) opts out for a
+   different reason: it is the only PAGINATED table here, and content-sized
+   columns are measured per rendered page, so the package column jumped width
+   whenever a page happened to contain a long scoped name. It pins its columns
+   with a <colgroup>, which needs the `white-space` here off as well — under a
+   fixed layout nowrap does not widen the column, it spills the name into the
+   next one. */
+.blog-prose table {
+  width: 100%;
+}
+/* Below the `sm` breakpoint the nowrap columns alone can exceed the viewport
+   (three fixed columns plus a prose column), and a plain markdown table has no
+   scroll container — so let every column wrap there instead. A code token (a
+   command, a field, a value) in the first column stays on one line above it: a
+   chip broken at its space reads as two. */
+@media (min-width: 640px) {
+  .blog-prose table:not(.tool-matrix):not(.extensions-table) :is(th, td):not(:last-child) {
+    width: 1%;
+    white-space: nowrap;
+  }
+  .blog-prose table:not(.tool-matrix):not(.extensions-table) td:first-child code {
+    white-space: nowrap;
+  }
+}
+
+/* The extensions table's rows scroll inside a fixed-height pane, so its column
+   headings stick to the top of that pane instead of scrolling out of reach. The
+   tint is composited onto the page background rather than left translucent —
+   `bg-dk-muted/40` alone would show the rows sliding under it — and the header's
+   bottom rule rides along as an inset shadow, because the border lives on the
+   <tr>, which does not stick.
+
+   The `overflow` reset is what makes the sticking work at all: the prose styles
+   give every table in an article `overflow: hidden` (measured — a bare <table>
+   dropped into the article computes it too), which makes the TABLE the nearest
+   scrollport and leaves a sticky cell with nothing to stick to. The pane owns
+   the scrolling and the rounded frame here, so the table needs neither. */
+.extensions-table {
+  overflow: visible;
+}
+.extensions-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background-color: color-mix(in srgb, var(--color-dk-muted) 40%, var(--color-dk-background));
+  box-shadow: inset 0 -1px 0 var(--color-dk-border);
+}
+
+/* The matrix's "us" column. One variable so the tint is a single knob: the
+   default is a faint lift of the foreground, neutral in both themes. */
+.tool-matrix {
+  --tm-us-bg: color-mix(in srgb, var(--color-dk-foreground) 5%, transparent);
+}
+.tool-matrix .tm-us {
+  background-color: var(--tm-us-bg);
+}

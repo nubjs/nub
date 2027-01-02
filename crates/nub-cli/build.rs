@@ -1,4 +1,4 @@
-//! Bake the user-facing docs tree (`docs/content/docs/**/*.mdx`) into the binary
+//! Bake the user-facing docs tree (`site/content/docs/**/*.mdx`) into the binary
 //! so `nub agent docs` can serve the current docs offline. A page marked
 //! `unpublished: true` is left out, as the site leaves it out.
 //!
@@ -84,14 +84,14 @@ fn main() {
     reserve_windows_main_thread_stack();
 
     let manifest_dir = manifest_dir();
-    let docs_dir = manifest_dir.join("../../docs/content/docs");
+    let docs_dir = manifest_dir.join("../../site/content/docs");
     let docs_dir = docs_dir
         .canonicalize()
         .unwrap_or_else(|e| panic!("docs dir {} not found: {e}", docs_dir.display()));
 
     if !docs_dir.is_dir() {
         panic!(
-            "nub agent docs: expected docs tree at {} (is the docs/ checkout present?)",
+            "nub agent docs: expected docs tree at {} (is the site/ checkout present?)",
             docs_dir.display()
         );
     }
@@ -169,7 +169,7 @@ fn collect(root: &Path, dir: &Path, pages: &mut BTreeMap<String, (String, String
 /// Derive the URL-path slug from a path relative to the docs root (no
 /// extension). The slug is the exact `/docs/...` href the docs link to, so a
 /// markdown link target is a valid `--page` argument. `index` segments collapse
-/// to their section root, matching how fumadocs routes `index.mdx`.
+/// to their section root, matching how the site routes `index.mdx`.
 fn slug_for(rel: &Path) -> String {
     let parts: Vec<String> = rel
         .components()
@@ -211,8 +211,8 @@ fn parse(raw: &str, slug: &str) -> (String, String) {
     (slug.to_string(), normalized)
 }
 
-/// Whether the page's frontmatter carries `unpublished: true`. The site's
-/// `published()` gate (`site/src/lib/source.ts`) drops such a page from every
+/// Whether the page's frontmatter carries `unpublished: true`. The site
+/// (Darjeeling's `isUnpublishedFile`) drops such a page from every
 /// production surface while its feature is unreleased or held back; a release
 /// binary is one of those surfaces, so the bake honors the same key.
 fn is_unpublished(raw: &str) -> bool {
