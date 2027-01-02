@@ -1,6 +1,12 @@
+import { type SearchDialogProps } from './provider';
 import { type ComponentProps } from 'react';
-/** The dialog, for the search provider (./provider.tsx), which opens it on ⌘K and Ctrl+K. */
-export declare const SearchDialog: import("react").LazyExoticComponent<typeof import("./search").default>;
+/**
+ * The dialog, for the search provider (./provider.tsx), which opens it on ⌘K and Ctrl+K. Its file is
+ * asked for once the page is drawn. One that does not load costs the page its search until the next
+ * page load (a browser never asks twice for a script that failed); `lazy` would throw the failure and
+ * take the whole page with it.
+ */
+export declare function SearchDialog(props: SearchDialogProps): import("react").JSX.Element | null;
 /** The address of the site's search index, or nothing on a site without search. */
 export declare const SearchIndexUrl: import("react").Context<string | undefined>;
 export declare function SearchIcon({ size }: {

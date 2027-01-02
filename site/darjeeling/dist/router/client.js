@@ -4,7 +4,7 @@ import { jsx as _jsx } from "react/jsx-runtime";
 // loading a new document. A page is its route's module (a chunk of the build) and its data (the JSON file
 // written beside it, `dataPath`); history entries each keep a key, and the scroll position the reader
 // left each at, which back and forward return to, as React Router's `<ScrollRestoration>` did.
-import { startTransition, useLayoutEffect, useMemo, useState } from 'react';
+import { Component, startTransition, useLayoutEffect, useMemo, useState } from 'react';
 import { hydrateRoot } from 'react-dom/client';
 import { App, headOf } from "./app.js";
 import { ErrorResponse, SCROLL_KEY } from "./context.js";
@@ -17,6 +17,26 @@ function anchorOf(location) {
         return location.hash;
     const section = location.search ? new URLSearchParams(location.search).get('section') : null;
     return section ? `#${section}` : '';
+}
+/**
+ * Around a built page. React takes a page it can no longer draw off the screen whole: a file of it did
+ * not load (a dropped connection, a blocker, a deploy that replaced it), or a component threw. The
+ * document still holds the page when React asks for the state that follows an error, so a copy of it is
+ * kept there, and `restore` puts it back once React has emptied the document.
+ */
+class Kept extends Component {
+    state = { scroll: 0 };
+    static getDerivedStateFromError() {
+        return { page: document.documentElement.cloneNode(true), scroll: window.scrollY };
+    }
+    componentDidCatch(error) {
+        const { page, scroll } = this.state;
+        queueMicrotask(() => this.props.restore(page, scroll));
+        reportError(error);
+    }
+    render() {
+        return this.state.page ? null : this.props.children;
+    }
 }
 export async function start(site) {
     const { routes, base, dev } = site;
@@ -41,6 +61,8 @@ export async function start(site) {
     const saveScroll = () => {
         positions[key] = window.scrollY;
     };
+    // A fragment the browser follows itself (an `<a href="#…">`) moves the window before the router hears of it.
+    window.addEventListener('click', saveScroll, true);
     window.addEventListener('pagehide', () => {
         saveScroll();
         try {
@@ -48,6 +70,16 @@ export async function start(site) {
         }
         catch { }
     });
+    /** Moves the window where a navigation asked: a position, a section, or the top. */
+    const scrollTo = (scroll) => {
+        if (scroll === undefined)
+            return;
+        const target = typeof scroll === 'number' || scroll === 'top' ? null : document.getElementById(decodeURIComponent(scroll.slice(1)));
+        if (target)
+            target.scrollIntoView();
+        else
+            window.scrollTo(0, typeof scroll === 'number' ? scroll : 0);
+    };
     const here = () => {
         const pathname = stripBase(window.location.pathname, base);
         return pathname === null ? null : { pathname, search: window.location.search, hash: window.location.hash };
@@ -118,7 +150,7 @@ export async function start(site) {
         const match = matchRoute(routes, pathname);
         if (!match || match.route.resource)
             return;
-        void match.route.load();
+        match.route.load().catch(() => { });
         void fetchData(pathname);
     };
     window.addEventListener('popstate', () => {
@@ -201,20 +233,7 @@ export async function start(site) {
         }, [page]);
         // Once a page is drawn, the window goes where its navigation asked.
         useLayoutEffect(() => {
-            const scroll = page.scroll;
-            if (scroll === undefined)
-                return;
-            if (typeof scroll === 'number')
-                window.scrollTo(0, scroll);
-            else if (scroll === 'top')
-                window.scrollTo(0, 0);
-            else {
-                const target = document.getElementById(decodeURIComponent(scroll.slice(1)));
-                if (target)
-                    target.scrollIntoView();
-                else
-                    window.scrollTo(0, 0);
-            }
+            scrollTo(page.scroll);
         }, [page]);
         return _jsx(App, { router: router, root: site.root, module: page.module, params: page.params, loaderData: page.loaderData, error: page.error });
     }
@@ -254,5 +273,23 @@ export async function start(site) {
             setTimeout(redraw);
         });
     }
-    hydrateRoot(document, _jsx(Router, {}));
+    // The page goes back without React: it reads as it did, and its links load documents. A page reached
+    // through a link is loaded as a document instead, whose files are all of one build.
+    const first = current.location.pathname;
+    const restore = (page, scroll) => {
+        if (current.location.pathname !== first)
+            return window.location.reload();
+        if (document.documentElement)
+            document.documentElement.replaceWith(page);
+        else
+            document.append(page);
+        window.scrollTo(0, scroll);
+        show = ({ location, scroll }) => {
+            if (location.pathname !== first)
+                window.location.reload();
+            else
+                scrollTo(scroll);
+        };
+    };
+    hydrateRoot(document, dev ? _jsx(Router, {}) : _jsx(Kept, { restore: restore, children: _jsx(Router, {}) }));
 }

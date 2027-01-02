@@ -1,15 +1,26 @@
 'use client';
 import { jsx as _jsx, jsxs as _jsxs } from "react/jsx-runtime";
 import { useSearchContext } from './provider';
-import { createContext, lazy, use, useEffect } from 'react';
+import { createContext, use, useEffect, useState } from 'react';
 import { flushSync } from 'react-dom';
 // What opens the search of a site with several pages (HANDBOOK, "Search"): the field under the name
 // in the left column, the icon in the top row and the field at the head of the list on a phone, and
 // the `/` key. The dialog itself (./search.tsx) and the search it runs (../search/engine.ts) load
 // apart from the page, and the index only once a reader goes to search.
 const dialog = () => import('./search');
-/** The dialog, for the search provider (./provider.tsx), which opens it on ⌘K and Ctrl+K. */
-export const SearchDialog = lazy(dialog);
+/**
+ * The dialog, for the search provider (./provider.tsx), which opens it on ⌘K and Ctrl+K. Its file is
+ * asked for once the page is drawn. One that does not load costs the page its search until the next
+ * page load (a browser never asks twice for a script that failed); `lazy` would throw the failure and
+ * take the whole page with it.
+ */
+export function SearchDialog(props) {
+    const [Dialog, setDialog] = useState();
+    useEffect(() => {
+        dialog().then((module) => setDialog(() => module.default), () => { });
+    }, []);
+    return Dialog ? _jsx(Dialog, { ...props }) : null;
+}
 /** The address of the site's search index, or nothing on a site without search. */
 export const SearchIndexUrl = createContext(undefined);
 export function SearchIcon({ size = 16 }) {
@@ -25,7 +36,7 @@ function useOpenSearch(before) {
     const index = use(SearchIndexUrl);
     const warm = () => {
         if (index)
-            void dialog().then((module) => module.loadIndex(index));
+            dialog().then((module) => module.loadIndex(index)).catch(() => { });
     };
     return {
         onPointerEnter: warm,
