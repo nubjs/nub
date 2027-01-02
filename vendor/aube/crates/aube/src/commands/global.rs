@@ -835,8 +835,8 @@ pub fn remove_package(
     Ok(())
 }
 
-/// Take `leaving` out of an install whose other packages stay: their commands go,
-/// then a normal remove in its directory.
+/// Take `leaving` out of an install whose other packages stay: a normal remove in
+/// its directory, and then their commands go, which a remove that fails leaves.
 ///
 /// Leaves the process in that directory. `keep_bins` as in [`remove_package`].
 pub async fn take_packages_out(
@@ -847,13 +847,14 @@ pub async fn take_packages_out(
     options: super::remove::RemoveArgs,
 ) -> miette::Result<()> {
     let modules = super::project_modules_dir(&info.install_dir);
-    for alias in &leaving {
-        let mut bins = owned_bins(&info.install_dir, std::slice::from_ref(alias));
-        bins.retain(|bin| !keep_bins.contains(bin.name.as_str()));
-        // By the package's own directory: another package of this install can
-        // have a command of the same name.
-        unlink_bins(&modules.join(alias), &layout.bin_dir, &bins);
-    }
+    let bins: Vec<(PathBuf, Vec<OwnedBin>)> = leaving
+        .iter()
+        .map(|alias| {
+            let mut bins = owned_bins(&info.install_dir, std::slice::from_ref(alias));
+            bins.retain(|bin| !keep_bins.contains(bin.name.as_str()));
+            (modules.join(alias), bins)
+        })
+        .collect();
     let mut staying = info.aliases.clone();
     staying.retain(|alias| !leaving.contains(alias));
     eprintln!(
@@ -872,7 +873,13 @@ pub async fn take_packages_out(
         },
         aube_workspace::selector::EffectiveFilter::default(),
     ))
-    .await
+    .await?;
+    for (package_dir, bins) in bins {
+        // By the package's own directory: another package of this install can
+        // have a command of the same name.
+        unlink_bins(&package_dir, &layout.bin_dir, &bins);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

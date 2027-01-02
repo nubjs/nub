@@ -442,6 +442,19 @@ fn a_global_command_leaves_the_packages_it_does_not_name() {
     assert!(tool.exists());
     run(&["update", "-g"]);
     assert_eq!(installed(), "@acme/tool@1.0.0 dep@1.1.0 tool@1.0.0");
+    let locks = files_named(&home, &["nub.lock"]);
+    let locks: Vec<(PathBuf, Vec<u8>)> = locks
+        .into_iter()
+        .map(|lock| (lock.clone(), std::fs::read(lock).unwrap()))
+        .collect();
+    for (lock, _) in &locks {
+        std::fs::write(lock, "{").unwrap();
+    }
+    let failed = nub(&root, &home, &["remove", "-g", "tool"]);
+    assert!(!failed.status.success() && tool.exists());
+    for (lock, text) in locks {
+        std::fs::write(lock, text).unwrap();
+    }
     run(&["remove", "-g", "tool"]);
     assert_eq!(installed(), "@acme/tool@1.0.0 dep@1.1.0");
     assert!(tool.symlink_metadata().is_err());
